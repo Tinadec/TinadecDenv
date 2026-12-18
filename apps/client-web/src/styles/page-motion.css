@@ -1,0 +1,411 @@
+/* Route & view transitions across client-web.
+
+   Motion physics follow TinadecOffice canonical tokens from @denv/denv-theme:
+   --ease-spring-soft, --ease-snappy, --ease-exit,
+   --duration-tap (120ms), --duration-pop (180ms),
+   --duration-panel (240ms), --duration-route (320ms).
+
+   The settings route wrapper is never transformed: settings islands carry
+   backdrop-filter glass, and a transform on an ancestor breaks their sampling.
+   So the wrapper fades (opacity only) while islands rise with a stagger. */
+
+:root {
+  --motion-enter-duration: var(--duration-route, 320ms);
+  --motion-enter-ease: var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+  --motion-exit-duration: var(--duration-pop, 180ms);
+  --motion-exit-ease: var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+  --motion-stagger-step: 55ms;
+}
+
+@keyframes denv-island-enter {
+  from {
+    transform: translateY(24px) scale(0.976);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes denv-island-exit {
+  from {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+  to {
+    transform: translateY(-10px) scale(0.986);
+    opacity: 0;
+  }
+}
+
+.settings-route-enter-active {
+  transition: opacity var(--duration-pop, 180ms) var(--ease-snappy, cubic-bezier(0.2, 0, 0, 1));
+}
+
+.settings-route-leave-active {
+  transition: opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.settings-route-enter-from,
+.settings-route-leave-to {
+  opacity: 0;
+}
+
+.settings-route-enter-active .settings-content {
+  will-change: transform, opacity;
+  animation: denv-island-enter var(--motion-enter-duration) var(--motion-enter-ease) both;
+  animation-delay: var(--motion-stagger-step);
+}
+
+.settings-route-leave-active .settings-content {
+  will-change: transform, opacity;
+  pointer-events: none;
+  animation: denv-island-exit calc(var(--motion-exit-duration) - 40ms) var(--motion-exit-ease) forwards;
+  animation-delay: 18ms;
+}
+
+/* On mobile (<= 768px) .settings-nav is a fixed off-screen drawer hidden via
+   translateX(-100%). Running a translateY entrance animation on it overrides
+   translateX and flashes the closed drawer across the screen for 320ms. */
+@media (min-width: 769px) {
+  .settings-route-enter-active .settings-nav {
+    will-change: transform, opacity;
+    animation: denv-island-enter var(--motion-enter-duration) var(--motion-enter-ease) both;
+    animation-delay: 0ms;
+  }
+
+  .settings-route-leave-active .settings-nav {
+    will-change: transform, opacity;
+    pointer-events: none;
+    animation: denv-island-exit calc(var(--motion-exit-duration) - 40ms) var(--motion-exit-ease) forwards;
+  }
+}
+
+/* ---- Main Stage Focus Layer Depth Push / Back ---- */
+.focus-layer-enter-active {
+  transition:
+    opacity var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform var(--duration-panel, 240ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.focus-layer-leave-active {
+  transition:
+    opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.focus-layer-enter-from {
+  opacity: 0;
+  transform: translateY(12px) scale(0.986);
+}
+
+.focus-layer-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.992);
+}
+
+.focus-layer-enter-active .work-detail-focus-island {
+  will-change: transform, opacity;
+  animation: denv-island-enter var(--motion-enter-duration) var(--motion-enter-ease) both;
+}
+
+.focus-layer-leave-active .work-detail-focus-island {
+  will-change: transform, opacity;
+  pointer-events: none;
+  animation: denv-island-exit calc(var(--motion-exit-duration) - 40ms) var(--motion-exit-ease) forwards;
+}
+
+/* ---- Main Stage View Switch (Home / Work / Chat / TopicFocus) ---- */
+.stage-view-enter-active {
+  transition:
+    opacity var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform var(--duration-panel, 240ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.stage-view-leave-active {
+  transition:
+    opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.stage-view-enter-from {
+  opacity: 0;
+  transform: translateY(6px);
+}
+
+.stage-view-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+/* ---- Conversation Switch Micro-Glide ---- */
+.conv-stream-enter-active {
+  transition:
+    opacity var(--duration-tap, 120ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.conv-stream-leave-active {
+  transition:
+    opacity 90ms var(--ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform 90ms var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.conv-stream-enter-from {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+.conv-stream-leave-to {
+  opacity: 0;
+  transform: translateY(-3px);
+}
+
+/* ---- Inspector Drawer Mode & Tab Switch ---- */
+.inspector-view-enter-active {
+  transition:
+    opacity var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform var(--duration-panel, 240ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.inspector-view-leave-active {
+  transition:
+    opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.inspector-view-enter-from {
+  opacity: 0;
+  transform: translateX(8px);
+}
+
+.inspector-view-leave-to {
+  opacity: 0;
+  transform: translateX(-6px);
+}
+
+.inspector-tab-fade-enter-active,
+.home-tab-fade-enter-active {
+  transition:
+    opacity var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.inspector-tab-fade-leave-active,
+.home-tab-fade-leave-active {
+  transition:
+    opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.inspector-tab-fade-enter-from,
+.home-tab-fade-enter-from {
+  opacity: 0;
+  transform: translateY(5px);
+}
+
+.inspector-tab-fade-leave-to,
+.home-tab-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+/* ---- Quick Switcher Palette Modal ---- */
+.quick-switcher-enter-active {
+  transition: opacity var(--duration-pop, 180ms) var(--ease-snappy, cubic-bezier(0.2, 0, 0, 1));
+}
+
+.quick-switcher-leave-active {
+  transition: opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.quick-switcher-enter-from,
+.quick-switcher-leave-to {
+  opacity: 0;
+}
+
+.quick-switcher-enter-active .quick-switcher-card {
+  transition:
+    opacity var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform var(--duration-panel, 240ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.quick-switcher-leave-active .quick-switcher-card {
+  transition:
+    opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.quick-switcher-enter-from .quick-switcher-card {
+  opacity: 0;
+  transform: translateY(-10px) scale(0.97);
+}
+
+.quick-switcher-leave-to .quick-switcher-card {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
+}
+
+/* ---- In-Chat Search Slide-Down ---- */
+.chat-search-slide-enter-active {
+  transition:
+    opacity var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.chat-search-slide-leave-active {
+  transition:
+    opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.chat-search-slide-enter-from,
+.chat-search-slide-leave-to {
+  opacity: 0;
+  transform: translateY(-8px);
+}
+
+/* ---- Shared Modal Backdrop & Dialog Spring ---- */
+.denv-modal-pop-enter-active {
+  transition: opacity var(--duration-pop, 180ms) var(--ease-snappy, cubic-bezier(0.2, 0, 0, 1));
+}
+
+.denv-modal-pop-leave-active {
+  transition: opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.denv-modal-pop-enter-from,
+.denv-modal-pop-leave-to {
+  opacity: 0;
+}
+
+.denv-modal-pop-enter-active > [role='dialog'] {
+  transition:
+    opacity var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform var(--duration-panel, 240ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.denv-modal-pop-leave-active > [role='dialog'] {
+  transition:
+    opacity var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform var(--duration-tap, 120ms) var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.denv-modal-pop-enter-from > [role='dialog'] {
+  opacity: 0;
+  transform: translateY(8px) scale(0.975);
+}
+
+.denv-modal-pop-leave-to > [role='dialog'] {
+  opacity: 0;
+  transform: translateY(4px) scale(0.985);
+}
+
+/* ---- Context Menu & Popover Spring ---- */
+.conv-menu-pop-enter-active {
+  transition:
+    opacity var(--duration-tap, 120ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform var(--duration-pop, 180ms) var(--ease-spring-soft, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.conv-menu-pop-leave-active {
+  transition:
+    opacity 90ms var(--ease-exit, cubic-bezier(0.4, 0, 1, 1)),
+    transform 90ms var(--ease-exit, cubic-bezier(0.4, 0, 1, 1));
+}
+
+.conv-menu-pop-enter-from,
+.conv-menu-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-enter-duration: 0ms;
+    --motion-exit-duration: 0ms;
+    --motion-stagger-step: 0ms;
+  }
+
+  .settings-route-enter-active,
+  .settings-route-leave-active,
+  .focus-layer-enter-active,
+  .focus-layer-leave-active,
+  .stage-view-enter-active,
+  .stage-view-leave-active,
+  .conv-stream-enter-active,
+  .conv-stream-leave-active,
+  .inspector-view-enter-active,
+  .inspector-view-leave-active,
+  .inspector-tab-fade-enter-active,
+  .inspector-tab-fade-leave-active,
+  .home-tab-fade-enter-active,
+  .home-tab-fade-leave-active,
+  .quick-switcher-enter-active,
+  .quick-switcher-leave-active,
+  .quick-switcher-enter-active .quick-switcher-card,
+  .quick-switcher-leave-active .quick-switcher-card,
+  .denv-modal-pop-enter-active,
+  .denv-modal-pop-leave-active,
+  .denv-modal-pop-enter-active > [role='dialog'],
+  .denv-modal-pop-leave-active > [role='dialog'],
+  .chat-search-slide-enter-active,
+  .chat-search-slide-leave-active,
+  .conv-menu-pop-enter-active,
+  .conv-menu-pop-leave-active {
+    transition: none !important;
+  }
+
+  .settings-route-enter-active :is(.settings-nav, .settings-content),
+  .settings-route-leave-active :is(.settings-nav, .settings-content),
+  .focus-layer-enter-active .work-detail-focus-island,
+  .focus-layer-leave-active .work-detail-focus-island {
+    animation: none !important;
+    transform: none !important;
+    will-change: auto;
+  }
+}
+
+:root[data-reduced-motion='true'] {
+  --motion-enter-duration: 0ms;
+  --motion-exit-duration: 0ms;
+  --motion-stagger-step: 0ms;
+}
+
+:root[data-reduced-motion='true'] .settings-route-enter-active :is(.settings-nav, .settings-content),
+:root[data-reduced-motion='true'] .settings-route-leave-active :is(.settings-nav, .settings-content),
+:root[data-reduced-motion='true'] .focus-layer-enter-active .work-detail-focus-island,
+:root[data-reduced-motion='true'] .focus-layer-leave-active .work-detail-focus-island {
+  animation: none !important;
+  transform: none !important;
+}
+
+:root[data-reduced-motion='true'] .settings-route-enter-active,
+:root[data-reduced-motion='true'] .settings-route-leave-active,
+:root[data-reduced-motion='true'] .focus-layer-enter-active,
+:root[data-reduced-motion='true'] .focus-layer-leave-active,
+:root[data-reduced-motion='true'] .stage-view-enter-active,
+:root[data-reduced-motion='true'] .stage-view-leave-active,
+:root[data-reduced-motion='true'] .conv-stream-enter-active,
+:root[data-reduced-motion='true'] .conv-stream-leave-active,
+:root[data-reduced-motion='true'] .inspector-view-enter-active,
+:root[data-reduced-motion='true'] .inspector-view-leave-active,
+:root[data-reduced-motion='true'] .inspector-tab-fade-enter-active,
+:root[data-reduced-motion='true'] .inspector-tab-fade-leave-active,
+:root[data-reduced-motion='true'] .home-tab-fade-enter-active,
+:root[data-reduced-motion='true'] .home-tab-fade-leave-active,
+:root[data-reduced-motion='true'] .quick-switcher-enter-active,
+:root[data-reduced-motion='true'] .quick-switcher-leave-active,
+:root[data-reduced-motion='true'] .quick-switcher-enter-active .quick-switcher-card,
+:root[data-reduced-motion='true'] .quick-switcher-leave-active .quick-switcher-card,
+:root[data-reduced-motion='true'] .denv-modal-pop-enter-active,
+:root[data-reduced-motion='true'] .denv-modal-pop-leave-active,
+:root[data-reduced-motion='true'] .denv-modal-pop-enter-active > [role='dialog'],
+:root[data-reduced-motion='true'] .denv-modal-pop-leave-active > [role='dialog'],
+:root[data-reduced-motion='true'] .chat-search-slide-enter-active,
+:root[data-reduced-motion='true'] .chat-search-slide-leave-active,
+:root[data-reduced-motion='true'] .conv-menu-pop-enter-active,
+:root[data-reduced-motion='true'] .conv-menu-pop-leave-active {
+  transition: none !important;
+}

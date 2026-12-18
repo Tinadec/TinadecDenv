@@ -1,0 +1,10 @@
+{
+  "name": "@tinadec-denv/wasm-worker",
+  "version": "0.1.0",
+  "private": true,
+  "license": "LicenseRef-TinadecDenv-OpenSource-1.0",
+  "type": "module",
+  "scripts": {
+    "build-wasm": "node build-wasm.mjs"
+  }
+}

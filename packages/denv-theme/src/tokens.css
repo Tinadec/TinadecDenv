@@ -1,0 +1,366 @@
+/* TinadecDenv design tokens.
+   Derived from TinadecOffice's apps/desktop/src/styles.css — the shipped
+   default palette, pure neutral zinc monochrome (useTheme.ts:
+   DEFAULT_ACCENT = MONOCHROME_ACCENT_KEY). styles.css carries the identical
+   dark/light neutral tokens as the CSS floor that runtime accent injection
+   starts from, so it is the authoritative source for the static token set.
+   Office's optional presets (warm ink, Monet-from-wallpaper, custom hex) are
+   runtime injections from monetExtract.ts and are not ported here.
+
+   Two deliberate deviations from Office:
+   1. Light is the unconditional :root default; dark is scoped to
+      :root[data-theme="dark"] / :root.dark. Office requires data-theme to be
+      present for either palette, which leaves --bg-primary undefined when the
+      attribute is absent. e2e reads --bg-primary on first paint, so the
+      default has to resolve. The --bg-*-rgb triplets follow the same split.
+   2. The shadcn layer keeps Office's HSL-triple encoding. It is not
+      interchangeable with hex: conversation-primitives.css writes
+      hsl(var(--ring)) and hsl(var(--primary-foreground)) directly, and
+      hsl(#18181b) is invalid, so the declaration would be dropped. */
+
+@theme {
+  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans SC', sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Noto Sans CJK SC', 'Source Han Sans SC', monospace;
+
+  --color-border: hsl(var(--border));
+  --color-input: hsl(var(--input));
+  --color-ring: hsl(var(--ring));
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+  --color-primary: hsl(var(--primary));
+  --color-primary-foreground: hsl(var(--primary-foreground));
+  --color-secondary: hsl(var(--secondary));
+  --color-secondary-foreground: hsl(var(--secondary-foreground));
+  --color-destructive: hsl(var(--destructive));
+  --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-muted: hsl(var(--muted));
+  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-accent: hsl(var(--accent));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-popover: hsl(var(--popover));
+  --color-popover-foreground: hsl(var(--popover-foreground));
+  --color-card: hsl(var(--card));
+  --color-card-foreground: hsl(var(--card-foreground));
+
+  --radius-lg: var(--radius);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-sm: calc(var(--radius) - 4px);
+}
+
+@layer base {
+  :root {
+    /* shadcn layer — HSL triples, see the header note. */
+    --background: 0 0% 100%;
+    --foreground: 240 10% 4%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 10% 4%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 10% 4%;
+    --primary: 240 6% 10%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 240 5% 96%;
+    --secondary-foreground: 240 6% 10%;
+    --muted: 240 5% 96%;
+    --muted-foreground: 240 4% 46%;
+    --accent: 240 5% 96%;
+    --accent-foreground: 240 6% 10%;
+    --destructive: 356 72% 47%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 240 6% 90%;
+    --input: 240 6% 90%;
+    --ring: 240 6% 10%;
+    --radius: 8px;
+
+    /* Geometry, elevation and focus tokens. */
+    --control-height-xs: 26px;
+    --control-height-sm: 30px;
+    --control-height-md: 34px;
+    --control-height-lg: 40px;
+    --radius-control: 6px;
+    --radius-control-md: 8px;
+    --radius-card: 10px;
+    --radius-island: 12px;
+    --focus-ring-width: 2px;
+    --focus-ring-offset: 2px;
+    --focus-ring-color: var(--accent-primary);
+    --focus-ring: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 28%, transparent);
+  }
+
+  .dark,
+  [data-theme='dark'] {
+    --background: 240 10% 4%;
+    --foreground: 0 0% 98%;
+    --card: 240 6% 10%;
+    --card-foreground: 0 0% 98%;
+    --popover: 240 6% 9%;
+    --popover-foreground: 0 0% 98%;
+    --primary: 0 0% 98%;
+    --primary-foreground: 240 10% 4%;
+    --secondary: 240 4% 16%;
+    --secondary-foreground: 0 0% 98%;
+    --muted: 240 4% 16%;
+    --muted-foreground: 240 5% 65%;
+    --accent: 240 4% 16%;
+    --accent-foreground: 0 0% 98%;
+    --destructive: 3 93% 63%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 240 4% 16%;
+    --input: 240 4% 16%;
+    --ring: 240 5% 65%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+/* ===== Codex semantic layer — light (default) ===== */
+:root {
+  --bg-primary: #ffffff;
+  --bg-secondary: #fafafa;
+  --bg-tertiary: #f4f4f5;
+  --bg-overlay: #ffffff;
+  --bg-hover: #f4f4f5;
+  --bg-selected: #f4f4f5;
+  --bg-selected-outline: #18181b;
+  --bg-user-msg: color-mix(in srgb, var(--text-brand) 6%, #fafafa);
+  --bg-assistant-msg: #ffffff;
+  --bg-assistant-msg-border: #e4e4e7;
+  --bg-avatar: #f4f4f5;
+  --bg-empty-action: #fafafa;
+  --bg-diff: #fafafa;
+  --bg-input: #ffffff;
+  --bg-button: #f4f4f5;
+  --bg-button-hover: #e4e4e7;
+  --bg-primary-button: #18181b;
+  --bg-primary-button-hover: #27272a;
+  --text-on-primary: #ffffff;
+  --primary-button-fg: #ffffff;
+  --bg-secondary-button: #f4f4f5;
+  --bg-secondary-button-hover: #e4e4e7;
+  --bg-error: #ffe4df;
+  --bg-status-neutral: #f4f4f5;
+  --bg-status-ok: #dafbe1;
+  --bg-status-warn: #f9e7bc;
+  --bg-status-danger: #ffdcd7;
+  --bg-status-info: #d6e6fa;
+  --bg-status-info-soft: #e2edfb;
+  --bg-status-recovery: #e9defc;
+  --bg-status-running: #dbe9fc;
+  --bg-status-queued: #f4f4f5;
+
+  --border-default: #d4d4d8;
+  --border-muted: #e4e4e7;
+  --border-input: #d4d4d8;
+  --border-input-focus: #18181b;
+  --border-error: #f2b8ad;
+  --border-dashed: #d4d4d8;
+  --border-empty-action: #a1a1aa;
+
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+  --text-brand: #18181b;
+  --text-link: #18181b;
+  --text-error: #8f2525;
+  --text-approve: #1a7f37;
+  --text-reject: #8f2525;
+  --text-chat-muted: color-mix(in srgb, var(--text-primary) 70%, transparent);
+
+  --accent-primary: #18181b;
+  /* Semantic success green — deliberately NOT derived from the accent. */
+  --accent-success: #1a7f37;
+  --accent-warning: #9a6700;
+  --accent-danger: #cf222e;
+  --accent-brand: #18181b;
+  --accent-info: #1c6fd0;
+  --accent-recovery: #7a4fd0;
+  --accent-soft: rgba(24, 24, 27, 0.08);
+
+  --shadow-subtle: 0 1px 4px rgba(24, 24, 27, 0.04);
+  --shadow-panel: 0 4px 16px rgba(24, 24, 27, 0.07);
+  --shadow-elevated: 0 8px 28px rgba(24, 24, 27, 0.12);
+  --shadow-focus: 0 0 0 2px rgba(24, 24, 27, 0.16);
+  --shadow-user-msg: 0 1px 2px rgba(24, 24, 27, 0.06),
+                     0 2px 6px rgba(24, 24, 27, 0.05);
+
+  /* Card boundary & subtle elevation */
+  --border-card: rgba(0, 0, 0, 0.08);
+  --border-card-active: rgba(0, 0, 0, 0.12);
+  --material-glass-border: rgba(255, 255, 255, 0.62);
+  --material-glass-highlight: inset 0 1px 0 0 rgba(255, 255, 255, 0.78), var(--shadow-card-subtle);
+  --shadow-card-subtle: 0 1px 3px rgba(0, 0, 0, 0.06),
+                        0 4px 12px rgba(0, 0, 0, 0.04);
+  --shadow-card-hover: 0 2px 6px rgba(0, 0, 0, 0.10),
+                       0 8px 24px rgba(0, 0, 0, 0.07);
+  --bg-immersive: rgba(250, 250, 250, 0.72);
+
+  --scrollbar-thumb: rgba(24, 24, 27, 0.16);
+  --scrollbar-thumb-hover: rgba(24, 24, 27, 0.30);
+
+  --bg-primary-rgb: 255, 255, 255;
+  --bg-secondary-rgb: 250, 250, 250;
+  --bg-tertiary-rgb: 244, 244, 245;
+  --bg-hover-rgb: 244, 244, 245;
+  --bg-selected-rgb: 244, 244, 245;
+  --bg-input-rgb: 255, 255, 255;
+  --bg-button-rgb: 244, 244, 245;
+  --bg-button-hover-rgb: 228, 228, 231;
+}
+
+/* ===== Codex semantic layer — dark ===== */
+:root[data-theme='dark'],
+:root.dark {
+  --bg-primary: #09090b;
+  --bg-secondary: #111113;
+  --bg-tertiary: #18181b;
+  --bg-overlay: #141417;
+  --bg-hover: #27272a;
+  --bg-selected: #27272a;
+  --bg-selected-outline: #a1a1aa;
+  --bg-user-msg: color-mix(in srgb, var(--text-brand) 8%, var(--bg-secondary));
+  --bg-assistant-msg: #111113;
+  --bg-assistant-msg-border: #27272a;
+  --bg-avatar: #18181b;
+  --bg-empty-action: #111113;
+  --bg-diff: #09090b;
+  --bg-input: #09090b;
+  --bg-button: #18181b;
+  --bg-button-hover: #27272a;
+  --bg-primary-button: #fafafa;
+  --bg-primary-button-hover: #e4e4e7;
+  --text-on-primary: #09090b;
+  --primary-button-fg: #09090b;
+  --bg-secondary-button: #18181b;
+  --bg-secondary-button-hover: #27272a;
+  --bg-error: #2d1518;
+  --bg-status-neutral: #1f1f23;
+  --bg-status-ok: #0d2a1a;
+  --bg-status-warn: #2a2410;
+  --bg-status-danger: #2d1518;
+  --bg-status-info: #10233d;
+  --bg-status-info-soft: #16283f;
+  --bg-status-recovery: #241a38;
+  --bg-status-running: #14263c;
+  --bg-status-queued: #1f1f23;
+
+  --border-default: #27272a;
+  --border-muted: rgba(255, 255, 255, 0.08);
+  --border-input: #27272a;
+  --border-input-focus: #a1a1aa;
+  --border-error: #f85149;
+  --border-dashed: #27272a;
+  --border-empty-action: #3f3f46;
+
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --text-brand: #fafafa;
+  --text-link: #e4e4e7;
+  --text-error: #f85149;
+  --text-approve: #3fb950;
+  --text-reject: #f85149;
+  --text-chat-muted: color-mix(in srgb, var(--text-primary) 70%, transparent);
+
+  --accent-primary: #fafafa;
+  /* Success/approval stay semantic green: a status colour must read the same
+     no matter which accent is active. */
+  --accent-success: #3fb950;
+  --accent-warning: #d29922;
+  --accent-danger: #f85149;
+  --accent-brand: #fafafa;
+  --accent-info: #60a5fa;
+  --accent-recovery: #b18aff;
+  --accent-soft: rgba(250, 250, 250, 0.09);
+
+  --shadow-subtle: 0 1px 4px rgba(0, 0, 0, 0.18);
+  --shadow-panel: 0 4px 16px rgba(0, 0, 0, 0.32);
+  --shadow-elevated: 0 8px 28px rgba(0, 0, 0, 0.42);
+  --shadow-focus: 0 0 0 2px rgba(250, 250, 250, 0.24);
+  --shadow-user-msg: 0 1px 2px rgba(0, 0, 0, 0.35),
+                     0 2px 8px rgba(0, 0, 0, 0.22);
+
+  /* Card boundary & subtle elevation */
+  --border-card: rgba(255, 255, 255, 0.07);
+  --border-card-active: rgba(255, 255, 255, 0.11);
+  --material-glass-border: rgba(255, 255, 255, 0.09);
+  --material-glass-highlight: inset 0 1px 0 0 rgba(255, 255, 255, 0.07), var(--shadow-card-subtle);
+  --shadow-card-subtle: 0 1px 3px rgba(0, 0, 0, 0.08),
+                        0 4px 12px rgba(0, 0, 0, 0.05);
+  --shadow-card-hover: 0 2px 6px rgba(0, 0, 0, 0.10),
+                       0 8px 24px rgba(0, 0, 0, 0.07);
+  --bg-immersive: rgba(17, 17, 19, 0.38);
+
+  --scrollbar-thumb: rgba(161, 161, 170, 0.22);
+  --scrollbar-thumb-hover: rgba(161, 161, 170, 0.40);
+
+  --bg-primary-rgb: 9, 9, 11;
+  --bg-secondary-rgb: 17, 17, 19;
+  --bg-tertiary-rgb: 24, 24, 27;
+  --bg-hover-rgb: 39, 39, 42;
+  --bg-selected-rgb: 39, 39, 42;
+  --bg-input-rgb: 9, 9, 11;
+  --bg-button-rgb: 24, 24, 27;
+  --bg-button-hover-rgb: 39, 39, 42;
+}
+
+/* ===== Material-aware surface tokens =====
+   Interior surfaces inside material panels (tab bars, cards, buttons, inputs,
+   hover/selected states) use these instead of raw --bg-* tokens so they follow
+   the global panel material. Defaults equal the opaque theme tokens; panel
+   roots carrying data-panel-effect re-map them in materials.css. */
+:root {
+  --surface-canvas: var(--bg-primary);
+  --surface-chrome: var(--bg-tertiary);
+  --surface-section: var(--bg-secondary);
+  --surface-raised: var(--bg-tertiary);
+  --surface-hover: var(--bg-hover);
+  --surface-active: var(--bg-primary);
+  --surface-selected: var(--bg-selected);
+  --surface-input: var(--bg-input);
+  --surface-button: var(--bg-button);
+  --surface-button-hover: var(--bg-button-hover);
+  --material-filter-section: none;
+  --material-filter-raised: none;
+  --material-panel-bg: var(--bg-secondary);
+  --material-panel-filter: none;
+  --material-panel-border: var(--border-card);
+  --material-floating-bg: var(--bg-secondary);
+  --material-floating-filter: none;
+  --material-floating-border: var(--border-default);
+}
+
+/* ===== Motion tokens (TinadecOffice-aligned spring physics) =====
+   Shared across client-web, chat-kit, and selfhost-admin.
+   Every duration collapses to 0ms under prefers-reduced-motion: reduce or
+   :root[data-reduced-motion='true']. */
+:root {
+  --ease-snappy: cubic-bezier(0.2, 0, 0, 1);
+  --ease-spring-soft: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --duration-tap: 120ms;
+  --duration-pop: 180ms;
+  --duration-panel: 240ms;
+  --duration-route: 320ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-reduced-motion='false']) {
+    --duration-tap: 0ms;
+    --duration-pop: 0ms;
+    --duration-panel: 0ms;
+    --duration-route: 0ms;
+  }
+}
+
+:root[data-reduced-motion='true'] {
+  --duration-tap: 0ms;
+  --duration-pop: 0ms;
+  --duration-panel: 0ms;
+  --duration-route: 0ms;
+}

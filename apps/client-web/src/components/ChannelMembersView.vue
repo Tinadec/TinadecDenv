@@ -1,0 +1,871 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import {
+  AlertCircle,
+  ArrowUpRight,
+  MessageSquare,
+  Plus,
+  RefreshCw,
+  Search,
+  Star,
+  UserPlus,
+} from '@lucide/vue'
+import { DenvAvatar } from '@denv/chat-kit'
+import { UiButton } from '@denv/tinadec-ui/ui'
+import { openBusinessCard } from '../lib/businessCard'
+import { activeChannelEntry, resolveActiveAdminUrl } from '../lib/channelRegistry'
+import { session } from '../lib/client'
+import {
+  loadOfficeBridgeState,
+  officeBridgeLoading,
+} from '../lib/officeBridge'
+import { roles } from '../lib/perm'
+import type { DirectoryMemberDto } from '../lib/realApi'
+import { currentBaseRole } from '../lib/sessionBoot'
+import { hasAdminPermission } from '../lib/settings'
+import { useWorkspaceStore } from '../stores/workspace'
+
+const emit = defineEmits<{
+  (event: 'open-invite'): void
+  (event: 'open-new-companion'): void
+}>()
+
+const { locale } = useI18n()
+const workspace = useWorkspaceStore()
+
+const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
+const copy = (zh: string, en: string) => (isZh.value ? zh : en)
+
+const searchQuery = ref('')
+const refreshing = ref(false)
+const actionError = ref('')
+
+const selfUserId = computed(() => workspace.selfUserId || session.userId || '')
+
+const isAdmin = computed(() =>
+  hasAdminPermission({
+    userId: selfUserId.value || null,
+    channels: workspace.channels,
+    roleNames: [currentBaseRole.value, ...roles.value.map((r) => r.name)],
+  }),
+)
+
+const adminMembersHref = computed(() => resolveActiveAdminUrl('members'))
+
+const activeChannelName = computed(
+  () =>
+    activeChannelEntry.value?.name ||
+    workspace.channels[0]?.name ||
+    copy('当前频道', 'Channel'),
+)
+
+function normalizeRole(role?: string): string {
+  return (role ?? 'member').trim().toLowerCase()
+}
+
+// Only non-default roles earn a badge — "正式成员" on every row is noise.
+function roleBadge(role?: string): string | null {
+  const r = normalizeRole(role)
+  if (r === 'owner') return copy('拥有者', 'Owner')
+  if (r === 'admin') return copy('管理员', 'Admin')
+  if (r === 'guest') return copy('访客', 'Guest')
+  return null
+}
+
+function isSelfMember(member: DirectoryMemberDto): boolean {
+  return Boolean(selfUserId.value && member.user_id === selfUserId.value)
+}
+
+type ChatAgent = (typeof workspace.chatAgents)[number]
+type MemberRow =
+  | { kind: 'human'; key: string; member: DirectoryMemberDto }
+  | { kind: 'companion'; key: string; comp: ChatAgent }
+
+function matchesHuman(m: DirectoryMemberDto, q: string): boolean {
+  return (
+    (m.display_name || '').toLowerCase().includes(q) ||
+    (m.handle || '').toLowerCase().includes(q) ||
+    (m.status_text || '').toLowerCase().includes(q)
+  )
+}
+
+function matchesCompanion(c: ChatAgent, q: string): boolean {
+  return (
+    (c.name || '').toLowerCase().includes(q) ||
+    (c.role_summary || '').toLowerCase().includes(q) ||
+    (c.node_name || '').toLowerCase().includes(q)
+  )
+}
+
+// One merged stream: humans and AI companions share a single list, told
+// apart by their avatar shape. Self pins first, then online humans, offline
+// humans, online companions, offline companions — each tier alphabetical.
+// No filter pills: ordering answers the questions the filters pretended to.
+const memberRows = computed<MemberRow[]>(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  const humans = workspace.directoryMembers.filter((m) => !q || matchesHuman(m, q))
+  const companions = workspace.chatAgents.filter((c) => !q || matchesCompanion(c, q))
+
+  const byName = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: 'base' })
+  const humanName = (m: DirectoryMemberDto) => m.display_name || m.handle
+  const sortHumans = (list: DirectoryMemberDto[]) =>
+    [...list].sort((a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)) || byName(humanName(a), humanName(b)))
+  const sortComps = (list: ChatAgent[]) =>
+    [...list].sort(
+      (a, b) =>
+        Number(Boolean(b.online && !b.paused)) - Number(Boolean(a.online && !a.paused)) ||
+        byName(a.name, b.name),
+    )
+
+  const self = humans.filter((m) => isSelfMember(m))
+  const others = humans.filter((m) => !isSelfMember(m))
+
+  return [
+    ...sortHumans(self).map((m): MemberRow => ({ kind: 'human', key: `user:${m.user_id}`, member: m })),
+    ...sortHumans(others).map((m): MemberRow => ({ kind: 'human', key: `user:${m.user_id}`, member: m })),
+    ...sortComps(companions).map((c): MemberRow => ({ kind: 'companion', key: `companion:${c.companion_id}`, comp: c })),
+  ]
+})
+
+function companionSubtitle(comp: ChatAgent): string {
+  const parts = [comp.node_name || ('host_label' in comp && comp.host_label) || 'TinadecOffice']
+  if (comp.paused) parts.push(copy('已暂停', 'Paused'))
+  else if (comp.role_summary) parts.push(comp.role_summary)
+  return parts.join(copy('，', ', '))
+}
+
+async function handleRefresh(): Promise<void> {
+  if (refreshing.value) return
+  refreshing.value = true
+  actionError.value = ''
+  try {
+    await Promise.all([
+      workspace.refreshDirectory(),
+      workspace.refreshWorkerAgents(),
+      loadOfficeBridgeState(workspace.activeBackendSpaceId),
+    ])
+  } catch (err: unknown) {
+    actionError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    refreshing.value = false
+  }
+}
+
+function openHumanCard(member: DirectoryMemberDto, event: MouseEvent): void {
+  openBusinessCard(
+    {
+      id: member.user_id,
+      kind: 'user',
+      name: member.display_name || member.handle,
+      handle: member.handle,
+      avatar: member.avatar_url || null,
+      role: member.base_role,
+      bio: member.status_text || member.note,
+      online: Boolean(member.online),
+      starred: member.starred,
+      dmConversationId: member.dm_conversation_id,
+      channelEntryId: activeChannelEntry.value?.id,
+      channelName: activeChannelName.value,
+      hostMode: activeChannelEntry.value?.hostMode,
+    },
+    event.currentTarget as HTMLElement | null,
+  )
+}
+
+function openCompanionCard(comp: ChatAgent, event: MouseEvent): void {
+  openBusinessCard(
+    {
+      id: comp.companion_id,
+      kind: 'companion',
+      name: comp.name,
+      avatar: comp.avatar || null,
+      roleSummary: comp.role_summary,
+      online: comp.online && !comp.paused,
+      capabilities: 'capabilities' in comp ? comp.capabilities : undefined,
+      nodeName: comp.node_name,
+      hostLabel: 'host_label' in comp ? comp.host_label : undefined,
+      nodeId: comp.node_id,
+      channelEntryId: activeChannelEntry.value?.id,
+      channelName: activeChannelName.value,
+      hostMode: activeChannelEntry.value?.hostMode,
+    },
+    event.currentTarget as HTMLElement | null,
+  )
+}
+
+async function handleToggleStar(member: DirectoryMemberDto): Promise<void> {
+  if (isSelfMember(member)) return
+  actionError.value = ''
+  try {
+    await workspace.toggleMemberStar(member.user_id)
+  } catch (err: unknown) {
+    actionError.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+async function handleOpenDm(member: DirectoryMemberDto): Promise<void> {
+  if (isSelfMember(member)) return
+  actionError.value = ''
+  try {
+    await workspace.openMemberDm(
+      member.user_id,
+      member.display_name || member.handle,
+      activeChannelEntry.value?.id,
+    )
+  } catch (err: unknown) {
+    actionError.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
+function handleOpenCompanionChat(comp: ChatAgent): void {
+  void workspace.openAgentDm(comp.companion_id, activeChannelEntry.value?.id)
+}
+
+onMounted(() => {
+  void handleRefresh()
+})
+</script>
+
+<template>
+  <section class="cmv-shell" data-testid="channel-members-view">
+    <div class="cmv-container">
+            <!-- Header: one word, one primary action. Channel name already lives
+           in the breadcrumb; member counts are visible in the list itself. -->
+      <header class="cmv-header">
+        <h1 class="cmv-title">{{ copy('成员', 'Members') }}</h1>
+        <div class="cmv-header-actions">
+          <a
+            v-if="isAdmin"
+            :href="adminMembersHref"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="cmv-admin-link"
+            data-testid="cmv-admin-members-link"
+          >
+            <span>{{ copy('权限管理', 'Roles & permissions') }}</span>
+            <ArrowUpRight :size="11" aria-hidden="true" />
+          </a>
+          <button
+            type="button"
+            class="cmv-icon-btn"
+            data-testid="cmv-refresh-btn"
+            :disabled="refreshing || officeBridgeLoading"
+            :aria-label="copy('刷新', 'Refresh')"
+            :title="copy('刷新', 'Refresh')"
+            @click="handleRefresh"
+          >
+            <RefreshCw :size="14" :class="{ 'cmv-spin': refreshing || officeBridgeLoading }" aria-hidden="true" />
+          </button>
+          <UiButton
+            variant="default"
+            size="sm"
+            class="cmv-inline-btn"
+            data-testid="cmv-invite-btn"
+            @click="emit('open-invite')"
+          >
+            <UserPlus :size="13" aria-hidden="true" />
+            <span>{{ copy('邀请成员', 'Invite') }}</span>
+          </UiButton>
+        </div>
+      </header>
+
+      <!-- Search owns its row, full width. No filter pills. -->
+      <div class="cmv-toolbar">
+        <div class="cmv-search-box">
+          <Search :size="14" class="cmv-search-icon" aria-hidden="true" />
+          <input
+            v-model="searchQuery"
+            type="text"
+            class="cmv-search-input"
+            data-testid="cmv-search-input"
+            :placeholder="copy('搜索成员', 'Search members')"
+          />
+        </div>
+      </div>
+
+      <div v-if="actionError" class="cmv-error" role="alert" data-testid="cmv-error-banner">
+        <AlertCircle :size="14" aria-hidden="true" />
+        <span>{{ actionError }}</span>
+      </div>
+
+      <!-- One merged member stream: humans and AI companions share a single
+           list. Rows stay quiet; actions appear on hover. -->
+      <section class="cmv-section" data-testid="cmv-member-stream">
+        <template v-for="row in memberRows" :key="row.key">
+          <!-- Human row -->
+          <div
+            v-if="row.kind === 'human'"
+            class="cmv-row"
+            :data-testid="`cmv-member-${row.member.user_id}`"
+          >
+            <button
+              type="button"
+              class="cmv-avatar-btn"
+              :data-testid="`cmv-avatar-${row.member.user_id}`"
+              @click="openHumanCard(row.member, $event)"
+            >
+              <DenvAvatar
+                :id="row.member.user_id"
+                :name="row.member.display_name || row.member.handle"
+                :avatar="row.member.avatar_url || null"
+                kind="user"
+                rounded="circle"
+                :size="32"
+              />
+              <span class="cmv-dot" :class="row.member.online ? 'is-online' : 'is-offline'" aria-hidden="true" />
+            </button>
+
+            <div class="cmv-row-copy" @click="openHumanCard(row.member, $event)">
+              <div class="cmv-name-row">
+                <strong class="cmv-name">{{ row.member.display_name || row.member.handle }}</strong>
+                <span
+                  v-if="isSelfMember(row.member)"
+                  class="cmv-self-badge"
+                  data-testid="cmv-self-badge"
+                >
+                  {{ copy('你', 'You') }}
+                </span>
+                <span
+                  v-else-if="roleBadge(row.member.base_role)"
+                  class="cmv-role-badge"
+                  :class="{
+                    'is-admin': normalizeRole(row.member.base_role) === 'owner' || normalizeRole(row.member.base_role) === 'admin',
+                  }"
+                >
+                  {{ roleBadge(row.member.base_role) }}
+                </span>
+              </div>
+              <div class="cmv-sub-row">
+                <span class="cmv-handle">@{{ row.member.handle }}</span>
+                <span v-if="row.member.status_text" class="cmv-status">{{ row.member.status_text }}</span>
+              </div>
+            </div>
+
+            <!-- Self Guard: NEVER render DM or Star buttons on self! -->
+            <div v-if="!isSelfMember(row.member)" class="cmv-row-actions">
+              <button
+                type="button"
+                class="cmv-star-btn"
+                :class="{ 'is-starred': row.member.starred }"
+                :data-testid="`cmv-star-${row.member.user_id}`"
+                :title="row.member.starred ? copy('取消星标', 'Unstar') : copy('星标联系人', 'Star')"
+                @click="handleToggleStar(row.member)"
+              >
+                <Star :size="13" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                class="cmv-act-btn"
+                :data-testid="`cmv-dm-${row.member.user_id}`"
+                @click="handleOpenDm(row.member)"
+              >
+                <MessageSquare :size="12" aria-hidden="true" />
+                <span>{{ copy('私信', 'DM') }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- AI companion row -->
+          <div
+            v-else
+            class="cmv-row"
+            :data-testid="`cmv-companion-${row.comp.companion_id}`"
+          >
+            <button
+              type="button"
+              class="cmv-avatar-btn"
+              :data-testid="`cmv-companion-avatar-${row.comp.companion_id}`"
+              @click="openCompanionCard(row.comp, $event)"
+            >
+              <DenvAvatar
+                :id="row.comp.companion_id"
+                :name="row.comp.name"
+                :avatar="row.comp.avatar || null"
+                kind="agent"
+                rounded="rounded"
+                :size="32"
+              />
+              <span
+                v-if="row.comp.online !== undefined"
+                class="cmv-dot"
+                :class="row.comp.online && !row.comp.paused ? 'is-online' : 'is-offline'"
+                aria-hidden="true"
+              />
+            </button>
+
+            <div class="cmv-row-copy" @click="openCompanionCard(row.comp, $event)">
+              <div class="cmv-name-row">
+                <strong class="cmv-name">{{ row.comp.name }}</strong>
+              </div>
+              <div class="cmv-sub-row">
+                <span class="cmv-handle">{{ companionSubtitle(row.comp) }}</span>
+              </div>
+            </div>
+
+            <div class="cmv-row-actions">
+              <button
+                type="button"
+                class="cmv-act-btn"
+                :data-testid="`cmv-chat-companion-${row.comp.companion_id}`"
+                @click="handleOpenCompanionChat(row.comp)"
+              >
+                <MessageSquare :size="12" aria-hidden="true" />
+                <span>{{ copy('对话', 'Chat') }}</span>
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <p v-if="memberRows.length === 0" class="cmv-empty">
+          {{ copy('没有匹配的成员', 'No matching members') }}
+        </p>
+
+        <!-- The only AI empty state: a ghost row that is itself the action. -->
+        <button
+          type="button"
+          class="cmv-ghost-row"
+          data-testid="cmv-new-companion-btn"
+          @click="emit('open-new-companion')"
+        >
+          <Plus :size="14" aria-hidden="true" />
+          <span class="cmv-ghost-title">{{ copy('新建 AI 伙伴', 'New AI companion') }}</span>
+          <span class="cmv-ghost-sub">{{ copy('连接 TinadecOffice 后自动同步到这里', 'Synced here once TinadecOffice is connected') }}</span>
+        </button>
+      </section>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.cmv-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px 32px;
+  color: var(--text-primary);
+}
+
+.cmv-container {
+  max-width: 980px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.cmv-header {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.cmv-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.cmv-header-actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cmv-inline-btn {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.cmv-inline-btn :deep(svg) {
+  flex-shrink: 0;
+}
+
+/* The admin-console link is a quiet text link, not a button — it is a rare
+   destination, it should not compete with inviting. */
+.cmv-admin-link {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.cmv-admin-link svg {
+  flex-shrink: 0;
+}
+
+.cmv-admin-link:hover {
+  color: var(--text-primary);
+}
+
+.cmv-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid var(--border-card);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.cmv-icon-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.cmv-icon-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.cmv-spin {
+  animation: cmvSpin 0.9s linear infinite;
+}
+
+@keyframes cmvSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.cmv-toolbar {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+.cmv-search-box {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-raised);
+}
+
+.cmv-search-icon {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.cmv-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.cmv-error {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--accent-danger) 12%, transparent);
+  color: var(--text-error);
+  font-size: 12px;
+}
+
+.cmv-error svg {
+  flex-shrink: 0;
+}
+
+.cmv-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* Rows, not cards: the list reads like a roster, not a dashboard. */
+.cmv-row {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  margin: 0 -8px;
+  border-radius: 9px;
+}
+
+.cmv-row:hover {
+  background: var(--surface-hover);
+}
+
+/* Actions hide until the row is hovered or focused — the resting list
+   carries zero button chrome. Opacity goes on the buttons themselves so a
+   starred member's star can stay visible as state. */
+.cmv-row-actions {
+  flex: none;
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.cmv-row-actions > * {
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+
+.cmv-row:hover .cmv-row-actions > *,
+.cmv-row:focus-within .cmv-row-actions > *,
+.cmv-row-actions > .is-starred {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .cmv-row-actions > * {
+    opacity: 1;
+  }
+}
+
+.cmv-act-btn {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cmv-act-btn:hover {
+  background: var(--surface-button-hover, var(--surface-hover));
+  border-color: var(--border-default);
+}
+
+.cmv-act-btn svg {
+  flex-shrink: 0;
+}
+
+.cmv-sub-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The only AI empty state — a ghost row that is itself the action. */
+.cmv-ghost-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  width: calc(100% + 16px);
+  margin: 6px -8px 0;
+  padding: 9px 8px;
+  border-radius: 9px;
+  border: 1px dashed var(--border-card);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.cmv-ghost-row:hover {
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+
+.cmv-ghost-row svg {
+  flex-shrink: 0;
+}
+
+.cmv-ghost-title {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.cmv-ghost-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmv-avatar-btn {
+  position: relative;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.cmv-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  border: 2px solid var(--bg-primary);
+}
+
+.cmv-dot.is-online {
+  background: var(--accent-success, #22c55e);
+}
+
+.cmv-dot.is-offline {
+  background: var(--text-muted);
+}
+
+.cmv-row-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  cursor: pointer;
+}
+
+.cmv-name-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cmv-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmv-self-badge {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  color: var(--accent-primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cmv-role-badge {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-card);
+  background: transparent;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.cmv-role-badge.is-admin {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.cmv-handle {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.cmv-status {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cmv-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.cmv-star-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.cmv-star-btn.is-starred {
+  color: var(--accent-warning, #b58a00);
+}
+
+.cmv-empty {
+  margin: 0;
+  padding: 16px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+</style>

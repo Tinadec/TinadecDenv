@@ -1,0 +1,680 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { Monitor, Phone, PhoneOff, Video } from '@lucide/vue'
+import { usePanelStyles } from '@denv/tinadec-ui/composables/usePanelStyles.ts'
+import { useAccent } from './composables/useAccent'
+import { bindShellResponsiveCollapse, useShellLayout } from './composables/useShellLayout'
+import { useShortcuts } from './composables/useShortcuts'
+import { useTheme } from './composables/useTheme'
+import { closeBusinessCard } from './lib/businessCard'
+import { getDesktopBridge, type DesktopDeepLinkPayload } from './lib/client'
+import {
+  bindDesktopBridgeListeners,
+  syncDesktopUnreadBadge,
+} from './lib/desktopBridge'
+import { bindMobileViewportAdapters, initPwaRuntime } from './lib/pwa'
+import {
+  appGateState,
+  bootstrapSession,
+  clearInviteQueryParam,
+  pendingConnectServerUrl,
+  pendingInviteCode,
+  pendingInviteServerUrl,
+  readInviteFromUrl,
+} from './lib/sessionBoot'
+import {
+  configureP2pTransfer,
+  disposeAllP2pTransfers,
+  ensureP2pSignalListener,
+  fetchStorageTransferPolicy,
+} from './lib/p2pTransfer'
+import {
+  closeViewingMeetingNote,
+  declineIncomingRtcCall,
+  disposeRtcResources,
+  ensureRtcWireListeners,
+  getRtcTurnCredentials,
+  incomingRtcCall,
+  joinRtcCall,
+  setRtcConversationResolver,
+  setRtcPublishedCallback,
+  viewingMeetingNote,
+  type RtcCallMode,
+} from './lib/rtcClient'
+import { useUserProfile } from './lib/userProfile'
+import { useWorkspaceStore } from './stores/workspace'
+import AuthGateView from './components/AuthGateView.vue'
+import BusinessCardIsland from './components/BusinessCardIsland.vue'
+import ConvList from './components/ConvList.vue'
+import InspectorDrawer from './components/InspectorDrawer.vue'
+import InviteModal from './components/InviteModal.vue'
+import JoinChannelModal from './components/JoinChannelModal.vue'
+import MainStage from './components/MainStage.vue'
+import NewCompanionModal from './components/NewCompanionModal.vue'
+import P2pTransferTray from './components/P2pTransferTray.vue'
+import QuickSwitcherModal from './components/QuickSwitcherModal.vue'
+import RtcCallOverlay from './components/RtcCallOverlay.vue'
+import SettingsPage from './components/SettingsPage.vue'
+import ShuttleMemberPickerModal from './components/ShuttleMemberPickerModal.vue'
+import SpaceRail from './components/SpaceRail.vue'
+import TopBar from './components/TopBar.vue'
+import UpdateReminderIsland from './components/UpdateReminderIsland.vue'
+
+// Initialize theme & accent on the root shell so Monochrome Zinc (or a user-selected
+// override) applies immediately on first load and stays synced on every Light/Dark toggle.
+const { resolvedTheme } = useTheme()
+const { applyNow: applyAccent } = useAccent(() => resolvedTheme.value)
+watch(
+  resolvedTheme,
+  (nextTheme) => {
+    applyAccent()
+    void getDesktopBridge()?.windowControls?.setTheme(nextTheme)
+  },
+  { immediate: true, flush: 'sync' },
+)
+const { locale } = useI18n()
+const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
+const { userProfile } = useUserProfile()
+const { getPanelDataAttributes } = usePanelStyles()
+const workspace = useWorkspaceStore()
+const shell = useShellLayout()
+
+function incomingCallModeLabel(mode: RtcCallMode): string {
+  if (mode === 'video') return isZh.value ? '视频通话' : 'video call'
+  if (mode === 'screen') return isZh.value ? '共享屏幕通话' : 'screen share call'
+  return isZh.value ? '语音通话' : 'voice call'
+}
+
+async function acceptIncomingCall(): Promise<void> {
+  const incoming = incomingRtcCall.value
+  if (!incoming) return
+  if (incoming.conversationId && workspace.activeConvId !== incoming.conversationId) {
+    workspace.selectConversation(incoming.conversationId)
+  }
+  await joinRtcCall({
+    roomId: incoming.roomId,
+    conversationId: incoming.conversationId,
+    conversationTitle: incoming.conversationTitle,
+    mode: incoming.mode,
+    meetingId: incoming.meetingId,
+    selfUserId: workspace.selfUserId || undefined,
+    selfDisplayName: userProfile.value.displayName || workspace.principalName(workspace.selfUserId) || 'Me',
+  })
+}
+
+// computed, not a plain call: getPanelDataAttributes() reads panelStyle.value,
+// so the attributes only follow the material setting when the read is tracked.
+const panelAttrs = computed(() => getPanelDataAttributes())
+
+const shellStyle = computed(() => ({
+  '--conv-width': `${shell.effectiveLeftWidth.value}px`,
+  '--inspector-width': `${shell.effectiveRightWidth.value}px`,
+}))
+
+// Global social & Office bridge modals
+const inviteModalOpen = ref(false)
+const joinChannelModalOpen = ref(false)
+const joinChannelInitialInput = ref('')
+const newCompanionModalOpen = ref(false)
+const shuttleOpen = ref(false)
+const shuttleMode = ref<'create-group' | 'add-members'>('create-group')
+const shuttleConvId = ref<string | undefined>(undefined)
+const shuttleInitial = ref<Array<{ id: string; kind: 'user' | 'companion' }>>([])
+
+function closeAllModals(): void {
+  closeBusinessCard()
+  shell.closeQuickSwitcher()
+  inviteModalOpen.value = false
+  joinChannelModalOpen.value = false
+  newCompanionModalOpen.value = false
+  shuttleOpen.value = false
+}
+
+function openInviteModal(): void {
+  // One modal owns the screen at a time: opening any modal swaps out any
+  // previously active dialog instead of stacking underneath it.
+  closeAllModals()
+  inviteModalOpen.value = true
+}
+
+function openJoinChannelModal(initial = ''): void {
+  closeAllModals()
+  joinChannelInitialInput.value = initial
+  joinChannelModalOpen.value = true
+}
+
+function openNewCompanionModal(): void {
+  closeAllModals()
+  newCompanionModalOpen.value = true
+}
+
+function openCreateGroupShuttle(initial: Array<{ id: string; kind: 'user' | 'companion' }> = []): void {
+  closeAllModals()
+  shuttleMode.value = 'create-group'
+  shuttleConvId.value = undefined
+  shuttleInitial.value = initial
+  shuttleOpen.value = true
+}
+
+function openAddMembersShuttle(convId?: string): void {
+  const target = convId || workspace.activeConvId
+  if (!target) return
+  closeAllModals()
+  shuttleMode.value = 'add-members'
+  shuttleConvId.value = target
+  shuttleInitial.value = []
+  shuttleOpen.value = true
+}
+
+function handleAddToGroupFromCard(payload: { id: string; kind: 'user' | 'companion' }): void {
+  const active = workspace.activeConversation
+  if (active && (active.kind === 'group' || active.kind === 'announcement')) {
+    closeAllModals()
+    shuttleMode.value = 'add-members'
+    shuttleConvId.value = active.id
+    shuttleInitial.value = [payload]
+    shuttleOpen.value = true
+  } else {
+    openCreateGroupShuttle([payload])
+  }
+}
+
+watch(inviteModalOpen, (open, prev) => {
+  if (open && !prev) shell.activeDialogCount.value += 1
+  else if (!open && prev) shell.activeDialogCount.value = Math.max(0, shell.activeDialogCount.value - 1)
+})
+watch(joinChannelModalOpen, (open, prev) => {
+  if (open && !prev) shell.activeDialogCount.value += 1
+  else if (!open && prev) shell.activeDialogCount.value = Math.max(0, shell.activeDialogCount.value - 1)
+})
+watch(newCompanionModalOpen, (open, prev) => {
+  if (open && !prev) shell.activeDialogCount.value += 1
+  else if (!open && prev) shell.activeDialogCount.value = Math.max(0, shell.activeDialogCount.value - 1)
+})
+watch(shuttleOpen, (open, prev) => {
+  if (open && !prev) shell.activeDialogCount.value += 1
+  else if (!open && prev) shell.activeDialogCount.value = Math.max(0, shell.activeDialogCount.value - 1)
+})
+
+// Auto-expand the right inspector drawer when a topic or work item is opened in drawer mode.
+watch(
+  () => workspace.isTopicDrawerOpen || workspace.isWorkItemDrawerOpen,
+  (open) => {
+    if (open && shell.rightCollapsed.value) {
+      shell.setRightCollapsed(false)
+    }
+  },
+)
+
+// Settings is a dedicated full-window page backed by URL hash
+// so browser back/forward navigation works cleanly.
+const SETTINGS_HASH = '#/settings'
+
+function isSettingsHash(hash: string): boolean {
+  return hash === SETTINGS_HASH || hash.startsWith(`${SETTINGS_HASH}/`)
+}
+
+const onSettings = ref(isSettingsHash(window.location.hash))
+
+function syncFromHash(): void {
+  onSettings.value = isSettingsHash(window.location.hash)
+  const invite = readInviteFromUrl()
+  if (invite) {
+    if (appGateState.value === 'ready') {
+      const href = window.location.href
+      clearInviteQueryParam()
+      openJoinChannelModal(href)
+    } else {
+      void runBoot()
+    }
+  }
+}
+
+function openSettings(): void {
+  shell.closeQuickSwitcher()
+  window.location.hash = SETTINGS_HASH
+}
+
+function closeSettings(): void {
+  window.location.hash = ''
+}
+
+async function runBoot(): Promise<void> {
+  await bootstrapSession(async () => {
+    await workspace.hydrateWorkspace()
+    void fetchStorageTransferPolicy(true)
+  })
+}
+
+async function handleAuthenticated(): Promise<void> {
+  await runBoot()
+}
+
+// Unified shell keyboard shortcuts with layered Escape dismissal
+useShortcuts({
+  isOnSettings: () => onSettings.value || appGateState.value !== 'ready',
+  isInChat: () => workspace.mainView === 'chat' && !workspace.hasActiveFocusLayer,
+  onQuickSwitcher: () => {
+    if (appGateState.value !== 'ready') return
+    if (onSettings.value) {
+      closeSettings()
+      shell.openQuickSwitcher()
+    } else {
+      shell.toggleQuickSwitcher()
+    }
+  },
+  onInChatSearch: () => {
+    shell.openInChatSearch()
+  },
+  onToggleLeftPanel: () => {
+    shell.toggleLeftPanel()
+  },
+  onToggleRightPanel: () => {
+    shell.toggleRightPanel()
+  },
+  onPrevConversation: () => {
+    const list = workspace.visibleConversations
+    if (list.length === 0) return
+    const idx = list.findIndex((c) => c.id === workspace.activeConvId)
+    const next = list[(idx - 1 + list.length) % list.length]
+    if (next) workspace.selectConversation(next.id)
+  },
+  onNextConversation: () => {
+    const list = workspace.visibleConversations
+    if (list.length === 0) return
+    const idx = list.findIndex((c) => c.id === workspace.activeConvId)
+    const next = list[(idx + 1) % list.length]
+    if (next) workspace.selectConversation(next.id)
+  },
+  onPrevUnreadConversation: () => {
+    const unread = workspace.visibleConversations.filter(
+      (c) => !c.muted && c.notification_pref !== 'muted' && (c.last_seq ?? 0) > (c.read_seq ?? 0),
+    )
+    if (unread.length === 0) return
+    const idx = unread.findIndex((c) => c.id === workspace.activeConvId)
+    const target = unread[(idx - 1 + unread.length) % unread.length]
+    if (target) workspace.selectConversation(target.id)
+  },
+  onNextUnreadConversation: () => {
+    const unread = workspace.visibleConversations.filter(
+      (c) => !c.muted && c.notification_pref !== 'muted' && (c.last_seq ?? 0) > (c.read_seq ?? 0),
+    )
+    if (unread.length === 0) return
+    const idx = unread.findIndex((c) => c.id === workspace.activeConvId)
+    const target = unread[(idx + 1) % unread.length]
+    if (target) workspace.selectConversation(target.id)
+  },
+  onEscape: () => {
+    if (viewingMeetingNote.value) {
+      closeViewingMeetingNote()
+      return true
+    }
+    if (joinChannelModalOpen.value) {
+      joinChannelModalOpen.value = false
+      return true
+    }
+    if (inviteModalOpen.value) {
+      inviteModalOpen.value = false
+      return true
+    }
+    if (newCompanionModalOpen.value) {
+      newCompanionModalOpen.value = false
+      return true
+    }
+    if (shuttleOpen.value) {
+      shuttleOpen.value = false
+      return true
+    }
+    if (shell.quickSwitcherOpen.value) {
+      shell.closeQuickSwitcher()
+      return true
+    }
+    if (shell.activeDialogCount.value > 0) {
+      return false
+    }
+    if (shell.convMenuOpenId.value !== null) {
+      shell.convMenuOpenId.value = null
+      return true
+    }
+    if (shell.userMenuOpen.value) {
+      shell.userMenuOpen.value = false
+      return true
+    }
+    if (shell.inChatSearchOpen.value) {
+      shell.closeInChatSearch()
+      return true
+    }
+    if (workspace.editingMessageId) {
+      workspace.cancelEditingMessage()
+      return true
+    }
+    if (workspace.quotedMessage) {
+      workspace.clearQuotedMessage()
+      return true
+    }
+    if (workspace.isWorkItemDrawerOpen || workspace.isWorkItemFocusMode) {
+      workspace.closeWorkItemDetail()
+      return true
+    }
+    if (workspace.isTopicDrawerOpen || workspace.isTopicFocusMode) {
+      workspace.closeThread()
+      return true
+    }
+    return false
+  },
+})
+
+let unbindResponsive: (() => void) | null = null
+let unbindDeepLink: (() => void) | null = null
+let unbindDesktopBridge: (() => void) | null = null
+let unbindMobileViewport: (() => void) | null = null
+
+watch(
+  () => workspace.globalUnreadSummary,
+  (summary) => {
+    void syncDesktopUnreadBadge(summary.count, summary.hasMention, summary.hasMention)
+  },
+  { immediate: true },
+)
+
+function handleOnlineOrVisible(): void {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+  if (appGateState.value === 'ready' && workspace.activeConvId) {
+    void workspace.catchUpConversationAfterSeq(workspace.activeConvId)
+  }
+}
+
+function handleDesktopDeepLink(payload: DesktopDeepLinkPayload): void {
+  if (!payload || !payload.ok) return
+  if (payload.action === 'invite' && payload.inviteCode) {
+    const shareInput = payload.serverUrl
+      ? `${payload.serverUrl}/#/invite/${encodeURIComponent(payload.inviteCode)}`
+      : payload.inviteCode
+    if (appGateState.value === 'ready') {
+      openJoinChannelModal(shareInput)
+    } else {
+      pendingInviteCode.value = payload.inviteCode
+      pendingInviteServerUrl.value = payload.serverUrl || ''
+      pendingConnectServerUrl.value = payload.serverUrl || ''
+      void runBoot()
+    }
+    return
+  }
+  if (payload.action === 'channel' && payload.serverUrl) {
+    if (appGateState.value === 'ready') {
+      openJoinChannelModal(payload.serverUrl)
+    } else {
+      pendingConnectServerUrl.value = payload.serverUrl
+      void runBoot()
+    }
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('hashchange', syncFromHash)
+  window.addEventListener('online', handleOnlineOrVisible)
+  document.addEventListener('visibilitychange', handleOnlineOrVisible)
+  unbindResponsive = bindShellResponsiveCollapse()
+  unbindMobileViewport = bindMobileViewportAdapters()
+  void initPwaRuntime()
+  unbindDesktopBridge = bindDesktopBridgeListeners({
+    onNavigateTarget: (target) => {
+      if (target.conversationId) {
+        if (target.messageId) {
+          void workspace.jumpToMessageWithAroundSeq(target.conversationId, target.messageId)
+        } else {
+          workspace.selectConversation(target.conversationId)
+        }
+      }
+    },
+  })
+  const desktop = getDesktopBridge()
+  if (desktop?.onDeepLink) {
+    unbindDeepLink = desktop.onDeepLink(handleDesktopDeepLink)
+  }
+  if (desktop?.consumePendingDeepLink) {
+    void desktop.consumePendingDeepLink().then((pending) => {
+      if (pending) handleDesktopDeepLink(pending)
+    })
+  }
+  configureP2pTransfer({
+    fetchIceServers: async () => {
+      const creds = await getRtcTurnCredentials()
+      return creds.ice_servers ?? []
+    },
+    resolvePeerName: (uid) => workspace.principalName(uid),
+    fallbackUpload: async (file, convId) => {
+      await workspace.sendFileViaBlobStore(file, convId)
+    },
+  })
+  ensureP2pSignalListener()
+  ensureRtcWireListeners()
+  setRtcConversationResolver((convId) => {
+    const conv = workspace.conversations.find((c) => c.id === convId)
+    return conv ? { title: conv.title, kind: String(conv.kind) } : null
+  })
+  setRtcPublishedCallback((message, createdWorkItems) => {
+    workspace.ingestPublishedMessage(message, createdWorkItems)
+  })
+  void runBoot()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('hashchange', syncFromHash)
+  window.removeEventListener('online', handleOnlineOrVisible)
+  document.removeEventListener('visibilitychange', handleOnlineOrVisible)
+  unbindResponsive?.()
+  unbindDeepLink?.()
+  unbindDesktopBridge?.()
+  unbindMobileViewport?.()
+  disposeRtcResources()
+  disposeAllP2pTransfers()
+})
+</script>
+
+<template>
+  <AuthGateView
+    v-if="appGateState !== 'ready'"
+    @authenticated="handleAuthenticated"
+    @retry="runBoot"
+  />
+  <Transition v-else name="settings-route" mode="out-in">
+    <SettingsPage v-if="onSettings" @close="closeSettings" />
+    <div
+      v-else
+      class="shell-root"
+      :class="{ 'is-resizing': shell.isResizing.value }"
+      :style="shellStyle"
+      data-testid="shell-root"
+      :data-left-collapsed="shell.leftCollapsed.value ? 'true' : 'false'"
+      :data-right-collapsed="shell.rightCollapsed.value ? 'true' : 'false'"
+      :data-resizing="shell.isResizing.value ? 'true' : 'false'"
+      v-bind="panelAttrs"
+    >
+      <TopBar />
+      <div class="shell-grid">
+        <SpaceRail
+          v-bind="panelAttrs"
+          @open-settings="openSettings"
+          @open-join-channel="openJoinChannelModal()"
+        />
+        <ConvList
+          v-bind="panelAttrs"
+          @open-invite="openInviteModal"
+          @open-create-group="openCreateGroupShuttle()"
+          @open-new-companion="openNewCompanionModal"
+        />
+        <MainStage
+          @open-invite="openInviteModal"
+          @open-create-group="openCreateGroupShuttle()"
+          @open-add-members="openAddMembersShuttle()"
+          @open-new-companion="openNewCompanionModal"
+          @open-join-channel="openJoinChannelModal()"
+        />
+        <InspectorDrawer
+          v-bind="panelAttrs"
+          @open-add-members="openAddMembersShuttle()"
+          @open-new-companion="openNewCompanionModal"
+        />
+      </div>
+      <QuickSwitcherModal @open-settings="openSettings" />
+      <BusinessCardIsland @add-to-group="handleAddToGroupFromCard" />
+      <InviteModal :open="inviteModalOpen" @close="inviteModalOpen = false" />
+      <JoinChannelModal
+        :open="joinChannelModalOpen"
+        :initial-input="joinChannelInitialInput"
+        @close="joinChannelModalOpen = false"
+      />
+      <ShuttleMemberPickerModal
+        :open="shuttleOpen"
+        :mode="shuttleMode"
+        :conversation-id="shuttleConvId"
+        :initial-selected="shuttleInitial"
+        @open-invite="openInviteModal"
+        @close="shuttleOpen = false"
+      />
+      <NewCompanionModal :open="newCompanionModalOpen" @close="newCompanionModalOpen = false" />
+      <!-- Global DM Incoming Call Toast Banner -->
+      <aside
+        v-if="incomingRtcCall"
+        class="incoming-call-banner"
+        data-testid="incoming-call-banner"
+        role="alert"
+      >
+        <div class="incoming-call-info">
+          <Phone v-if="incomingRtcCall.mode === 'audio'" :size="15" aria-hidden="true" />
+          <Video v-else-if="incomingRtcCall.mode === 'video'" :size="15" aria-hidden="true" />
+          <Monitor v-else :size="15" aria-hidden="true" />
+          <span class="incoming-call-copy">
+            {{
+              isZh
+                ? `${incomingRtcCall.initiatorName} 邀请你${incomingCallModeLabel(incomingRtcCall.mode)}`
+                : `${incomingRtcCall.initiatorName} invited you to a ${incomingCallModeLabel(incomingRtcCall.mode)}`
+            }}
+          </span>
+        </div>
+        <div class="incoming-call-actions">
+          <button
+            type="button"
+            class="incoming-call-btn incoming-call-btn--accept"
+            data-testid="incoming-call-accept-btn"
+            @click="acceptIncomingCall"
+          >
+            <Phone :size="13" aria-hidden="true" />
+            <span>{{ isZh ? '接听' : 'Accept' }}</span>
+          </button>
+          <button
+            type="button"
+            class="incoming-call-btn"
+            data-testid="incoming-call-decline-btn"
+            @click="declineIncomingRtcCall"
+          >
+            <PhoneOff :size="13" aria-hidden="true" />
+            <span>{{ isZh ? '拒绝' : 'Decline' }}</span>
+          </button>
+        </div>
+      </aside>
+      <Teleport to="body">
+        <div class="shell-corner-dock" data-testid="shell-corner-dock">
+          <RtcCallOverlay />
+          <P2pTransferTray />
+          <UpdateReminderIsland />
+        </div>
+      </Teleport>
+    </div>
+  </Transition>
+</template>
+
+<style scoped>
+.incoming-call-banner {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 80;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 14px;
+  max-width: calc(100vw - 32px);
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border-card);
+  background: color-mix(in srgb, var(--bg-overlay, #ffffff) 96%, transparent);
+  backdrop-filter: blur(14px);
+  color: var(--text-primary);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.2);
+}
+
+.incoming-call-info {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.incoming-call-info svg,
+.incoming-call-btn svg {
+  flex-shrink: 0;
+}
+
+.incoming-call-copy {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.incoming-call-actions {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.incoming-call-btn {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-button);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* --accent is an HSL triple (shadcn layer), not a colour — the semantic
+   success token is what an "accept call" action should read as. */
+.incoming-call-btn--accept {
+  background: var(--accent-success);
+  border-color: var(--accent-success);
+  color: #ffffff;
+}
+
+.shell-corner-dock {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 82;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 36px);
+  pointer-events: none;
+}
+</style>

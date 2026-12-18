@@ -1,0 +1,75 @@
+# TinadecDenv
+
+[简体中文](./README.zh-CN.md) | English
+
+**TinadecDenv** is a self-hostable collaboration platform built for human + AI agent teams — combining real-time messaging, thread-based agent dispatch, project management (GitHub / CNB / Gitee / GitLab), multiplayer spatial canvas, and a unified cross-device node bus for **TinadecOffice** and **TinadecTerminal**.
+
+## Key Capabilities
+
+- **Self-Hosted Collaboration Server (`denv-selfhost`)**: Single-binary Go server with embedded Web PWA (`client-web`) and Admin Console (`selfhost-admin`), supporting SQLite out of the box and optional PostgreSQL.
+- **Human + AI Collaboration & IM**: Channels, group chats, foldable sub-threads, mentions, presence, WebRTC audio/video & screen sharing, and push notifications.
+- **Project Management & SCM Integration**: Work items, Kanban boards, task dispatch to local or remote AI agents, and pluggable SCM adapters for GitHub, CNB, Gitee, and GitLab.
+- **Multiplayer Spatial Canvas**: Infinite canvas powered by CRDT sync for diagrams, cards, and collaborative visual planning.
+- **Unified Node Bus & Cross-Device Connectivity**: Connects desktop workspaces (`TinadecOffice`), headless/CLI worker nodes (`TinadecTerminal`), and local daemon (`denv-clientd`), with built-in Tailscale (`tsnet`), Cloudflare Tunnel, and P2P direct connectivity.
+
+## Repository Structure
+
+```text
+apps/
+  client-web/           # Vue 3 + Vite Web PWA client
+  client-desktop/       # Electron desktop client shell
+  selfhost-admin/       # Self-hosted instance administration console
+packages/
+  contracts/            # Shared Protocol Buffers, REST routes, and TypeScript schemas
+  chat-kit/             # Messaging and thread UI components
+  spatial-canvas/       # Multiplayer spatial canvas engine
+  tinadec-ui/           # Shared Tinadec design system primitives
+  denv-theme/           # CSS tokens and theme stylesheets
+  ui-core/              # Core client state & transport helpers
+services/
+  server/               # Go self-hosted server (cmd/denv-selfhost)
+  client-core/          # .NET NativeAOT daemon (denv-clientd) & WasmWorker
+scripts/                # Contract codegen, build, and packaging scripts
+e2e-tests/              # Compliance, protocol, and Playwright E2E suites
+```
+
+## Quick Start
+
+### Prerequisites
+
+- [Bun](https://bun.sh/) `>= 1.2`
+- [Go](https://go.dev/) `>= 1.24`
+- [.NET SDK](https://dotnet.microsoft.com/) `11.0+` (for `denv-clientd` daemon)
+
+### Install & Build
+
+```bash
+# 1. Install JS/TS workspace dependencies
+bun install
+
+# 2. Verify protocol contracts
+bun scripts/gen-contracts.mjs --check
+
+# 3. Build Web PWA and Self-Host Admin UI
+bun run build:web
+bun run build:admin
+
+# 4. Build self-hosted server binary
+bun scripts/build-server.mjs --target selfhost
+
+# 5. Run Go server tests
+cd services/server && go test ./...
+```
+
+## Licensing
+
+TinadecDenv is Copyright © 2026 **Lincube** and is licensed under **Apache License, Version 2.0** with the **TinadecDenv Open Source Additional Terms** (`SPDX-License-Identifier: LicenseRef-TinadecDenv-OpenSource-1.0`).
+
+In plain terms:
+
+- **Open Source & Free Self-Hosting (No Seat Cap)**: You are free to inspect, modify, compile, and self-host TinadecDenv for personal use or internal collaboration within a single organization — with **no member or worker device seat limit**.
+- **Unified Identity & Official Auth Preserved**: Self-hosted instances (including modified builds) must keep intact the connection and verification architecture with the official Tinadec unified identity & authentication control plane (with a built-in 7-day offline sync grace period; your chat messages, local code, and workspace files remain solely on your own server).
+- **No De-Branding / White-Labeling**: `Tinadec`, `TinadecDenv`, `Lincube`, and attribution notices must remain intact (you may display your own team/org name and logo alongside them).
+- **No Unauthorized Commercial Multi-Tenancy or Competing Hosted Services**: Free self-hosting is for personal or single-organization internal use only; operating a multi-tenant commercial service, SaaS/managed hosting competitor, or fragmented public account/relay network requires a separate written Commercial / Enterprise License.
+
+See [LICENSE](./LICENSE) for the full bilingual legal text (Simplified Chinese prevails in case of discrepancy).

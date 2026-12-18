@@ -1,0 +1,15 @@
+{
+  "name": "@denv/denv-theme",
+  "version": "0.1.0",
+  "private": true,
+  "license": "LicenseRef-TinadecDenv-OpenSource-1.0",
+  "type": "module",
+  "description": "TinadecDenv's own visual layer: design tokens derived from TinadecOffice's styles.css, the panel material remapping, and base element rules.",
+  "exports": {
+    "./index.css": "./src/index.css",
+    "./tokens.css": "./src/tokens.css",
+    "./materials.css": "./src/materials.css",
+    "./motion.css": "./src/motion.css",
+    "./base.css": "./src/base.css"
+  }
+}

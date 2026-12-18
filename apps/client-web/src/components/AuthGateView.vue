@@ -1,0 +1,1674 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  KeyRound,
+  LogIn,
+  RefreshCw,
+  Rocket,
+  Server,
+  ShieldCheck,
+  Terminal,
+  Ticket,
+  UserPlus,
+  Users,
+  WifiOff,
+} from '@lucide/vue'
+import { BrandLogo, TinadecCalligraphy } from '@denv/tinadec-ui'
+import { UiButton, UiInput } from '@denv/tinadec-ui/ui'
+import {
+  buildRegistryEntryId,
+  normalizeServerBaseUrl,
+  parseJoinInput,
+  setActiveChannelEntry,
+  upsertJoinedChannel,
+  type ChannelHostMode,
+} from '../lib/channelRegistry'
+import { isDesktopClient, session } from '../lib/client'
+import { formatRoleLabel } from '../lib/labels'
+import {
+  postAuthLogin,
+  postAuthRegister,
+  postSetupInit,
+  previewInvite,
+  redeemInvite,
+  type InvitePreviewDto,
+  type RegistrationPolicy,
+} from '../lib/realApi'
+import {
+  appGateState,
+  bootError,
+  clearInviteQueryParam,
+  pendingApprovalNote,
+  pendingConnectServerUrl,
+  pendingInviteCode,
+  pendingInvitePreview,
+  pendingInviteServerUrl,
+  setupStatus,
+} from '../lib/sessionBoot'
+
+const emit = defineEmits<{
+  (event: 'authenticated'): void
+  (event: 'retry'): void
+}>()
+
+const { locale } = useI18n()
+const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
+const copy = (zh: string, en: string) => (isZh.value ? zh : en)
+
+type AuthTab = 'login' | 'register' | 'invite'
+const authTab = ref<AuthTab>(pendingInviteCode.value ? 'invite' : 'login')
+const busy = ref(false)
+const formError = ref('')
+const formSuccess = ref('')
+const inDesktop = computed(() => isDesktopClient())
+const activeServerBaseUrl = computed(() =>
+  normalizeServerBaseUrl(pendingConnectServerUrl.value || pendingInviteServerUrl.value || ''),
+)
+
+// ---- Desktop Connect Server form (B1) ----
+const connectServerInput = ref(pendingConnectServerUrl.value || '')
+const connectError = ref('')
+const LOCAL_DEBUG_SERVER_URL = 'http://127.0.0.1:8090'
+
+function fillLocalDebugServerUrl(): void {
+  connectServerInput.value = LOCAL_DEBUG_SERVER_URL
+  connectError.value = ''
+}
+
+function backToConnectServer(): void {
+  formError.value = ''
+  connectError.value = ''
+  bootError.value = null
+  connectServerInput.value = activeServerBaseUrl.value || connectServerInput.value
+  appGateState.value = 'connect_server'
+}
+
+function submitConnectServer(): void {
+  connectError.value = ''
+  const raw = connectServerInput.value.trim()
+  if (!raw) {
+    connectError.value = copy(
+      '请输入自托管服务端地址（如 http://127.0.0.1:8090）或完整的成员邀请链接',
+      'Enter a self-hosted server URL (e.g. http://127.0.0.1:8090) or full member invite link',
+    )
+    return
+  }
+
+  // Explicitly guard against Office node pairing codes (`TND-...`) pasted here by mistake
+  if (/^TND-[A-Z0-9-]{8,}$/i.test(raw)) {
+    connectError.value = copy(
+      '检测到这是 TinadecOffice 节点配对码（TND-…），用于在 TinadecOffice 中绑定算力节点；此处请填写自建服务器地址或成员邀请链接。',
+      'This looks like a TinadecOffice node pairing code (TND-…). Use it inside TinadecOffice; enter a server URL or member invite link here.',
+    )
+    return
+  }
+
+  const parsed = parseJoinInput(raw)
+  if (parsed.kind === 'invite_url') {
+    pendingInviteCode.value = parsed.code
+    pendingInviteServerUrl.value = parsed.serverUrl
+    pendingConnectServerUrl.value = parsed.serverUrl
+    emit('retry')
+    return
+  }
+  if (parsed.kind === 'server_url') {
+    pendingInviteCode.value = null
+    pendingInvitePreview.value = null
+    pendingInviteServerUrl.value = ''
+    pendingConnectServerUrl.value = parsed.serverUrl
+    emit('retry')
+    return
+  }
+  if (parsed.kind === 'invite_code') {
+    connectError.value = copy(
+      '桌面端未绑定默认服务器，请粘贴包含服务器地址的完整成员邀请链接（如 https://your-host/#/invite/482910），或先输入服务器地址连接后再输入成员邀请码。',
+      'In standalone desktop mode, paste the full member invite URL including the server address (e.g. https://your-host/#/invite/482910), or connect to the server URL first.',
+    )
+    return
+  }
+  connectError.value = copy(
+    '地址格式无效，请输入 http:// 或 https:// 开头的服务器地址或邀请链接。',
+    'Invalid URL. Enter an http:// or https:// server URL or invite link.',
+  )
+}
+
+// ---- Setup Onboarding form ----
+const workspaceName = ref('Tinadec Workspace')
+const workspaceDesc = ref('')
+const adminDisplayName = ref('')
+const adminHandle = ref('admin')
+const adminEmail = ref('')
+const adminPassword = ref('')
+const setupRegPolicy = ref<RegistrationPolicy>('open')
+
+// ---- Login form ----
+const loginIdentifier = ref('')
+const loginPassword = ref('')
+
+// ---- Register form ----
+const regDisplayName = ref('')
+const regHandle = ref('')
+const regEmail = ref('')
+const regPassword = ref('')
+
+// ---- Invite Join form ----
+const inviteCodeInput = ref(pendingInviteCode.value ?? '')
+const invitePreview = ref<InvitePreviewDto | null>(pendingInvitePreview.value)
+const invitePreviewLoading = ref(false)
+const invitePreviewError = ref('')
+const inviteAuthMode = ref<'register' | 'login'>('register')
+const inviteDisplayName = ref('')
+const inviteHandle = ref('')
+const inviteEmail = ref('')
+const invitePassword = ref('')
+const inviteLoginIdentifier = ref('')
+const inviteLoginPassword = ref('')
+const inviteNote = ref('')
+
+watch(pendingInviteCode, (next) => {
+  if (next) {
+    inviteCodeInput.value = next
+    authTab.value = 'invite'
+  }
+})
+
+watch(pendingInvitePreview, (next) => {
+  if (next) invitePreview.value = next
+})
+
+const registrationPolicyLabel = computed(() => {
+  const pol = setupStatus.value?.registration_policy ?? 'open'
+  if (pol === 'invite_only') return copy('仅限邀请加入', 'Invite only')
+  if (pol === 'approval_required') return copy('注册需管理员审批', 'Approval required')
+  return copy('开放注册', 'Open registration')
+})
+
+async function lookupInvitePreview(): Promise<void> {
+  const code = inviteCodeInput.value.trim()
+  if (!code) {
+    invitePreview.value = null
+    invitePreviewError.value = ''
+    return
+  }
+  invitePreviewLoading.value = true
+  invitePreviewError.value = ''
+  try {
+    const data = await previewInvite(code, pendingInviteServerUrl.value)
+    invitePreview.value = data
+    if (!data.valid) {
+      invitePreviewError.value = data.reason || copy('邀请码无效或已过期', 'Invite code is invalid or expired')
+    }
+  } catch (err: unknown) {
+    invitePreview.value = null
+    invitePreviewError.value = err instanceof Error ? err.message : copy('无法查询该邀请码', 'Failed to look up invite')
+  } finally {
+    invitePreviewLoading.value = false
+  }
+}
+
+function exitInviteLandingToAuth(): void {
+  pendingInviteCode.value = null
+  pendingInvitePreview.value = null
+  pendingInviteServerUrl.value = ''
+  clearInviteQueryParam()
+  formError.value = ''
+  appGateState.value = 'auth'
+}
+
+async function submitSetup(): Promise<void> {
+  if (busy.value) return
+  if (!workspaceName.value.trim() || !adminHandle.value.trim() || !adminEmail.value.trim() || !adminPassword.value) {
+    formError.value = copy('请填写工作区名称、管理员账号、邮箱和密码', 'Please fill in workspace name, handle, email, and password')
+    return
+  }
+  busy.value = true
+  formError.value = ''
+  try {
+    const res = await postSetupInit(
+      {
+        workspace_name: workspaceName.value.trim(),
+        description: workspaceDesc.value.trim() || undefined,
+        admin_handle: adminHandle.value.trim(),
+        admin_email: adminEmail.value.trim(),
+        admin_password: adminPassword.value,
+        admin_display_name: adminDisplayName.value.trim() || adminHandle.value.trim(),
+        registration_policy: setupRegPolicy.value,
+      },
+      activeServerBaseUrl.value,
+    )
+    session.saveAuth(res.access_token, res.refresh_token, res.user.id)
+    if (res.channel?.id) {
+      session.saveChannelTicket(res.channel.id, '', 0)
+    }
+    emit('authenticated')
+  } catch (err: unknown) {
+    formError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitLogin(): Promise<void> {
+  if (busy.value) return
+  if (!loginIdentifier.value.trim() || !loginPassword.value) {
+    formError.value = copy('请输入账号/邮箱和密码', 'Enter your identifier and password')
+    return
+  }
+  busy.value = true
+  formError.value = ''
+  try {
+    const res = await postAuthLogin(
+      loginIdentifier.value.trim(),
+      loginPassword.value,
+      activeServerBaseUrl.value,
+    )
+    session.saveAuth(res.access_token, res.refresh_token, res.user.id)
+    emit('authenticated')
+  } catch (err: unknown) {
+    formError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitRegister(): Promise<void> {
+  if (busy.value) return
+  if (!regHandle.value.trim() || !regEmail.value.trim() || !regPassword.value) {
+    formError.value = copy('请填写用户名、邮箱和密码', 'Please enter handle, email, and password')
+    return
+  }
+  busy.value = true
+  formError.value = ''
+  try {
+    const res = await postAuthRegister(
+      {
+        handle: regHandle.value.trim(),
+        email: regEmail.value.trim(),
+        password: regPassword.value,
+        display_name: regDisplayName.value.trim() || regHandle.value.trim(),
+      },
+      activeServerBaseUrl.value,
+    )
+    if (res.pending_approval) {
+      pendingApprovalNote.value = copy(
+        '注册申请已提交，请等待工作区管理员审核通过后登录。',
+        'Your registration request has been submitted and is waiting for admin approval.',
+      )
+      appGateState.value = 'pending_approval'
+      return
+    }
+    if (res.access_token && res.refresh_token && res.user?.id) {
+      session.saveAuth(res.access_token, res.refresh_token, res.user.id)
+      emit('authenticated')
+    } else {
+      formSuccess.value = copy('注册成功，请登录', 'Account created. Please sign in.')
+      authTab.value = 'login'
+      loginIdentifier.value = regHandle.value.trim()
+    }
+  } catch (err: unknown) {
+    formError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function submitInviteRedeem(): Promise<void> {
+  if (busy.value) return
+  const code = (inviteCodeInput.value || pendingInviteCode.value || '').trim()
+  const targetBaseUrl = pendingInviteServerUrl.value || activeServerBaseUrl.value || ''
+  if (!code) {
+    formError.value = copy('请输入 6 位邀请码或邀请令牌', 'Enter a 6-digit invite code or token')
+    return
+  }
+  if (inviteAuthMode.value === 'register') {
+    if (!inviteHandle.value.trim() || !inviteEmail.value.trim() || !invitePassword.value) {
+      formError.value = copy('请填写新账号的用户名、邮箱与密码', 'Please fill in handle, email, and password to join')
+      return
+    }
+  } else {
+    if (!inviteLoginIdentifier.value.trim() || !inviteLoginPassword.value) {
+      formError.value = copy('请填写已有账号/邮箱与密码', 'Please enter your handle/email and password')
+      return
+    }
+  }
+  busy.value = true
+  formError.value = ''
+  try {
+    let accessToken = ''
+    let refreshToken = ''
+    let userId = ''
+    let userHandle = inviteHandle.value.trim()
+    let userDisplayName = inviteDisplayName.value.trim() || inviteHandle.value.trim()
+    let channelId = invitePreview.value?.channel_id || ''
+    let channelName =
+      invitePreview.value?.channel_name ||
+      invitePreview.value?.space_name ||
+      setupStatus.value?.channel_name ||
+      setupStatus.value?.workspace_name ||
+      'Tinadec Channel'
+    let channelDesc = invitePreview.value?.description || ''
+    let spaceId = invitePreview.value?.space_id || ''
+    const hostMode: ChannelHostMode =
+      invitePreview.value?.host_mode === 'official_cloud' ||
+      invitePreview.value?.host_mode === 'official' ||
+      setupStatus.value?.host_mode === 'official_cloud' ||
+      setupStatus.value?.host_mode === 'official'
+        ? 'official'
+        : 'selfhost'
+
+    if (inviteAuthMode.value === 'register') {
+      const res = await redeemInvite(
+        {
+          code_or_token: code,
+          handle: inviteHandle.value.trim(),
+          email: inviteEmail.value.trim(),
+          password: invitePassword.value,
+          display_name: inviteDisplayName.value.trim() || inviteHandle.value.trim(),
+          note: inviteNote.value.trim() || undefined,
+        },
+        { baseUrl: targetBaseUrl, token: null },
+      )
+      pendingInviteCode.value = null
+      clearInviteQueryParam()
+      if (res.pending_approval || res.status === 'pending_approval') {
+        pendingApprovalNote.value = copy(
+          '邀请已提交审核，待管理员批准后即可进入频道。',
+          'Your invite request is pending administrator approval.',
+        )
+        appGateState.value = 'pending_approval'
+        return
+      }
+      if (res.access_token && res.user?.id) {
+        accessToken = res.access_token
+        refreshToken = res.refresh_token ?? ''
+        userId = res.user.id
+        userHandle = res.user.handle || userHandle
+        userDisplayName = res.user.display_name || userDisplayName
+        channelId = res.channel?.id || channelId
+        channelName = res.channel?.name || channelName
+        channelDesc = res.channel?.description || channelDesc
+        spaceId = res.space_id || spaceId
+      } else {
+        formSuccess.value = copy('已加入频道，请登录', 'Joined successfully. Please sign in.')
+        appGateState.value = 'auth'
+        authTab.value = 'login'
+        loginIdentifier.value = inviteHandle.value.trim()
+        return
+      }
+    } else {
+      const loginRes = await postAuthLogin(
+        inviteLoginIdentifier.value.trim(),
+        inviteLoginPassword.value,
+        targetBaseUrl,
+      )
+      const redeemRes = await redeemInvite(
+        { code_or_token: code, note: inviteNote.value.trim() || undefined },
+        { baseUrl: targetBaseUrl, token: loginRes.access_token },
+      )
+      pendingInviteCode.value = null
+      clearInviteQueryParam()
+      if (redeemRes.pending_approval || redeemRes.status === 'pending_approval') {
+        pendingApprovalNote.value = copy(
+          '邀请已提交审核，待管理员批准后即可进入频道。',
+          'Your invite request is pending administrator approval.',
+        )
+        appGateState.value = 'pending_approval'
+        return
+      }
+      accessToken = redeemRes.access_token || loginRes.access_token
+      refreshToken = redeemRes.refresh_token || loginRes.refresh_token
+      userId = redeemRes.user?.id || loginRes.user.id
+      userHandle = loginRes.user.handle || inviteLoginIdentifier.value.trim()
+      userDisplayName = loginRes.user.display_name || userHandle
+      channelId = redeemRes.channel?.id || channelId
+      channelName = redeemRes.channel?.name || channelName
+      channelDesc = redeemRes.channel?.description || channelDesc
+      spaceId = redeemRes.space_id || spaceId
+    }
+
+    session.saveAuth(accessToken, refreshToken, userId)
+    if (channelId) {
+      session.saveChannelTicket(channelId, '', 0)
+    }
+    const entry = upsertJoinedChannel({
+      id: buildRegistryEntryId(hostMode, targetBaseUrl, channelId),
+      name: channelName,
+      description: channelDesc,
+      hostMode,
+      baseUrl: targetBaseUrl,
+      channelId,
+      spaceId: spaceId || channelId,
+      accessToken,
+      refreshToken,
+      userId,
+      handle: userHandle,
+      displayName: userDisplayName,
+      online: true,
+      lastError: null,
+      unreadCount: 0,
+    })
+    setActiveChannelEntry(entry.id)
+    pendingInviteServerUrl.value = ''
+    emit('authenticated')
+  } catch (err: unknown) {
+    formError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+onMounted(() => {
+  if (inviteCodeInput.value && !invitePreview.value) {
+    void lookupInvitePreview()
+  }
+})
+</script>
+
+<template>
+  <div
+    class="auth-gate-shell"
+    :class="{ 'is-desktop-shell': inDesktop }"
+    data-testid="auth-gate-shell"
+    :data-gate-state="appGateState"
+  >
+    <div v-if="inDesktop" class="auth-desktop-drag-bar" aria-hidden="true" />
+    <div class="auth-gate-card">
+      <header class="auth-gate-brand">
+        <div class="auth-brand-mark">
+          <BrandLogo :size="24" />
+          <TinadecCalligraphy :size="18" />
+        </div>
+        <span class="auth-brand-sub">
+          {{ setupStatus?.workspace_name || copy('TinadecDenv 实时人机协作空间', 'TinadecDenv Collaborative Workspace') }}
+        </span>
+        <div
+          v-if="inDesktop && activeServerBaseUrl && appGateState !== 'connect_server'"
+          class="auth-server-banner"
+        >
+          <Server :size="12" aria-hidden="true" />
+          <span class="auth-server-url">{{ activeServerBaseUrl }}</span>
+          <button
+            type="button"
+            class="auth-server-switch"
+            data-testid="gate-switch-server-btn"
+            @click="backToConnectServer"
+          >
+            {{ copy('切换', 'Switch') }}
+          </button>
+        </div>
+      </header>
+
+      <!-- Booting state -->
+      <div v-if="appGateState === 'booting'" class="auth-state-block" data-testid="gate-booting">
+        <RefreshCw :size="20" class="auth-spin" aria-hidden="true" />
+        <p class="auth-state-title">{{ copy('正在连接后端服务…', 'Connecting to TinadecDenv server…') }}</p>
+      </div>
+
+      <!-- Desktop Connect Server Welcome Screen (B1: zero location.origin probe on empty registry) -->
+      <form
+        v-else-if="appGateState === 'connect_server'"
+        class="auth-form"
+        data-testid="gate-connect-server"
+        @submit.prevent="submitConnectServer"
+      >
+        <div class="auth-head-block">
+          <h1 class="auth-title">{{ copy('连接到 TinadecDenv 服务端', 'Connect to a TinadecDenv server') }}</h1>
+          <p class="auth-subtitle">
+            {{
+              copy(
+                '输入自托管 denv-selfhost 地址或完整的成员邀请链接即可加入频道。客户端不会自动扫描本机端口。',
+                'Enter your self-hosted denv-selfhost URL or a full member invite link to connect. No local port scanning is performed.',
+              )
+            }}
+          </p>
+        </div>
+
+        <div v-if="connectError || bootError" class="auth-alert auth-alert--error" role="alert" data-testid="connect-server-error">
+          <AlertCircle :size="14" aria-hidden="true" />
+          <span>{{ connectError || bootError }}</span>
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="connect-server-url">
+            {{ copy('服务器地址或成员邀请链接', 'Server URL or member invite link') }}
+          </label>
+          <UiInput
+            id="connect-server-url"
+            v-model="connectServerInput"
+            data-testid="connect-server-input"
+            :placeholder="copy('https://denv.example.com 或 http://127.0.0.1:8090', 'https://denv.example.com or http://127.0.0.1:8090')"
+          />
+          <p class="auth-connect-note" data-testid="connect-code-distinction-note">
+            {{
+              copy(
+                '提示：成员邀请码（如 6 位码 / #/invite/…）用于加入频道；TND-… 节点配对码请在 TinadecOffice 的「Denv 协作中枢」中使用。',
+                'Note: Member invite links/codes join a channel; TND-… pairing codes are for binding TinadecOffice nodes inside TinadecOffice.',
+              )
+            }}
+          </p>
+        </div>
+
+        <div class="auth-connect-quick-row">
+          <UiButton
+            type="button"
+            variant="outline"
+            size="xs"
+            class="auth-inline-btn"
+            data-testid="connect-local-debug-btn"
+            @click="fillLocalDebugServerUrl"
+          >
+            <Terminal :size="12" aria-hidden="true" />
+            <span>{{ copy('填入本地调试地址 http://127.0.0.1:8090', 'Fill local debug http://127.0.0.1:8090') }}</span>
+          </UiButton>
+        </div>
+
+        <UiButton
+          type="submit"
+          variant="default"
+          size="sm"
+          class="auth-submit-btn auth-inline-btn"
+          data-testid="connect-server-submit-btn"
+          :disabled="!connectServerInput.trim()"
+        >
+          <Server :size="14" aria-hidden="true" />
+          <span>{{ copy('连接服务器', 'Connect to server') }}</span>
+        </UiButton>
+      </form>
+
+      <!-- Offline / Backend Unreachable state -->
+      <div v-else-if="appGateState === 'offline'" class="auth-state-block" data-testid="gate-offline">
+        <div class="auth-offline-icon">
+          <WifiOff :size="22" aria-hidden="true" />
+        </div>
+        <h1 class="auth-title">{{ copy('无法连接到后端服务', 'Backend server unreachable') }}</h1>
+        <p class="auth-subtitle">
+          {{
+            bootError ||
+            copy(
+              '请确认 denv-selfhost 正在运行且接口可访问。客户端不会使用模拟数据替代真实连接。',
+              'Ensure denv-selfhost is running and reachable. No mock workspace is loaded while offline.',
+            )
+          }}
+        </p>
+        <UiButton
+          variant="default"
+          size="sm"
+          class="auth-inline-btn"
+          data-testid="gate-retry-btn"
+          @click="emit('retry')"
+        >
+          <RefreshCw :size="14" aria-hidden="true" />
+          <span>{{ copy('重试连接', 'Retry connection') }}</span>
+        </UiButton>
+      </div>
+
+      <!-- Pending Approval state -->
+      <div v-else-if="appGateState === 'pending_approval'" class="auth-state-block" data-testid="gate-pending-approval">
+        <div class="auth-offline-icon">
+          <Clock :size="22" aria-hidden="true" />
+        </div>
+        <h1 class="auth-title">{{ copy('等待管理员审核', 'Pending admin approval') }}</h1>
+        <p class="auth-subtitle">
+          {{
+            pendingApprovalNote ||
+            copy(
+              '你的入群/注册申请已提交，待管理员在后台批准后即可登录使用。',
+              'Your join request has been submitted. You can sign in once an administrator approves it.',
+            )
+          }}
+        </p>
+        <div class="auth-row-actions">
+          <UiButton variant="outline" size="sm" class="auth-inline-btn" @click="appGateState = 'auth'">
+            <LogIn :size="14" aria-hidden="true" />
+            <span>{{ copy('返回登录', 'Back to sign in') }}</span>
+          </UiButton>
+          <UiButton variant="default" size="sm" class="auth-inline-btn" @click="emit('retry')">
+            <RefreshCw :size="14" aria-hidden="true" />
+            <span>{{ copy('刷新状态', 'Check status') }}</span>
+          </UiButton>
+        </div>
+      </div>
+
+      <!-- Dedicated Invite Landing Page (#/invite/:code or ?invite=) -->
+      <div
+        v-else-if="appGateState === 'invite_landing'"
+        class="auth-invite-landing"
+        data-testid="invite-landing-page"
+      >
+        <section class="auth-invite-hero" data-testid="invite-landing-hero">
+          <div class="auth-invite-hero-top">
+            <span class="auth-invite-badge">
+              <Ticket :size="12" aria-hidden="true" />
+              <span>{{ copy('受邀加入频道', 'Channel Invitation') }}</span>
+            </span>
+            <span v-if="invitePreview?.member_count != null" class="auth-invite-members">
+              <Users :size="12" aria-hidden="true" />
+              <span>{{ copy(`${invitePreview.member_count} 位成员`, `${invitePreview.member_count} members`) }}</span>
+            </span>
+          </div>
+          <h1 class="auth-title" data-testid="invite-landing-channel-name">
+            {{
+              invitePreview?.channel_name ||
+              invitePreview?.space_name ||
+              setupStatus?.channel_name ||
+              setupStatus?.workspace_name ||
+              copy('Tinadec 协作频道', 'Tinadec Channel')
+            }}
+          </h1>
+          <p v-if="invitePreview?.description" class="auth-subtitle">
+            {{ invitePreview.description }}
+          </p>
+          <div class="auth-invite-meta-row">
+            <span v-if="invitePreview?.inviter_name || invitePreview?.inviter_handle" class="auth-invite-role-pill">
+              {{
+                copy(
+                  `邀请人：${invitePreview.inviter_name || invitePreview.inviter_handle}`,
+                  `Invited by ${invitePreview.inviter_name || invitePreview.inviter_handle}`,
+                )
+              }}
+            </span>
+            <span v-if="invitePreview?.default_role" class="auth-invite-role-pill">
+              {{ formatRoleLabel(invitePreview.default_role, isZh) }}
+            </span>
+            <span v-if="invitePreview?.require_approval" class="auth-invite-role-pill">
+              <ShieldCheck :size="11" aria-hidden="true" />
+              <span>{{ copy('加入需管理员审批', 'Admin approval required') }}</span>
+            </span>
+          </div>
+        </section>
+
+        <div
+          v-if="invitePreview && !invitePreview.valid"
+          class="auth-alert auth-alert--error"
+          role="alert"
+          data-testid="invite-landing-invalid"
+        >
+          <AlertCircle :size="14" aria-hidden="true" />
+          <span>{{ invitePreview.reason || copy('该邀请链接无效、已过期或已达上限。', 'This invite link is invalid or expired.') }}</span>
+        </div>
+
+        <form v-else class="auth-form" data-testid="invite-landing-form" @submit.prevent="submitInviteRedeem">
+          <div class="auth-landing-mode-bar" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              class="auth-tab-btn"
+              :class="{ 'is-active': inviteAuthMode === 'register' }"
+              data-testid="invite-landing-mode-register"
+              @click="inviteAuthMode = 'register'; formError = ''"
+            >
+              <UserPlus :size="13" aria-hidden="true" />
+              <span>{{ copy('注册新账号并加入', 'Register & join') }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="auth-tab-btn"
+              :class="{ 'is-active': inviteAuthMode === 'login' }"
+              data-testid="invite-landing-mode-login"
+              @click="inviteAuthMode = 'login'; formError = ''"
+            >
+              <LogIn :size="13" aria-hidden="true" />
+              <span>{{ copy('登录已有账号并加入', 'Sign in & join') }}</span>
+            </button>
+          </div>
+
+          <div v-if="formError" class="auth-alert auth-alert--error" role="alert" data-testid="invite-landing-error">
+            <AlertCircle :size="14" aria-hidden="true" />
+            <span>{{ formError }}</span>
+          </div>
+
+          <template v-if="inviteAuthMode === 'register'">
+            <div class="auth-field-grid">
+              <div class="auth-field">
+                <label class="auth-label" for="landing-inv-name">{{ copy('昵称', 'Display name') }}</label>
+                <UiInput
+                  id="landing-inv-name"
+                  v-model="inviteDisplayName"
+                  data-testid="invite-landing-display-name"
+                  :placeholder="copy('你的名字', 'Your name')"
+                />
+              </div>
+              <div class="auth-field">
+                <label class="auth-label" for="landing-inv-handle">{{ copy('用户名', 'Handle') }}</label>
+                <UiInput
+                  id="landing-inv-handle"
+                  v-model="inviteHandle"
+                  data-testid="invite-landing-handle"
+                  placeholder="bob"
+                />
+              </div>
+            </div>
+            <div class="auth-field-grid">
+              <div class="auth-field">
+                <label class="auth-label" for="landing-inv-email">{{ copy('邮箱', 'Email') }}</label>
+                <UiInput
+                  id="landing-inv-email"
+                  v-model="inviteEmail"
+                  type="email"
+                  data-testid="invite-landing-email"
+                  placeholder="bob@example.com"
+                />
+              </div>
+              <div class="auth-field">
+                <label class="auth-label" for="landing-inv-pw">{{ copy('密码', 'Password') }}</label>
+                <UiInput
+                  id="landing-inv-pw"
+                  v-model="invitePassword"
+                  type="password"
+                  data-testid="invite-landing-password"
+                  :placeholder="copy('设置密码', 'Password')"
+                />
+              </div>
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="auth-field">
+              <label class="auth-label" for="landing-login-id">{{ copy('用户名或邮箱', 'Handle or email') }}</label>
+              <UiInput
+                id="landing-login-id"
+                v-model="inviteLoginIdentifier"
+                data-testid="invite-landing-login-id"
+                :placeholder="copy('输入已有用户名或邮箱', 'Handle or email')"
+              />
+            </div>
+            <div class="auth-field">
+              <label class="auth-label" for="landing-login-pw">{{ copy('密码', 'Password') }}</label>
+              <UiInput
+                id="landing-login-pw"
+                v-model="inviteLoginPassword"
+                type="password"
+                data-testid="invite-landing-login-pw"
+                :placeholder="copy('输入密码', 'Password')"
+              />
+            </div>
+          </template>
+
+          <UiButton
+            type="submit"
+            variant="default"
+            size="sm"
+            class="auth-submit-btn auth-inline-btn"
+            data-testid="invite-landing-submit"
+            :disabled="busy"
+          >
+            <Ticket :size="14" aria-hidden="true" />
+            <span>
+              {{
+                busy
+                  ? copy('正在加入频道…', 'Joining channel…')
+                  : inviteAuthMode === 'register'
+                    ? copy('注册并立即进入频道', 'Register & enter channel')
+                    : copy('登录并加入频道', 'Sign in & join channel')
+              }}
+            </span>
+          </UiButton>
+        </form>
+
+        <button
+          type="button"
+          class="auth-link-back"
+          data-testid="invite-landing-back-auth"
+          @click="exitInviteLandingToAuth"
+        >
+          {{ copy('返回常规登录 / 注册', 'Back to standard sign in') }}
+        </button>
+      </div>
+
+      <!-- Initial Setup Onboarding -->
+      <form
+        v-else-if="appGateState === 'setup'"
+        class="auth-form"
+        data-testid="setup-onboarding-form"
+        @submit.prevent="submitSetup"
+      >
+        <div class="auth-head-block">
+          <h1 class="auth-title">{{ copy('初始化自建工作区', 'Initialize your workspace') }}</h1>
+          <p class="auth-subtitle">
+            {{
+              copy(
+                '创建首位管理员账号和默认协作空间，所有数据将真实持久化到本地数据库。',
+                'Create the owner account and initial space. All data persists directly in SQLite.',
+              )
+            }}
+          </p>
+        </div>
+
+        <div v-if="formError" class="auth-alert auth-alert--error" role="alert" data-testid="setup-error">
+          <AlertCircle :size="14" aria-hidden="true" />
+          <span>{{ formError }}</span>
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="setup-ws-name">{{ copy('工作区名称', 'Workspace name') }}</label>
+          <UiInput
+            id="setup-ws-name"
+            v-model="workspaceName"
+            data-testid="setup-workspace-name"
+            :placeholder="copy('例如：产品研发团队', 'e.g. Acme Engineering')"
+          />
+        </div>
+
+        <div class="auth-field-grid">
+          <div class="auth-field">
+            <label class="auth-label" for="setup-admin-name">{{ copy('管理员昵称', 'Display name') }}</label>
+            <UiInput
+              id="setup-admin-name"
+              v-model="adminDisplayName"
+              data-testid="setup-admin-display-name"
+              :placeholder="copy('例如：林晓', 'e.g. Alex Chen')"
+            />
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="setup-admin-handle">{{ copy('管理员用户名', 'Handle') }}</label>
+            <UiInput
+              id="setup-admin-handle"
+              v-model="adminHandle"
+              data-testid="setup-admin-handle"
+              placeholder="admin"
+            />
+          </div>
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="setup-admin-email">{{ copy('管理员邮箱', 'Admin email') }}</label>
+          <UiInput
+            id="setup-admin-email"
+            v-model="adminEmail"
+            type="email"
+            data-testid="setup-admin-email"
+            placeholder="admin@example.com"
+          />
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="setup-admin-pw">{{ copy('管理员密码', 'Password') }}</label>
+          <UiInput
+            id="setup-admin-pw"
+            v-model="adminPassword"
+            type="password"
+            data-testid="setup-admin-password"
+            :placeholder="copy('至少 8 位密码', 'At least 8 characters')"
+          />
+        </div>
+
+        <div class="auth-field">
+          <span class="auth-label">{{ copy('新成员加入策略', 'Join policy') }}</span>
+          <div class="auth-policy-pills" role="radiogroup">
+            <button
+              v-for="pol in (['open', 'invite_only', 'approval_required'] as const)"
+              :key="pol"
+              type="button"
+              class="auth-policy-pill"
+              :class="{ 'is-active': setupRegPolicy === pol }"
+              :data-testid="`setup-policy-${pol}`"
+              @click="setupRegPolicy = pol"
+            >
+              {{
+                pol === 'open'
+                  ? copy('开放注册', 'Open')
+                  : pol === 'invite_only'
+                    ? copy('仅限邀请', 'Invite only')
+                    : copy('需审批', 'Approval')
+              }}
+            </button>
+          </div>
+        </div>
+
+        <UiButton
+          type="submit"
+          variant="default"
+          size="sm"
+          class="auth-submit-btn auth-inline-btn"
+          data-testid="setup-submit-btn"
+          :disabled="busy"
+        >
+          <Rocket :size="14" aria-hidden="true" />
+          <span>{{ busy ? copy('正在初始化…', 'Initializing…') : copy('创建工作区并进入', 'Create workspace') }}</span>
+        </UiButton>
+      </form>
+
+      <!-- Authenticated Gate: Sign In / Register / Invite Join -->
+      <div v-else class="auth-tabs-container" data-testid="auth-panel">
+        <div class="auth-tab-bar" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="auth-tab-btn"
+            :class="{ 'is-active': authTab === 'login' }"
+            :aria-selected="authTab === 'login'"
+            data-testid="auth-tab-login"
+            @click="authTab = 'login'; formError = ''"
+          >
+            <LogIn :size="13" aria-hidden="true" />
+            <span>{{ copy('登录', 'Sign in') }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="auth-tab-btn"
+            :class="{ 'is-active': authTab === 'register' }"
+            :aria-selected="authTab === 'register'"
+            data-testid="auth-tab-register"
+            @click="authTab = 'register'; formError = ''"
+          >
+            <UserPlus :size="13" aria-hidden="true" />
+            <span>{{ copy('注册', 'Register') }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="auth-tab-btn"
+            :class="{ 'is-active': authTab === 'invite' }"
+            :aria-selected="authTab === 'invite'"
+            data-testid="auth-tab-invite"
+            @click="authTab = 'invite'; formError = ''"
+          >
+            <Ticket :size="13" aria-hidden="true" />
+            <span>{{ copy('邀请码加入', 'Invite code') }}</span>
+          </button>
+        </div>
+
+        <div v-if="formError" class="auth-alert auth-alert--error" role="alert" data-testid="auth-error">
+          <AlertCircle :size="14" aria-hidden="true" />
+          <span>{{ formError }}</span>
+        </div>
+        <div v-if="formSuccess" class="auth-alert auth-alert--ok" role="status">
+          <CheckCircle2 :size="14" aria-hidden="true" />
+          <span>{{ formSuccess }}</span>
+        </div>
+
+        <!-- Tab 1: Sign In -->
+        <form v-if="authTab === 'login'" class="auth-form" data-testid="auth-login-form" @submit.prevent="submitLogin">
+          <div class="auth-field">
+            <label class="auth-label" for="auth-login-id">{{ copy('用户名或邮箱', 'Handle or email') }}</label>
+            <UiInput
+              id="auth-login-id"
+              v-model="loginIdentifier"
+              data-testid="auth-login-identifier"
+              :placeholder="copy('输入用户名或邮箱', 'Enter handle or email')"
+            />
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="auth-login-pw">{{ copy('密码', 'Password') }}</label>
+            <UiInput
+              id="auth-login-pw"
+              v-model="loginPassword"
+              type="password"
+              data-testid="auth-login-password"
+              :placeholder="copy('输入密码', 'Enter password')"
+            />
+          </div>
+          <UiButton
+            type="submit"
+            variant="default"
+            size="sm"
+            class="auth-submit-btn auth-inline-btn"
+            data-testid="auth-login-submit"
+            :disabled="busy"
+          >
+            <KeyRound :size="14" aria-hidden="true" />
+            <span>{{ busy ? copy('正在登录…', 'Signing in…') : copy('登录进入工作区', 'Sign in') }}</span>
+          </UiButton>
+        </form>
+
+        <!-- Tab 2: Register -->
+        <form
+          v-else-if="authTab === 'register'"
+          class="auth-form"
+          data-testid="auth-register-form"
+          @submit.prevent="submitRegister"
+        >
+          <p class="auth-policy-hint">
+            {{ copy('当前策略：', 'Policy: ') }}<strong>{{ registrationPolicyLabel }}</strong>
+          </p>
+          <div class="auth-field-grid">
+            <div class="auth-field">
+              <label class="auth-label" for="auth-reg-name">{{ copy('昵称', 'Display name') }}</label>
+              <UiInput
+                id="auth-reg-name"
+                v-model="regDisplayName"
+                data-testid="auth-reg-display-name"
+                :placeholder="copy('你的名字', 'Your name')"
+              />
+            </div>
+            <div class="auth-field">
+              <label class="auth-label" for="auth-reg-handle">{{ copy('用户名', 'Handle') }}</label>
+              <UiInput
+                id="auth-reg-handle"
+                v-model="regHandle"
+                data-testid="auth-reg-handle"
+                placeholder="alice"
+              />
+            </div>
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="auth-reg-email">{{ copy('邮箱', 'Email') }}</label>
+            <UiInput
+              id="auth-reg-email"
+              v-model="regEmail"
+              type="email"
+              data-testid="auth-reg-email"
+              placeholder="alice@example.com"
+            />
+          </div>
+          <div class="auth-field">
+            <label class="auth-label" for="auth-reg-pw">{{ copy('密码', 'Password') }}</label>
+            <UiInput
+              id="auth-reg-pw"
+              v-model="regPassword"
+              type="password"
+              data-testid="auth-reg-password"
+              :placeholder="copy('设置密码', 'Create a password')"
+            />
+          </div>
+          <UiButton
+            type="submit"
+            variant="default"
+            size="sm"
+            class="auth-submit-btn auth-inline-btn"
+            data-testid="auth-reg-submit"
+            :disabled="busy"
+          >
+            <UserPlus :size="14" aria-hidden="true" />
+            <span>{{ busy ? copy('正在注册…', 'Creating account…') : copy('注册并进入', 'Create account') }}</span>
+          </UiButton>
+        </form>
+
+        <!-- Tab 3: Invite-Code Join -->
+        <form
+          v-else
+          class="auth-form"
+          data-testid="auth-invite-form"
+          @submit.prevent="submitInviteRedeem"
+        >
+          <div class="auth-field">
+            <label class="auth-label" for="auth-invite-code">{{ copy('6 位邀请码或令牌', '6-digit invite code or token') }}</label>
+            <div class="auth-invite-lookup-row">
+              <UiInput
+                id="auth-invite-code"
+                v-model="inviteCodeInput"
+                data-testid="auth-invite-code-input"
+                :placeholder="copy('例如：482910', 'e.g. 482910')"
+                @blur="lookupInvitePreview"
+              />
+              <UiButton
+                type="button"
+                variant="outline"
+                size="sm"
+                class="auth-inline-btn"
+                data-testid="auth-invite-preview-btn"
+                :disabled="invitePreviewLoading || !inviteCodeInput.trim()"
+                @click="lookupInvitePreview"
+              >
+                <span>{{ invitePreviewLoading ? '…' : copy('验证', 'Verify') }}</span>
+              </UiButton>
+            </div>
+          </div>
+
+          <div
+            v-if="invitePreview && invitePreview.valid"
+            class="auth-invite-preview-card"
+            data-testid="auth-invite-preview-card"
+          >
+            <div class="auth-invite-preview-head">
+              <strong>{{ invitePreview.space_name || invitePreview.channel_name || copy('协作空间', 'Workspace') }}</strong>
+              <span class="auth-invite-role-pill">{{ formatRoleLabel(invitePreview.default_role || 'member', isZh) }}</span>
+            </div>
+            <p class="auth-invite-preview-meta">
+              {{
+                copy(
+                  `由 ${invitePreview.inviter_name || invitePreview.inviter_handle || '管理员'} 邀请加入`,
+                  `Invited by ${invitePreview.inviter_name || invitePreview.inviter_handle || 'Admin'}`,
+                )
+              }}
+              <template v-if="invitePreview.require_approval">
+                {{ copy('，需管理员审核', ', approval required') }}
+              </template>
+            </p>
+          </div>
+          <p v-else-if="invitePreviewError" class="auth-invite-error" data-testid="auth-invite-preview-error">
+            {{ invitePreviewError }}
+          </p>
+
+          <div class="auth-field-grid">
+            <div class="auth-field">
+              <label class="auth-label" for="auth-inv-name">{{ copy('昵称', 'Display name') }}</label>
+              <UiInput
+                id="auth-inv-name"
+                v-model="inviteDisplayName"
+                data-testid="auth-invite-display-name"
+                :placeholder="copy('你的名字', 'Your name')"
+              />
+            </div>
+            <div class="auth-field">
+              <label class="auth-label" for="auth-inv-handle">{{ copy('用户名', 'Handle') }}</label>
+              <UiInput
+                id="auth-inv-handle"
+                v-model="inviteHandle"
+                data-testid="auth-invite-handle"
+                placeholder="bob"
+              />
+            </div>
+          </div>
+          <div class="auth-field-grid">
+            <div class="auth-field">
+              <label class="auth-label" for="auth-inv-email">{{ copy('邮箱', 'Email') }}</label>
+              <UiInput
+                id="auth-inv-email"
+                v-model="inviteEmail"
+                type="email"
+                data-testid="auth-invite-email"
+                placeholder="bob@example.com"
+              />
+            </div>
+            <div class="auth-field">
+              <label class="auth-label" for="auth-inv-pw">{{ copy('密码', 'Password') }}</label>
+              <UiInput
+                id="auth-inv-pw"
+                v-model="invitePassword"
+                type="password"
+                data-testid="auth-invite-password"
+                :placeholder="copy('设置密码', 'Password')"
+              />
+            </div>
+          </div>
+
+          <UiButton
+            type="submit"
+            variant="default"
+            size="sm"
+            class="auth-submit-btn auth-inline-btn"
+            data-testid="auth-invite-submit"
+            :disabled="busy"
+          >
+            <Ticket :size="14" aria-hidden="true" />
+            <span>{{ busy ? copy('正在加入…', 'Joining…') : copy('接受邀请并加入', 'Accept invite & join') }}</span>
+          </UiButton>
+        </form>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.auth-gate-shell {
+  height: 100vh;
+  height: 100dvh;
+  width: 100%;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+
+.auth-gate-card {
+  width: min(440px, 100%);
+  margin: auto 0;
+  padding: 24px;
+  border-radius: 16px;
+  border: 1px solid var(--border-card);
+  background: color-mix(in srgb, var(--bg-overlay, #ffffff) 96%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-elevated, var(--shadow-panel));
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.auth-gate-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.auth-brand-mark {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 9px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.auth-brand-mark :deep(svg) {
+  flex-shrink: 0;
+}
+
+.auth-brand-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.auth-state-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  padding: 12px 4px;
+}
+
+.auth-offline-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-hover);
+  color: var(--text-primary);
+  border: 1px solid var(--border-card);
+}
+
+.auth-spin {
+  animation: authSpin 1s linear infinite;
+  color: var(--text-muted);
+}
+
+@keyframes authSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.auth-state-title,
+.auth-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.auth-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.auth-head-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auth-tabs-container {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-tab-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface-section);
+  border: 1px solid var(--border-card);
+}
+
+.auth-tab-btn {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.auth-tab-btn svg {
+  flex-shrink: 0;
+}
+
+.auth-tab-btn.is-active {
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-card-subtle);
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.auth-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.auth-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.auth-policy-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.auth-policy-pill {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-section);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.auth-policy-pill.is-active {
+  border-color: var(--accent-primary);
+  background: var(--surface-selected);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.auth-policy-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.auth-invite-lookup-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.auth-invite-preview-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-section);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auth-invite-preview-head {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.auth-invite-role-pill {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-raised);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.auth-invite-preview-meta {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.auth-invite-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-error);
+}
+
+.auth-alert {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.auth-alert svg {
+  flex-shrink: 0;
+}
+
+.auth-alert--error {
+  background: color-mix(in srgb, var(--accent-danger) 12%, transparent);
+  color: var(--text-error);
+}
+
+.auth-alert--ok {
+  background: color-mix(in srgb, var(--accent-success) 12%, transparent);
+  color: var(--text-primary);
+}
+
+.auth-inline-btn {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.auth-inline-btn :deep(svg) {
+  flex-shrink: 0;
+}
+
+.auth-submit-btn {
+  width: 100%;
+  margin-top: 2px;
+}
+
+.auth-row-actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.auth-invite-landing {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-invite-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-section);
+}
+
+.auth-invite-hero-top {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.auth-invite-badge,
+.auth-invite-members {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.auth-invite-badge svg,
+.auth-invite-members svg {
+  flex-shrink: 0;
+}
+
+.auth-invite-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.auth-landing-mode-bar {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface-section);
+  border: 1px solid var(--border-card);
+}
+
+.auth-link-back {
+  align-self: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+
+.auth-link-back:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+
+.auth-gate-shell.is-desktop-shell {
+  padding-top: 48px;
+}
+
+.auth-desktop-drag-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  -webkit-app-region: drag;
+  z-index: 5;
+}
+
+.auth-gate-card {
+  -webkit-app-region: no-drag;
+}
+
+.auth-server-banner {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-section);
+  font-size: 11px;
+  color: var(--text-secondary);
+  max-width: 100%;
+}
+
+.auth-server-banner svg {
+  flex-shrink: 0;
+}
+
+.auth-server-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.auth-server-switch {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.auth-connect-note {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.auth-connect-quick-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 520px) {
+  .auth-field-grid,
+  .auth-policy-pills {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

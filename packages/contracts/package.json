@@ -1,0 +1,11 @@
+{
+  "name": "@denv/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "license": "LicenseRef-TinadecDenv-OpenSource-1.0",
+  "type": "module",
+  "description": "Zero-protoc TypeScript AST contract definitions for TinadecDenv (Go / C# / TypeScript codegen source).",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

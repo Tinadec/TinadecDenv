@@ -1,0 +1,88 @@
+/* Panel material remapping, ported from TinadecOffice's styles.css.
+
+   Re-maps the surface tokens on both :root[data-global-panel-effect] and each
+   panel carrying data-panel-effect. Custom properties inherit through every
+   descendant, including scoped Vue components and teleported overlays.
+
+   usePanelStyles.applyToRoot() sets data-global-panel-effect plus the
+   --material-panel-* / --material-floating-* properties on :root, and
+   computePanelStyle() puts data-panel-effect on each panel root. */
+
+:root[data-global-panel-effect='opaque'],
+[data-panel-effect='opaque'] {
+  --surface-canvas: var(--bg-primary);
+}
+
+:root[data-global-panel-effect='translucent'],
+[data-panel-effect='translucent'] {
+  --surface-canvas: transparent;
+  --surface-chrome: rgba(var(--bg-tertiary-rgb), 0.72);
+  --surface-section: rgba(var(--bg-secondary-rgb), 0.70);
+  --surface-raised: rgba(var(--bg-tertiary-rgb), 0.78);
+  --surface-hover: rgba(var(--bg-hover-rgb), 0.82);
+  --surface-active: rgba(var(--bg-primary-rgb), 0.86);
+  --surface-selected: rgba(var(--bg-selected-rgb), 0.84);
+  --surface-input: rgba(var(--bg-input-rgb), 0.88);
+  --surface-button: rgba(var(--bg-button-rgb), 0.80);
+  --surface-button-hover: rgba(var(--bg-button-hover-rgb), 0.90);
+}
+
+[data-panel-effect='translucent'] {
+  border-color: var(--border-muted);
+}
+
+:root[data-global-panel-effect='blur'],
+[data-panel-effect='blur'] {
+  --surface-canvas: transparent;
+  --surface-chrome: rgba(var(--bg-tertiary-rgb), 0.18);
+  --surface-section: rgba(var(--bg-secondary-rgb), 0.38);
+  --surface-raised: rgba(var(--bg-tertiary-rgb), 0.50);
+  --surface-hover: rgba(var(--bg-hover-rgb), 0.62);
+  --surface-active: rgba(var(--bg-primary-rgb), 0.68);
+  --surface-selected: rgba(var(--bg-selected-rgb), 0.72);
+  --surface-input: rgba(var(--bg-input-rgb), 0.70);
+  --surface-button: rgba(var(--bg-button-rgb), 0.58);
+  --surface-button-hover: rgba(var(--bg-button-hover-rgb), 0.72);
+}
+
+[data-panel-effect='blur'] {
+  border-color: var(--material-glass-border);
+  /* Office only applies backdrop-filter to specific inner surfaces
+     (.welcome-dialog and the settings panels). Denv's four shell regions are
+     themselves the material panels, so the panel root carries the filter;
+     e2e reads it off [data-testid="space-rail"]. */
+  backdrop-filter: var(--material-panel-filter, none);
+  -webkit-backdrop-filter: var(--material-panel-filter, none);
+}
+
+/* ---- Tailwind shadcn neutral utility re-pointing ----
+   Inside a material panel, neutral surface utilities follow the material.
+   Attribute+class specificity beats the base utility, so these win. */
+[data-panel-effect='translucent'] .bg-card,
+[data-panel-effect='blur'] .bg-card,
+[data-panel-effect='translucent'] .bg-popover,
+[data-panel-effect='blur'] .bg-popover {
+  background-color: var(--surface-raised);
+}
+
+[data-panel-effect='translucent'] .bg-background,
+[data-panel-effect='blur'] .bg-background {
+  background-color: var(--surface-section);
+}
+
+[data-panel-effect='translucent'] .bg-secondary,
+[data-panel-effect='blur'] .bg-secondary,
+[data-panel-effect='translucent'] .bg-muted,
+[data-panel-effect='blur'] .bg-muted {
+  background-color: var(--surface-button);
+}
+
+[data-panel-effect='translucent'] .bg-accent,
+[data-panel-effect='blur'] .bg-accent {
+  background-color: var(--surface-hover);
+}
+
+[data-panel-effect='translucent'] .bg-input,
+[data-panel-effect='blur'] .bg-input {
+  background-color: var(--surface-input);
+}

@@ -1,0 +1,15 @@
+@import 'tailwindcss';
+@import '@denv/denv-theme/index.css';
+@import '@denv/tinadec-ui/components/ui/conversation-primitives.css';
+@import './shell.css';
+@import './page-motion.css';
+
+/* Tailwind scans for utility class names. The ported package ships its own
+   Vue sources, so it has to be in the scan set or every utility it uses
+   compiles away. */
+@source '../';
+@source '../../../../packages/tinadec-ui/src';
+@source '../../../../packages/chat-kit/src';
+@source not '../**/*.test.ts';
+@source not '../../../../packages/tinadec-ui/src/**/*.test.ts';
+@source not '../../../../packages/chat-kit/src/**/*.test.ts';

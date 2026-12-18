@@ -1,0 +1,241 @@
+/* Micro-motion system — ported from TinadecOffice
+   apps/desktop/src/animations/micro-motion.css (Office's own code, so the
+   licence is not an obstacle; same precedent as the material layer).
+
+   INVARIANTS
+   1. Never put `transform` on an ancestor that contains backdrop-filter glass
+      descendants — use `.ui-fade-*` on wrappers, transform leaf islands only.
+   2. Everything degrades to zero motion under `prefers-reduced-motion: reduce`
+      and `:root[data-reduced-motion='true']`. */
+
+/* Canonical motion tokens (--ease-*, --duration-*) are defined in ./tokens.css. */
+
+/* ---- pop: leaf menus, chips, floating cards ---- */
+
+.ui-pop-enter-active {
+  transition:
+    opacity var(--duration-pop) var(--ease-spring-soft),
+    transform var(--duration-pop) var(--ease-spring-soft);
+}
+
+.ui-pop-leave-active {
+  transition:
+    opacity var(--duration-tap) var(--ease-exit),
+    transform var(--duration-tap) var(--ease-exit);
+}
+
+.ui-pop-enter-from,
+.ui-pop-leave-to {
+  opacity: 0;
+  transform: translateY(4px) scale(0.98);
+}
+
+.ui-pop-move {
+  transition: transform var(--duration-pop) var(--ease-snappy);
+}
+
+/* ---- fade: safe for wrappers that hold glass descendants ---- */
+
+.ui-fade-enter-active {
+  transition: opacity var(--duration-pop) var(--ease-snappy);
+}
+
+.ui-fade-leave-active {
+  transition: opacity var(--duration-tap) var(--ease-exit);
+}
+
+.ui-fade-enter-from,
+.ui-fade-leave-to {
+  opacity: 0;
+}
+
+.ui-fade-move {
+  transition: transform var(--duration-pop) var(--ease-snappy);
+}
+
+/* ---- collapse: 0fr -> 1fr reveal without transform ---- */
+
+.ui-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--duration-panel) var(--ease-spring-soft),
+    opacity var(--duration-pop) var(--ease-snappy);
+}
+
+.ui-collapse.is-open,
+.ui-collapse[data-state='open'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.ui-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ui-collapse-enter-active {
+  display: grid;
+  transition:
+    grid-template-rows var(--duration-panel) var(--ease-spring-soft),
+    opacity var(--duration-pop) var(--ease-snappy);
+}
+
+.ui-collapse-leave-active {
+  display: grid;
+  transition:
+    grid-template-rows var(--duration-pop) var(--ease-exit),
+    opacity var(--duration-tap) var(--ease-exit);
+}
+
+.ui-collapse-enter-from,
+.ui-collapse-leave-to {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+.ui-collapse-enter-to,
+.ui-collapse-leave-from {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.ui-collapse-enter-active > *,
+.ui-collapse-leave-active > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ---- pressable: leaf interactive controls ---- */
+
+.ui-pressable {
+  transition:
+    transform var(--duration-tap) var(--ease-spring-soft),
+    background-color var(--duration-tap) var(--ease-snappy),
+    border-color var(--duration-tap) var(--ease-snappy),
+    color var(--duration-tap) var(--ease-snappy),
+    opacity var(--duration-tap) var(--ease-snappy),
+    box-shadow var(--duration-tap) var(--ease-snappy);
+}
+
+.ui-pressable:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+/* ---- calm monochrome shimmer: live agent work, never a colour pulse ---- */
+
+@keyframes ui-shimmer-sweep {
+  0% {
+    background-position: 200% 50%;
+  }
+  100% {
+    background-position: -100% 50%;
+  }
+}
+
+.ui-shimmer-text {
+  background-image: linear-gradient(
+    90deg,
+    var(--text-muted) 0%,
+    var(--text-muted) 36%,
+    var(--text-primary) 50%,
+    var(--text-muted) 64%,
+    var(--text-muted) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  animation: ui-shimmer-sweep 2.2s linear infinite;
+}
+
+.ui-shimmer-bar {
+  position: relative;
+  overflow: hidden;
+}
+
+.ui-shimmer-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--text-primary) 10%, transparent) 50%,
+    transparent 100%
+  );
+  background-size: 220% 100%;
+  animation: ui-shimmer-sweep 2s linear infinite;
+  pointer-events: none;
+}
+
+/* ---- reduced motion ---- */
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-reduced-motion='false']) {
+    --duration-tap: 0ms;
+    --duration-pop: 0ms;
+    --duration-panel: 0ms;
+    --duration-route: 0ms;
+  }
+
+  .ui-pop-enter-active,
+  .ui-pop-leave-active,
+  .ui-pop-move,
+  .ui-fade-enter-active,
+  .ui-fade-leave-active,
+  .ui-fade-move,
+  .ui-collapse,
+  .ui-collapse-enter-active,
+  .ui-collapse-leave-active,
+  .ui-pressable {
+    transition: none !important;
+    animation: none !important;
+  }
+
+  .ui-pop-enter-from,
+  .ui-pop-leave-to,
+  .ui-pressable:active:not(:disabled) {
+    transform: none !important;
+  }
+
+  .ui-shimmer-text {
+    background: none !important;
+    -webkit-text-fill-color: currentColor !important;
+    color: var(--text-secondary) !important;
+    animation: none !important;
+  }
+
+  .ui-shimmer-bar::after {
+    display: none !important;
+    animation: none !important;
+  }
+}
+
+:root[data-reduced-motion='true'] {
+  --duration-tap: 0ms;
+  --duration-pop: 0ms;
+  --duration-panel: 0ms;
+  --duration-route: 0ms;
+}
+
+:root[data-reduced-motion='true'] .ui-pop-enter-active,
+:root[data-reduced-motion='true'] .ui-pop-leave-active,
+:root[data-reduced-motion='true'] .ui-pop-move,
+:root[data-reduced-motion='true'] .ui-fade-enter-active,
+:root[data-reduced-motion='true'] .ui-fade-leave-active,
+:root[data-reduced-motion='true'] .ui-fade-move,
+:root[data-reduced-motion='true'] .ui-collapse,
+:root[data-reduced-motion='true'] .ui-collapse-enter-active,
+:root[data-reduced-motion='true'] .ui-collapse-leave-active,
+:root[data-reduced-motion='true'] .ui-pressable {
+  transition: none !important;
+  animation: none !important;
+}
+
+:root[data-reduced-motion='true'] .ui-shimmer-bar::after {
+  display: none !important;
+  animation: none !important;
+}

@@ -1,0 +1,416 @@
+import { computed, ref } from 'vue'
+import {
+  createDesktopDaemonAdapter,
+  createPwaWasmWorkerAdapter,
+  createRestClient,
+  type AdapterStartConfig,
+  type AdapterStatus,
+  type ApiRouteName,
+  type IDenvClientAdapter,
+  type RestCallOptions,
+  type RestClient,
+} from '@denv/ui-core/adapter'
+import { getActiveBaseUrl } from './channelRegistry'
+
+const ACCESS_TOKEN_KEY = 'denv_access_token'
+const REFRESH_TOKEN_KEY = 'denv_refresh_token'
+const USER_ID_KEY = 'denv_user_id'
+const DEVICE_ID_KEY = 'denv_device_id'
+const CHANNEL_ID_KEY = 'denv_channel_id'
+const TICKET_KEY = 'denv_channel_ticket'
+const TICKET_EXPIRES_KEY = 'denv_channel_ticket_expires_at'
+
+/** WasmWorkerEngine.InitAsync skips the endpoint entirely for a blank channel. */
+const DEFAULT_CHANNEL_ID = 'chn_default'
+
+/**
+ * The channel the worker actually registered a session for. Callers that reach
+ * the worker must use this rather than a DTO's channel_id, or
+ * channel.send_wire_frame fails with channel_not_found.
+ */
+export function activeChannelId(): string {
+  return session.channelId ?? DEFAULT_CHANNEL_ID
+}
+
+export interface StoredSession {
+  accessToken: string | null
+  refreshToken: string | null
+  userId: string | null
+  deviceId: string
+  channelId: string | null
+  channelTicket: string | null
+}
+
+function read(key: string): string | null {
+  return typeof window !== 'undefined' && window.localStorage ? window.localStorage.getItem(key) : null
+}
+
+function write(key: string, value: string | null): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  if (value === null) window.localStorage.removeItem(key)
+  else window.localStorage.setItem(key, value)
+}
+
+export function deviceId(): string {
+  const existing = read(DEVICE_ID_KEY)
+  if (existing) return existing
+  const created = `dev_${crypto.randomUUID().replace(/-/g, '')}`
+  write(DEVICE_ID_KEY, created)
+  return created
+}
+
+/**
+ * Reactive mirror of the stored bearer: `signedIn` and the gated loaders have to
+ * re-evaluate when a login lands, which a localStorage read alone never triggers.
+ */
+const accessTokenRef = ref<string | null>(read(ACCESS_TOKEN_KEY))
+const userIdRef = ref<string | null>(read(USER_ID_KEY))
+
+export const session = {
+  get accessToken(): string | null {
+    return accessTokenRef.value
+  },
+  get refreshToken(): string | null {
+    return read(REFRESH_TOKEN_KEY)
+  },
+  get userId(): string | null {
+    return userIdRef.value ?? read(USER_ID_KEY)
+  },
+  get channelId(): string | null {
+    return read(CHANNEL_ID_KEY)
+  },
+  get channelTicket(): string | null {
+    const ticket = read(TICKET_KEY)
+    if (!ticket) return null
+    const expiresAt = Number(read(TICKET_EXPIRES_KEY) ?? '0')
+    if (expiresAt > 0 && expiresAt <= Date.now()) return null
+    return ticket
+  },
+
+  saveAuth(accessToken: string, refreshToken: string, userId: string): void {
+    write(ACCESS_TOKEN_KEY, accessToken)
+    accessTokenRef.value = accessToken
+    write(REFRESH_TOKEN_KEY, refreshToken)
+    write(USER_ID_KEY, userId)
+    userIdRef.value = userId
+  },
+
+  saveChannelTicket(channelId: string, ticket: string, expiresAt: number): void {
+    write(CHANNEL_ID_KEY, channelId)
+    write(TICKET_KEY, ticket)
+    write(TICKET_EXPIRES_KEY, String(expiresAt))
+  },
+
+  clear(): void {
+    for (const key of [
+      ACCESS_TOKEN_KEY,
+      REFRESH_TOKEN_KEY,
+      USER_ID_KEY,
+      CHANNEL_ID_KEY,
+      TICKET_KEY,
+      TICKET_EXPIRES_KEY,
+    ]) {
+      write(key, null)
+    }
+    accessTokenRef.value = null
+    userIdRef.value = null
+  },
+}
+
+function wsUrlForBase(explicitBase?: string): string {
+  const activeBase = explicitBase !== undefined ? explicitBase : getActiveBaseUrl()
+  if (activeBase) {
+    try {
+      const parsed = new URL(activeBase)
+      const scheme = parsed.protocol === 'https:' ? 'wss' : 'ws'
+      return `${scheme}://${parsed.host}/ws/v1`
+    } catch {
+      // Fall through to current host.
+    }
+  }
+  const configured = import.meta.env.VITE_DENV_WS_URL
+  if (typeof configured === 'string' && configured !== '') return configured
+  if (typeof window === 'undefined' || !window.location?.host) return ''
+  const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
+  return `${scheme}://${window.location.host}/ws/v1`
+}
+
+export type DenvRuntimeMode = 'web_hosted' | 'desktop_wasm' | 'desktop_daemon'
+
+export interface DesktopDeepLinkPayload {
+  ok: boolean
+  action: 'open' | 'channel' | 'invite'
+  serverUrl: string
+  spaceId: string
+  channelId: string
+  inviteCode: string
+}
+
+export interface DesktopUpdaterStatusPayload {
+  state: 'idle' | 'checking' | 'available' | 'downloading' | 'ready_to_install' | 'error'
+  currentVersion?: string
+  availableVersion?: string
+  progressPct?: number
+  transferredBytes?: number
+  totalBytes?: number
+  releaseNotesUrl?: string
+  error?: string
+  skippedReason?: string
+}
+
+export interface DesktopNavigateTargetPayload {
+  conversationId: string
+  messageId?: string
+}
+
+/** Injected by apps/client-desktop/preload.cjs; absent in a plain browser. */
+export interface DesktopBridge {
+  isDesktopClient?: boolean
+  daemonAvailable?: boolean
+  daemonUrl?: string
+  officialUrl?: string
+  localToken?: string
+  platform?: string
+  appVersion?: string
+  windowControls?: {
+    minimize: () => Promise<boolean>
+    toggleMaximize: () => Promise<boolean>
+    close: () => Promise<boolean>
+    isMaximized: () => Promise<boolean>
+    setTheme: (theme: 'light' | 'dark') => Promise<boolean>
+  }
+  tray?: {
+    setCloseToTray: (enabled: boolean) => Promise<boolean>
+    getState: () => Promise<{ closeToTray: boolean; notificationsMuted: boolean; trayActive: boolean } | null>
+  }
+  badge?: {
+    setUnread: (count: number, hasMention?: boolean, flashFrame?: boolean) => Promise<boolean>
+  }
+  notifications?: {
+    show: (payload: {
+      title: string
+      body: string
+      conversationId?: string
+      messageId?: string
+      silent?: boolean
+    }) => Promise<boolean>
+    setMuted: (muted: boolean) => Promise<boolean>
+  }
+  shortcuts?: {
+    setGlobalToggle: (accelerator: string) => Promise<{ ok: boolean; reason?: string; accelerator: string }>
+    getGlobalToggle: () => Promise<string>
+  }
+  updater?: {
+    getState: () => Promise<DesktopUpdaterStatusPayload | null>
+    checkForUpdates: () => Promise<DesktopUpdaterStatusPayload | null>
+    downloadUpdate: () => Promise<DesktopUpdaterStatusPayload | null>
+    cancelDownload: () => Promise<DesktopUpdaterStatusPayload | null>
+    installAndRestart: () => Promise<boolean>
+    onStatus: (callback: (payload: DesktopUpdaterStatusPayload) => void) => () => void
+  }
+  consumePendingDeepLink?: () => Promise<DesktopDeepLinkPayload | null>
+  onDeepLink?: (callback: (payload: DesktopDeepLinkPayload) => void) => () => void
+  onNavigateTarget?: (callback: (payload: DesktopNavigateTargetPayload) => void) => () => void
+}
+
+function desktopBridge(): DesktopBridge | null {
+  if (typeof window === 'undefined') return null
+  const b = (window as unknown as { denvDesktop?: DesktopBridge }).denvDesktop
+  return b ?? null
+}
+
+/**
+ * Explicit 3-state runtime classification (B1):
+ * - `'desktop_daemon'`: running inside Electron desktop AND `denv-clientd` passed health probe (`daemonAvailable === true`).
+ * - `'desktop_wasm'`: running inside Electron desktop with NO healthy local daemon -> explicitly uses PWA/WASM adapter.
+ * - `'web_hosted'`: plain browser served from a `denv-selfhost` / `denv-official` web host.
+ */
+export function resolveRuntimeMode(b: DesktopBridge | null = desktopBridge()): DenvRuntimeMode {
+  if (!b) return 'web_hosted'
+  if (b.daemonAvailable === true && Boolean(b.daemonUrl)) {
+    return 'desktop_daemon'
+  }
+  if (b.isDesktopClient === true || b.platform !== undefined || b.daemonUrl !== undefined) {
+    return 'desktop_wasm'
+  }
+  return 'web_hosted'
+}
+
+export function getDesktopBridge(): DesktopBridge | null {
+  return desktopBridge()
+}
+
+export function isDesktopClient(): boolean {
+  return resolveRuntimeMode() !== 'web_hosted'
+}
+
+export function desktopPlatform(): string {
+  return desktopBridge()?.platform ?? ''
+}
+
+const bridge = desktopBridge()
+export const runtimeMode: DenvRuntimeMode = resolveRuntimeMode(bridge)
+const useDesktopDaemon = runtimeMode === 'desktop_daemon'
+
+/**
+ * Channel-scope REST routes (channel policy, agents, roles, work views, threads)
+ * all need a bearer: without one the call can only come back 401/409, so callers
+ * skip it and degrade instead of filling the console. In `desktop_daemon` mode
+ * only the daemon's local token can authenticate these proxy requests.
+ */
+export const channelBearer = computed(() => {
+  const token = useDesktopDaemon ? bridge?.localToken : accessTokenRef.value
+  return typeof token === 'string' && token !== ''
+})
+
+/**
+ * Official serves friends, DMs, the public directory and channel tickets; the
+ * channel-scope routes on selfhost do not. Empty means a selfhost-only
+ * deployment, where those routes must degrade rather than 404.
+ */
+export function officialBaseUrl(): string {
+  const configured = import.meta.env.VITE_DENV_OFFICIAL_URL
+  if (typeof configured === 'string' && configured !== '') return configured.replace(/\/$/, '')
+  const fromBridge = bridge?.officialUrl
+  return typeof fromBridge === 'string' && fromBridge !== '' ? fromBridge.replace(/\/$/, '') : ''
+}
+
+/**
+ * Dynamic RestClient delegate (IA-3): routes every `adapter.rest.call(...)`
+ * against the currently active channel server's `getActiveBaseUrl()` so
+ * switching between self-hosted instances NEVER sends Server B's Bearer JWT
+ * to Server A's origin.
+ */
+function createDynamicBaseRestClient(getToken: () => string | null): RestClient {
+  const clientsByBaseUrl = new Map<string, RestClient>()
+  return {
+    call<TResponse, TBody = never>(
+      name: ApiRouteName,
+      options?: RestCallOptions<TBody>,
+    ): Promise<TResponse> {
+      const baseUrl = getActiveBaseUrl()
+      let client = clientsByBaseUrl.get(baseUrl)
+      if (!client) {
+        client = createRestClient({
+          baseUrl,
+          getAccessToken: getToken,
+          fetchImpl: (input, init) => globalThis.fetch(input, init),
+        })
+        clientsByBaseUrl.set(baseUrl, client)
+      }
+      return client.call<TResponse, TBody>(name, options)
+    },
+  }
+}
+
+export function createAdapterForRuntime(b: DesktopBridge | null = desktopBridge()): IDenvClientAdapter {
+  const mode = resolveRuntimeMode(b)
+  if (mode === 'desktop_daemon' && b?.daemonUrl) {
+    return createDesktopDaemonAdapter({
+      daemonUrl: b.daemonUrl,
+      officialUrl: b.officialUrl ?? (typeof window !== 'undefined' ? window.location.origin : ''),
+      channelId: activeChannelId(),
+      getAccessToken: () => session.accessToken,
+      getLocalToken: () => b.localToken ?? null,
+    })
+  }
+  const raw = createPwaWasmWorkerAdapter({ getAccessToken: () => session.accessToken })
+  const dynamicRest = createDynamicBaseRestClient(() => session.accessToken)
+  return {
+    get kind() {
+      return raw.kind
+    },
+    get status() {
+      return raw.status
+    },
+    get errors() {
+      return raw.errors
+    },
+    rest: dynamicRest,
+    start: (config) => raw.start(config),
+    stop: () => raw.stop(),
+    onEvent: (handler) => raw.onEvent(handler),
+    onStatus: (handler) => raw.onStatus(handler),
+    sendIm: (req) => raw.sendIm(req),
+    command: (cmd) => raw.command(cmd),
+  }
+}
+
+export const adapter: IDenvClientAdapter = createAdapterForRuntime(bridge)
+
+/** Reactive mirror of adapter.status; the adapter exposes a plain getter. */
+export const adapterStatus = ref<AdapterStatus>(adapter.status)
+adapter.onStatus((next) => {
+  adapterStatus.value = next
+})
+
+/**
+ * A deep link can carry the channel ticket (`?token=…`). It is used for this
+ * boot only and never written to storage, so a token that leaked into a shared
+ * URL does not outlive the tab.
+ */
+function ticketFromQuery(): string | null {
+  const raw = new URLSearchParams(window.location.search).get('token')
+  return raw === null || raw === '' ? null : raw
+}
+
+let lastStartedAdapterKey: string | null = null
+let adapterStartGeneration = 0
+let pendingAdapterStart: Promise<void> | null = null
+
+export async function stopAdapter(): Promise<void> {
+  adapterStartGeneration += 1
+  lastStartedAdapterKey = null
+  pendingAdapterStart = null
+  await adapter.stop()
+}
+
+export async function startAdapter(opts?: {
+  baseUrl?: string
+  channelId?: string
+  token?: string | null
+  forceRestart?: boolean
+}): Promise<void> {
+  const targetBaseUrl = opts?.baseUrl !== undefined ? opts.baseUrl : getActiveBaseUrl()
+  const targetChannelId = opts?.channelId ?? activeChannelId()
+  // A channel ticket or session JWT cannot authenticate the loopback daemon.
+  const token = useDesktopDaemon
+    ? (bridge?.localToken ?? '')
+    : opts?.token !== undefined
+      ? (opts.token ?? '')
+      : (ticketFromQuery() ?? session.channelTicket ?? session.accessToken ?? '')
+  const wsUrl = useDesktopDaemon
+    ? `${bridge?.daemonUrl ?? window.location.origin}/local/ws`
+    : token === '' ? '' : wsUrlForBase(targetBaseUrl)
+  const config: AdapterStartConfig = {
+    userId: session.userId ?? '',
+    deviceId: deviceId(),
+    channelId: targetChannelId,
+    baseUrl: targetBaseUrl,
+    wsUrl,
+    token,
+  }
+  const nextKey = JSON.stringify([
+    adapter.kind, config.userId, config.deviceId, targetBaseUrl, wsUrl, targetChannelId, token,
+  ])
+  if (!opts?.forceRestart && lastStartedAdapterKey === nextKey && pendingAdapterStart !== null) {
+    return pendingAdapterStart
+  }
+  const restart = opts?.forceRestart || (lastStartedAdapterKey !== null && lastStartedAdapterKey !== nextKey)
+  const generation = ++adapterStartGeneration
+  lastStartedAdapterKey = nextKey
+  const starting = (async () => {
+    if (restart) await adapter.stop()
+    if (generation !== adapterStartGeneration) return
+    await adapter.start(config)
+  })()
+  pendingAdapterStart = starting
+  try {
+    await starting
+  } catch (error) {
+    if (generation === adapterStartGeneration) lastStartedAdapterKey = null
+    throw error
+  } finally {
+    if (pendingAdapterStart === starting) pendingAdapterStart = null
+  }
+}

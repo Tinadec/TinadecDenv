@@ -1,0 +1,408 @@
+import { computed, ref } from 'vue'
+import type { MessageDto } from '@denv/ui-core/generated/contracts.gen'
+import {
+  buildConvScopePrefix,
+  buildScopePrefix,
+  clearScopeData,
+  deleteScopedOutboxRecord,
+  getActiveCacheScope,
+  isValidScope,
+  listScopedOutboxRecords,
+  putScopedOutboxRecord,
+  type CacheScope,
+  type OutboxDeliveryStatus,
+  type ScopedOutboxRecord,
+} from './localCacheDb'
+import { recordError } from './probe'
+
+/**
+ * Strictly Multi-Scope Isolated Outbox State Machine (`apps/client-web` Pillar 1.2).
+ *
+ * Replaces legacy unscoped global listing with composite scope
+ * `(serverOrigin, userId, channelId, conversationId)` enforcement:
+ * - State machine: `pending -> sending -> acked / retry_wait / permanent_failed`
+ * - Exponential backoff (`1s, 2s, 4s, 8s, 16s`, max 5 attempts); HTTP 4xx -> immediate `permanent_failed`.
+ * - Atomic `stopOutboxAndPurgeScope(scope)` halts all in-flight/scheduled replays and wipes the
+ *   current scope's IndexedDB cache + outbox BEFORE credentials are cleared on logout/switch.
+ */
+
+export const OUTBOX_MAX_ATTEMPTS = 5
+export const OUTBOX_BASE_BACKOFF_MS = 1000
+export const OUTBOX_MAX_BACKOFF_MS = 30_000
+export const CATCHUP_GAP_THRESHOLD = 200
+
+export interface OutboxEntry {
+  key: string
+  local_id: string
+  server_origin: string
+  user_id: string
+  channel_id: string
+  conversation_id: string
+  client_msg_id: string
+  status: OutboxDeliveryStatus
+  attempts: number
+  max_attempts: number
+  next_retry_at: number
+  last_error?: string
+  body: string
+  preview_text: string
+  payload_json: Record<string, unknown>
+  thread_root_id?: string
+  reply_to_id?: string
+  topic_title?: string
+  created_at: number
+  updated_at: number
+}
+
+export type OutboxSendExecutor = (
+  record: ScopedOutboxRecord,
+) => Promise<{ ok: true; message: MessageDto } | { ok: false; status?: number; message: string; permanent?: boolean }>
+
+export type JumpMessageState =
+  | 'loaded'
+  | 'out_of_window_loaded'
+  | 'recalled_or_deleted'
+  | 'server_gap'
+
+export interface JumpMessageResult {
+  state: JumpMessageState
+  messageId: string
+  seq?: number
+  duplicateSeqCount?: number
+}
+
+export const outboxPending = ref<OutboxEntry[]>([])
+export const outboxGapReloadNotice = ref<string | null>(null)
+
+export const activeScopeOutboxCount = computed(() =>
+  outboxPending.value.filter((e) => e.status !== 'acked').length,
+)
+
+let activeExecutor: OutboxSendExecutor | null = null
+let activeScopeKey = ''
+let replayGeneration = 0
+let replayTimer: ReturnType<typeof setTimeout> | null = null
+let replayInFlight = false
+let onAckedCallback: ((record: ScopedOutboxRecord, persisted: MessageDto) => void) | null = null
+let onFailedCallback: ((record: ScopedOutboxRecord, error: string, permanent: boolean) => void) | null = null
+
+function recordToEntry(r: ScopedOutboxRecord): OutboxEntry {
+  return {
+    key: r.key,
+    local_id: r.localMessageId,
+    server_origin: r.serverOrigin,
+    user_id: r.userId,
+    channel_id: r.channelId,
+    conversation_id: r.conversationId,
+    client_msg_id: r.clientMsgId,
+    status: r.status,
+    attempts: r.attempts,
+    max_attempts: r.maxAttempts,
+    next_retry_at: r.nextRetryAt,
+    last_error: r.lastError,
+    body: r.body,
+    preview_text: r.previewText,
+    payload_json: r.payloadJson,
+    thread_root_id: r.threadRootId,
+    reply_to_id: r.replyToId,
+    topic_title: r.topicTitle,
+    created_at: r.createdAt,
+    updated_at: r.updatedAt,
+  }
+}
+
+export function isPermanentFailureStatus(status?: number): boolean {
+  if (typeof status !== 'number' || status === 0) return false
+  // 408 Request Timeout & 429 Too Many Requests are retryable; other 4xx are permanent rejections
+  if (status === 408 || status === 429) return false
+  return status >= 400 && status < 500
+}
+
+export function computeOutboxBackoffMs(attempt: number): number {
+  const safeAttempt = Math.max(1, attempt)
+  return Math.min(OUTBOX_MAX_BACKOFF_MS, OUTBOX_BASE_BACKOFF_MS * 2 ** (safeAttempt - 1))
+}
+
+export function configureOutboxCallbacks(opts: {
+  executor?: OutboxSendExecutor
+  onAcked?: (record: ScopedOutboxRecord, persisted: MessageDto) => void
+  onFailed?: (record: ScopedOutboxRecord, error: string, permanent: boolean) => void
+}): void {
+  if (opts.executor) activeExecutor = opts.executor
+  if (opts.onAcked) onAckedCallback = opts.onAcked
+  if (opts.onFailed) onFailedCallback = opts.onFailed
+}
+
+function clearReplayTimer(): void {
+  if (replayTimer) {
+    clearTimeout(replayTimer)
+    replayTimer = null
+  }
+}
+
+export function stopOutboxReplay(): void {
+  replayGeneration += 1
+  clearReplayTimer()
+  replayInFlight = false
+}
+
+export async function refreshOutbox(explicitScope?: CacheScope): Promise<OutboxEntry[]> {
+  const scope = explicitScope ?? getActiveCacheScope()
+  if (!isValidScope(scope)) {
+    outboxPending.value = []
+    return []
+  }
+  const prefix = buildScopePrefix(scope)
+  activeScopeKey = prefix
+  try {
+    const records = await listScopedOutboxRecords(scope, 'outbox')
+    const filtered = records.filter(
+      (r) => r.scopePrefix === prefix && r.status !== 'acked',
+    )
+    const entries = filtered.map(recordToEntry)
+    outboxPending.value = entries
+    return entries
+  } catch (err: unknown) {
+    recordError('outbox_list_failed', err instanceof Error ? err.message : String(err))
+    return []
+  }
+}
+
+export async function enqueueScopedOutboxMessage(params: {
+  scope?: CacheScope
+  conversationId: string
+  clientMsgId: string
+  localMessageId: string
+  body: string
+  previewText: string
+  payloadJson: Record<string, unknown>
+  threadRootId?: string
+  replyToId?: string
+  topicTitle?: string
+  maxAttempts?: number
+}): Promise<ScopedOutboxRecord | null> {
+  const scope = params.scope ?? getActiveCacheScope()
+  if (!isValidScope(scope) || !params.conversationId.trim() || !params.clientMsgId.trim()) {
+    return null
+  }
+  const scopePrefix = buildScopePrefix(scope)
+  const convScopePrefix = buildConvScopePrefix({ ...scope, conversationId: params.conversationId })
+  const now = Date.now()
+  const record: ScopedOutboxRecord = {
+    key: `${convScopePrefix}|outbox|${encodeURIComponent(params.clientMsgId)}`,
+    scopePrefix,
+    convScopePrefix,
+    kind: 'outbox',
+    serverOrigin: scope.serverOrigin,
+    userId: scope.userId.trim(),
+    channelId: scope.channelId.trim(),
+    conversationId: params.conversationId.trim(),
+    clientMsgId: params.clientMsgId.trim(),
+    localMessageId: params.localMessageId,
+    threadRootId: params.threadRootId,
+    replyToId: params.replyToId,
+    body: params.body,
+    previewText: params.previewText,
+    payloadJson: { ...params.payloadJson },
+    topicTitle: params.topicTitle,
+    status: 'pending',
+    attempts: 0,
+    maxAttempts: params.maxAttempts ?? OUTBOX_MAX_ATTEMPTS,
+    nextRetryAt: now,
+    createdAt: now,
+    updatedAt: now,
+  }
+  await putScopedOutboxRecord(record)
+  await refreshOutbox(scope)
+  return record
+}
+
+export async function markOutboxAcked(
+  clientMsgId: string,
+  conversationId: string,
+  scope?: CacheScope,
+): Promise<void> {
+  const effective = scope ?? getActiveCacheScope()
+  if (!isValidScope(effective) || !conversationId.trim() || !clientMsgId.trim()) return
+  const convScopePrefix = buildConvScopePrefix({ ...effective, conversationId })
+  const key = `${convScopePrefix}|outbox|${encodeURIComponent(clientMsgId.trim())}`
+  await deleteScopedOutboxRecord(key)
+  await refreshOutbox(effective)
+}
+
+export async function discardOutboxItem(
+  clientMsgId: string,
+  conversationId: string,
+  scope?: CacheScope,
+): Promise<void> {
+  await markOutboxAcked(clientMsgId, conversationId, scope)
+}
+
+export async function replayScopedOutbox(
+  explicitScope?: CacheScope,
+  executorOverride?: OutboxSendExecutor,
+): Promise<{ acked: number; retried: number; permanentFailed: number }> {
+  const scope = explicitScope ?? getActiveCacheScope()
+  const exec = executorOverride ?? activeExecutor
+  if (!isValidScope(scope) || !exec) {
+    return { acked: 0, retried: 0, permanentFailed: 0 }
+  }
+  const scopePrefix = buildScopePrefix(scope)
+  const gen = replayGeneration
+  if (replayInFlight) {
+    return { acked: 0, retried: 0, permanentFailed: 0 }
+  }
+
+  replayInFlight = true
+  clearReplayTimer()
+  let acked = 0
+  let retried = 0
+  let permanentFailed = 0
+  let earliestNextRetry = Number.POSITIVE_INFINITY
+
+  try {
+    const records = await listScopedOutboxRecords(scope, 'outbox')
+    const now = Date.now()
+    for (const rec of records) {
+      if (gen !== replayGeneration) break
+      // Strict scope verification: NEVER replay records outside the active composite scope
+      if (rec.scopePrefix !== scopePrefix) continue
+      if (rec.status === 'acked' || rec.status === 'permanent_failed') continue
+      if (rec.status === 'retry_wait' && rec.nextRetryAt > now) {
+        earliestNextRetry = Math.min(earliestNextRetry, rec.nextRetryAt)
+        continue
+      }
+
+      const sending: ScopedOutboxRecord = {
+        ...rec,
+        status: 'sending',
+        attempts: rec.attempts + 1,
+        updatedAt: Date.now(),
+      }
+      await putScopedOutboxRecord(sending)
+
+      let result: Awaited<ReturnType<OutboxSendExecutor>>
+      try {
+        result = await exec(sending)
+      } catch (err: unknown) {
+        result = {
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        }
+      }
+
+      // If logout / account-switch / server-switch occurred while request was in flight, abort silently!
+      if (gen !== replayGeneration || (activeScopeKey && activeScopeKey !== scopePrefix)) {
+        break
+      }
+
+      if (result.ok) {
+        acked += 1
+        await deleteScopedOutboxRecord(sending.key)
+        onAckedCallback?.(sending, result.message)
+      } else {
+        const isPermanent =
+          Boolean(result.permanent) ||
+          isPermanentFailureStatus(result.status) ||
+          sending.attempts >= sending.maxAttempts
+
+        if (isPermanent) {
+          permanentFailed += 1
+          const failedRec: ScopedOutboxRecord = {
+            ...sending,
+            status: 'permanent_failed',
+            lastError: result.message,
+            updatedAt: Date.now(),
+          }
+          await putScopedOutboxRecord(failedRec)
+          onFailedCallback?.(failedRec, result.message, true)
+        } else {
+          retried += 1
+          const nextAt = Date.now() + computeOutboxBackoffMs(sending.attempts)
+          earliestNextRetry = Math.min(earliestNextRetry, nextAt)
+          const waitRec: ScopedOutboxRecord = {
+            ...sending,
+            status: 'retry_wait',
+            nextRetryAt: nextAt,
+            lastError: result.message,
+            updatedAt: Date.now(),
+          }
+          await putScopedOutboxRecord(waitRec)
+          onFailedCallback?.(waitRec, result.message, false)
+        }
+      }
+    }
+  } finally {
+    replayInFlight = false
+    if (gen === replayGeneration) {
+      await refreshOutbox(scope)
+      if (Number.isFinite(earliestNextRetry)) {
+        const delay = Math.max(250, earliestNextRetry - Date.now())
+        replayTimer = setTimeout(() => {
+          if (gen === replayGeneration) {
+            void replayScopedOutbox(scope, exec)
+          }
+        }, delay)
+      }
+    }
+  }
+
+  return { acked, retried, permanentFailed }
+}
+
+/**
+ * Atomically halts all Outbox replay activity and purges all IndexedDB cache/outbox/drafts/cursors
+ * for the given scope. MUST be called BEFORE clearing auth credentials on logout / account switch /
+ * server switch so zero cross-account/cross-server residue remains!
+ */
+export async function stopOutboxAndPurgeScope(scope?: CacheScope): Promise<void> {
+  stopOutboxReplay()
+  outboxPending.value = []
+  outboxGapReloadNotice.value = null
+  const target = scope ?? getActiveCacheScope()
+  if (isValidScope(target)) {
+    await clearScopeData(target)
+  }
+}
+
+/**
+ * Classifies a historical message jump result across all 4 required Codex states:
+ * 1. `loaded`: target exists in active window and is not recalled/deleted.
+ * 2. `recalled_or_deleted`: target exists but was recalled or deleted.
+ * 3. `out_of_window_loaded`: target was outside current window, fetched via `around_seq`, and is now present.
+ * 4. `server_gap`: target seq/id is absent even after `around_seq` fetch (server gap or purged).
+ */
+export function classifyJumpResult(
+  messages: readonly MessageDto[],
+  targetMessageId: string,
+  targetSeq?: number,
+  wasOutOfWindowFetch = false,
+): JumpMessageResult {
+  const byId = messages.find((m) => m.id === targetMessageId)
+  const matchingSeq =
+    targetSeq !== undefined ? messages.filter((m) => m.seq === targetSeq) : []
+  const target = byId ?? matchingSeq[0] ?? null
+
+  if (!target) {
+    return {
+      state: 'server_gap',
+      messageId: targetMessageId,
+      seq: targetSeq,
+      duplicateSeqCount: matchingSeq.length,
+    }
+  }
+  if (target.payload_json?.recalled || target.payload_json?.deleted) {
+    return {
+      state: 'recalled_or_deleted',
+      messageId: target.id,
+      seq: target.seq,
+      duplicateSeqCount: matchingSeq.length,
+    }
+  }
+  return {
+    state: wasOutOfWindowFetch ? 'out_of_window_loaded' : 'loaded',
+    messageId: target.id,
+    seq: target.seq,
+    duplicateSeqCount: matchingSeq.length,
+  }
+}

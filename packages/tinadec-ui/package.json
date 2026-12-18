@@ -1,0 +1,35 @@
+{
+  "name": "@denv/tinadec-ui",
+  "version": "0.1.0",
+  "private": true,
+  "license": "LicenseRef-TinadecDenv-OpenSource-1.0",
+  "type": "module",
+  "description": "TinadecUIE layout engine, Vue skeleton and UI primitives ported from TinadecOffice and sanitized for TinadecDenv.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./engine": "./src/engine/index.ts",
+    "./ui": "./src/components/ui/index.ts",
+    "./i18n": "./src/i18n.ts",
+    "./components/*.css": "./src/components/*.css",
+    "./components/*.ts": "./src/components/*.ts",
+    "./components/*.vue": "./src/components/*.vue",
+    "./composables/*.ts": "./src/composables/*.ts",
+    "./lib/*.ts": "./src/lib/*.ts",
+    "./types/*.ts": "./src/types/*.ts"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.86.0",
+    "@vueuse/core": "^15.1.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "reka-ui": "2.12.0",
+    "tailwind-merge": "^3.7.3",
+    "vue": "3.6.0-rc.17",
+    "vue-i18n": "^11.4.25"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.3.14"
+  }
+}

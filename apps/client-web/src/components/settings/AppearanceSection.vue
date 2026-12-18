@@ -1,0 +1,324 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { Check, Monitor, Moon, RotateCcw, Sun } from '@lucide/vue'
+import { UiButton, UiInput, UiSelectField, UiSwitch } from '@denv/tinadec-ui/ui'
+import PanelStyleControl from '@denv/tinadec-ui/components/ui/panel-style-control.vue'
+import {
+  usePanelStyles,
+  type PanelStyleSettings,
+} from '@denv/tinadec-ui/composables/usePanelStyles.ts'
+import { ACCENT_PRESETS, CUSTOM_ACCENT_KEY, isValidHex, useAccent } from '../../composables/useAccent'
+import { useTheme, type ThemeMode } from '../../composables/useTheme'
+import { setDenvLocale, type DenvLocale } from '../../i18n'
+import { usePrefs } from '../../lib/prefs'
+import { settingsFailed, settingsSaved } from '../../lib/settings'
+
+const { t, locale } = useI18n()
+const { theme, resolvedTheme, setTheme } = useTheme()
+const { panelStyle, applyPreset, updatePanelStyle } = usePanelStyles()
+const { accentKey, customHex, setAccent, setCustomHex, resetAccent, applyNow } = useAccent(
+  () => resolvedTheme.value,
+)
+const { prefs, setPref } = usePrefs()
+
+const customHexInput = ref(customHex.value)
+
+watch(resolvedTheme, () => {
+  applyNow()
+})
+
+const themeOptions = computed<Array<{ value: ThemeMode; label: string; icon: typeof Sun }>>(() => [
+  { value: 'light', label: t('settings.themeLight'), icon: Sun },
+  { value: 'dark', label: t('settings.themeDark'), icon: Moon },
+  { value: 'system', label: t('settings.themeSystem'), icon: Monitor },
+])
+
+const languageOptions = [
+  { value: 'zh-CN', label: '简体中文' },
+  { value: 'en-US', label: 'English' },
+] as const
+
+function selectThemeMode(mode: ThemeMode): void {
+  setTheme(mode)
+  applyNow()
+  settingsSaved(t('settings.saved'))
+}
+
+function selectAccentPreset(key: string): void {
+  setAccent(key)
+  settingsSaved(t('settings.saved'))
+}
+
+function applyCustomHex(): void {
+  const candidate = customHexInput.value.trim()
+  if (!isValidHex(candidate)) {
+    settingsFailed(t('settings.invalidHex'))
+    return
+  }
+  setCustomHex(candidate)
+  settingsSaved(t('settings.saved'))
+}
+
+function handleResetAccent(): void {
+  resetAccent()
+  settingsSaved(t('settings.saved'))
+}
+
+function handlePanelStyleUpdate(patch: Partial<PanelStyleSettings>): void {
+  if (
+    patch.preset
+    && patch.preset !== 'custom'
+    && patch.effect === undefined
+    && patch.opacity === undefined
+    && patch.blur === undefined
+    && patch.saturation === undefined
+  ) {
+    applyPreset(patch.preset)
+  } else {
+    updatePanelStyle(patch)
+  }
+  settingsSaved(t('settings.saved'))
+}
+
+function handleLocaleChange(next: string): void {
+  if (next === 'zh-CN' || next === 'en-US') {
+    setDenvLocale(next as DenvLocale)
+    settingsSaved(t('settings.saved'))
+  }
+}
+
+function toggleReducedMotion(next: boolean): void {
+  setPref('reducedMotion', next)
+  settingsSaved(t('settings.saved'))
+}
+
+onMounted(() => {
+  applyNow()
+})
+</script>
+
+<template>
+  <section class="appearance-section" data-testid="settings-appearance">
+    <div class="settings-section-head">
+      <h2>{{ t('settings.section.appearance') }}</h2>
+      <p>{{ t('settings.sectionDesc.appearance') }}</p>
+    </div>
+
+    <!-- Card 1: Theme Mode -->
+    <div class="settings-card">
+      <div class="settings-card-head">
+        <div>
+          <h3>{{ t('settings.theme') }}</h3>
+          <p>{{ t('settings.themeDesc') }}</p>
+        </div>
+      </div>
+
+      <div
+        class="settings-segmented"
+        role="radiogroup"
+        :aria-label="t('settings.theme')"
+        data-testid="theme-options"
+      >
+        <button
+          v-for="option in themeOptions"
+          :key="option.value"
+          type="button"
+          role="radio"
+          :aria-checked="theme === option.value"
+          class="settings-segment-btn"
+          :class="{ active: theme === option.value }"
+          :data-testid="`settings-theme-${option.value}`"
+          @click="selectThemeMode(option.value)"
+        >
+          <component :is="option.icon" :size="15" />
+          <span>{{ option.label }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Card 2: Accent Color -->
+    <div class="settings-card">
+      <div class="settings-card-head">
+        <div>
+          <h3>{{ t('settings.accent') }}</h3>
+          <p>{{ t('settings.accentDesc') }}</p>
+        </div>
+        <UiButton
+          variant="ghost"
+          size="xs"
+          data-testid="settings-accent-reset"
+          @click="handleResetAccent"
+        >
+          <RotateCcw :size="12" />
+          {{ t('settings.reset') }}
+        </UiButton>
+      </div>
+
+      <div class="accent-grid" data-testid="settings-accent-grid">
+        <button
+          v-for="preset in ACCENT_PRESETS"
+          :key="preset.key"
+          type="button"
+          class="accent-swatch"
+          :class="{ active: accentKey === preset.key }"
+          :data-testid="`accent-${preset.key}`"
+          :aria-pressed="accentKey === preset.key"
+          :title="t(preset.labelKey)"
+          :aria-label="t(preset.labelKey)"
+          :style="
+            preset.swatchSplit
+              ? { background: `linear-gradient(135deg, ${preset.swatchSplit[0]} 50%, ${preset.swatchSplit[1]} 50%)` }
+              : { background: resolvedTheme === 'dark' ? preset.dark.accentPrimary : preset.light.accentPrimary }
+          "
+          @click="selectAccentPreset(preset.key)"
+        >
+          <Check v-if="accentKey === preset.key" :size="13" class="accent-swatch-check" />
+        </button>
+      </div>
+
+      <div class="accent-custom-row">
+        <span
+          class="accent-custom-dot"
+          :style="{ background: isValidHex(customHexInput.trim()) ? customHexInput.trim() : 'var(--accent-primary)' }"
+          aria-hidden="true"
+        />
+        <UiInput
+          v-model="customHexInput"
+          class="accent-custom-input"
+          data-testid="settings-accent-hex"
+          :placeholder="t('settings.accentCustomPlaceholder')"
+          @keydown.enter="applyCustomHex"
+        />
+        <UiButton variant="outline" size="sm" data-testid="settings-accent-apply" @click="applyCustomHex">
+          {{ t('settings.apply') }}
+        </UiButton>
+      </div>
+
+      <p class="settings-field-hint accent-current-hint">
+        {{ t('settings.accentCurrent') }}:
+        <code>{{ accentKey === CUSTOM_ACCENT_KEY ? customHex : accentKey }}</code>
+      </p>
+    </div>
+
+    <!-- Card 3: Surface & Material (moved out of TopBar, powered by TinadecUI PanelStyleControl) -->
+    <div class="settings-card" data-testid="settings-material-card">
+      <div class="settings-card-head">
+        <div>
+          <h3>{{ t('settings.material') }}</h3>
+          <p>{{ t('settings.materialDesc') }}</p>
+        </div>
+      </div>
+
+      <PanelStyleControl
+        :label="t('settings.material')"
+        :settings="panelStyle"
+        @update="handlePanelStyleUpdate"
+      />
+    </div>
+
+    <!-- Card 4: Language & Motion -->
+    <div class="settings-card">
+      <div class="settings-card-head">
+        <div>
+          <h3>{{ t('settings.languageCardTitle') }}</h3>
+          <p>{{ t('settings.languageCardDesc') }}</p>
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <span class="settings-row-title">{{ t('settings.languageLabel') }}</span>
+          <span class="settings-row-desc">{{ t('settings.languageHint') }}</span>
+        </div>
+        <div class="settings-row-control">
+          <UiSelectField
+            class="appearance-locale-select"
+            :value="String(locale)"
+            :options="languageOptions"
+            :aria-label="t('settings.languageLabel')"
+            data-testid="settings-locale-select"
+            @change="handleLocaleChange"
+          />
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <span class="settings-row-title">{{ t('settings.reducedMotion') }}</span>
+          <span class="settings-row-desc">{{ t('settings.reducedMotionDesc') }}</span>
+        </div>
+        <div class="settings-row-control">
+          <UiSwitch
+            :model-value="prefs.reducedMotion"
+            :aria-label="t('settings.reducedMotion')"
+            data-testid="settings-reduced-motion"
+            @update:model-value="toggleReducedMotion"
+          />
+        </div>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.accent-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.accent-swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 2px solid var(--border-card);
+  cursor: pointer;
+  transition: transform 130ms ease, box-shadow 130ms ease, border-color 130ms ease;
+}
+
+.accent-swatch:hover {
+  transform: scale(1.08);
+}
+
+.accent-swatch.active {
+  border-color: var(--bg-primary);
+  box-shadow: 0 0 0 2px var(--accent-primary);
+}
+
+.accent-swatch-check {
+  color: #ffffff;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+}
+
+.accent-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.accent-custom-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+.accent-custom-input {
+  max-width: 160px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.accent-current-hint {
+  margin: 8px 0 0;
+}
+
+.appearance-locale-select {
+  min-width: 150px;
+}
+</style>

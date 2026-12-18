@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="TinadecDenv.Contracts/TinadecDenv.Contracts.csproj" />
+  <Project Path="TinadecDenv.Protocol/TinadecDenv.Protocol.csproj" />
+  <Project Path="TinadecDenv.Daemon/TinadecDenv.Daemon.csproj" />
+  <Project Path="TinadecDenv.WasmWorker/TinadecDenv.WasmWorker.csproj" />
+  <Project Path="TinadecDenv.Tests/TinadecDenv.Tests.csproj" />
+</Solution>

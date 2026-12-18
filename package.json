@@ -1,0 +1,52 @@
+{
+  "name": "tinadec-denv",
+  "version": "0.1.0",
+  "private": true,
+  "license": "LicenseRef-TinadecDenv-OpenSource-1.0",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "overrides": {
+    "@vue/compiler-core": "3.6.0-rc.17",
+    "@vue/compiler-dom": "3.6.0-rc.17",
+    "@vue/compiler-sfc": "3.6.0-rc.17",
+    "@vue/compiler-ssr": "3.6.0-rc.17",
+    "@vue/compiler-vapor": "3.6.0-rc.17",
+    "@vue/reactivity": "3.6.0-rc.17",
+    "@vue/runtime-core": "3.6.0-rc.17",
+    "@vue/runtime-dom": "3.6.0-rc.17",
+    "@vue/runtime-vapor": "3.6.0-rc.17",
+    "@vue/server-renderer": "3.6.0-rc.17",
+    "@vue/shared": "3.6.0-rc.17",
+    "vue": "3.6.0-rc.17"
+  },
+  "scripts": {
+    "gen:contracts": "bun scripts/gen-contracts.mjs",
+    "check:contracts": "bun scripts/gen-contracts.mjs --check",
+    "test:contracts": "bun test packages/contracts/tests scripts",
+    "port:tinadec-ui": "bun scripts/port-tinadec-ui.mjs",
+    "typecheck": "vue-tsc --noEmit -p packages/tinadec-ui/tsconfig.json",
+    "typecheck:web": "bun run --cwd apps/client-web typecheck",
+    "typecheck:admin": "bun run --cwd apps/selfhost-admin typecheck",
+    "test": "vitest run --root packages/tinadec-ui",
+    "test:web": "vitest run apps/client-web/src",
+    "dev:web": "bun run --cwd apps/client-web dev",
+    "dev:admin": "bun run --cwd apps/selfhost-admin dev",
+    "build:web": "bun run --cwd apps/client-web build",
+    "build:admin": "bun run --cwd apps/selfhost-admin build",
+    "build:desktop": "bun run --cwd apps/client-desktop build",
+    "build:server": "bun scripts/build-server.mjs",
+    "build:daemon": "bun scripts/build-daemon.mjs",
+    "build:all": "bun scripts/build-all.mjs",
+    "bootstrap:dotnet": "bun scripts/bootstrap-dotnet-wasm.mjs",
+    "dotnet": "node scripts/dotnet.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.3.14"
+  }
+}

@@ -1,0 +1,8 @@
+@import 'tailwindcss';
+@import '@denv/denv-theme/index.css';
+@import './console.css';
+
+@source '../';
+@source '../../../../packages/tinadec-ui/src';
+@source not '../**/*.test.ts';
+@source not '../../../../packages/tinadec-ui/src/**/*.test.ts';

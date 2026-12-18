@@ -1,0 +1,21 @@
+{
+  "name": "@tinadec-denv/e2e-tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "LicenseRef-TinadecDenv-OpenSource-1.0",
+  "scripts": {
+    "test:list": "bun run src/runner.ts --list",
+    "test:dry-run": "bun run src/runner.ts --dry-run",
+    "test:mock": "bun run src/runner.ts --mode=mock",
+    "test:live": "bun run src/runner.ts --mode=live",
+    "test:live:selfhost": "bun run src/runner.ts --mode=live --tier=1 --allow-missing-live --json-report=.e2e-tmp/live-selfhost.json",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "@denv/spatial-canvas",
+  "version": "0.1.0",
+  "private": true,
+  "license": "LicenseRef-TinadecDenv-OpenSource-1.0",
+  "type": "module",
+  "description": "Shared first-class board_id-keyed collaborative Spatial Canvas package (LWW engine, presence, drag-lock, AI proposal layer) for TinadecDenv and TinadecOffice.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./lww": "./src/lww.ts",
+    "./store": "./src/store.ts",
+    "./components": "./src/components/index.ts"
+  },
+  "scripts": {
+    "typecheck": "vue-tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@denv/ui-core": "workspace:*",
+    "@lucide/vue": "^1.86.0",
+    "vue": "3.6.0-rc.17"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.3.14"
+  }
+}

@@ -1,0 +1,349 @@
+name: TinadecDenv CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tinadec-denv-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+
+jobs:
+  contracts-drift:
+    name: Contracts Drift & Schema Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Bun 1.3.14
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Setup Go (matching services/server/go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: services/server/go.mod
+          cache: true
+          cache-dependency-path: services/server/go.sum
+
+      - name: Setup .NET 11.0.100 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.100"
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'package.json') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Install JS workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Verify contracts codegen & zero drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun scripts/gen-contracts.mjs --check
+          git diff --exit-code
+
+      - name: Run contract & tooling tests
+        run: bun test packages/contracts/tests scripts/dotnet.test.mjs scripts/pack-denv-bundle.test.mjs
+
+  denv-server-ci:
+    name: Denv Server (go vet & go test -race)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Setup Bun 1.3.14
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'package.json') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Setup Go (matching services/server/go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: services/server/go.mod
+          cache: true
+          cache-dependency-path: services/server/go.sum
+
+      - name: Ensure PostgreSQL binaries available for PG migration tests
+        shell: bash
+        run: |
+          if ! command -v pg_ctl >/dev/null 2>&1 && ! ls /usr/lib/postgresql/*/bin/pg_ctl >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql
+          fi
+
+      - name: Install JS workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build embedded UI dists for go:embed packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run build:web
+          bun run build:admin
+          if [[ ! -f services/server/internal/webui/dist/_framework/blazor.boot.json ]]; then
+            mkdir -p services/server/internal/webui/dist/_framework
+            printf '{"entryAssembly":"TinadecDenv.WasmWorker"}\n' > services/server/internal/webui/dist/_framework/blazor.boot.json
+          fi
+
+      - name: Verify core server packages are present
+        working-directory: services/server
+        env:
+          CGO_ENABLED: "1"
+        run: >-
+          go list
+          ./internal/officebridge/...
+          ./internal/work/...
+          ./internal/scm/...
+          ./internal/canvas/...
+          ./internal/netbridge/...
+          ./internal/im/...
+          ./cmd/shared/...
+
+      - name: Run go vet
+        working-directory: services/server
+        env:
+          CGO_ENABLED: "1"
+        run: go vet ./...
+
+      - name: Run Go server race test suite (CGO enabled)
+        working-directory: services/server
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -p 1 ./...
+
+      - name: Verify real tailscale.com/tsnet build & tests (-tags tsnet)
+        working-directory: services/server
+        env:
+          CGO_ENABLED: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet -tags tsnet ./internal/netbridge/...
+          go test -tags tsnet -race -count=1 ./internal/netbridge/...
+
+  daemon-aot:
+    name: Daemon NativeAOT & Tests (${{ matrix.rid }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+          - os: windows-2022
+            rid: win-x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Bun 1.3.14
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Setup .NET 11.0.100 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.100"
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('services/client-core/**/*.csproj', 'services/client-core/Directory.Build.props') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Install NativeAOT toolchain (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang zlib1g-dev
+
+      - name: Restore Daemon and Tests projects (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore services/client-core/TinadecDenv.Daemon/TinadecDenv.Daemon.csproj
+          dotnet restore services/client-core/TinadecDenv.Tests/TinadecDenv.Tests.csproj
+
+      - name: Restore Daemon and Tests projects (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:Version, Env:Ice-Version -ErrorAction SilentlyContinue
+          dotnet restore services/client-core/TinadecDenv.Daemon/TinadecDenv.Daemon.csproj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet restore services/client-core/TinadecDenv.Tests/TinadecDenv.Tests.csproj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Daemon & Run TinadecDenv.Tests (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build services/client-core/TinadecDenv.Daemon/TinadecDenv.Daemon.csproj -c Release --no-restore
+          dotnet test services/client-core/TinadecDenv.Tests/TinadecDenv.Tests.csproj -c Release --no-restore --verbosity normal
+
+      - name: Build Daemon & Run TinadecDenv.Tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:Version, Env:Ice-Version -ErrorAction SilentlyContinue
+          dotnet build services/client-core/TinadecDenv.Daemon/TinadecDenv.Daemon.csproj -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test services/client-core/TinadecDenv.Tests/TinadecDenv.Tests.csproj -c Release --no-restore --verbosity normal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish TinadecDenv.Daemon with NativeAOT (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet publish services/client-core/TinadecDenv.Daemon/TinadecDenv.Daemon.csproj \
+            -c Release \
+            -r ${{ matrix.rid }} \
+            -p:PublishAot=true \
+            -o artifacts/daemon-${{ matrix.rid }}
+          test -x artifacts/daemon-${{ matrix.rid }}/denv-clientd
+
+      - name: Publish TinadecDenv.Daemon with NativeAOT (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:Version, Env:Ice-Version -ErrorAction SilentlyContinue
+          dotnet publish services/client-core/TinadecDenv.Daemon/TinadecDenv.Daemon.csproj `
+            -c Release `
+            -r ${{ matrix.rid }} `
+            -p:PublishAot=true `
+            -o artifacts/daemon-${{ matrix.rid }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "artifacts/daemon-${{ matrix.rid }}/denv-clientd.exe")) {
+            throw "Expected NativeAOT daemon binary denv-clientd.exe was not produced."
+          }
+
+  ui-and-e2e:
+    name: UI Typecheck, Vitest, Build & Playwright E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Setup Bun 1.3.14
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-ui-${{ runner.os }}-${{ hashFiles('bun.lock', 'package.json', 'e2e-tests/bun.lock') }}
+          restore-keys: |
+            bun-ui-${{ runner.os }}-
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck web apps & UI packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run typecheck
+          bun run typecheck:web
+          bun run typecheck:admin
+
+      - name: Run Vitest & desktop unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run test
+          bun run test:web
+          bun run --cwd apps/client-desktop test
+
+      - name: Build production Vite bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run build:web
+          bun run build:admin
+
+      - name: Install Playwright E2E dependencies & Chromium
+        working-directory: e2e-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run typecheck
+          bunx playwright install chromium --with-deps
+
+      - name: Validate Playwright E2E registry (dry-run)
+        working-directory: e2e-tests
+        run: bun run test:dry-run
+
+      - name: Run Playwright UI E2E gate (M4 mock suite)
+        working-directory: e2e-tests
+        env:
+          DENV_PLAYWRIGHT_CHANNEL: chromium
+        run: bun run src/runner.ts --mode=mock --filter=E2E-M4
+
+      # Advisory full mock run across all milestones.
+      - name: Run full mock E2E suite (advisory)
+        continue-on-error: true
+        working-directory: e2e-tests
+        env:
+          DENV_PLAYWRIGHT_CHANNEL: chromium
+        run: bun run test:mock

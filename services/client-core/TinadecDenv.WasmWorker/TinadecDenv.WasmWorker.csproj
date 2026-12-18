@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net11.0-browser</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>TinadecDenv.WasmWorker</RootNamespace>
+    <AssemblyName>TinadecDenv.WasmWorker</AssemblyName>
+    <RunAOTCompilation>true</RunAOTCompilation>
+    <WasmEnableSIMD>true</WasmEnableSIMD>
+    <PublishTrimmed>true</PublishTrimmed>
+    <WasmStripILAfterAOT>true</WasmStripILAfterAOT>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <WasmEmitTypeScriptDefinitions>false</WasmEmitTypeScriptDefinitions>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TinadecDenv.Contracts\TinadecDenv.Contracts.csproj" />
+    <ProjectReference Include="..\TinadecDenv.Protocol\TinadecDenv.Protocol.csproj" />
+  </ItemGroup>
+</Project>

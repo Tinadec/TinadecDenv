@@ -1,0 +1,394 @@
+TinadecDenv
+Copyright (c) 2026 Lincube. All rights reserved.
+
+SPDX-License-Identifier: LicenseRef-TinadecDenv-OpenSource-1.0
+
+================================================================================
+TinadecDenv 开源附加条款（中文正本 / 权威文本）
+================================================================================
+
+本软件（指 Lincube 以本协议公开发布的 TinadecDenv 源代码、编译产物、界面资源、
+数据结构、脚本及相关文档，包括客户端、本地守护进程、共享协议包及自部署服务端
+denv-selfhost，合称「本软件」）在遵守 Apache License, Version 2.0（下称
+「Apache 2.0 协议」）的同时，受以下《TinadecDenv 开源附加条款》（下称「本附加
+条款」）约束。
+
+本附加条款构成您依据 Apache 2.0 协议获得本软件使用、复制、修改、分发及部署许可的
+先决条件（Conditions of License）。如本附加条款与 Apache 2.0 协议的任何条款存在
+冲突或不一致，均以本附加条款为准并优先适用。
+
+一、允许范围（源码开放、自由二次开发与无人数限额免费自部署）
+
+在严格遵守本附加条款全部条件的前提下，Lincube（下称「著作权人」）授予您全球范围、
+非独占、免费的许可，允许您：
+  1. 查阅、复制、修改、编译及二次开发本软件的源代码；
+  2. 为个人使用或单一法人/非法人组织内部协作之目的，免费自行部署及运行本软件（含您
+     基于本软件合法修改后的衍生版本），且本软件的免费自部署版本不对单一组织内部的
+     成员人数或工作设备（Worker）数量设限；
+  3. 在完整附带 Apache 2.0 协议与本附加条款全文的前提下，向社区分享您的修改与补丁。
+
+说明：著作权人独立运营的官方统一主站服务端、全网账号与好友关系服务、公共发现广场、
+官方中继服务及对应私有代码（包括但不限于 denv-official、官方运营控制台及其签名
+私钥）不属于本软件开源范围，本协议不就此授予任何权利。
+
+二、必须保留统一身份与官方鉴权架构（核心先决条件）
+
+为保障跨实例单账号互通、网络安全及 Tinadec 统一协作与社交网络生态的完整性，任何
+对本软件的修改、衍生开发、编译或自部署行为，均必须遵守以下强制要求：
+  1. 完整保留连接与鉴权链路：您必须完整保留并正常运行本软件与著作权人指定的
+     Tinadec 官方统一身份与鉴权服务端（包括但不限于官方账号认证、OAuth/OIDC、
+     JWKS 公钥验签、实例注册、许可状态与同步宽限期校验架构）之间的连接及校验逻辑；
+  2. 禁止移除或绕过：您不得以任何直接或间接的方式移除、禁用、绕过、屏蔽、降级、
+     伪造、篡改或替换前述官方身份与鉴权机制，亦不得通过修改客户端、代理劫持或
+     自建虚假验签服务使自部署实例脱离官方统一鉴权体系运行；
+  3. 数据边界说明：上述统一鉴权机制仅用于身份验证、跨实例路由元数据与授权状态核验；
+     自部署实例中的业务聊天正文、本地源码及工作区文件仍由部署方自主保管。
+
+三、禁止去品牌（保护著作权与品牌归属）
+
+您在使用、修改、部署或分发本软件（含任何衍生版本）时，不得：
+  1. 移除、隐藏、遮挡、弱化、篡改或替换本软件用户界面（包括但不限于登录页、欢迎页、
+     关于页、设置页、页脚及客户端标识）、命令行输出、安装包信息或源代码中的
+     「Tinadec」「TinadecDenv」「Lincube」名称、徽标（Logo）、版权声明及
+     「Powered by TinadecDenv」等品牌与来源标识；
+  2. 将本软件或其衍生版本进行白标化（White-Labeling）或重新包装，使其在外观或宣传
+     上呈现为您本人或任何第三方独立开发、拥有的自有品牌产品。
+  （注：在完整保留上述原始品牌与来源标识的前提下，您可在组织内部界面中并列展示您
+  所在团队或组织的工作空间名称与徽标。）
+
+四、禁止未经授权的商业多租户使用
+
+本协议项下的免费自部署许可仅限于「个人自用」或「单一组织内部自用」。未经著作权人
+事先书面商业授权，您不得：
+  1. 将本软件（含修改版与衍生版本）改造、扩展或部署为面向多个独立外部组织、公司、
+     外部客户或外部团队的商业多租户（Multi-Tenant）系统；
+  2. 以向第三方出售、出租、分租频道/空间/席位/账号/协作实例，或捆绑收费服务的
+     方式，将本软件用于商业多租户运营。
+
+五、禁止提供托管竞品服务与另立割裂网络
+
+未经著作权人事先书面商业授权，您不得将本软件（全部或任何实质性部分，无论是否经过
+修改）用于以下任何用途：
+  1. 托管竞品服务（No Competing Hosted / SaaS Service）：以云计算、SaaS、PaaS、
+     代运维托管（Managed Hosting）、公共开放注册服务或类似对外服务形式，向任何
+     第三方提供与 TinadecDenv 相同、近似或构成商业竞争的托管协作、即时通讯、
+     AI 智能体协同或项目管理服务；
+  2. 另立竞争性社交或中继网络：基于本软件构建、运营或接入任何与 Tinadec 官方统一
+     账号体系、官方社交网络或官方中继服务相割裂或构成竞争的第三方公共账号中心、
+     公共发现广场或公共中继转发网络。
+
+六、企业商业授权与豁免通道
+
+如您存在以下任一合法商业需求，须事先联系著作权人 Lincube 签署独立的书面商业授权
+协议（Commercial / Enterprise License），经书面授权后方可在约定范围内豁免对应限制：
+  1. 企业私有化纯离线部署或对接企业自有身份系统（如私有 LDAP / AD / SAML / 自有 IdP），
+     从而脱离官方统一鉴权服务端；
+  2. 合法的去品牌 / 白标定制（OEM）集成；
+  3. 商业多租户运营或对外提供托管协作服务。
+
+七、违约与许可自动终止
+
+本附加条款第二条至第五条均为本软件授权的实质先决条件。一旦您违反其中任何一条，您
+依据 Apache 2.0 协议及本附加条款所获得的全部许可将立即自动终止，无需著作权人另行
+通知。许可终止后，您必须立即停止一切使用、修改、运行、部署及分发行为，销毁或删除
+您控制下的侵权副本及衍生部署，并依法承担停止侵害、消除影响及赔偿损失等全部法律责任。
+
+八、适用法律、争议解决与文本效力
+
+  1. 可分割性：若本附加条款中任何条款被有管辖权的法院认定为无效或不可执行，该条款
+     应在法律允许的最大范围内按最贴近著作权人原意的方式解释，其余条款继续完全有效。
+  2. 适用法律与管辖：本附加条款的成立、效力、解释与执行均适用中华人民共和国法律
+     （不含冲突法规范）。因本软件或本附加条款引起的任何争议，均专属提交对著作权人
+     Lincube 主要营业地具有管辖权的人民法院诉讼解决。
+  3. 双语效力：本文件同时提供简体中文与英文版本。如两版本之间存在任何差异、歧义或
+     冲突，均以简体中文版本为准。
+
+
+================================================================================
+TinadecDenv Open Source Additional Terms (English Reference Translation)
+================================================================================
+
+This Software (meaning the TinadecDenv source code, compiled binaries, UI assets,
+schemas, scripts, and documentation publicly released by Lincube under this
+License, including clients, local daemon, shared contract packages, and the
+self-hosted server `denv-selfhost`, collectively the "Software") is licensed under
+the Apache License, Version 2.0 ("Apache 2.0"), subject to the following
+TinadecDenv Open Source Additional Terms (these "Additional Terms").
+
+These Additional Terms constitute express conditions precedent to all rights
+granted under Apache 2.0. In the event of any conflict or inconsistency between
+Apache 2.0 and these Additional Terms, these Additional Terms shall prevail.
+
+1. Permitted Open Use, Modification & Unlimited-Seat Free Self-Hosting
+
+Subject to strict compliance with all conditions herein, Lincube (the "Copyright
+Holder") grants you a worldwide, non-exclusive, royalty-free license to:
+  (a) inspect, copy, modify, compile, and create derivative works of the Software;
+  (b) self-host and operate the Software (including your lawful modifications) for
+      personal use or internal collaboration within a single legal entity or
+      organization, with no member or worker device seat cap for such personal or
+      single-organization internal self-hosted use; and
+  (c) share patches and modifications with the community, provided that full copies
+      of Apache 2.0 and these Additional Terms remain intact.
+
+Exclusions: The Copyright Holder's hosted official hub server, global account and
+social graph services, public discovery directory, official relay infrastructure,
+and proprietary code (including without limitation `denv-official`, the official
+operations console, and signing private keys) are NOT part of the Software and no
+license is granted thereto.
+
+2. Mandatory Preservation of Official Authentication & Identity Architecture
+
+To preserve cross-instance single-account interoperability, network security, and
+the integrity of the Tinadec collaboration and social network ecosystem, any
+modification, derivative work, build, or self-hosted deployment MUST:
+  (a) retain intact and keep operational the connection and verification architecture
+      with the official Tinadec unified identity and authentication control plane
+      designated by the Copyright Holder (including official account login,
+      OAuth/OIDC, JWKS public-key signature verification, instance registration, and
+      license/sync grace-period validation); and
+  (b) NOT directly or indirectly remove, disable, bypass, block, degrade, spoof,
+      tamper with, or replace such official authentication and verification
+      mechanisms, nor run a modified client or spoofed verification endpoint to
+      decouple a self-hosted instance from the official identity architecture.
+
+Data Boundary: Such official authentication architecture is used solely for
+identity verification, cross-instance routing metadata, and license status
+validation. Chat message content, local source code, and workspace files on a
+self-hosted instance remain under the deployer's sole custody.
+
+3. No De-Branding / Anti-White-Labeling
+
+You may NOT:
+  (a) remove, hide, obscure, alter, or replace any "Tinadec", "TinadecDenv", or
+      "Lincube" brand names, logos, copyright notices, or "Powered by TinadecDenv"
+      attributions in the user interface (including login, welcome, about, settings,
+      and footer views), CLI outputs, installer metadata, or source headers; or
+  (b) white-label or repackage the Software or any derivative work so that it
+      appears to be an independently developed or proprietary product of you or any
+      third party.
+  (Displaying your own team or organization workspace name/logo alongside intact
+  TinadecDenv branding for internal use is permitted.)
+
+4. No Unauthorized Commercial Multi-Tenancy
+
+The royalty-free self-hosting license is strictly limited to personal use or
+internal use by a single organization. Without a separate written commercial
+license from the Copyright Holder, you may NOT:
+  (a) adapt, extend, or operate the Software (including derivative works) as a
+      commercial multi-tenant platform serving multiple external organizations,
+      companies, customers, or independent teams; or
+  (b) sell, rent, lease, or sublicense channels, spaces, seats, accounts, or
+      hosted instances to third parties, or bundle the Software into a paid
+      multi-tenant offering.
+
+5. No Competing Hosted Services or Fragmented Networks
+
+Without a separate written commercial license from the Copyright Holder, you may
+NOT use the Software (in whole or in any substantial part, modified or unmodified):
+  (a) to offer a competing hosted, cloud, SaaS, PaaS, managed hosting, or publicly
+      open-registration collaboration, IM, AI-agent orchestration, or project
+      management service to third parties; or
+  (b) to build, operate, or connect to any third-party public account network,
+      public discovery plaza, or public relay network that competes with or
+      fragments the official Tinadec identity and social network.
+
+6. Commercial & Enterprise Licensing
+
+Prior written authorization from Lincube under a separate Commercial / Enterprise
+License is required if you wish to:
+  (a) deploy fully air-gapped / offline or integrate a private IdP (LDAP/AD/SAML/
+      custom OIDC) decoupled from the official unified authentication server;
+  (b) perform white-label / OEM brand customization; or
+  (c) operate commercial multi-tenant or hosted collaboration offerings.
+
+7. Automatic Termination
+
+Sections 2 through 5 are express conditions of this License. Any breach of those
+sections immediately and automatically terminates all rights granted under Apache
+2.0 and these Additional Terms without notice. Upon termination, you must
+immediately cease all use, operation, modification, and distribution and destroy
+all infringing copies under your control.
+
+8. Severability, Governing Law, Jurisdiction & Prevailing Language
+
+  (a) Severability: If any provision of these Additional Terms is held invalid or
+      unenforceable by a court of competent jurisdiction, such provision shall be
+      interpreted to the maximum extent permitted by law to reflect the Copyright
+      Holder's original intent, and the remaining provisions shall remain in full
+      force and effect.
+  (b) Governing Law & Jurisdiction: These Additional Terms are governed by the
+      laws of the People's Republic of China (excluding conflict-of-law rules).
+      Any dispute arising out of or relating to the Software or these Additional
+      Terms shall be submitted exclusively to the competent people's courts at
+      the Copyright Holder's principal place of business.
+  (c) Prevailing Language: In the event of any discrepancy between the English
+      and Simplified Chinese versions, the Simplified Chinese version shall
+      prevail.
+
+
+================================================================================
+Apache License
+Version 2.0, January 2004
+http://www.apache.org/licenses/
+================================================================================
+
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+1. Definitions.
+
+   "License" shall mean the terms and conditions for use, reproduction,
+   and distribution as defined by Sections 1 through 9 of this document.
+
+   "Licensor" shall mean the copyright owner or entity authorized by
+   the copyright owner that is granting the License.
+
+   "Legal Entity" shall mean the union of the acting entity and all
+   other entities that control, are controlled by, or are under common
+   control with that entity. For the purposes of this definition,
+   "control" means (i) the power, direct or indirect, to cause the
+   direction or management of such entity, whether by contract or
+   otherwise, or (ii) ownership of fifty percent (50%) or more of the
+   outstanding shares, or (iii) beneficial ownership of such entity.
+
+   "You" (or "Your") shall mean an individual or Legal Entity
+   exercising permissions granted by this License.
+
+   "Source" form shall mean the preferred form for making modifications,
+   including but not limited to software source code, documentation
+   source, and configuration files.
+
+   "Object" form shall mean any form resulting from mechanical
+   transformation or translation of a Source form, including but
+   not limited to compiled object code, generated documentation,
+   and conversions to other media types.
+
+   "Work" shall mean the work of authorship, whether in Source or
+   Object form, made available under the License, as indicated by a
+   copyright notice that is included in or attached to the work
+   (an example is provided in the Appendix below).
+
+   "Derivative Works" shall mean any work, whether in Source or Object
+   form, that is based on (or derived from) the Work and for which the
+   editorial revisions, annotations, elaborations, or other modifications
+   represent, as a whole, an original work of authorship. For the purposes
+   of this License, Derivative Works shall not include works that remain
+   separable from, or merely link (or bind by name) to the interfaces of,
+   the Work and Derivative Works thereof.
+
+   "Contribution" shall mean any work of authorship, including
+   the original version of the Work and any modifications or additions
+   to that Work or Derivative Works thereof, that is intentionally
+   submitted to Licensor for inclusion in the Work by the copyright owner
+   or by an individual or Legal Entity authorized to submit on behalf of
+   the copyright owner. For the purposes of this License, "submitted"
+   means any form of electronic, verbal, or written communication sent
+   to the Licensor or its representatives, including but not limited to
+   communication on electronic mailing lists, source code control systems,
+   and issue tracking systems that are managed by, or on behalf of, the
+   Licensor for the purpose of discussing and improving the Work, but
+   excluding communication that is conspicuously marked or otherwise
+   designated in writing by the copyright owner as "Not a Contribution."
+
+   "Contributor" shall mean Licensor and any individual or Legal Entity
+   on behalf of whom a Contribution has been received by Licensor and
+   subsequently incorporated into the Work.
+
+2. Grant of Copyright License. Subject to the terms and conditions of
+   this License, each Contributor hereby grants to You a perpetual,
+   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+   copyright license to reproduce, prepare Derivative Works of,
+   publicly display, publicly perform, sublicense, and distribute the
+   Work and such Derivative Works in Source or Object form.
+
+3. Grant of Patent License. Subject to the terms and conditions of
+   this License, each Contributor hereby grants to You a perpetual,
+   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+   (except as stated in this section) patent license to make, have made,
+   use, offer to sell, sell, import, and otherwise transfer the Work,
+   where such license applies only to those patent claims licensable
+   by such Contributor that are necessarily infringed by their
+   Contribution(s) alone or by combination of their Contribution(s)
+   with the Work to which such Contribution(s) was submitted. If You
+   institute patent litigation against any entity (including a
+   cross-claim or counterclaim) alleging that the Work or a Contribution
+   incorporated within the Work constitutes direct or indirect patent
+   infringement, then any patent licenses granted to You under this
+   License shall terminate as of the date such litigation is filed.
+
+4. Redistribution. You may reproduce and distribute copies of the
+   Work or Derivative Works thereof in any medium, whether
+   in Source or Object form, provided that You meet the following
+   conditions:
+
+   (a) You must give any other recipients of the Work or
+       Derivative Works a copy of this License; and
+
+   (b) You must cause any modified files to carry prominent notices
+       stating that You changed the files; and
+
+   (c) You must retain, in the Source form of any Derivative Works
+       that You distribute, all copyright, patent, trademark, and
+       attribution notices from the Work, excluding those notices
+       that do not pertain to any part of the Work; and
+
+   (d) If the Work includes a NOTICE file as part of its
+       distribution, You must include a copy of this License in
+       the NOTICE file and retain all attribution notices from
+       the NOTICE file, excluding those notices that do not
+       pertain to any part of the Work.
+
+   You may add Your own copyright notice to Your modifications and
+   may provide additional intellectual property rights concerning
+   Your modifications. However, Your use, reproduction, or
+   distribution of Your modifications must comply with the conditions
+   stated in this License.
+
+5. Submission of Contributions. Unless You explicitly state otherwise,
+   any Contribution intentionally submitted for intentional inclusion
+   in the Work by You to the Licensor shall be under the terms and
+   conditions of this License, without any additional terms or
+   conditions. Notwithstanding the above, nothing herein shall supersede
+   or modify the terms of any separate written license agreement you
+   may have executed with Licensor for such Contribution.
+
+6. Trademarks. This License does not grant permission to use the trade
+   names, trademarks, service marks, or product names of the Licensor,
+   except as required for reasonable and fair use in describing the
+   origin of the Work and reproducing the copyright notice and
+   the NOTICE file.
+
+7. Disclaimer of Warranty. Unless required by applicable law or
+   agreed to in writing, Licensor provides the Work (and each
+   Contributor provides its Contributions) on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+   implied, including without limitation, any warranties or conditions
+   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+   PARTICULAR PURPOSE. You are solely responsible for determining the
+   appropriateness of the Work and accepting any risks associated with
+   Your exercise of permissions under this License.
+
+8. Limitation of Liability. In no event and under no legal theory,
+   whether in tort (including negligence), contract, or otherwise,
+   unless required by applicable law (such as deliberate and gross
+   negligence) or agreed to in writing, shall any Contributor be
+   liable to You for any damages, including any direct, indirect,
+   special, incidental, or consequential damages of any character
+   arising out of this License or out of the use or inability to use
+   the Work (including but not limited to damages for loss of goodwill,
+   business interruption, computer failure or malfunction, or any and
+   all other commercial damages or losses), even if such Contributor
+   has been advised of the possibility of such damages.
+
+9. Accepting Warranty or Additional Liability. While redistributing
+   the Work or Derivative Works thereof, You may choose to offer,
+   and charge a fee for, acceptance of support, warranty, indemnity,
+   or other liability obligations and/or rights consistent with this
+   License. However, in accepting such obligations, You may act only
+   on Your own behalf and on Your sole responsibility, not on behalf
+   of any other Contributor, and only if You agree to indemnify,
+   defend, and hold each Contributor harmless for any liability
+   incurred by, or claims asserted against, such Contributor by reason
+   of your accepting any such warranty or additional liability.
+
+END OF TERMS AND CONDITIONS

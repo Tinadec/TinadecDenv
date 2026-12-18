@@ -1,0 +1,59 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { MessageDto } from '@denv/ui-core/generated/contracts.gen'
+import {
+  clearAllLocalCacheForTest, getScopedMessages, getScopedSyncCursor,
+  putScopedMessages, putScopedSyncCursor, type ConversationCacheScope,
+} from './localCacheDb'
+
+const scope: ConversationCacheScope = {
+  serverOrigin: 'https://cache.example', userId: 'user', channelId: 'channel', conversationId: 'conversation',
+}
+function message(seq: number, overrides: Partial<MessageDto> = {}): MessageDto {
+  return {
+    id: `message_${seq}`, channel_id: scope.channelId, conversation_id: scope.conversationId,
+    seq, sender_kind: 'user', sender_id: 'peer', client_msg_id: `client_${seq}`,
+    kind: 'text', body_text: `message ${seq}`, payload_json: {}, created_at: seq, ...overrides,
+  }
+}
+
+describe('scoped incremental message cache', () => {
+  beforeEach(clearAllLocalCacheForTest)
+  afterEach(clearAllLocalCacheForTest)
+
+  it('preserves concurrent batches, replaces optimistic duplicates and orders late arrivals', async () => {
+    await putScopedMessages(scope, [message(3, { id: 'local_pending', client_msg_id: 'pending' })])
+    await Promise.all([
+      putScopedMessages(scope, [message(3, { client_msg_id: 'pending' }), message(1)]),
+      putScopedMessages(scope, [message(2), message(1)]),
+    ])
+    expect((await getScopedMessages(scope)).map((m) => m.id)).toEqual(['message_1', 'message_2', 'message_3'])
+    expect((await getScopedSyncCursor(scope))?.lastSeq).toBe(3)
+    await putScopedMessages(scope, [message(4, { client_msg_id: 'pending' })])
+    expect((await getScopedMessages(scope)).map((m) => m.id)).toEqual(['message_1', 'message_2', 'message_4'])
+  })
+
+  it('retains only the latest 500 messages and does not let an unpersisted cursor skip messages', async () => {
+    await Promise.all([
+      putScopedMessages(scope, Array.from({ length: 300 }, (_, i) => message(i + 1))),
+      putScopedMessages(scope, Array.from({ length: 300 }, (_, i) => message(i + 301))),
+    ])
+    await putScopedMessages(scope, [message(2), message(599), message(600)])
+    const items = await getScopedMessages(scope)
+    expect(items.map((m) => m.seq)).toEqual(Array.from({ length: 500 }, (_, i) => i + 101))
+    await putScopedSyncCursor(scope, { lastSeq: 999, lastReadSeq: 5 })
+    expect(await getScopedSyncCursor(scope)).toMatchObject({ lastSeq: 600, lastReadSeq: 5 })
+    await putScopedMessages(scope, [], 0)
+    expect(await getScopedMessages(scope)).toEqual([])
+    expect((await getScopedSyncCursor(scope))?.lastSeq).toBe(0)
+  })
+
+  it('isolates every server, user, channel and conversation dimension during parallel writes', async () => {
+    const scopes = [scope, { ...scope, serverOrigin: 'https://other.example' },
+      { ...scope, userId: 'other' }, { ...scope, channelId: 'other' }, { ...scope, conversationId: 'other' }]
+    await Promise.all(scopes.map((target, i) => putScopedMessages(target, [message(i + 1)])))
+    for (const [i, target] of scopes.entries()) {
+      expect((await getScopedMessages(target)).map((m) => m.seq)).toEqual([i + 1])
+      expect((await getScopedSyncCursor(target))?.lastSeq).toBe(i + 1)
+    }
+  })
+})

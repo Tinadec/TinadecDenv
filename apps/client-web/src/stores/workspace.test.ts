@@ -1,0 +1,433 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AdapterEventHandler, AdapterStatus } from '@denv/ui-core/adapter'
+import * as realApi from '../lib/realApi'
+
+const realtime = vi.hoisted(() => ({
+  token: null as string | null,
+  events: new Set<AdapterEventHandler>(),
+  statuses: new Set<(status: AdapterStatus) => void>(),
+}))
+import { createPinia, setActivePinia } from 'pinia'
+
+const memoryStorage = new Map<string, string>()
+const storageMock = {
+  getItem: (key: string) => memoryStorage.get(key) ?? null,
+  setItem: (key: string, value: string) => {
+    memoryStorage.set(key, String(value))
+  },
+  removeItem: (key: string) => {
+    memoryStorage.delete(key)
+  },
+  clear: () => {
+    memoryStorage.clear()
+  },
+}
+
+Object.defineProperty(globalThis, 'localStorage', { value: storageMock, configurable: true })
+Object.defineProperty(globalThis, 'window', {
+  value: { localStorage: storageMock },
+  configurable: true,
+})
+
+vi.mock('../lib/client', () => ({
+  adapter: {
+    status: 'ready',
+    rest: { call: vi.fn(async () => ({})) },
+    onEvent: vi.fn((handler: AdapterEventHandler) => {
+      realtime.events.add(handler)
+      return () => realtime.events.delete(handler)
+    }),
+    onStatus: vi.fn((handler: (status: AdapterStatus) => void) => {
+      realtime.statuses.add(handler)
+      return () => realtime.statuses.delete(handler)
+    }),
+    sendIm: vi.fn(async () => {}),
+    command: vi.fn(async () => ({})),
+  },
+  channelBearer: { value: false },
+  adapterStatus: { value: 'ready' },
+  session: {
+    userId: 'usr_test_self',
+    get accessToken() { return realtime.token },
+    channelId: 'chn_test',
+    channelTicket: null,
+    saveChannelTicket: vi.fn(),
+  },
+  activeChannelId: () => 'chn_test',
+  startAdapter: vi.fn(async () => {}),
+  stopAdapter: vi.fn(async () => {}),
+}))
+
+import { nextTick } from 'vue'
+import { usePrefs } from '../lib/prefs'
+import { workItems } from '../lib/work'
+import { useWorkspaceStore } from './workspace'
+
+function hydrateTestFixtures(store: ReturnType<typeof useWorkspaceStore>) {
+  store.spaces = [
+    { id: 'home', name: 'Home', kind: 'home' },
+    { id: 'chn_test', name: 'Test Space', kind: 'channel' },
+  ]
+  store.channels = [
+    {
+      id: 'chn_test',
+      name: 'Test Space',
+      description: 'Test',
+      default_chat_style: 'compact',
+      owner_user_id: 'usr_test_self',
+      created_at: 1_700_000_000_000,
+      updated_at: 1_700_000_000_000,
+    },
+  ]
+  store.conversations = [
+    {
+      id: 'cnv_group_1',
+      channel_id: 'chn_test',
+      kind: 'group',
+      title: 'Engineering Sync',
+      visibility: 'members',
+      last_seq: 2,
+      read_seq: 2,
+      mention_unread: 0,
+      last_preview_text: 'Hello',
+      last_message_at: 1_700_000_120_000,
+      pinned: false,
+      muted: false,
+      created_at: 1_699_000_000_000,
+      updated_at: 1_700_000_120_000,
+    },
+    {
+      id: 'cnv_dm_1',
+      channel_id: 'chn_test',
+      kind: 'member_dm',
+      title: 'Lin',
+      visibility: 'private',
+      last_seq: 1,
+      read_seq: 1,
+      mention_unread: 0,
+      last_preview_text: 'Hi',
+      last_message_at: 1_700_000_180_000,
+      pinned: false,
+      muted: false,
+      created_at: 1_699_000_000_000,
+      updated_at: 1_700_000_180_000,
+    },
+  ]
+  store.principals = {
+    usr_test_self: 'You',
+    usr_peer: 'Lin',
+    cmp_coder: 'Office Coder',
+  }
+  store.messages = [
+    {
+      id: 'msg_1',
+      channel_id: 'chn_test',
+      conversation_id: 'cnv_group_1',
+      seq: 1,
+      sender_kind: 'user',
+      sender_id: 'usr_peer',
+      client_msg_id: 'cli_1',
+      kind: 'text',
+      body_text: 'First real message',
+      payload_json: {},
+      created_at: 1_700_000_000_000,
+    },
+    {
+      id: 'msg_2',
+      channel_id: 'chn_test',
+      conversation_id: 'cnv_group_1',
+      seq: 2,
+      sender_kind: 'agent',
+      sender_id: 'cmp_coder',
+      client_msg_id: 'cli_2',
+      kind: 'text',
+      body_text: 'Second real message',
+      payload_json: { topic_title: 'Topic A' },
+      created_at: 1_700_000_060_000,
+    },
+  ]
+  workItems.value = [
+    {
+      id: 'wrk_test_1',
+      channel_id: 'chn_test',
+      title: 'Real SQLite Work Item',
+      description_md: 'Persisted item',
+      status: 'in_progress',
+      priority: 'high',
+      progress_pct: 50,
+      labels: ['ui'],
+      board_order: 0,
+      created_by: 'usr_test_self',
+      created_at: 1_700_000_000_000,
+      updated_at: 1_700_000_000_000,
+    },
+  ]
+  store.activeSpaceId = 'chn_test'
+  store.activeConvId = 'cnv_group_1'
+}
+
+describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', () => {
+  beforeEach(() => {
+    memoryStorage.clear()
+    realtime.token = null
+    workItems.value = []
+    usePrefs().resetPrefs()
+    setActivePinia(createPinia())
+  })
+
+  afterEach(() => {
+    useWorkspaceStore().$dispose()
+    realtime.token = null
+    vi.restoreAllMocks()
+  })
+
+  it('consumes adapter wire messages once and does not duplicate a repeated delivery', () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const message = { ...store.messages[0]!, id: 'message_live', client_msg_id: 'client_live', seq: 3 }
+    const event = { type: 'channel.wire_event', payload: { op: 'im.event', data: { message } } }
+    for (const handler of realtime.events) handler(event)
+    for (const handler of realtime.events) handler(event)
+    expect(store.activeMessages.map((m) => m.id)).toEqual(['msg_1', 'msg_2', 'message_live'])
+    expect(store.conversations[0]?.last_seq).toBe(3)
+  })
+
+  it('recovers the current messages, conversation list and acknowledged send state after reconnect', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'recovery-token'
+    const recovered = { ...store.messages[0]!, id: 'message_recovered', client_msg_id: 'client_recovered', seq: 3 }
+    const conversation = { ...store.conversations[0]!, title: 'Recovered title', last_seq: 3 }
+    store.messageDeliveryById = {
+      local_recovered: {
+        messageId: 'local_recovered', clientMsgId: recovered.client_msg_id,
+        conversationId: recovered.conversation_id, body: recovered.body_text,
+        previewText: recovered.body_text, payloadJson: {}, status: 'pending',
+      },
+    }
+    const listing = vi.spyOn(realApi, 'listConversations').mockResolvedValue({ items: [conversation] })
+    const messages = vi.spyOn(realApi, 'listConversationMessages').mockResolvedValue({ items: [recovered], has_more: false })
+    vi.spyOn(realApi, 'getConversationDetail').mockResolvedValue({ ...conversation, members: [] })
+    vi.spyOn(realApi, 'listConversationMembers').mockResolvedValue({ items: [] })
+    for (const handler of realtime.statuses) handler('error')
+    for (const handler of realtime.events) handler({
+      type: 'channel.wire_event', channel_id: 'chn_test', payload: { op: 'ctrl.hello_ok', data: {} },
+    })
+    await vi.waitFor(() => {
+      expect(store.activeMessages.some((m) => m.id === recovered.id)).toBe(true)
+      expect(store.messageDeliveryById.local_recovered).toBeUndefined()
+      expect(store.conversations[0]?.title).toBe('Recovered title')
+    })
+    expect(listing).toHaveBeenCalled()
+    expect(messages).toHaveBeenCalledWith(recovered.conversation_id, expect.objectContaining({ after_seq: 2 }))
+  })
+
+  it('keeps thread, wire and local reply precedence, chronology and participant order in topic summaries', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    await store.openThread('msg_2')
+    const base = store.messages[0]!
+    const serverReply = { ...base, id: 'reply_server', client_msg_id: 'same-client', thread_root_id: 'msg_2', seq: 4, created_at: 40, body_text: 'server reply' }
+    const wireDuplicate = { ...serverReply, id: 'reply_wire', body_text: 'duplicate wire' }
+    const earlier = { ...base, id: 'reply_early', client_msg_id: 'earlier', thread_root_id: 'msg_2', sender_id: 'cmp_coder', seq: 3, created_at: 30 }
+    store.thread = { root_message: store.messages[1]!, replies: [serverReply], linked_work_items: [], has_more: false }
+    store.messages.push(wireDuplicate, earlier)
+    store.sendThreadReply('msg_2', 'local last reply')
+    expect(store.activeTopicReplies.map((m) => m.body_text)).toEqual([earlier.body_text, 'server reply', 'local last reply'])
+    expect(store.topicSummariesByMsgId.msg_2).toMatchObject({ replyCount: 3, lastReplyPreview: 'local last reply' })
+    expect(store.topicSummariesByMsgId.msg_2?.participants.map((p) => p.id)).toEqual(['cmp_coder', 'usr_peer', 'usr_test_self'])
+  })
+
+  it('starts completely empty with ZERO fake seed spaces, conversations, messages, or work items', () => {
+    const store = useWorkspaceStore()
+    expect(store.spaces.map((s) => s.id)).toEqual(['home'])
+    expect(store.channels).toEqual([])
+    expect(store.conversations).toEqual([])
+    expect(store.messages).toEqual([])
+    expect(workItems.value).toEqual([])
+  })
+
+  it('defaults group conversations to compact and DM conversations to bubble with per-kind overrides', () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    expect(store.activeConversationStyleKind).toBe('group')
+    expect(store.chatStyle).toBe('compact')
+
+    store.selectConversation('cnv_dm_1')
+    expect(store.activeConversationStyleKind).toBe('dm')
+    expect(store.chatStyle).toBe('bubble')
+
+    store.toggleChatStyle()
+    expect(store.chatStyle).toBe('compact')
+
+    store.selectConversation('cnv_group_1')
+    expect(store.chatStyle).toBe('compact')
+    store.toggleChatStyle()
+    expect(store.chatStyle).toBe('bubble')
+  })
+
+  it('defaults detailViewMode to focus, switches Focus <-> Drawer live, persists pref, and supports mirrored replies', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const { prefs } = usePrefs()
+    expect(prefs.value.detailViewMode).toBe('focus')
+
+    await store.openThread('msg_2')
+    expect(store.isTopicFocusMode).toBe(true)
+    expect(store.isTopicDrawerOpen).toBe(false)
+
+    store.dockTopicToDrawer()
+    await nextTick()
+    expect(store.isTopicDrawerOpen).toBe(true)
+    expect(store.isTopicFocusMode).toBe(false)
+    expect(prefs.value.detailViewMode).toBe('drawer')
+
+    store.expandTopicToFocus()
+    await nextTick()
+    expect(store.isTopicFocusMode).toBe(true)
+    expect(store.isTopicDrawerOpen).toBe(false)
+    expect(prefs.value.detailViewMode).toBe('focus')
+
+    const beforeMainCount = store.activeMessages.length
+    store.sendThreadReply('msg_2', '同步到主对话的结论', { alsoSendToMain: true })
+    expect(store.activeTopicReplies.length).toBe(1)
+    expect(store.topicSummariesByMsgId['msg_2']?.replyCount).toBe(1)
+    expect(store.activeMessages.length).toBe(beforeMainCount + 1)
+
+    const mirroredMsg = store.activeMessages[store.activeMessages.length - 1]!
+    expect(store.mirroredTopicRefs[mirroredMsg.id]?.rootMessageId).toBe('msg_2')
+  })
+
+  it('starts a new titled topic following detailViewMode (focus by default, drawer when configured)', () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const { setPref } = usePrefs()
+    const created = store.startNewTopic('发布检查清单', '请确认所有单元测试通过')
+    expect(created).not.toBeNull()
+    expect(store.threadRootId).toBe(created!.id)
+    expect(store.activeTopicTitle).toBe('发布检查清单')
+    expect(store.isTopicFocusMode).toBe(true)
+
+    setPref('detailViewMode', 'drawer')
+    const second = store.startNewTopic('侧边分栏话题', '在右侧并排分栏打开')
+    expect(second).not.toBeNull()
+    expect(store.isTopicDrawerOpen).toBe(true)
+  })
+
+  it('opens Work Item detail in Focus Layer by default, toggles to Split Drawer with persistence, and preserves scroll/return view', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const { prefs } = usePrefs()
+
+    store.saveChatScrollTop('cnv_group_1', 420)
+    expect(store.getSavedChatScrollTop('cnv_group_1')).toBe(420)
+
+    store.openWorkItemDetail('wrk_test_1')
+    expect(store.isWorkItemFocusMode).toBe(true)
+    expect(store.isWorkItemDrawerOpen).toBe(false)
+    expect(store.activeWorkItem?.id).toBe('wrk_test_1')
+    expect(store.hasActiveFocusLayer).toBe(true)
+
+    store.dockWorkItemToDrawer()
+    await nextTick()
+    expect(store.isWorkItemDrawerOpen).toBe(true)
+    expect(prefs.value.detailViewMode).toBe('drawer')
+
+    store.expandWorkItemToFocus()
+    await nextTick()
+    expect(store.isWorkItemFocusMode).toBe(true)
+    expect(prefs.value.detailViewMode).toBe('focus')
+
+    store.closeWorkItemDetail()
+    expect(store.isWorkItemFocusMode).toBe(false)
+    expect(store.activeWorkItem).toBeNull()
+    expect(store.mainView).toBe('chat')
+    expect(store.getSavedChatScrollTop('cnv_group_1')).toBe(420)
+    store.clearSavedChatScrollTop('cnv_group_1')
+    expect(store.getSavedChatScrollTop('cnv_group_1')).toBeNull()
+  })
+
+  it('supports ConvList actions: pin, mute, mark read, rename, openAgentDm, and leave', () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const conv = store.conversations.find((c) => c.id === 'cnv_group_1')!
+    conv.last_seq = 10
+    conv.read_seq = 4
+    conv.mention_unread = 2
+
+    expect(store.togglePinConversation('cnv_group_1')).toBe(true)
+    expect(conv.pinned).toBe(true)
+    expect(store.toggleMuteConversation('cnv_group_1')).toBe(true)
+    expect(conv.muted).toBe(true)
+
+    store.markConversationRead('cnv_group_1')
+    expect(conv.read_seq).toBe(10)
+    expect(conv.mention_unread).toBe(0)
+
+    expect(store.renameConversation('cnv_group_1', '产品核心群')).toBe(true)
+    expect(conv.title).toBe('产品核心群')
+    expect(store.renameConversation('cnv_group_1', '   ')).toBe(false)
+
+    const dm = store.openAgentDm('cmp_coder')
+    expect(dm).not.toBeNull()
+    expect(dm!.kind).toBe('agent_dm')
+    expect(store.activeConvId).toBe(dm!.id)
+
+    expect(store.leaveConversation(dm!.id)).toBe(true)
+    expect(store.conversations.some((c) => c.id === dm!.id)).toBe(false)
+    expect(store.activeConvId).not.toBe(dm!.id)
+  })
+
+  it('wires reactions, structured quotes, pin/unpin, inline edit, recall/delete, attachments, search, and edit-last-own', () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    store.selectConversation('cnv_group_1')
+
+    store.setQuotedMessage({
+      messageId: 'msg_1',
+      authorName: 'Lin',
+      excerpt: 'First real message',
+      senderKind: 'user',
+    })
+    const sent = store.sendMessage('收到，已接入引用回复与附件', {
+      attachments: [
+        {
+          id: 'att_1',
+          name: 'design.png',
+          mimeType: 'image/png',
+          size: 4096,
+          url: 'blob:design',
+          previewUrl: 'blob:design',
+          isImage: true,
+        },
+      ],
+    })
+    expect(sent).not.toBeNull()
+    expect(store.quotedMessage).toBeNull()
+    expect(sent!.reply_to_id).toBe('msg_1')
+
+    expect(store.toggleReaction(sent!.id, '👍')).toBe(true)
+    expect(store.reactionsByMsgId[sent!.id]).toEqual([
+      { emoji: '👍', count: 1, reactedBySelf: true, userIds: ['usr_test_self'] },
+    ])
+    expect(store.toggleReaction(sent!.id, '👍')).toBe(true)
+    expect(store.reactionsByMsgId[sent!.id]).toBeUndefined()
+
+    expect(store.togglePinMessage(sent!.id)).toBe(true)
+    expect(store.pinnedMessageIds).toContain(sent!.id)
+    expect(store.togglePinMessage(sent!.id)).toBe(false)
+
+    expect(store.lastOwnActiveMessage?.id).toBe(sent!.id)
+    expect(store.editMessage('msg_1', 'tamper')).toBe(false)
+    expect(store.startEditingMessage(sent!.id)).toBe(true)
+    expect(store.editMessage(sent!.id, '已更新：引用回复与附件全部就绪')).toBe(true)
+    expect(store.editingMessageId).toBeNull()
+
+    const hits = store.searchActiveMessages('附件全部就绪')
+    expect(hits.map((m) => m.id)).toEqual([sent!.id])
+
+    expect(store.deleteMessage('msg_1')).toBe(false)
+    expect(store.deleteMessage(sent!.id)).toBe(true)
+    expect(store.searchActiveMessages('附件全部就绪')).toEqual([])
+  })
+})

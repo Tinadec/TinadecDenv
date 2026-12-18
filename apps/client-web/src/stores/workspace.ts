@@ -1,0 +1,3335 @@
+import { defineStore } from 'pinia'
+import { computed, onScopeDispose, ref, watch } from 'vue'
+import {
+  ChatStyleValues,
+  WireChannel,
+  WireOp,
+  type AgentDispatchDto,
+  type AgentProfileDto,
+  type ChannelDto,
+  type ChatStyle,
+  type ConversationDto,
+  type ConversationKind,
+  type ConversationVisibility,
+  type MessageDto,
+  type ThreadResponse,
+  type WorkItemDto,
+} from '@denv/ui-core/generated/contracts.gen'
+import {
+  defaultChatLayoutForKind,
+  resolveConversationStyleKind,
+  toggleReactionList,
+  type ChatAuthorProfile,
+  type ChatComposerAttachment,
+  type ChatMessageAttachment,
+  type ChatMessageReaction,
+  type ChatMirroredTopicRef,
+  type ChatQuotedMessage,
+  type ChatTopicParticipant,
+  type ChatTopicSummary,
+  type ConversationStyleKind,
+} from '@denv/chat-kit/layout'
+import type { ChatMentionCandidate } from '@denv/chat-kit/mentions'
+import type { DenvAvatarEntityKind } from '@denv/chat-kit/avatar'
+import {
+  activeChannelEntry,
+  activeChannelEntryId,
+  findJoinedChannelById,
+  getActiveBaseUrl,
+  joinedChannels,
+  setActiveChannelEntry,
+  updateChannelEntryStatus,
+} from '../lib/channelRegistry'
+import { adapter, channelBearer, deviceId, session, startAdapter, stopAdapter } from '../lib/client'
+import { globalHumanMembers, refreshGlobalDirectory } from '../lib/globalDirectory'
+import {
+  getActiveCacheScope,
+  buildScopePrefix,
+  getScopedConversations,
+  getScopedMessages,
+  getScopedSyncCursor,
+  mergeScopedMessages,
+  putScopedConversations,
+  putScopedMessages,
+  putScopedSyncCursor,
+  type CacheScope,
+} from '../lib/localCacheDb'
+import {
+  loadOfficeBridgeState,
+  setOfficeBridgeCallbacks,
+  startOfficeBridgeEvents,
+  stopOfficeBridgeEvents,
+  syncedCompanions,
+  type SyncedCompanionDto,
+} from '../lib/officeBridge'
+import {
+  dispatchUnifiedFileTransfer,
+  fetchStorageTransferPolicy,
+  shouldAttemptDirectTransfer,
+} from '../lib/p2pTransfer'
+import {
+  CATCHUP_GAP_THRESHOLD,
+  classifyJumpResult,
+  configureOutboxCallbacks,
+  discardOutboxItem,
+  enqueueScopedOutboxMessage,
+  markOutboxAcked,
+  outboxGapReloadNotice,
+  refreshOutbox,
+  replayScopedOutbox,
+  stopOutboxAndPurgeScope,
+  type JumpMessageResult,
+} from '../lib/outbox'
+import { usePrefs, type DetailViewMode } from '../lib/prefs'
+import { recordError } from '../lib/probe'
+import {
+  ApiRequestError,
+  addConversationMembers,
+  createConversation,
+  createDirectDm,
+  createSpace,
+  getAuthMe,
+  getConversationDetail,
+  getConversationThread,
+  getPrimaryChannel,
+  listConversationMembers,
+  listConversationMessages,
+  listConversations,
+  listWorkerAgents,
+  listDirectoryMembers,
+  listSpaces,
+  patchConversation,
+  patchMessage,
+  pinMessage,
+  postConversationMessage,
+  postConversationReadAck,
+  putConversationNotificationPref,
+  recallMessage,
+  removeConversationMember,
+  resolveMediaAssetUrl,
+  toggleMessageReaction,
+  unpinMessage,
+  updateDirectoryMemberPrefs,
+  uploadConversationAttachment,
+  type CompanionPolicy,
+  type ConversationDetailDto,
+  type ConversationMemberDetailDto,
+  type ConversationNotificationPref,
+  type DirectoryMemberDto,
+} from '../lib/realApi'
+import { currentAuthUser, currentBaseRole, currentRoleTagIds } from '../lib/sessionBoot'
+import { useUserProfile } from '../lib/userProfile'
+import {
+  onWireEvent,
+  sendWireFrame,
+} from '../lib/wireClient'
+import { loadWorkViews, workItems } from '../lib/work'
+import { loadProjects } from '../lib/projects'
+import {
+  activeWorkThreadId,
+  handleNodeBusRealtimeEvent,
+  loadConversationWorkThreads,
+  loadSpaceCatalog,
+} from '../lib/workThreads'
+
+export type DenvMainView = 'chat' | 'work' | 'canvas' | 'automation' | 'members' | 'home' | 'inbox'
+export type TopicViewMode = 'closed' | DetailViewMode
+export type WorkItemDetailViewMode = 'closed' | DetailViewMode
+
+export interface DenvSpace {
+  id: string
+  name: string
+  kind: 'home' | 'channel'
+  description?: string
+  hostMode?: 'selfhost' | 'official'
+  baseUrl?: string
+  online?: boolean
+  lastError?: string | null
+}
+
+export type WorkspaceQuoteRef = ChatQuotedMessage
+export type WorkspaceReactionEntry = ChatMessageReaction
+export type WorkspaceAttachment = ChatMessageAttachment | ChatComposerAttachment
+
+export type MessageDeliveryStatus = 'pending' | 'sent' | 'failed'
+
+export interface MessageDeliveryState {
+  messageId: string
+  clientMsgId: string
+  conversationId: string
+  threadRootId?: string
+  replyToId?: string
+  body: string
+  previewText: string
+  payloadJson: Record<string, unknown>
+  rawAttachments?: WorkspaceAttachment[]
+  topicTitle?: string
+  status: MessageDeliveryStatus
+  error?: string
+}
+
+export interface TypingUserEntry {
+  userId: string
+  displayName: string
+  expiresAt: number
+}
+
+function styleStorageKey(channelId: string): string {
+  return `denv_chat_style_${channelId}`
+}
+
+function channelKindStyleStorageKey(channelId: string, kind: ConversationStyleKind): string {
+  return `denv_chat_style_${channelId}_${kind}`
+}
+
+function kindStyleStorageKey(kind: ConversationStyleKind): string {
+  return `denv_chat_style_kind_${kind}`
+}
+
+const TOPIC_TITLES_STORAGE_KEY = 'denv_topic_titles_v1'
+const USER_AVATAR_STORAGE_KEY = 'denv_user_avatar'
+const ACTIVE_SPACE_STORAGE_KEY = 'denv_active_space_v1'
+const ACTIVE_CONV_STORAGE_KEY = 'denv_active_conv_v1'
+
+function safeStorageGet(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null
+  } catch {
+    return null
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined') window.localStorage.setItem(key, value)
+  } catch {
+    // Private mode / quota exceeded.
+  }
+}
+
+function safeStorageRemove(key: string): void {
+  try {
+    if (typeof window !== 'undefined') window.localStorage.removeItem(key)
+  } catch {
+    // Ignore storage error.
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+
+function isChatStyle(value: string | null): value is ChatStyle {
+  return value !== null && (ChatStyleValues as readonly string[]).includes(value)
+}
+
+function loadKindDefaults(): Record<ConversationStyleKind, ChatStyle> {
+  const dmRaw = safeStorageGet(kindStyleStorageKey('dm'))
+  const groupRaw = safeStorageGet(kindStyleStorageKey('group'))
+  return {
+    dm: isChatStyle(dmRaw) ? dmRaw : defaultChatLayoutForKind('dm'),
+    group: isChatStyle(groupRaw) ? groupRaw : defaultChatLayoutForKind('group'),
+  }
+}
+
+function loadTopicTitles(): Record<string, string> {
+  const raw = safeStorageGet(TOPIC_TITLES_STORAGE_KEY)
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    if (isRecord(parsed)) {
+      const merged: Record<string, string> = {}
+      for (const [key, val] of Object.entries(parsed)) {
+        if (typeof val === 'string' && val.trim()) merged[key] = val.trim()
+      }
+      return merged
+    }
+  } catch {
+    // Corrupted JSON falls back cleanly.
+  }
+  return {}
+}
+
+export const useWorkspaceStore = defineStore('workspace', () => {
+  const spaces = ref<DenvSpace[]>([{ id: 'home', name: 'Home', kind: 'home' }])
+  const channels = ref<ChannelDto[]>([])
+  const conversations = ref<ConversationDetailDto[]>([])
+  const messages = ref<MessageDto[]>([])
+  const workerAgents = ref<AgentProfileDto[]>([])
+  const directoryMembers = ref<DirectoryMemberDto[]>([])
+  const directoryGroups = ref<string[]>([])
+  const conversationMembersByConvId = ref<Record<string, ConversationMemberDetailDto[]>>({})
+  const principals = ref<Record<string, string>>({})
+  const principalAvatars = ref<Record<string, string>>({})
+  const styleOverrides = ref<Record<string, ChatStyle>>({})
+  const channelKindOverrides = ref<Record<string, ChatStyle>>({})
+  const kindStyleDefaults = ref<Record<ConversationStyleKind, ChatStyle>>(loadKindDefaults())
+
+  const activeSpaceId = ref<string>('home')
+  const activeConvId = ref<string>('')
+  const activeCanvasBoardId = ref<string>('brd_space_default')
+  const mainView = ref<DenvMainView>('chat')
+  const convFilter = ref<string>('')
+  const hydrating = ref(false)
+  const messagesLoading = ref(false)
+  const workspaceError = ref<string | null>(null)
+  const hasMoreBeforeByConvId = ref<Record<string, boolean>>({})
+  const loadingOlderByConvId = ref<Record<string, boolean>>({})
+  const lastJumpNotice = ref<string | null>(null)
+
+  const thread = ref<ThreadResponse | null>(null)
+  const threadRootId = ref<string | null>(null)
+  const threadError = ref<string | null>(null)
+  const topicViewMode = ref<TopicViewMode>('closed')
+  const activeWorkItemId = ref<string | null>(null)
+  const workItemViewMode = ref<WorkItemDetailViewMode>('closed')
+  const workItemReturnView = ref<DenvMainView>('chat')
+  const savedChatScrollTopByConv = ref<Record<string, number>>({})
+  const localThreadReplies = ref<Record<string, MessageDto[]>>({})
+  const topicTitles = ref<Record<string, string>>(loadTopicTitles())
+  const mirroredTopicRefs = ref<Record<string, ChatMirroredTopicRef>>({})
+  const quotedMessage = ref<WorkspaceQuoteRef | null>(null)
+  const editingMessageId = ref<string | null>(null)
+  const messageDeliveryById = ref<Record<string, MessageDeliveryState>>({})
+  const typingUsersByConvId = ref<Record<string, TypingUserEntry[]>>({})
+  let lastTypingSentAt = 0
+  let typingCleanupTimer: ReturnType<typeof setInterval> | null = null
+
+  const failedActiveMessages = computed<MessageDeliveryState[]>(() =>
+    Object.values(messageDeliveryById.value).filter(
+      (d) =>
+        d.status === 'failed' &&
+        d.conversationId === activeConvId.value &&
+        !d.threadRootId,
+    ),
+  )
+
+  const failedActiveTopicReplies = computed<MessageDeliveryState[]>(() =>
+    Object.values(messageDeliveryById.value).filter(
+      (d) =>
+        d.status === 'failed' &&
+        Boolean(threadRootId.value) &&
+        d.threadRootId === threadRootId.value,
+    ),
+  )
+
+  const selfUserId = computed(() => session.userId || currentAuthUser.value?.id || '')
+
+  const primarySpaceId = computed(
+    () => spaces.value.find((s) => s.kind !== 'home')?.id ?? channels.value[0]?.id ?? '',
+  )
+
+  function isRegistrySpaceKey(id: string | undefined): boolean {
+    if (!id) return false
+    return id.includes('::') || Boolean(findJoinedChannelById(id))
+  }
+
+  const activeChannelId = computed(() => {
+    if (channels.value[0]?.id) return channels.value[0].id
+    if (activeChannelEntry.value?.channelId) return activeChannelEntry.value.channelId
+    return activeSpaceId.value === 'home' || isRegistrySpaceKey(activeSpaceId.value)
+      ? ''
+      : activeSpaceId.value
+  })
+
+  // Real backend `spaces.id` hydrated from the active server (e.g. `spc_...` or `chn_...`)
+  const backendSpaceId = ref<string>('')
+
+  // Canonical backend space_id (NEVER the client multi-server registry key `selfhost::...`)
+  const activeBackendSpaceId = computed<string | undefined>(() => {
+    if (backendSpaceId.value && !isRegistrySpaceKey(backendSpaceId.value)) {
+      return backendSpaceId.value
+    }
+    if (activeChannelEntry.value?.spaceId && !isRegistrySpaceKey(activeChannelEntry.value.spaceId)) {
+      return activeChannelEntry.value.spaceId
+    }
+    if (activeChannelId.value && !isRegistrySpaceKey(activeChannelId.value)) {
+      return activeChannelId.value
+    }
+    if (activeSpaceId.value && activeSpaceId.value !== 'home' && !isRegistrySpaceKey(activeSpaceId.value)) {
+      return activeSpaceId.value
+    }
+    return undefined
+  })
+
+  function syncSpacesFromRegistry(): void {
+    const next: DenvSpace[] = [{ id: 'home', name: 'Home', kind: 'home' }]
+    for (const ch of joinedChannels.value) {
+      next.push({
+        id: ch.id,
+        name: ch.name,
+        kind: 'channel',
+        description: ch.description,
+        hostMode: ch.hostMode,
+        baseUrl: ch.baseUrl,
+        online: ch.online,
+        lastError: ch.lastError,
+      })
+    }
+    if (next.length > 1) {
+      spaces.value = next
+    }
+  }
+
+  watch(joinedChannels, () => {
+    if (joinedChannels.value.length > 0) {
+      syncSpacesFromRegistry()
+    }
+  }, { deep: true })
+
+  function convBelongsToSpace(conv: ConversationDetailDto, spaceId: string): boolean {
+    if (spaceId === 'home') return true
+    // When spaceId is a multi-server registry entry, all loaded conversations belong to the active server/channel
+    if (findJoinedChannelById(spaceId)) {
+      return true
+    }
+    const convSpace = conv.space_id || conv.channel_id
+    if (convSpace === spaceId) return true
+    if (!conv.space_id && spaceId === primarySpaceId.value) return true
+    return false
+  }
+
+  const visibleConversations = computed(() => {
+    const needle = convFilter.value.trim().toLowerCase()
+    return conversations.value.filter((c) => {
+      if (c.archived) return false
+      if (!convBelongsToSpace(c, activeSpaceId.value)) return false
+      return needle === '' || c.title.toLowerCase().includes(needle)
+    })
+  })
+
+  const activeConversation = computed<ConversationDetailDto | null>(
+    () => conversations.value.find((c) => c.id === activeConvId.value) ?? null,
+  )
+
+  const activeConversationMembers = computed<ConversationMemberDetailDto[]>(
+    () => conversationMembersByConvId.value[activeConvId.value] ?? activeConversation.value?.members ?? [],
+  )
+
+  const activeConversationStyleKind = computed<ConversationStyleKind>(() =>
+    resolveConversationStyleKind(activeConversation.value?.kind),
+  )
+
+  const { prefs, setPref } = usePrefs()
+  const { userProfile } = useUserProfile()
+
+  const chatStyle = computed<ChatStyle>(() => {
+    const channelId = activeChannelId.value || activeSpaceId.value
+    const kind = activeConversationStyleKind.value
+    const perChannelKind = channelKindOverrides.value[`${channelId}:${kind}`]
+    if (perChannelKind) return perChannelKind
+    const perChannel = styleOverrides.value[channelId]
+    if (perChannel) return perChannel
+    const prefDefault = kind === 'dm' ? prefs.value.dmDefaultChatStyle : prefs.value.groupDefaultChatStyle
+    return prefDefault ?? kindStyleDefaults.value[kind] ?? defaultChatLayoutForKind(kind)
+  })
+
+  const activeMessages = computed(() =>
+    messages.value
+      .filter((m) => m.conversation_id === activeConvId.value && !m.thread_root_id)
+      .slice()
+      .sort((a, b) => a.seq - b.seq || a.created_at - b.created_at),
+  )
+
+  function isSelfSender(id: string): boolean {
+    const me = selfUserId.value
+    return Boolean(me && id === me)
+  }
+
+  function principalName(id: string): string {
+    if (isSelfSender(id)) {
+      if (userProfile.value.displayName.trim()) return userProfile.value.displayName.trim()
+      if (currentAuthUser.value?.display_name) return currentAuthUser.value.display_name
+    }
+    const comp = syncedCompanions.value.find((c) => c.companion_id === id)
+    if (comp?.name) return comp.name
+    const worker = workerAgents.value.find((agent) => agent.id === id)
+    if (worker) return worker.display_name || worker.handle
+    const member = directoryMembers.value.find((m) => m.user_id === id)
+    if (member?.display_name) return member.display_name
+    return principals.value[id] ?? id
+  }
+
+  function principalKind(id: string, senderKind?: string): DenvAvatarEntityKind {
+    if (
+      senderKind === 'agent' ||
+      senderKind === 'bot' ||
+      id.startsWith('agt_') ||
+      id.startsWith('cmp_') ||
+      syncedCompanions.value.some((c) => c.companion_id === id)
+    ) {
+      return 'agent'
+    }
+    return 'user'
+  }
+
+  function principalAvatar(id: string): string | null {
+    let raw: string | null = null
+    if (isSelfSender(id)) {
+      if (userProfile.value.avatar.trim()) raw = userProfile.value.avatar.trim()
+      else {
+        const custom = safeStorageGet(USER_AVATAR_STORAGE_KEY)
+        if (custom) raw = custom
+      }
+    }
+    if (!raw) {
+      const comp = syncedCompanions.value.find((c) => c.companion_id === id)
+      if (comp?.avatar) raw = comp.avatar
+    }
+    if (!raw) {
+      const member = directoryMembers.value.find((m) => m.user_id === id)
+      if (member?.avatar_url) raw = member.avatar_url
+    }
+    if (!raw) {
+      raw = principalAvatars.value[id] ?? null
+    }
+    return raw ? resolveMediaAssetUrl(raw) : null
+  }
+
+  function setPrincipalAvatar(id: string, avatar: string | null): void {
+    if (isSelfSender(id)) {
+      if (avatar) safeStorageSet(USER_AVATAR_STORAGE_KEY, avatar)
+      else safeStorageRemove(USER_AVATAR_STORAGE_KEY)
+    }
+    if (avatar) {
+      principalAvatars.value = { ...principalAvatars.value, [id]: avatar }
+    } else {
+      const next = { ...principalAvatars.value }
+      delete next[id]
+      principalAvatars.value = next
+    }
+  }
+
+  function resolveAuthorProfile(message: Pick<MessageDto, 'sender_id' | 'sender_kind'>): ChatAuthorProfile {
+    return {
+      id: message.sender_id,
+      name: principalName(message.sender_id),
+      avatar: principalAvatar(message.sender_id),
+      kind: principalKind(message.sender_id, message.sender_kind),
+    }
+  }
+
+  function syncPrincipalsFromCompanions(list: readonly SyncedCompanionDto[]): void {
+    const nextNames = { ...principals.value }
+    const nextAvatars = { ...principalAvatars.value }
+    for (const c of list) {
+      nextNames[c.companion_id] = c.name
+      if (c.avatar) nextAvatars[c.companion_id] = c.avatar
+    }
+    principals.value = nextNames
+    principalAvatars.value = nextAvatars
+  }
+
+  watch(syncedCompanions, (list) => {
+    syncPrincipalsFromCompanions(list)
+  }, { immediate: true })
+
+  const chatAgents = computed(() => [
+    ...syncedCompanions.value,
+    ...workerAgents.value.map((agent) => ({
+      companion_id: agent.id,
+      node_id: agent.worker_device_id,
+      node_name: 'Worker',
+      name: agent.display_name || agent.handle,
+      avatar: '',
+      role_summary: `@${agent.handle}`,
+      online: undefined,
+      paused: agent.state === 'disabled',
+      sync_enabled: agent.state !== 'disabled',
+    })),
+  ])
+
+  const mentionCandidates = computed<ChatMentionCandidate[]>(() => {
+    const seen = new Set<string>()
+    const candidates: ChatMentionCandidate[] = []
+
+    for (const comp of chatAgents.value) {
+      if (!comp.sync_enabled || seen.has(comp.companion_id)) continue
+      seen.add(comp.companion_id)
+      candidates.push({
+        id: comp.companion_id,
+        name: comp.name,
+        avatar: comp.avatar || null,
+        kind: 'agent',
+        tagline: comp.online === undefined
+          ? `Worker · ${comp.role_summary}`
+          : `${comp.node_name || 'Office'} · ${comp.online && !comp.paused ? 'Online' : 'Offline'}`,
+      })
+    }
+
+    // 2. Real org human members
+    for (const member of directoryMembers.value) {
+      if (isSelfSender(member.user_id) || seen.has(member.user_id)) continue
+      seen.add(member.user_id)
+      candidates.push({
+        id: member.user_id,
+        name: member.display_name || member.handle,
+        avatar: member.avatar_url || null,
+        kind: 'user',
+        tagline: member.base_role || 'Member',
+      })
+    }
+
+    // 3. Any extra known principals
+    for (const [id, name] of Object.entries(principals.value)) {
+      if (isSelfSender(id) || seen.has(id)) continue
+      seen.add(id)
+      const kind = principalKind(id)
+      candidates.push({
+        id,
+        name,
+        avatar: principalAvatar(id),
+        kind,
+        tagline: kind === 'agent' ? 'Companion' : 'Member',
+      })
+    }
+    return candidates
+  })
+
+  function hydrateStyleOverridesForChannels(list: readonly ChannelDto[]): void {
+    const nextStyle: Record<string, ChatStyle> = { ...styleOverrides.value }
+    const nextKind: Record<string, ChatStyle> = { ...channelKindOverrides.value }
+    const kinds: ConversationStyleKind[] = ['dm', 'group']
+    for (const ch of list) {
+      const raw = safeStorageGet(styleStorageKey(ch.id))
+      if (isChatStyle(raw)) nextStyle[ch.id] = raw
+      for (const kind of kinds) {
+        const kRaw = safeStorageGet(channelKindStyleStorageKey(ch.id, kind))
+        if (isChatStyle(kRaw)) nextKind[`${ch.id}:${kind}`] = kRaw
+      }
+    }
+    styleOverrides.value = nextStyle
+    channelKindOverrides.value = nextKind
+  }
+
+  function currentScope(): CacheScope {
+    return getActiveCacheScope({
+      serverOrigin: activeChannelEntry.value?.baseUrl ?? getActiveBaseUrl(),
+      userId: selfUserId.value,
+      channelId: activeChannelId.value,
+    })
+  }
+
+  function mergeMessagesForConversation(convId: string, remoteItems: readonly MessageDto[]): void {
+    for (const message of remoteItems) reconcileMessageDelivery(message)
+    const others = messages.value.filter((existing) => existing.conversation_id !== convId)
+    const existingConv = messages.value.filter((existing) => existing.conversation_id === convId)
+    const topLevelIncoming: MessageDto[] = []
+
+    for (const item of remoteItems) {
+      if (item.thread_root_id) {
+        const rootId = item.thread_root_id
+        const bucket = localThreadReplies.value[rootId] ?? []
+        const idx = bucket.findIndex(
+          (r) => r.id === item.id || (item.client_msg_id && r.client_msg_id === item.client_msg_id),
+        )
+        const nextBucket =
+          idx >= 0 ? bucket.map((r, i) => (i === idx ? item : r)) : [...bucket, item]
+        localThreadReplies.value = { ...localThreadReplies.value, [rootId]: nextBucket }
+      } else {
+        topLevelIncoming.push(item)
+      }
+    }
+
+    const mergedConv = mergeScopedMessages(existingConv, topLevelIncoming)
+    messages.value = [...others, ...mergedConv]
+
+    const scope = currentScope()
+    if (scope.userId && scope.channelId && convId) {
+      void putScopedMessages({ ...scope, conversationId: convId }, remoteItems).catch((err) => {
+        recordError('message_cache_write_failed', err instanceof Error ? err.message : String(err))
+      })
+    }
+  }
+
+  async function loadMessagesForConversation(convId: string): Promise<void> {
+    if (!convId || !session.accessToken) return
+    const scope = currentScope()
+    const gen = switchGeneration
+    if (scope.userId && scope.channelId && !messages.value.some((m) => m.conversation_id === convId)) {
+      const cached = await getScopedMessages({ ...scope, conversationId: convId }).catch(() => [])
+      if (gen !== switchGeneration) return
+      if (cached.length > 0) mergeMessagesForConversation(convId, cached)
+    }
+    messagesLoading.value = true
+    try {
+      const res = await listConversationMessages(convId, { limit: 100 })
+      if (gen !== switchGeneration) return
+      mergeMessagesForConversation(convId, res.items ?? [])
+      hasMoreBeforeByConvId.value = {
+        ...hasMoreBeforeByConvId.value,
+        [convId]: Boolean(res.has_more_before ?? res.has_more ?? (res.items?.length ?? 0) >= 100),
+      }
+    } catch (err: unknown) {
+      recordError('conv_messages_load_failed', err instanceof Error ? err.message : String(err))
+    } finally {
+      messagesLoading.value = false
+    }
+  }
+
+  async function loadOlderMessages(convId = activeConvId.value): Promise<number> {
+    if (!convId || !session.accessToken || loadingOlderByConvId.value[convId]) return 0
+    const convMsgs = messages.value.filter((m) => m.conversation_id === convId && !m.id.startsWith('local_'))
+    const oldestSeq = convMsgs.reduce((min, m) => Math.min(min, m.seq), Number.POSITIVE_INFINITY)
+    if (!Number.isFinite(oldestSeq) || oldestSeq <= 1) {
+      hasMoreBeforeByConvId.value = { ...hasMoreBeforeByConvId.value, [convId]: false }
+      return 0
+    }
+    loadingOlderByConvId.value = { ...loadingOlderByConvId.value, [convId]: true }
+    try {
+      const res = await listConversationMessages(convId, { before_seq: oldestSeq, limit: 60 })
+      const items = res.items ?? []
+      if (items.length > 0) {
+        mergeMessagesForConversation(convId, items)
+      }
+      hasMoreBeforeByConvId.value = {
+        ...hasMoreBeforeByConvId.value,
+        [convId]: Boolean(res.has_more_before ?? res.has_more ?? items.length >= 60),
+      }
+      return items.length
+    } catch (err: unknown) {
+      recordError('conv_older_messages_failed', err instanceof Error ? err.message : String(err))
+      return 0
+    } finally {
+      loadingOlderByConvId.value = { ...loadingOlderByConvId.value, [convId]: false }
+    }
+  }
+
+  async function catchUpConversationAfterSeq(convId = activeConvId.value): Promise<void> {
+    if (!convId || !session.accessToken) return
+    const scope = currentScope()
+    const gen = switchGeneration
+    const convMsgs = [...messages.value, ...Object.values(localThreadReplies.value).flat()]
+      .filter((m) => m.conversation_id === convId && !m.id.startsWith('local_'))
+    let afterSeq = convMsgs.reduce((max, m) => Math.max(max, m.seq), 0)
+    if (afterSeq === 0 && scope.userId && scope.channelId) {
+      const cursor = await getScopedSyncCursor({ ...scope, conversationId: convId }).catch(() => null)
+      afterSeq = cursor?.lastSeq ?? 0
+    }
+    if (gen !== switchGeneration) return
+    if (afterSeq <= 0) {
+      await loadMessagesForConversation(convId)
+      if (gen === switchGeneration) await replayScopedOutbox(scope)
+      return
+    }
+    try {
+      const res = await listConversationMessages(convId, { after_seq: afterSeq, limit: CATCHUP_GAP_THRESHOLD + 1 })
+      if (gen !== switchGeneration) return
+      const items = res.items ?? []
+      if (items.length > CATCHUP_GAP_THRESHOLD || res.has_more_after) {
+        const fresh = await listConversationMessages(convId, { limit: 100 })
+        if (gen !== switchGeneration) return
+        const others = messages.value.filter((m) => m.conversation_id !== convId)
+        const latest = mergeScopedMessages([], fresh.items ?? [])
+        messages.value = [...others, ...latest]
+        if (scope.userId && scope.channelId) {
+          void putScopedMessages({ ...scope, conversationId: convId }, latest).catch(() => {})
+        }
+        hasMoreBeforeByConvId.value = {
+          ...hasMoreBeforeByConvId.value,
+          [convId]: Boolean(fresh.has_more_before ?? fresh.has_more ?? latest.length >= 100),
+        }
+        outboxGapReloadNotice.value = '已跳过较多离线消息，已为您加载最新窗口'
+      } else if (items.length > 0) {
+        mergeMessagesForConversation(convId, items)
+      }
+      if (gen === switchGeneration) await replayScopedOutbox(scope)
+    } catch {
+      // Non-fatal on offline catch-up
+    }
+  }
+
+  async function jumpToMessageWithAroundSeq(
+    convId: string,
+    messageId: string,
+    targetSeq?: number,
+  ): Promise<JumpMessageResult> {
+    if (convId && convId !== activeConvId.value) {
+      selectConversation(convId)
+    } else if (mainView.value !== 'chat') {
+      mainView.value = 'chat'
+    }
+    const targetConv = convId || activeConvId.value
+    const currentMsgs = messages.value.filter((m) => m.conversation_id === targetConv)
+    const localResult = classifyJumpResult(currentMsgs, messageId, targetSeq, false)
+    if (localResult.state === 'loaded' || localResult.state === 'recalled_or_deleted') {
+      lastJumpNotice.value =
+        localResult.state === 'recalled_or_deleted' ? '目标消息已被撤回或删除' : null
+      return localResult
+    }
+    if (targetSeq && targetSeq > 0 && session.accessToken) {
+      try {
+        const res = await listConversationMessages(targetConv, { around_seq: targetSeq, limit: 60 })
+        if (res.items?.length) {
+          mergeMessagesForConversation(targetConv, res.items)
+        }
+        hasMoreBeforeByConvId.value = {
+          ...hasMoreBeforeByConvId.value,
+          [targetConv]: Boolean(res.has_more_before ?? true),
+        }
+        if (res.target_status === 'recalled') {
+          lastJumpNotice.value = '目标消息已被撤回'
+          return { state: 'recalled_or_deleted', messageId, seq: targetSeq }
+        }
+        const afterMsgs = messages.value.filter((m) => m.conversation_id === targetConv)
+        const resolved = classifyJumpResult(afterMsgs, messageId, targetSeq, true)
+        lastJumpNotice.value =
+          resolved.state === 'recalled_or_deleted'
+            ? '目标消息已被撤回或删除'
+            : resolved.state === 'server_gap'
+              ? '目标消息不存在或已被清理'
+              : null
+        return resolved
+      } catch {
+        lastJumpNotice.value = '无法定位历史消息'
+        return { state: 'server_gap', messageId, seq: targetSeq }
+      }
+    }
+    await loadMessagesForConversation(targetConv)
+    const fallbackMsgs = messages.value.filter((m) => m.conversation_id === targetConv)
+    return classifyJumpResult(fallbackMsgs, messageId, targetSeq, true)
+  }
+
+  async function loadConversationDetails(convId: string): Promise<ConversationDetailDto | null> {
+    if (!convId || !session.accessToken) return null
+    const gen = switchGeneration
+    try {
+      const detail = await getConversationDetail(convId)
+      if (gen !== switchGeneration) return null
+      const idx = conversations.value.findIndex((c) => c.id === convId)
+      if (idx >= 0) {
+        conversations.value[idx] = { ...conversations.value[idx]!, ...detail }
+      }
+      if (detail.members) {
+        conversationMembersByConvId.value = {
+          ...conversationMembersByConvId.value,
+          [convId]: detail.members,
+        }
+        const nextNames = { ...principals.value }
+        const nextAvatars = { ...principalAvatars.value }
+        for (const m of detail.members) {
+          const mid = m.member_id || m.user_id || m.companion_id || m.id
+          if (mid && m.display_name) nextNames[mid] = m.display_name
+          if (mid && m.avatar_url) nextAvatars[mid] = m.avatar_url
+        }
+        principals.value = nextNames
+        principalAvatars.value = nextAvatars
+      }
+      return detail
+    } catch {
+      try {
+        const memRes = await listConversationMembers(convId)
+        if (gen !== switchGeneration) return null
+        conversationMembersByConvId.value = {
+          ...conversationMembersByConvId.value,
+          [convId]: memRes.items ?? [],
+        }
+      } catch {
+        // Non-fatal.
+      }
+      return null
+    }
+  }
+
+  async function refreshWorkerAgents(): Promise<void> {
+    if (!session.accessToken) return
+    const gen = switchGeneration
+    try {
+      const res = await listWorkerAgents()
+      if (gen === switchGeneration) workerAgents.value = res.items ?? []
+    } catch (err) {
+      if (gen === switchGeneration) recordError('agents_load_failed', err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  async function refreshDirectory(q?: string): Promise<void> {
+    if (!session.accessToken) return
+    try {
+      const res = await listDirectoryMembers({ q })
+      directoryMembers.value = res.items ?? []
+      directoryGroups.value = res.groups ?? []
+      const nextNames = { ...principals.value }
+      const nextAvatars = { ...principalAvatars.value }
+      for (const m of directoryMembers.value) {
+        nextNames[m.user_id] = m.display_name || m.handle
+        if (m.avatar_url) nextAvatars[m.user_id] = m.avatar_url
+      }
+      principals.value = nextNames
+      principalAvatars.value = nextAvatars
+    } catch (err: unknown) {
+      recordError('directory_load_failed', err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  async function toggleMemberStar(userId: string): Promise<DirectoryMemberDto | null> {
+    const existing = directoryMembers.value.find((m) => m.user_id === userId)
+    const nextStarred = !(existing?.starred ?? false)
+    const updated = await updateDirectoryMemberPrefs(userId, { starred: nextStarred })
+    const idx = directoryMembers.value.findIndex((m) => m.user_id === userId)
+    if (idx >= 0) directoryMembers.value[idx] = updated
+    return updated
+  }
+
+  const hydratedEntryId = ref<string>('')
+  let switchGeneration = 0
+
+  async function hydrateWorkspace(expectedGen?: number): Promise<void> {
+    if (!session.accessToken) return
+    const gen = expectedGen ?? ++switchGeneration
+    hydrating.value = true
+    workspaceError.value = null
+    const entry = activeChannelEntry.value
+    const targetBaseUrl = entry?.baseUrl ?? ''
+    const targetToken = entry?.accessToken || session.accessToken
+    try {
+      const initialScope = getActiveCacheScope({
+        serverOrigin: targetBaseUrl,
+        userId: entry?.userId || session.userId || '',
+        channelId: entry?.channelId || activeChannelId.value,
+      })
+      if (conversations.value.length === 0 && initialScope.userId && initialScope.channelId) {
+        const cachedConvs = await getScopedConversations(initialScope).catch(() => [])
+        if (cachedConvs.length > 0 && gen === switchGeneration) {
+          conversations.value = cachedConvs as ConversationDetailDto[]
+        }
+      }
+
+      const [chanRes, convsRes, spacesRes, meRes] = await Promise.all([
+        getPrimaryChannel({ baseUrl: targetBaseUrl, token: targetToken }),
+        listConversations({ baseUrl: targetBaseUrl, token: targetToken }),
+        listSpaces({ baseUrl: targetBaseUrl, token: targetToken }).catch(() => ({ items: [] })),
+        getAuthMe(targetToken, targetBaseUrl).catch(() => null),
+      ])
+
+      if (gen !== switchGeneration) return
+
+      // Sync target server's authoritative role & identity (R4 P2-1: zero role bleed across servers)
+      if (meRes) {
+        currentAuthUser.value = meRes.user
+        currentBaseRole.value = meRes.base_role || 'member'
+        currentRoleTagIds.value = meRes.role_tag_ids ?? []
+        const meUser = meRes.user as typeof meRes.user & { status_text?: string }
+        const { updateProfile } = useUserProfile()
+        updateProfile({
+          displayName: meUser.display_name || meUser.handle || 'User',
+          avatar: meUser.avatar_url ?? '',
+          ...(typeof meUser.status_text === 'string' ? { bio: meUser.status_text } : {}),
+        })
+      }
+
+      const resolvedBackendSpaceId =
+        spacesRes?.items?.[0]?.id ||
+        (convsRes.items ?? []).find((c) => c.space_id && !isRegistrySpaceKey(c.space_id))?.space_id ||
+        (entry?.spaceId && !isRegistrySpaceKey(entry.spaceId) ? entry.spaceId : '') ||
+        chanRes?.channel?.id ||
+        ''
+      backendSpaceId.value = resolvedBackendSpaceId
+
+      if (chanRes?.channel) {
+        channels.value = [chanRes.channel]
+        hydrateStyleOverridesForChannels([chanRes.channel])
+        if (session.channelId !== chanRes.channel.id) {
+          session.saveChannelTicket(chanRes.channel.id, session.channelTicket ?? '', 0)
+        }
+        if (entry) {
+          updateChannelEntryStatus(entry.id, {
+            name: chanRes.channel.name || entry.name,
+            description: chanRes.channel.description ?? entry.description,
+            channelId: chanRes.channel.id,
+            spaceId: resolvedBackendSpaceId || entry.spaceId,
+            ...(meRes?.user?.display_name ? { displayName: meRes.user.display_name } : {}),
+            ...(meRes?.user?.handle ? { handle: meRes.user.handle } : {}),
+            online: true,
+            lastError: null,
+          })
+        }
+      }
+
+      if (joinedChannels.value.length > 0) {
+        syncSpacesFromRegistry()
+      } else {
+        const realSpaces: DenvSpace[] = [{ id: 'home', name: 'Home', kind: 'home' }]
+        if (chanRes?.channel) {
+          realSpaces.push({
+            id: chanRes.channel.id,
+            name: chanRes.channel.name,
+            kind: 'channel',
+            description: chanRes.channel.description,
+          })
+        }
+        spaces.value = realSpaces
+      }
+
+      conversations.value = (convsRes.items ?? []).filter((c) => !c.archived)
+      hydratedEntryId.value = entry?.id ?? ''
+      const hydratedScope = getActiveCacheScope({
+        serverOrigin: targetBaseUrl,
+        userId: meRes?.user?.id || entry?.userId || session.userId || '',
+        channelId: chanRes?.channel?.id || entry?.channelId || activeChannelId.value,
+      })
+      if (hydratedScope.userId && hydratedScope.channelId) {
+        void putScopedConversations(hydratedScope, conversations.value).catch(() => {})
+        void refreshOutbox(hydratedScope)
+      }
+
+      if (currentAuthUser.value) {
+        principals.value[currentAuthUser.value.id] =
+          currentAuthUser.value.display_name || currentAuthUser.value.handle
+        if (currentAuthUser.value.avatar_url) {
+          principalAvatars.value[currentAuthUser.value.id] = currentAuthUser.value.avatar_url
+        }
+      }
+
+      // Determine active space & conversation
+      const savedSpace = safeStorageGet(ACTIVE_SPACE_STORAGE_KEY)
+      const savedConv = safeStorageGet(ACTIVE_CONV_STORAGE_KEY)
+      const activeEntrySpaceId = entry?.id || spaces.value.find((s) => s.kind !== 'home')?.id || 'home'
+
+      if (savedSpace === 'home') {
+        activeSpaceId.value = 'home'
+        mainView.value = 'home'
+      } else {
+        activeSpaceId.value = activeEntrySpaceId
+        mainView.value = 'chat'
+      }
+
+      if (savedConv && conversations.value.some((c) => c.id === savedConv)) {
+        activeConvId.value = savedConv
+      } else {
+        const firstConv = conversations.value[0]
+        activeConvId.value = firstConv ? firstConv.id : ''
+      }
+
+      // Parallel hydration of active conversation messages, directory, work items, and Office bridge
+      await Promise.all([
+        activeConvId.value ? loadMessagesForConversation(activeConvId.value) : Promise.resolve(),
+        activeConvId.value ? loadConversationDetails(activeConvId.value) : Promise.resolve(),
+        refreshDirectory(),
+        loadOfficeBridgeState(resolvedBackendSpaceId || undefined),
+        refreshWorkerAgents(),
+        loadWorkViews(),
+      ])
+
+      if (gen !== switchGeneration) return
+
+      // Fallback role sync from directory if /auth/me was unavailable during switch
+      if (!meRes && selfUserId.value) {
+        const selfDir = directoryMembers.value.find((m) => m.user_id === selfUserId.value)
+        if (selfDir?.base_role) {
+          currentBaseRole.value = selfDir.base_role
+        }
+      }
+
+      // Connect real-time Office Bridge SSE against the active channel server (Authorization header only!)
+      setOfficeBridgeCallbacks({
+        onMessageSyncNeeded: (convId) => {
+          void loadMessagesForConversation(convId)
+        },
+        onCompanionAddedToGroup: (convId) => {
+          void loadConversationDetails(convId)
+        },
+        onRosterUpdated: (list) => {
+          syncPrincipalsFromCompanions(list)
+        },
+      })
+      startOfficeBridgeEvents(targetBaseUrl, targetToken)
+      void startAdapter({
+        baseUrl: targetBaseUrl,
+        channelId: chanRes?.channel?.id || entry?.channelId || activeChannelId.value,
+        token: targetToken,
+      })
+    } catch (err: unknown) {
+      if (gen !== switchGeneration) return
+      const msg = err instanceof Error ? err.message : String(err)
+      workspaceError.value = msg
+      if (entry) {
+        updateChannelEntryStatus(entry.id, { online: false, lastError: msg })
+      }
+      recordError('workspace_hydrate_failed', msg)
+    } finally {
+      if (gen === switchGeneration) {
+        hydrating.value = false
+      }
+    }
+  }
+
+  async function switchChannelEntry(entryId: string): Promise<boolean> {
+    const entry = findJoinedChannelById(entryId)
+    if (!entry) return false
+    const gen = ++switchGeneration
+    setActiveChannelEntry(entry.id)
+    activeSpaceId.value = entry.id
+    safeStorageSet(ACTIVE_SPACE_STORAGE_KEY, entry.id)
+    mainView.value = 'chat'
+
+    // Swap active session credentials & restart real-time streams (SSE + WS worker) for this server
+    const prevScope = currentScope()
+    stopOfficeBridgeEvents()
+    await stopOutboxAndPurgeScope(prevScope).catch(() => {})
+    typingUsersByConvId.value = {}
+    await stopAdapter()
+    if (gen !== switchGeneration) return false
+
+    session.saveAuth(entry.accessToken, entry.refreshToken, entry.userId)
+    session.saveChannelTicket(entry.channelId || '', '', 0)
+    // Reset role immediately before target server's /auth/me returns (R4 P2-1: zero admin role bleed)
+    currentBaseRole.value = 'member'
+    currentRoleTagIds.value = []
+    if (entry.userId) {
+      currentAuthUser.value = {
+        id: entry.userId,
+        handle: entry.handle || entry.userId,
+        display_name: entry.displayName || entry.handle || 'User',
+        email: '',
+        created_at: 0,
+      } as unknown as typeof currentAuthUser.value
+    }
+
+    // Clear per-channel state before hydrating the target server
+    backendSpaceId.value = entry.spaceId && !isRegistrySpaceKey(entry.spaceId) ? entry.spaceId : ''
+    conversations.value = []
+    messages.value = []
+    directoryMembers.value = []
+    workerAgents.value = []
+    conversationMembersByConvId.value = {}
+    localThreadReplies.value = {}
+    activeConvId.value = ''
+    closeThread()
+    closeWorkItemDetail(false)
+    quotedMessage.value = null
+    editingMessageId.value = null
+
+    await hydrateWorkspace(gen)
+    if (gen !== switchGeneration) return false
+    return true
+  }
+
+  function resetWorkspace(): void {
+    switchGeneration += 1
+    const prevScope = currentScope()
+    stopOfficeBridgeEvents()
+    void stopOutboxAndPurgeScope(prevScope).catch(() => {})
+    typingUsersByConvId.value = {}
+    if (typingCleanupTimer) {
+      clearInterval(typingCleanupTimer)
+      typingCleanupTimer = null
+    }
+    void stopAdapter()
+    spaces.value = [{ id: 'home', name: 'Home', kind: 'home' }]
+    channels.value = []
+    conversations.value = []
+    messages.value = []
+    directoryMembers.value = []
+    workerAgents.value = []
+    directoryGroups.value = []
+    conversationMembersByConvId.value = {}
+    principals.value = {}
+    principalAvatars.value = {}
+    activeSpaceId.value = 'home'
+    activeConvId.value = ''
+    mainView.value = 'chat'
+    closeThread()
+    closeWorkItemDetail(false)
+    quotedMessage.value = null
+    editingMessageId.value = null
+  }
+
+  async function createRealSpace(name: string, description = ''): Promise<DenvSpace> {
+    const created = await createSpace({ name: name.trim(), description: description.trim() || undefined })
+    const space: DenvSpace = {
+      id: created.id,
+      name: created.name,
+      kind: 'channel',
+      description: created.description,
+    }
+    if (!spaces.value.some((s) => s.id === space.id)) {
+      spaces.value.push(space)
+    }
+    // Reload conversations in case the server auto-created a default conversation for this space
+    try {
+      const convRes = await listConversations()
+      conversations.value = (convRes.items ?? []).filter((c) => !c.archived)
+    } catch {
+      // Non-fatal.
+    }
+    selectSpace(space.id)
+    return space
+  }
+
+  async function createRealConversation(input: {
+    title: string
+    kind: ConversationKind
+    visibility?: ConversationVisibility
+    spaceId?: string
+    topic?: string
+    userIds?: string[]
+    companionIds?: string[]
+  }): Promise<ConversationDetailDto> {
+    const targetSpaceId =
+      input.spaceId && input.spaceId !== 'home' && !isRegistrySpaceKey(input.spaceId)
+        ? input.spaceId
+        : activeBackendSpaceId.value
+
+    const workerIds = new Set(workerAgents.value.map((agent) => agent.id))
+    const officeIds = input.companionIds?.filter((id) => !workerIds.has(id)) ?? []
+    const memberRefs = input.companionIds?.filter((id) => workerIds.has(id)).map((id) => ({ kind: 'agent' as const, id }))
+    const created = await createConversation({
+      title: input.title.trim(),
+      kind: input.kind,
+      visibility: input.visibility ?? (input.kind === 'member_dm' || input.kind === 'agent_dm' ? 'private' : 'members'),
+      space_id: targetSpaceId,
+      topic: input.topic?.trim() || undefined,
+      member_user_ids: input.userIds?.length ? input.userIds : undefined,
+      member_refs: memberRefs?.length ? memberRefs : undefined,
+      companion_ids: officeIds.length ? officeIds : undefined,
+      allowed_companion_ids: input.companionIds?.length ? input.companionIds : undefined,
+      companion_policy: input.companionIds?.length ? 'allowlist' : 'all',
+    })
+
+    if ((input.userIds?.length || officeIds.length) && created.id) {
+      try {
+        const memRes = await addConversationMembers(created.id, {
+          user_ids: input.userIds?.length ? input.userIds : undefined,
+          companion_ids: officeIds.length ? officeIds : undefined,
+        })
+        conversationMembersByConvId.value = {
+          ...conversationMembersByConvId.value,
+          [created.id]: memRes.members ?? [],
+        }
+      } catch {
+        // Members may already have been added by createConversation.
+      }
+    }
+
+    if (!conversations.value.some((c) => c.id === created.id)) {
+      conversations.value.unshift(created)
+    }
+    const convSpace = created.space_id || targetSpaceId || primarySpaceId.value
+    if (convSpace && activeSpaceId.value !== convSpace && spaces.value.some((s) => s.id === convSpace)) {
+      activeSpaceId.value = convSpace
+    }
+    selectConversation(created.id)
+    return created
+  }
+
+  async function updateConversationSettings(
+    convId: string,
+    patch: {
+      title?: string
+      topic?: string
+      description?: string
+      allowed_companion_ids?: string[]
+      companion_policy?: CompanionPolicy
+    },
+  ): Promise<ConversationDetailDto> {
+    const updated = await patchConversation(convId, patch)
+    const idx = conversations.value.findIndex((c) => c.id === convId)
+    if (idx >= 0) {
+      conversations.value[idx] = { ...conversations.value[idx]!, ...updated }
+    }
+    if (updated.members) {
+      conversationMembersByConvId.value = {
+        ...conversationMembersByConvId.value,
+        [convId]: updated.members,
+      }
+    }
+    return updated
+  }
+
+  async function addMembersToConversation(
+    convId: string,
+    userIds: string[],
+    companionIds: string[],
+    emitNotice = false,
+  ): Promise<ConversationMemberDetailDto[]> {
+    const workerIds = new Set(workerAgents.value.map((agent) => agent.id))
+    const res = await addConversationMembers(convId, {
+      user_ids: userIds.length ? userIds : undefined,
+      members: companionIds.map((id) => ({ id, kind: workerIds.has(id) ? 'agent' : 'companion' })),
+      emit_notice: emitNotice || companionIds.length > 0,
+    })
+    const members = res.members ?? []
+    conversationMembersByConvId.value = {
+      ...conversationMembersByConvId.value,
+      [convId]: members,
+    }
+    if (res.notice_message) {
+      const exists = messages.value.some((m) => m.id === res.notice_message!.id)
+      if (!exists) {
+        messages.value.push(res.notice_message)
+      }
+    }
+    return members
+  }
+
+  async function removeMemberFromConversation(convId: string, memberId: string): Promise<void> {
+    await removeConversationMember(convId, memberId)
+    const prev = conversationMembersByConvId.value[convId] ?? []
+    conversationMembersByConvId.value = {
+      ...conversationMembersByConvId.value,
+      [convId]: prev.filter(
+        (m) =>
+          m.member_id !== memberId &&
+          m.id !== memberId &&
+          m.user_id !== memberId &&
+          m.companion_id !== memberId,
+      ),
+    }
+  }
+
+  async function openMemberDm(
+    userId: string,
+    fallbackName?: string,
+    targetChannelEntryId?: string,
+  ): Promise<ConversationDetailDto | null> {
+    if (!userId) return null
+
+    // Multi-server DM routing: if triggered from Home Global Directory for a member
+    // belonging to another joined channel server, switch to that server first!
+    if (targetChannelEntryId && targetChannelEntryId !== activeChannelEntryId.value) {
+      const switched = await switchChannelEntry(targetChannelEntryId)
+      if (!switched) return null
+    } else if (activeSpaceId.value === 'home' && activeChannelEntryId.value) {
+      activeSpaceId.value = activeChannelEntryId.value
+    }
+
+    const member = directoryMembers.value.find((m) => m.user_id === userId)
+    const title = member?.display_name || fallbackName || principalName(userId)
+
+    // Check existing conversation first
+    const existing = conversations.value.find(
+      (c) =>
+        (c.kind === 'member_dm' && (c.id === member?.dm_conversation_id || c.title === title)) ||
+        (member?.dm_conversation_id && c.id === member.dm_conversation_id),
+    )
+    if (existing) {
+      selectConversation(existing.id)
+      return existing
+    }
+
+    if (session.accessToken) {
+      // Official Cloud Control Server routes directly to global DM (/api/v1/dms)
+      if (activeChannelEntry.value?.hostMode === 'official') {
+        const dm = await createDirectDm({
+          kind: 'direct',
+          member_user_ids: [userId],
+          target_user_id: userId,
+        })
+        if (dm?.id) {
+          const normalized: ConversationDetailDto = {
+            ...dm,
+            kind: dm.kind || 'member_dm',
+            title: dm.title || title,
+            channel_id: dm.channel_id || activeChannelId.value,
+          }
+          if (!conversations.value.some((c) => c.id === normalized.id)) {
+            conversations.value.unshift(normalized)
+          }
+          selectConversation(normalized.id)
+          return normalized
+        }
+        return null
+      }
+
+      try {
+        const created = await createConversation({
+          kind: 'member_dm',
+          title,
+          visibility: 'private',
+          space_id: activeBackendSpaceId.value,
+          member_user_ids: [userId],
+        })
+        await addConversationMembers(created.id, { user_ids: [userId] }).catch(() => {})
+        if (!conversations.value.some((c) => c.id === created.id)) {
+          conversations.value.unshift(created)
+        }
+        selectConversation(created.id)
+        return created
+      } catch (err: unknown) {
+        // P2-10: Only fall back to legacy /api/v1/dms on explicit 404 or 501.
+        // Propagate 401/403/409/5xx/network errors directly!
+        const isNotImplemented =
+          err instanceof ApiRequestError && (err.status === 404 || err.status === 501)
+        if (!isNotImplemented) {
+          workspaceError.value = err instanceof Error ? err.message : String(err)
+          throw err
+        }
+        const dm = await createDirectDm({
+          kind: 'direct',
+          member_user_ids: [userId],
+          target_user_id: userId,
+        })
+        if (dm?.id) {
+          const normalized: ConversationDetailDto = {
+            ...dm,
+            kind: dm.kind || 'member_dm',
+            title: dm.title || title,
+            channel_id: dm.channel_id || activeChannelId.value,
+          }
+          if (!conversations.value.some((c) => c.id === normalized.id)) {
+            conversations.value.unshift(normalized)
+          }
+          selectConversation(normalized.id)
+          return normalized
+        }
+      }
+    }
+    return null
+  }
+
+  const repliesByRoot = computed(() => {
+    const index = new Map<string, MessageDto[]>()
+    for (const message of messages.value) {
+      if (!message.thread_root_id) continue
+      const bucket = index.get(message.thread_root_id)
+      if (bucket) bucket.push(message)
+      else index.set(message.thread_root_id, [message])
+    }
+    return index
+  })
+
+  function repliesForRoot(rootId: string): MessageDto[] {
+    const serverReplies = thread.value?.root_message.id === rootId ? thread.value.replies : []
+    const localReplies = localThreadReplies.value[rootId] ?? []
+    const wireReplies = repliesByRoot.value.get(rootId) ?? []
+    const merged: MessageDto[] = []
+    const seenIds = new Set<string>()
+    const seenClientIds = new Set<string>()
+
+    for (const item of [...serverReplies, ...wireReplies, ...localReplies]) {
+      if (seenIds.has(item.id) || (item.client_msg_id && seenClientIds.has(item.client_msg_id))) {
+        continue
+      }
+      seenIds.add(item.id)
+      if (item.client_msg_id) seenClientIds.add(item.client_msg_id)
+      merged.push(item)
+    }
+    return merged.sort((a, b) => a.created_at - b.created_at || a.seq - b.seq)
+  }
+
+  const topicSummariesByMsgId = computed<Record<string, ChatTopicSummary>>(() => {
+    const map: Record<string, ChatTopicSummary> = {}
+    for (const msg of activeMessages.value) {
+      const replies = repliesForRoot(msg.id)
+      const explicitTitle =
+        topicTitles.value[msg.id]
+        ?? (typeof msg.payload_json?.topic_title === 'string' ? msg.payload_json.topic_title : null)
+      if (replies.length === 0 && !explicitTitle) continue
+
+      const participantsMap = new Map<string, ChatTopicParticipant>()
+      for (const reply of replies) {
+        if (participantsMap.has(reply.sender_id)) continue
+        const profile = resolveAuthorProfile(reply)
+        participantsMap.set(reply.sender_id, {
+          id: profile.id,
+          name: profile.name,
+          avatar: profile.avatar,
+          kind: profile.kind,
+        })
+      }
+      if (participantsMap.size === 0) {
+        const rootProfile = resolveAuthorProfile(msg)
+        participantsMap.set(rootProfile.id, {
+          id: rootProfile.id,
+          name: rootProfile.name,
+          avatar: rootProfile.avatar,
+          kind: rootProfile.kind,
+        })
+      }
+
+      const lastReply = replies[replies.length - 1] ?? null
+      map[msg.id] = {
+        topicId: msg.id,
+        rootMessageId: msg.id,
+        title: explicitTitle,
+        replyCount: replies.length,
+        participants: [...participantsMap.values()],
+        lastReplyPreview: lastReply?.body_text.trim().slice(0, 120) ?? null,
+        lastReplyAt: lastReply?.created_at ?? null,
+      }
+    }
+    return map
+  })
+
+  const activeTopicRootMessage = computed<MessageDto | null>(() => {
+    const rootId = threadRootId.value
+    if (!rootId) return null
+    if (thread.value?.root_message && thread.value.root_message.id === rootId) {
+      return thread.value.root_message
+    }
+    return messages.value.find((m) => m.id === rootId) ?? null
+  })
+
+  const activeTopicReplies = computed<MessageDto[]>(() => {
+    const rootId = threadRootId.value
+    if (!rootId) return []
+    return repliesForRoot(rootId)
+  })
+
+  const activeTopicLinkedWorkItems = computed<WorkItemDto[]>(() =>
+    thread.value?.root_message.id === threadRootId.value ? thread.value.linked_work_items : [],
+  )
+
+  const activeTopicTitle = computed<string | null>(() => {
+    const rootId = threadRootId.value
+    if (!rootId) return null
+    const stored = topicTitles.value[rootId]
+    if (stored) return stored
+    const root = activeTopicRootMessage.value
+    const fromPayload = root?.payload_json?.topic_title
+    return typeof fromPayload === 'string' && fromPayload.trim() ? fromPayload.trim() : null
+  })
+
+  const isTopicFocusMode = computed(() =>
+    topicViewMode.value === 'focus' && threadRootId.value !== null,
+  )
+
+  const isTopicDrawerOpen = computed(() =>
+    topicViewMode.value === 'drawer' && threadRootId.value !== null,
+  )
+
+  const activeWorkItem = computed<WorkItemDto | null>(() => {
+    const id = activeWorkItemId.value
+    if (!id) return null
+    return (
+      workItems.value.find((item) => item.id === id) ??
+      activeTopicLinkedWorkItems.value.find((item) => item.id === id) ??
+      null
+    )
+  })
+
+  const isWorkItemFocusMode = computed(
+    () => workItemViewMode.value === 'focus' && activeWorkItemId.value !== null,
+  )
+
+  const isWorkItemDrawerOpen = computed(
+    () => workItemViewMode.value === 'drawer' && activeWorkItemId.value !== null,
+  )
+
+  const hasActiveFocusLayer = computed(
+    () => isTopicFocusMode.value || isWorkItemFocusMode.value,
+  )
+
+  function saveChatScrollTop(convId: string, scrollTop: number): void {
+    if (!convId || !Number.isFinite(scrollTop)) return
+    savedChatScrollTopByConv.value = {
+      ...savedChatScrollTopByConv.value,
+      [convId]: Math.max(0, Math.round(scrollTop)),
+    }
+  }
+
+  function getSavedChatScrollTop(convId: string): number | null {
+    const val = savedChatScrollTopByConv.value[convId]
+    return typeof val === 'number' && Number.isFinite(val) ? val : null
+  }
+
+  function clearSavedChatScrollTop(convId: string): void {
+    if (!(convId in savedChatScrollTopByConv.value)) return
+    const next = { ...savedChatScrollTopByConv.value }
+    delete next[convId]
+    savedChatScrollTopByConv.value = next
+  }
+
+  function selectSpace(spaceId: string): void {
+    activeSpaceId.value = spaceId
+    safeStorageSet(ACTIVE_SPACE_STORAGE_KEY, spaceId)
+    closeThread()
+    closeWorkItemDetail(false)
+    quotedMessage.value = null
+    editingMessageId.value = null
+    if (spaceId === 'home') {
+      mainView.value = 'home'
+      if (joinedChannels.value.length > 0) {
+        void refreshGlobalDirectory()
+      }
+      return
+    }
+    // If selecting a multi-server joined channel that isn't currently hydrated, switch servers!
+    if (findJoinedChannelById(spaceId) && hydratedEntryId.value !== spaceId) {
+      void switchChannelEntry(spaceId)
+      return
+    }
+    mainView.value = 'chat'
+    const first = conversations.value.find((c) => !c.archived && convBelongsToSpace(c, spaceId))
+    if (first) {
+      selectConversation(first.id)
+    } else {
+      activeConvId.value = ''
+    }
+  }
+
+  function selectConversation(convId: string): void {
+    activeConvId.value = convId
+    safeStorageSet(ACTIVE_CONV_STORAGE_KEY, convId)
+    mainView.value = 'chat'
+    if (workItemViewMode.value === 'focus') {
+      closeWorkItemDetail(false)
+    }
+    quotedMessage.value = null
+    editingMessageId.value = null
+    if (threadRootId.value) {
+      const root = messages.value.find((m) => m.id === threadRootId.value)
+      if (!root || root.conversation_id !== convId) closeThread()
+    }
+    if (session.accessToken) {
+      void loadMessagesForConversation(convId)
+      void loadConversationDetails(convId)
+    }
+  }
+
+  function openDirectory(): void {
+    selectSpace('home')
+  }
+
+  function togglePinConversation(convId: string): boolean {
+    const conv = conversations.value.find((c) => c.id === convId)
+    if (!conv) return false
+    conv.pinned = !conv.pinned
+    conv.updated_at = Date.now()
+    return conv.pinned
+  }
+
+  function toggleMuteConversation(convId: string): boolean {
+    const conv = conversations.value.find((c) => c.id === convId)
+    if (!conv) return false
+    conv.muted = !conv.muted
+    conv.updated_at = Date.now()
+    return conv.muted
+  }
+
+  function markConversationRead(convId: string): void {
+    const conv = conversations.value.find((c) => c.id === convId)
+    if (!conv) return
+    const nextSeq = Math.max(conv.read_seq, conv.last_seq)
+    conv.read_seq = nextSeq
+    conv.mention_unread = 0
+    if (session.accessToken && nextSeq > 0) {
+      void postConversationReadAck(convId, nextSeq).catch(() => {})
+    }
+  }
+
+  function renameConversation(convId: string, nextTitle: string): boolean {
+    const trimmed = nextTitle.trim()
+    if (!trimmed) return false
+    const conv = conversations.value.find((c) => c.id === convId)
+    if (!conv) return false
+    conv.title = trimmed
+    conv.updated_at = Date.now()
+    if (session.accessToken) {
+      void patchConversation(convId, { title: trimmed }).catch(() => {})
+    }
+    return true
+  }
+
+  function leaveConversation(convId: string): boolean {
+    const idx = conversations.value.findIndex((c) => c.id === convId)
+    if (idx < 0) return false
+    const removed = conversations.value[idx]!
+    conversations.value.splice(idx, 1)
+
+    if (session.accessToken && selfUserId.value) {
+      void removeConversationMember(convId, selfUserId.value).catch(() => {})
+    }
+
+    if (threadRootId.value) {
+      const root = messages.value.find((m) => m.id === threadRootId.value)
+      if (!root || root.conversation_id === convId) {
+        closeThread()
+      }
+    }
+
+    if (activeConvId.value === convId) {
+      const nextInSpace = conversations.value.find((c) => c.channel_id === removed.channel_id)
+      if (nextInSpace) {
+        activeConvId.value = nextInSpace.id
+      } else {
+        const fallback = conversations.value[0]
+        if (fallback) {
+          activeSpaceId.value = fallback.space_id || fallback.channel_id
+          activeConvId.value = fallback.id
+        } else {
+          activeConvId.value = ''
+          activeSpaceId.value = 'home'
+          mainView.value = 'home'
+        }
+      }
+    }
+    return true
+  }
+
+  function openAgentDm(agentId: string, targetChannelEntryId?: string): ConversationDto | null {
+    if (targetChannelEntryId && targetChannelEntryId !== activeChannelEntryId.value) {
+      void switchChannelEntry(targetChannelEntryId).then((ok) => {
+        if (ok) openAgentDm(agentId)
+      })
+      return null
+    }
+    if (activeSpaceId.value === 'home' && activeChannelEntryId.value) {
+      activeSpaceId.value = activeChannelEntryId.value
+    }
+
+    const comp = syncedCompanions.value.find((c) => c.companion_id === agentId)
+    const agentName = comp?.name || principalName(agentId)
+    const existing = conversations.value.find(
+      (c) =>
+        c.kind === 'agent_dm' &&
+        (c.allowed_companion_ids?.includes(agentId) ||
+          c.id === `cnv_agent_${agentId}` ||
+          (conversationMembersByConvId.value[c.id] ?? c.members)?.some((m) =>
+            (m.member_kind === 'agent' || m.member_kind === 'companion') && m.member_id === agentId)),
+    )
+    if (existing) {
+      markConversationRead(existing.id)
+      selectConversation(existing.id)
+      return existing
+    }
+
+    if (session.accessToken) {
+      void createRealConversation({
+        title: agentName,
+        kind: 'agent_dm',
+        visibility: 'private',
+        companionIds: [agentId],
+      }).catch((err: unknown) => {
+        recordError('agent_dm_create_failed', err instanceof Error ? err.message : String(err))
+      })
+      return null
+    }
+
+    const channelId = activeChannelId.value || channels.value[0]?.id || ''
+    const now = Date.now()
+    const created: ConversationDetailDto = {
+      id: `cnv_agent_${agentId}`,
+      channel_id: channelId,
+      kind: 'agent_dm',
+      title: agentName,
+      visibility: 'private',
+      last_seq: 0,
+      read_seq: 0,
+      mention_unread: 0,
+      last_preview_text: '',
+      last_message_at: now,
+      pinned: false,
+      muted: false,
+      created_at: now,
+      updated_at: now,
+      allowed_companion_ids: [agentId],
+      companion_policy: 'allowlist',
+    }
+    conversations.value.unshift(created)
+    if (channelId) activeSpaceId.value = channelId
+    selectConversation(created.id)
+    return created
+  }
+
+  function openChatView(): void {
+    mainView.value = 'chat'
+    if (workItemViewMode.value === 'focus') {
+      activeWorkItemId.value = null
+      workItemViewMode.value = 'closed'
+    }
+  }
+
+  function openWorkCenter(): void {
+    mainView.value = 'work'
+    if (topicViewMode.value === 'focus') topicViewMode.value = 'drawer'
+    if (workItemViewMode.value === 'focus') {
+      activeWorkItemId.value = null
+      workItemViewMode.value = 'closed'
+    }
+    void Promise.all([
+      loadProjects(activeBackendSpaceId.value),
+      activeBackendSpaceId.value ? loadSpaceCatalog(activeBackendSpaceId.value) : Promise.resolve(),
+    ])
+  }
+
+  function openCanvasView(boardId?: string): void {
+    if (boardId) {
+      activeCanvasBoardId.value = boardId
+    } else if (!activeCanvasBoardId.value) {
+      const sp = activeBackendSpaceId.value || activeChannelId.value || 'default'
+      activeCanvasBoardId.value = `brd_${sp}`
+    }
+    mainView.value = 'canvas'
+    if (topicViewMode.value === 'focus') topicViewMode.value = 'drawer'
+    if (workItemViewMode.value === 'focus') {
+      activeWorkItemId.value = null
+      workItemViewMode.value = 'closed'
+    }
+  }
+
+  function openAutomationView(): void {
+    mainView.value = 'automation'
+    if (topicViewMode.value === 'focus') topicViewMode.value = 'drawer'
+    if (workItemViewMode.value === 'focus') {
+      activeWorkItemId.value = null
+      workItemViewMode.value = 'closed'
+    }
+    void Promise.all([
+      loadProjects(activeBackendSpaceId.value),
+      loadOfficeBridgeState(activeBackendSpaceId.value),
+      activeBackendSpaceId.value ? loadSpaceCatalog(activeBackendSpaceId.value) : Promise.resolve(),
+    ])
+  }
+
+  function openWorkThreadInChat(convId: string, threadId: string): void {
+    selectConversation(convId)
+    activeWorkThreadId.value = threadId
+    mainView.value = 'chat'
+    void loadConversationWorkThreads(convId)
+  }
+
+  function openChannelMembers(): void {
+    mainView.value = 'members'
+    if (topicViewMode.value === 'focus') topicViewMode.value = 'drawer'
+    if (workItemViewMode.value === 'focus') {
+      activeWorkItemId.value = null
+      workItemViewMode.value = 'closed'
+    }
+    void Promise.all([
+      refreshDirectory(),
+      refreshWorkerAgents(),
+      loadOfficeBridgeState(activeBackendSpaceId.value),
+    ])
+  }
+
+  function openActionInbox(): void {
+    mainView.value = 'inbox'
+    if (topicViewMode.value === 'focus') topicViewMode.value = 'drawer'
+    if (workItemViewMode.value === 'focus') {
+      activeWorkItemId.value = null
+      workItemViewMode.value = 'closed'
+    }
+  }
+
+  async function setConversationNotificationPref(
+    convId: string,
+    preference: ConversationNotificationPref,
+  ): Promise<boolean> {
+    const conv = conversations.value.find((c) => c.id === convId)
+    const prevPref = conv?.notification_pref
+    const prevMuted = conv?.muted
+    if (conv) {
+      conv.notification_pref = preference
+      conv.muted = preference === 'muted'
+    }
+    if (!session.accessToken) return true
+    try {
+      const res = await putConversationNotificationPref(convId, preference)
+      if (conv) {
+        conv.notification_pref = res.preference
+        conv.muted = res.muted
+      }
+      return true
+    } catch (err: unknown) {
+      if (conv) {
+        conv.notification_pref = prevPref
+        conv.muted = Boolean(prevMuted)
+      }
+      recordError('notification_pref_failed', err instanceof Error ? err.message : String(err))
+      return false
+    }
+  }
+
+  function applyReadAckSync(payload: {
+    conversation_id?: string
+    last_read_seq?: number
+    source_device_id?: string
+  }): void {
+    const convId = (payload.conversation_id || '').trim()
+    const nextSeq = Number(payload.last_read_seq ?? 0)
+    if (!convId || !Number.isFinite(nextSeq) || nextSeq <= 0) return
+    if (payload.source_device_id && payload.source_device_id === deviceId()) return
+    const conv = conversations.value.find((c) => c.id === convId)
+    if (!conv) return
+    const monotonicSeq = Math.max(conv.read_seq ?? 0, nextSeq)
+    conv.read_seq = monotonicSeq
+    if (monotonicSeq >= conv.last_seq) {
+      conv.mention_unread = 0
+    }
+    const scope = currentScope()
+    if (scope.userId && scope.channelId) {
+      void putScopedSyncCursor({ ...scope, conversationId: convId }, { lastReadSeq: monotonicSeq }).catch(() => {})
+    }
+  }
+
+  const globalUnreadSummary = computed(() => {
+    let totalUnread = 0
+    let totalMentions = 0
+    for (const c of conversations.value) {
+      if (c.muted || c.notification_pref === 'muted') continue
+      const unread = Math.max(0, (c.last_seq ?? 0) - (c.read_seq ?? 0))
+      const mentions = Math.max(0, c.mention_unread ?? 0)
+      if (c.notification_pref === 'mentions') {
+        totalUnread += mentions
+      } else {
+        totalUnread += unread
+      }
+      totalMentions += mentions
+    }
+    return { count: totalUnread, hasMention: totalMentions > 0, mentionCount: totalMentions }
+  })
+
+  function applySelfProfileSync(updated: {
+    id: string
+    handle?: string
+    display_name?: string
+    avatar_url?: string
+    status_text?: string
+  }): void {
+    const uid = updated.id || selfUserId.value
+    const nextName = (updated.display_name ?? '').trim()
+    const nextAvatar = updated.avatar_url ?? ''
+    const nextStatus = updated.status_text
+
+    if (uid && nextName) {
+      principals.value = { ...principals.value, [uid]: nextName }
+    }
+    if (uid) {
+      const nextAvatars = { ...principalAvatars.value }
+      if (nextAvatar) nextAvatars[uid] = nextAvatar
+      else delete nextAvatars[uid]
+      principalAvatars.value = nextAvatars
+    }
+    if (uid && directoryMembers.value.length > 0) {
+      directoryMembers.value = directoryMembers.value.map((m) =>
+        m.user_id === uid
+          ? {
+              ...m,
+              ...(nextName ? { display_name: nextName } : {}),
+              avatar_url: nextAvatar || undefined,
+              ...(typeof nextStatus === 'string' ? { status_text: nextStatus } : {}),
+            }
+          : m,
+      )
+    }
+    if (uid && globalHumanMembers.value.length > 0) {
+      const currentEntryId = activeChannelEntry.value?.id
+      globalHumanMembers.value = globalHumanMembers.value.map((m) =>
+        m.user_id === uid && (!currentEntryId || m.channelEntryId === currentEntryId)
+          ? {
+              ...m,
+              ...(nextName ? { display_name: nextName } : {}),
+              avatar_url: nextAvatar || undefined,
+              ...(typeof nextStatus === 'string' ? { status_text: nextStatus } : {}),
+            }
+          : m,
+      )
+    }
+    if (activeChannelEntry.value && nextName) {
+      updateChannelEntryStatus(activeChannelEntry.value.id, { displayName: nextName })
+    }
+    if (currentAuthUser.value && (!uid || currentAuthUser.value.id === uid)) {
+      currentAuthUser.value = {
+        ...currentAuthUser.value,
+        ...(nextName ? { display_name: nextName } : {}),
+        avatar_url: nextAvatar || undefined,
+        ...(typeof nextStatus === 'string' ? { status_text: nextStatus } : {}),
+      } as typeof currentAuthUser.value
+    }
+  }
+
+  async function openThread(messageId: string, mode?: DetailViewMode): Promise<void> {
+    const conv = activeConversation.value
+    const localRoot = messages.value.find((m) => m.id === messageId) ?? null
+    if (!conv && !localRoot) return
+
+    activeWorkItemId.value = null
+    workItemViewMode.value = 'closed'
+
+    threadRootId.value = messageId
+    topicViewMode.value = mode ?? prefs.value.detailViewMode ?? 'focus'
+    threadError.value = null
+
+    if (localRoot) {
+      thread.value = {
+        root_message: localRoot,
+        replies: repliesForRoot(messageId),
+        linked_work_items: thread.value?.root_message.id === messageId ? thread.value.linked_work_items : [],
+        has_more: false,
+      }
+    }
+
+    // E2E-3: Never fetch server thread endpoint for an unpersisted optimistic local_ ID (avoids 404).
+    if (!conv || !channelBearer.value || messageId.startsWith('local_')) return
+    try {
+      const remote = await getConversationThread(conv.id, messageId)
+      if (threadRootId.value === messageId) {
+        thread.value = remote
+      }
+    } catch (err: unknown) {
+      if (!localRoot) {
+        thread.value = null
+        threadError.value = err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
+
+  function expandTopicToFocus(): void {
+    if (threadRootId.value === null) return
+    topicViewMode.value = 'focus'
+    setPref('detailViewMode', 'focus')
+  }
+
+  function dockTopicToDrawer(): void {
+    if (threadRootId.value === null) return
+    topicViewMode.value = 'drawer'
+    setPref('detailViewMode', 'drawer')
+  }
+
+  function closeThread(): void {
+    thread.value = null
+    threadRootId.value = null
+    threadError.value = null
+    topicViewMode.value = 'closed'
+  }
+
+  function openWorkItemDetail(workItemId: string, mode?: DetailViewMode): void {
+    if (!workItemId) return
+    if (workItemViewMode.value !== 'focus') {
+      workItemReturnView.value = mainView.value
+    }
+    closeThread()
+    activeWorkItemId.value = workItemId
+    workItemViewMode.value = mode ?? prefs.value.detailViewMode ?? 'focus'
+  }
+
+  function expandWorkItemToFocus(): void {
+    if (activeWorkItemId.value === null) return
+    if (workItemViewMode.value !== 'focus') {
+      workItemReturnView.value = mainView.value
+    }
+    workItemViewMode.value = 'focus'
+    setPref('detailViewMode', 'focus')
+  }
+
+  function dockWorkItemToDrawer(): void {
+    if (activeWorkItemId.value === null) return
+    workItemViewMode.value = 'drawer'
+    setPref('detailViewMode', 'drawer')
+  }
+
+  function closeWorkItemDetail(restoreReturnView = true): void {
+    const wasFocus = workItemViewMode.value === 'focus'
+    activeWorkItemId.value = null
+    workItemViewMode.value = 'closed'
+    if (restoreReturnView && wasFocus) {
+      mainView.value = workItemReturnView.value
+    }
+  }
+
+  function setTopicTitle(rootMessageId: string, title: string): void {
+    const trimmed = title.trim()
+    const next = { ...topicTitles.value }
+    if (trimmed) next[rootMessageId] = trimmed
+    else delete next[rootMessageId]
+    topicTitles.value = next
+    safeStorageSet(TOPIC_TITLES_STORAGE_KEY, JSON.stringify(next))
+  }
+
+  function serializeAttachments(
+    items: readonly WorkspaceAttachment[] | undefined,
+  ): ChatMessageAttachment[] {
+    if (!items || items.length === 0) return []
+    return items.map((att) => {
+      const extended = att as ChatMessageAttachment & {
+        kind?: 'image' | 'video' | 'audio' | 'file'
+        durationMs?: number | null
+        width?: number | null
+        height?: number | null
+        waveform?: readonly number[] | null
+        posterUrl?: string | null
+        isVoice?: boolean
+      }
+      return {
+        id: att.id,
+        name: att.name,
+        mimeType: att.mimeType,
+        size: att.size,
+        url: att.url ?? att.previewUrl ?? null,
+        previewUrl: att.previewUrl ?? att.url ?? null,
+        isImage: att.isImage,
+        ...(extended.kind ? { kind: extended.kind } : {}),
+        ...(extended.durationMs !== undefined ? { durationMs: extended.durationMs } : {}),
+        ...(extended.width !== undefined ? { width: extended.width } : {}),
+        ...(extended.height !== undefined ? { height: extended.height } : {}),
+        ...(extended.waveform ? { waveform: extended.waveform } : {}),
+        ...(extended.posterUrl ? { posterUrl: extended.posterUrl } : {}),
+        ...(extended.isVoice !== undefined ? { isVoice: extended.isVoice } : {}),
+      } as ChatMessageAttachment
+    })
+  }
+
+  function sendThreadReply(
+    rootMessageId: string,
+    body: string,
+    options: {
+      alsoSendToMain?: boolean
+      mentionedIds?: string[]
+      quotedMessage?: ChatQuotedMessage | null
+      attachments?: readonly WorkspaceAttachment[]
+    } = {},
+  ): MessageDto | null {
+    const text = body.trim()
+    const attachments = serializeAttachments(options.attachments)
+    if (text === '' && attachments.length === 0) return null
+    const root = messages.value.find((m) => m.id === rootMessageId) ?? thread.value?.root_message ?? null
+    const conv = activeConversation.value
+    const channelId = root?.channel_id ?? conv?.channel_id ?? activeChannelId.value
+    const conversationId = root?.conversation_id ?? conv?.id ?? activeConvId.value
+    if (!conversationId) return null
+
+    const existingReplies = repliesForRoot(rootMessageId)
+    const seq = existingReplies.reduce((max, m) => Math.max(max, m.seq), 100) + 1
+    const clientMsgId = `cli_tr_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+    const payloadJson: Record<string, unknown> = {}
+    if (options.mentionedIds?.length) payloadJson.mentioned_ids = options.mentionedIds
+    if (options.quotedMessage) payloadJson.quoted_message = options.quotedMessage
+    if (attachments.length > 0) payloadJson.attachments = attachments
+
+    const localId = `local_${clientMsgId}`
+    const initialStatus: MessageDeliveryStatus = session.accessToken ? 'pending' : 'sent'
+    const replyPayload: Record<string, unknown> = {
+      ...payloadJson,
+      delivery_status: initialStatus,
+    }
+
+    const reply: MessageDto = {
+      id: localId,
+      channel_id: channelId,
+      conversation_id: conversationId,
+      seq,
+      sender_kind: 'user',
+      sender_id: selfUserId.value,
+      client_msg_id: clientMsgId,
+      thread_root_id: rootMessageId,
+      reply_to_id: options.quotedMessage?.messageId ?? rootMessageId,
+      kind: 'text',
+      body_text: text,
+      payload_json: replyPayload,
+      created_at: Date.now(),
+    }
+
+    const bucket = localThreadReplies.value[rootMessageId] ?? []
+    localThreadReplies.value = {
+      ...localThreadReplies.value,
+      [rootMessageId]: [...bucket, reply],
+    }
+
+    if (thread.value && thread.value.root_message.id === rootMessageId) {
+      thread.value = {
+        ...thread.value,
+        replies: [...thread.value.replies, reply],
+      }
+    }
+
+    if (session.accessToken) {
+      const deliveryEntry: MessageDeliveryState = {
+        messageId: localId,
+        clientMsgId,
+        conversationId,
+        threadRootId: rootMessageId,
+        replyToId: options.quotedMessage?.messageId ?? rootMessageId,
+        body: text,
+        previewText: text || `[${attachments.length} attachment(s)]`,
+        payloadJson,
+        rawAttachments: options.attachments ? [...options.attachments] : undefined,
+        status: 'pending',
+      }
+      messageDeliveryById.value = {
+        ...messageDeliveryById.value,
+        [localId]: deliveryEntry,
+      }
+      void enqueueScopedOutboxMessage({
+        scope: currentScope(),
+        conversationId,
+        clientMsgId,
+        localMessageId: localId,
+        body: text,
+        previewText: deliveryEntry.previewText,
+        payloadJson,
+        replyToId: deliveryEntry.replyToId,
+        threadRootId: rootMessageId,
+      })
+      void deliverOptimisticMessage(deliveryEntry)
+    }
+
+    if (options.alsoSendToMain) {
+      const mirrored = sendMessage(text, {
+        mentionedIds: options.mentionedIds,
+        quote: options.quotedMessage,
+        attachments,
+      })
+      if (mirrored) {
+        mirroredTopicRefs.value = {
+          ...mirroredTopicRefs.value,
+          [mirrored.id]: {
+            topicId: rootMessageId,
+            rootMessageId,
+            title: topicTitles.value[rootMessageId] ?? null,
+          },
+        }
+      }
+    }
+
+    return reply
+  }
+
+  function startNewTopic(title: string, body: string, mentionedIds: string[] = []): MessageDto | null {
+    const cleanTitle = title.trim()
+    const cleanBody = body.trim()
+    if (!cleanBody) return null
+    const rootMsg = sendMessage(cleanBody, {
+      mentionedIds,
+      topicTitle: cleanTitle || undefined,
+    })
+    if (!rootMsg) return null
+    if (cleanTitle) setTopicTitle(rootMsg.id, cleanTitle)
+    void openThread(rootMsg.id)
+    return rootMsg
+  }
+
+  function toggleChatStyle(): void {
+    const channelId = activeChannelId.value || activeSpaceId.value
+    const kind = activeConversationStyleKind.value
+    const next: ChatStyle = chatStyle.value === 'bubble' ? 'compact' : 'bubble'
+    channelKindOverrides.value = {
+      ...channelKindOverrides.value,
+      [`${channelId}:${kind}`]: next,
+    }
+    safeStorageSet(channelKindStyleStorageKey(channelId, kind), next)
+  }
+
+  function setChatStyle(channelId: string, style: ChatStyle): void {
+    styleOverrides.value = { ...styleOverrides.value, [channelId]: style }
+    safeStorageSet(styleStorageKey(channelId), style)
+    const nextKindOverrides = { ...channelKindOverrides.value }
+    delete nextKindOverrides[`${channelId}:dm`]
+    delete nextKindOverrides[`${channelId}:group`]
+    channelKindOverrides.value = nextKindOverrides
+    safeStorageRemove(channelKindStyleStorageKey(channelId, 'dm'))
+    safeStorageRemove(channelKindStyleStorageKey(channelId, 'group'))
+  }
+
+  function setKindChatStyle(kind: ConversationStyleKind, style: ChatStyle): void {
+    kindStyleDefaults.value = { ...kindStyleDefaults.value, [kind]: style }
+    safeStorageSet(kindStyleStorageKey(kind), style)
+  }
+
+  function clearStyleOverride(channelId: string): void {
+    const next = { ...styleOverrides.value }
+    delete next[channelId]
+    styleOverrides.value = next
+    safeStorageRemove(styleStorageKey(channelId))
+
+    const nextKind = { ...channelKindOverrides.value }
+    delete nextKind[`${channelId}:dm`]
+    delete nextKind[`${channelId}:group`]
+    channelKindOverrides.value = nextKind
+    safeStorageRemove(channelKindStyleStorageKey(channelId, 'dm'))
+    safeStorageRemove(channelKindStyleStorageKey(channelId, 'group'))
+  }
+
+  const pinnedMessages = computed<MessageDto[]>(() =>
+    activeMessages.value.filter(
+      (m) => Boolean(m.payload_json?.pinned) && !m.payload_json?.deleted && !m.payload_json?.recalled,
+    ),
+  )
+
+  const pinnedMessageIds = computed<string[]>(() =>
+    pinnedMessages.value.map((m) => m.id),
+  )
+
+  const lastOwnActiveMessage = computed<MessageDto | null>(() => {
+    for (let i = activeMessages.value.length - 1; i >= 0; i -= 1) {
+      const msg = activeMessages.value[i]!
+      if (isSelfSender(msg.sender_id) && !msg.payload_json?.deleted && !msg.payload_json?.recalled) {
+        return msg
+      }
+    }
+    return null
+  })
+
+  const lastOwnTopicReply = computed<MessageDto | null>(() => {
+    for (let i = activeTopicReplies.value.length - 1; i >= 0; i -= 1) {
+      const msg = activeTopicReplies.value[i]!
+      if (isSelfSender(msg.sender_id) && !msg.payload_json?.deleted && !msg.payload_json?.recalled) {
+        return msg
+      }
+    }
+    return null
+  })
+
+  function setQuotedMessage(quote: ChatQuotedMessage | null): void {
+    quotedMessage.value = quote
+  }
+
+  function clearQuotedMessage(): void {
+    quotedMessage.value = null
+  }
+
+  function startEditingMessage(messageId: string): boolean {
+    const target =
+      messages.value.find((m) => m.id === messageId) ??
+      Object.values(localThreadReplies.value)
+        .flat()
+        .find((m) => m.id === messageId)
+    if (!target || !isSelfSender(target.sender_id) || target.payload_json?.deleted || target.payload_json?.recalled) {
+      return false
+    }
+    editingMessageId.value = messageId
+    return true
+  }
+
+  function cancelEditingMessage(): void {
+    editingMessageId.value = null
+  }
+
+  function updateMessageById(
+    messageId: string,
+    updater: (msg: MessageDto) => MessageDto,
+  ): MessageDto | null {
+    const idx = messages.value.findIndex((m) => m.id === messageId)
+    if (idx >= 0) {
+      const updated = updater(messages.value[idx]!)
+      messages.value[idx] = updated
+      if (thread.value?.root_message.id === messageId) {
+        thread.value = { ...thread.value, root_message: updated }
+      }
+      return updated
+    }
+
+    for (const [rootId, bucket] of Object.entries(localThreadReplies.value)) {
+      const replyIdx = bucket.findIndex((m) => m.id === messageId)
+      if (replyIdx >= 0) {
+        const updated = updater(bucket[replyIdx]!)
+        const nextBucket = bucket.map((m, i) => (i === replyIdx ? updated : m))
+        localThreadReplies.value = {
+          ...localThreadReplies.value,
+          [rootId]: nextBucket,
+        }
+        if (thread.value && thread.value.root_message.id === rootId) {
+          thread.value = {
+            ...thread.value,
+            replies: thread.value.replies.map((r) => (r.id === messageId ? updated : r)),
+          }
+        }
+        return updated
+      }
+    }
+
+    return null
+  }
+
+  function updateDispatches(messageId: string, dispatches: AgentDispatchDto[]): void {
+    const update = (msg: MessageDto) => ({ ...msg, dispatches })
+    if (updateMessageById(messageId, update) || !thread.value) return
+    if (thread.value.root_message.id === messageId) thread.value.root_message = update(thread.value.root_message)
+    thread.value.replies = thread.value.replies.map((r) => r.id === messageId ? update(r) : r)
+  }
+
+  function normalizeReactions(raw: unknown): ChatMessageReaction[] {
+    const selfId = selfUserId.value
+    if (Array.isArray(raw)) {
+      const list: ChatMessageReaction[] = []
+      for (const item of raw) {
+        if (!isRecord(item) || typeof item.emoji !== 'string' || !item.emoji) continue
+        const userIds = Array.isArray(item.userIds)
+          ? item.userIds.filter((u): u is string => typeof u === 'string')
+          : Array.isArray(item.users)
+            ? item.users.filter((u): u is string => typeof u === 'string')
+            : []
+        const count =
+          typeof item.count === 'number' && Number.isFinite(item.count)
+            ? item.count
+            : userIds.length
+        const reactedBySelf =
+          typeof item.reactedBySelf === 'boolean'
+            ? item.reactedBySelf
+            : Boolean(selfId && userIds.includes(selfId))
+        if (count > 0) {
+          list.push({
+            emoji: item.emoji,
+            count,
+            reactedBySelf,
+            userIds: userIds.length > 0 ? [...new Set(userIds)] : undefined,
+          })
+        }
+      }
+      return list
+    }
+    if (isRecord(raw)) {
+      const list: ChatMessageReaction[] = []
+      for (const [emoji, users] of Object.entries(raw)) {
+        if (Array.isArray(users)) {
+          const userIds = [...new Set(users.filter((u): u is string => typeof u === 'string'))]
+          if (userIds.length > 0) {
+            list.push({
+              emoji,
+              count: userIds.length,
+              reactedBySelf: Boolean(selfId && userIds.includes(selfId)),
+              userIds,
+            })
+          }
+        }
+      }
+      return list
+    }
+    return []
+  }
+
+  const reactionsByMsgId = computed<Record<string, readonly ChatMessageReaction[]>>(() => {
+    const map: Record<string, readonly ChatMessageReaction[]> = {}
+    for (const msg of messages.value) {
+      const list = normalizeReactions(msg.payload_json?.reactions)
+      if (list.length > 0) map[msg.id] = list
+    }
+    for (const bucket of Object.values(localThreadReplies.value)) {
+      for (const reply of bucket) {
+        const list = normalizeReactions(reply.payload_json?.reactions)
+        if (list.length > 0) map[reply.id] = list
+      }
+    }
+    return map
+  })
+
+  function toggleReaction(messageId: string, emoji: string, userId?: string): boolean {
+    const cleanEmoji = emoji.trim()
+    if (!cleanEmoji) return false
+    const actor = userId || selfUserId.value
+    const updated = updateMessageById(messageId, (msg) => {
+      const current = normalizeReactions(msg.payload_json?.reactions)
+      const next = toggleReactionList(current, cleanEmoji, actor)
+      return {
+        ...msg,
+        payload_json: {
+          ...(msg.payload_json ?? {}),
+          reactions: next,
+        },
+      }
+    })
+    if (updated && session.accessToken && !messageId.startsWith('local_')) {
+      void toggleMessageReaction(messageId, cleanEmoji).catch(() => {})
+    }
+    return updated !== null
+  }
+
+  function togglePinMessage(messageId: string): boolean {
+    let previousPayload: Record<string, unknown> | undefined
+    let nextPinned = false
+    const updated = updateMessageById(messageId, (msg) => {
+      previousPayload = msg.payload_json ? { ...msg.payload_json } : undefined
+      nextPinned = !Boolean(msg.payload_json?.pinned)
+      return {
+        ...msg,
+        payload_json: {
+          ...(msg.payload_json ?? {}),
+          pinned: nextPinned,
+          pinned_at: nextPinned ? Date.now() : undefined,
+          pinned_by: nextPinned ? selfUserId.value || undefined : undefined,
+        },
+      }
+    })
+    if (updated && session.accessToken && !messageId.startsWith('local_')) {
+      const req = nextPinned ? pinMessage(messageId) : unpinMessage(messageId)
+      void req
+        .then((persisted) => {
+          if (persisted?.id) {
+            updateMessageById(persisted.id, () => persisted)
+          }
+        })
+        .catch((err: unknown) => {
+          // Roll back optimistic toggle if server rejected the pin update.
+          updateMessageById(messageId, (msg) => ({
+            ...msg,
+            payload_json: previousPayload ?? {},
+          }))
+          recordError('message_pin_failed', err instanceof Error ? err.message : String(err))
+        })
+    }
+    return nextPinned
+  }
+
+  function editMessage(messageId: string, nextBody: string): boolean {
+    const trimmed = nextBody.trim()
+    if (!trimmed) return false
+    let didEdit = false
+    const updated = updateMessageById(messageId, (msg) => {
+      if (!isSelfSender(msg.sender_id) || msg.payload_json?.deleted || msg.payload_json?.recalled) {
+        return msg
+      }
+      didEdit = true
+      return {
+        ...msg,
+        body_text: trimmed,
+        payload_json: {
+          ...(msg.payload_json ?? {}),
+          edited: true,
+          edited_at: Date.now(),
+        },
+      }
+    })
+    if (didEdit && updated) {
+      const conv = conversations.value.find((c) => c.id === updated.conversation_id)
+      if (conv && activeMessages.value[activeMessages.value.length - 1]?.id === updated.id) {
+        conv.last_preview_text = `${principalName(selfUserId.value)}: ${trimmed}`
+      }
+      if (editingMessageId.value === messageId) {
+        editingMessageId.value = null
+      }
+      if (session.accessToken && !messageId.startsWith('local_')) {
+        void patchMessage(messageId, { body_text: trimmed }).catch(() => {})
+      }
+    }
+    return didEdit
+  }
+
+  function deleteMessage(messageId: string): boolean {
+    let didDelete = false
+    const updated = updateMessageById(messageId, (msg) => {
+      if (!isSelfSender(msg.sender_id)) return msg
+      didDelete = true
+      return {
+        ...msg,
+        body_text: '',
+        payload_json: {
+          ...(msg.payload_json ?? {}),
+          recalled: true,
+          deleted: true,
+          deleted_at: Date.now(),
+          pinned: false,
+        },
+      }
+    })
+    if (didDelete && updated) {
+      if (editingMessageId.value === messageId) {
+        editingMessageId.value = null
+      }
+      if (quotedMessage.value?.messageId === messageId) {
+        quotedMessage.value = null
+      }
+      if (session.accessToken && !messageId.startsWith('local_')) {
+        void recallMessage(messageId).catch(() => {})
+      }
+    }
+    return didDelete
+  }
+
+  function clearActiveConversationMessages(): void {
+    const convId = activeConvId.value
+    if (!convId) return
+    messages.value = messages.value.filter((m) => m.conversation_id !== convId)
+    const conv = activeConversation.value
+    if (conv) {
+      conv.last_preview_text = ''
+    }
+    closeThread()
+    quotedMessage.value = null
+    editingMessageId.value = null
+  }
+
+  function searchActiveMessages(query: string): MessageDto[] {
+    const needle = query.trim().toLowerCase()
+    if (!needle) return []
+    return activeMessages.value.filter((msg) => {
+      if (msg.payload_json?.deleted || msg.payload_json?.recalled) return false
+      const bodyMatch = msg.body_text.toLowerCase().includes(needle)
+      const authorMatch = principalName(msg.sender_id).toLowerCase().includes(needle)
+      return bodyMatch || authorMatch
+    })
+  }
+
+  async function deliverOptimisticMessage(entry: MessageDeliveryState): Promise<boolean> {
+    const setDelivery = (status: MessageDeliveryStatus, error?: string) => {
+      messageDeliveryById.value = {
+        ...messageDeliveryById.value,
+        [entry.messageId]: { ...entry, status, error },
+      }
+      updateMessageById(entry.messageId, (msg) => ({
+        ...msg,
+        payload_json: {
+          ...(msg.payload_json ?? {}),
+          delivery_status: status,
+          delivery_error: error,
+        },
+      }))
+    }
+
+    setDelivery('pending', undefined)
+    try {
+      let finalPayloadJson = { ...entry.payloadJson }
+      if (entry.rawAttachments && entry.rawAttachments.length > 0 && session.accessToken) {
+        const uploadedList: ChatMessageAttachment[] = []
+        for (const att of entry.rawAttachments) {
+          const maybeFile = (att as ChatComposerAttachment).file
+          if (maybeFile instanceof Blob) {
+            const uploaded = await uploadConversationAttachment(maybeFile, {
+              conversationId: entry.conversationId,
+              fileName: att.name,
+              mimeType: att.mimeType || maybeFile.type || 'application/octet-stream',
+            })
+            const mediaUrl = uploaded.media_url
+              ? resolveMediaAssetUrl(uploaded.media_url)
+              : uploaded.external_url || att.url || att.previewUrl || null
+            uploadedList.push({
+              ...serializeAttachments([att])[0]!,
+              id: uploaded.id,
+              name: uploaded.file_name || att.name,
+              mimeType: uploaded.mime_type || att.mimeType,
+              size: uploaded.size_bytes || att.size,
+              url: mediaUrl,
+              previewUrl: mediaUrl,
+            })
+          } else {
+            uploadedList.push(serializeAttachments([att])[0]!)
+          }
+        }
+        finalPayloadJson = {
+          ...finalPayloadJson,
+          attachments: uploadedList,
+        }
+      }
+
+      const persisted = await postConversationMessage(entry.conversationId, {
+        client_msg_id: entry.clientMsgId,
+        kind: 'text',
+        body_text: entry.body || entry.previewText,
+        thread_root_id: entry.threadRootId,
+        reply_to_id: entry.replyToId,
+        payload_json: finalPayloadJson,
+      })
+
+      const nextMap = { ...messageDeliveryById.value }
+      delete nextMap[entry.messageId]
+      messageDeliveryById.value = nextMap
+      void markOutboxAcked(entry.clientMsgId, entry.conversationId, currentScope())
+
+      if (entry.threadRootId) {
+        const cur = localThreadReplies.value[entry.threadRootId] ?? []
+        localThreadReplies.value = {
+          ...localThreadReplies.value,
+          [entry.threadRootId]: cur.map((r) =>
+            r.client_msg_id === entry.clientMsgId || r.id === entry.messageId ? persisted : r,
+          ),
+        }
+        if (thread.value && thread.value.root_message.id === entry.threadRootId) {
+          thread.value = {
+            ...thread.value,
+            replies: thread.value.replies.map((r) =>
+              r.client_msg_id === entry.clientMsgId || r.id === entry.messageId ? persisted : r,
+            ),
+          }
+        }
+      } else {
+        mergeMessagesForConversation(entry.conversationId, [persisted])
+        if (threadRootId.value === entry.messageId) {
+          threadRootId.value = persisted.id
+        }
+        if (thread.value && thread.value.root_message.id === entry.messageId) {
+          thread.value = {
+            ...thread.value,
+            root_message: persisted,
+          }
+        }
+        if (localThreadReplies.value[entry.messageId]) {
+          const moved = localThreadReplies.value[entry.messageId]!.map((r) => ({
+            ...r,
+            thread_root_id: persisted.id,
+          }))
+          const nextLocal = { ...localThreadReplies.value }
+          delete nextLocal[entry.messageId]
+          nextLocal[persisted.id] = [...(nextLocal[persisted.id] ?? []), ...moved]
+          localThreadReplies.value = nextLocal
+        }
+        if (entry.topicTitle) {
+          setTopicTitle(persisted.id, entry.topicTitle)
+        }
+        const conv = conversations.value.find((c) => c.id === entry.conversationId)
+        if (conv) {
+          conv.last_seq = Math.max(conv.last_seq, persisted.seq)
+          conv.read_seq = Math.max(conv.read_seq, persisted.seq)
+        }
+      }
+      return true
+    } catch (err: unknown) {
+      // A wire ACK/snapshot can win the race against a lost HTTP response.
+      const acknowledged = [...messages.value, ...Object.values(localThreadReplies.value).flat()].some((message) =>
+        !message.id.startsWith('local_') && message.conversation_id === entry.conversationId && message.client_msg_id === entry.clientMsgId,
+      )
+      if (acknowledged) return true
+      const errMsg = err instanceof Error ? err.message : String(err)
+      setDelivery('failed', errMsg)
+      recordError(entry.threadRootId ? 'thread_reply_send_failed' : 'im_send_failed', errMsg)
+      return false
+    }
+  }
+
+  async function retryFailedMessage(messageId: string): Promise<boolean> {
+    const entry = messageDeliveryById.value[messageId]
+    if (!entry || entry.status !== 'failed') return false
+    return deliverOptimisticMessage(entry)
+  }
+
+  function discardFailedMessage(messageId: string): boolean {
+    const entry = messageDeliveryById.value[messageId]
+    if (!entry) return false
+    const nextMap = { ...messageDeliveryById.value }
+    delete nextMap[messageId]
+    messageDeliveryById.value = nextMap
+    void discardOutboxItem(entry.clientMsgId, entry.conversationId, currentScope())
+
+    if (entry.threadRootId) {
+      const cur = localThreadReplies.value[entry.threadRootId] ?? []
+      localThreadReplies.value = {
+        ...localThreadReplies.value,
+        [entry.threadRootId]: cur.filter((r) => r.id !== messageId),
+      }
+      if (thread.value && thread.value.root_message.id === entry.threadRootId) {
+        thread.value = {
+          ...thread.value,
+          replies: thread.value.replies.filter((r) => r.id !== messageId),
+        }
+      }
+    } else {
+      messages.value = messages.value.filter((m) => m.id !== messageId)
+    }
+    return true
+  }
+
+  function sendMessage(
+    body: string,
+    options: {
+      mentionedIds?: string[]
+      topicTitle?: string
+      quote?: ChatQuotedMessage | null
+      attachments?: readonly WorkspaceAttachment[]
+    } = {},
+  ): MessageDto | null {
+    const text = body.trim()
+    const attachments = serializeAttachments(options.attachments)
+    if (text === '' && attachments.length === 0) return null
+    const conv = activeConversation.value
+    if (!conv) return null
+    const seq = activeMessages.value.reduce((max, m) => Math.max(max, m.seq), 0) + 1
+    const clientMsgId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+    const payloadJson: Record<string, unknown> = {}
+    if (options.mentionedIds?.length) payloadJson.mentioned_ids = options.mentionedIds
+    if (options.topicTitle) payloadJson.topic_title = options.topicTitle
+    const activeQuote = options.quote !== undefined ? options.quote : quotedMessage.value
+    if (activeQuote) {
+      payloadJson.quoted_message = {
+        messageId: activeQuote.messageId,
+        authorName: activeQuote.authorName,
+        excerpt: activeQuote.excerpt,
+        senderKind: activeQuote.senderKind,
+      }
+    }
+    if (attachments.length > 0) {
+      payloadJson.attachments = attachments
+    }
+
+    const previewText =
+      text || (attachments.length === 1 ? `[附件] ${attachments[0]!.name}` : `[${attachments.length} 个附件]`)
+
+    const localId = `local_${clientMsgId}`
+    const initialStatus: MessageDeliveryStatus = session.accessToken ? 'pending' : 'sent'
+    const created: MessageDto = {
+      id: localId,
+      channel_id: conv.channel_id,
+      conversation_id: conv.id,
+      seq,
+      sender_kind: 'user',
+      sender_id: selfUserId.value,
+      client_msg_id: clientMsgId,
+      reply_to_id: activeQuote?.messageId,
+      kind: 'text',
+      body_text: text,
+      payload_json: {
+        ...payloadJson,
+        delivery_status: initialStatus,
+      },
+      created_at: Date.now(),
+    }
+    messages.value.push(created)
+    conv.last_preview_text = `${principalName(selfUserId.value)}: ${previewText}`
+    conv.last_message_at = created.created_at
+    conv.last_seq = Math.max(conv.last_seq, seq)
+    conv.read_seq = Math.max(conv.read_seq, seq)
+    quotedMessage.value = null
+
+    if (session.accessToken) {
+      const deliveryEntry: MessageDeliveryState = {
+        messageId: localId,
+        clientMsgId,
+        conversationId: conv.id,
+        replyToId: activeQuote?.messageId,
+        body: text,
+        previewText,
+        payloadJson,
+        rawAttachments: options.attachments ? [...options.attachments] : undefined,
+        topicTitle: options.topicTitle,
+        status: 'pending',
+      }
+      messageDeliveryById.value = {
+        ...messageDeliveryById.value,
+        [localId]: deliveryEntry,
+      }
+      void enqueueScopedOutboxMessage({
+        scope: currentScope(),
+        conversationId: conv.id,
+        clientMsgId,
+        localMessageId: localId,
+        body: text,
+        previewText,
+        payloadJson,
+        replyToId: activeQuote?.messageId,
+        topicTitle: options.topicTitle,
+      })
+      void deliverOptimisticMessage(deliveryEntry)
+    }
+
+    emitTypingStatus(false)
+    return created
+  }
+
+  async function sendVoiceMessage(payload: {
+    blob: Blob
+    mimeType: string
+    durationMs: number
+    waveform: number[]
+  }): Promise<MessageDto | null> {
+    const conv = activeConversation.value
+    if (!conv) return null
+    const ext = payload.mimeType.includes('ogg') ? 'ogg' : payload.mimeType.includes('mp4') ? 'm4a' : 'webm'
+    const fileName = `voice-${Date.now()}.${ext}`
+    const file =
+      typeof File !== 'undefined'
+        ? new File([payload.blob], fileName, { type: payload.mimeType || 'audio/webm' })
+        : (payload.blob as unknown as File)
+    const previewUrl =
+      typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(payload.blob)
+        : null
+    const voiceAtt = {
+      id: `voice_${Date.now()}`,
+      name: fileName,
+      mimeType: payload.mimeType || 'audio/webm',
+      size: payload.blob.size,
+      url: previewUrl,
+      previewUrl,
+      isImage: false,
+      kind: 'audio' as const,
+      isVoice: true,
+      durationMs: payload.durationMs,
+      waveform: payload.waveform,
+      file,
+    }
+    return sendMessage('', { attachments: [voiceAtt as unknown as WorkspaceAttachment] })
+  }
+
+  async function sendFileViaBlobStore(file: File, conversationId?: string): Promise<MessageDto | null> {
+    const targetConvId = conversationId || activeConvId.value
+    if (targetConvId && targetConvId !== activeConvId.value) {
+      selectConversation(targetConvId)
+    }
+    const previewUrl =
+      file.type.startsWith('image/') && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(file)
+        : null
+    const att: ChatComposerAttachment = {
+      id: `file_${Date.now()}`,
+      name: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      size: file.size,
+      url: previewUrl,
+      previewUrl,
+      isImage: file.type.startsWith('image/'),
+      file,
+    }
+    return sendMessage('', { attachments: [att] })
+  }
+
+  function resolveDmPeerForConversation(convId: string): { id: string; name: string; online: boolean } | null {
+    const conv = conversations.value.find((c) => c.id === convId)
+    if (!conv) return null
+    const kind = String(conv.kind)
+    if (kind !== 'member_dm' && kind !== 'dm') return null
+    const selfId = selfUserId.value
+    const members = conversationMembersByConvId.value[convId] ?? []
+    for (const m of members) {
+      const id = m.user_id || m.member_id || m.id || ''
+      if (!id || id === selfId || m.kind === 'companion' || m.member_kind === 'companion') continue
+      const dirEntry = directoryMembers.value.find((d) => d.user_id === id)
+      return {
+        id,
+        name: m.display_name || dirEntry?.display_name || principalName(id),
+        online: Boolean(m.online || dirEntry?.online),
+      }
+    }
+    return null
+  }
+
+  async function sendUnifiedFiles(
+    attachments: readonly WorkspaceAttachment[],
+    options: {
+      body?: string
+      mentionedIds?: string[]
+      quote?: ChatQuotedMessage | null
+    } = {},
+  ): Promise<void> {
+    const conv = activeConversation.value
+    if (!conv) return
+    const bodyText = (options.body ?? '').trim()
+    if (bodyText !== '' || attachments.length === 0) {
+      sendMessage(options.body ?? '', {
+        mentionedIds: options.mentionedIds,
+        quote: options.quote,
+        attachments,
+      })
+      return
+    }
+
+    const policy = await fetchStorageTransferPolicy()
+    const dmPeer = resolveDmPeerForConversation(conv.id)
+    const isDm = dmPeer !== null
+    const serverBound: WorkspaceAttachment[] = []
+    const directCandidates: File[] = []
+
+    for (const att of attachments) {
+      const rawFile = 'file' in att ? att.file : undefined
+      if (
+        rawFile &&
+        isDm &&
+        dmPeer &&
+        shouldAttemptDirectTransfer({
+          policy,
+          fileSize: rawFile.size,
+          isDm: true,
+          peerOnline: dmPeer.online,
+        })
+      ) {
+        directCandidates.push(rawFile)
+      } else {
+        serverBound.push(att)
+      }
+    }
+
+    if (serverBound.length > 0) {
+      sendMessage('', {
+        mentionedIds: options.mentionedIds,
+        quote: options.quote,
+        attachments: serverBound,
+      })
+    }
+
+    for (const rawFile of directCandidates) {
+      await dispatchUnifiedFileTransfer({
+        file: rawFile,
+        conversationId: conv.id,
+        isDm: true,
+        peerUserId: dmPeer?.id,
+        peerName: dmPeer?.name,
+        peerOnline: dmPeer?.online,
+        policy,
+        uploadViaBlobStore: async (fallbackFile, targetConvId) => {
+          await sendFileViaBlobStore(fallbackFile, targetConvId)
+        },
+      })
+    }
+  }
+
+  function pruneExpiredTyping(): void {
+    const now = Date.now()
+    let changed = false
+    const next: Record<string, TypingUserEntry[]> = {}
+    for (const [convId, list] of Object.entries(typingUsersByConvId.value)) {
+      const alive = list.filter((entry) => entry.expiresAt > now)
+      if (alive.length !== list.length) changed = true
+      if (alive.length > 0) next[convId] = alive
+    }
+    if (changed) {
+      typingUsersByConvId.value = next
+    }
+    if (Object.keys(next).length === 0 && typingCleanupTimer) {
+      clearInterval(typingCleanupTimer)
+      typingCleanupTimer = null
+    }
+  }
+
+  function handleTypingWirePayload(raw: unknown): void {
+    if (!isRecord(raw)) return
+    const convId = typeof raw.conversation_id === 'string' ? raw.conversation_id : ''
+    const userId = typeof raw.user_id === 'string' ? raw.user_id : ''
+    if (!convId || !userId || userId === selfUserId.value) return
+    const isTyping = Boolean(raw.is_typing)
+    const displayName =
+      (typeof raw.display_name === 'string' && raw.display_name.trim()) ||
+      principalName(userId)
+    const ttlMs =
+      typeof raw.ttl_ms === 'number' && raw.ttl_ms > 0 ? Math.min(raw.ttl_ms, 30_000) : 5000
+    const expiresAt =
+      typeof raw.expires_at === 'number' && raw.expires_at > Date.now()
+        ? raw.expires_at
+        : Date.now() + ttlMs
+
+    const existing = typingUsersByConvId.value[convId] ?? []
+    const filtered = existing.filter((u) => u.userId !== userId)
+    const updated = isTyping ? [...filtered, { userId, displayName, expiresAt }] : filtered
+    const nextMap = { ...typingUsersByConvId.value }
+    if (updated.length > 0) {
+      nextMap[convId] = updated
+      if (!typingCleanupTimer) {
+        typingCleanupTimer = setInterval(pruneExpiredTyping, 1000)
+      }
+    } else {
+      delete nextMap[convId]
+    }
+    typingUsersByConvId.value = nextMap
+  }
+
+  const activeTypingUsers = computed<TypingUserEntry[]>(() => {
+    const convId = activeConvId.value
+    if (!convId) return []
+    const now = Date.now()
+    return (typingUsersByConvId.value[convId] ?? []).filter((u) => u.expiresAt > now)
+  })
+
+  function emitTypingStatus(isTyping: boolean): void {
+    const convId = activeConvId.value
+    if (!convId || !session.accessToken) return
+    const now = Date.now()
+    if (isTyping && now - lastTypingSentAt < 1500) return
+    lastTypingSentAt = isTyping ? now : 0
+    void sendWireFrame(WireChannel.Signal, 'typing.update', {
+      conversation_id: convId,
+      scope: 'channel',
+      is_typing: isTyping,
+      ttl_ms: 5000,
+    })
+  }
+
+  function reconcileMessageDelivery(message: MessageDto): void {
+    if (message.id.startsWith('local_') || !message.client_msg_id) return
+    const matching = Object.entries(messageDeliveryById.value).filter(([, entry]) =>
+      entry.conversationId === message.conversation_id && entry.clientMsgId === message.client_msg_id,
+    )
+    if (!matching.length) return
+    const next = { ...messageDeliveryById.value }
+    for (const [id] of matching) delete next[id]
+    messageDeliveryById.value = next
+    void markOutboxAcked(message.client_msg_id, message.conversation_id, currentScope())
+  }
+
+  function applyIncomingMessageDto(message: MessageDto): void {
+    mergeMessagesForConversation(message.conversation_id, [message])
+    if (message.thread_root_id) {
+      const rootId = message.thread_root_id
+      if (thread.value && thread.value.root_message.id === rootId) {
+        const rIdx = thread.value.replies.findIndex(
+          (r) => r.id === message.id || (Boolean(message.client_msg_id) && r.client_msg_id === message.client_msg_id),
+        )
+        thread.value = {
+          ...thread.value,
+          replies:
+            rIdx >= 0
+              ? thread.value.replies.map((r, i) => (i === rIdx ? message : r))
+              : [...thread.value.replies, message],
+        }
+      }
+      return
+    }
+    if (thread.value && thread.value.root_message.id === message.id) {
+      thread.value = { ...thread.value, root_message: message }
+    }
+
+    const conv = conversations.value.find((c) => c.id === message.conversation_id)
+    if (conv) {
+      conv.last_seq = Math.max(conv.last_seq, message.seq)
+      conv.last_message_at = Math.max(conv.last_message_at ?? 0, message.created_at)
+      if (message.body_text) {
+        conv.last_preview_text = `${principalName(message.sender_id)}: ${message.body_text}`
+      }
+      if (conv.id === activeConvId.value) {
+        conv.read_seq = Math.max(conv.read_seq, message.seq)
+      }
+    }
+  }
+
+  function ingestPublishedMessage(message: MessageDto, createdWorkItems?: WorkItemDto[]): void {
+    if (message?.id) {
+      applyIncomingMessageDto(message)
+    }
+    if (createdWorkItems && createdWorkItems.length > 0) {
+      const existingIds = new Set(workItems.value.map((w) => w.id))
+      const fresh = createdWorkItems.filter((w) => !existingIds.has(w.id))
+      if (fresh.length > 0) {
+        workItems.value = [...fresh, ...workItems.value]
+      }
+    }
+  }
+
+  async function jumpToSearchResult(conversationId: string, messageId: string): Promise<string> {
+    if (conversationId && conversationId !== activeConvId.value) {
+      selectConversation(conversationId)
+      await loadMessagesForConversation(conversationId)
+    } else if (mainView.value !== 'chat') {
+      mainView.value = 'chat'
+    }
+    return messageId
+  }
+
+  let recovery: Promise<void> | null = null
+  let recoveryRequested = false
+  function recoverRealtimeSnapshot(): void {
+    if (!session.accessToken) return
+    recoveryRequested = true
+    if (recovery) return
+    recovery = (async () => {
+      while (recoveryRequested) {
+        recoveryRequested = false
+        const gen = switchGeneration
+        const scope = currentScope()
+        const scopeKey = buildScopePrefix(scope)
+        const convId = activeConvId.value
+        try {
+          const result = await listConversations()
+          if (gen !== switchGeneration || scopeKey !== buildScopePrefix(currentScope())) continue
+          conversations.value = (result.items ?? []).filter((c) => !c.archived)
+          await putScopedConversations(scope, conversations.value)
+          await Promise.all([
+            convId ? catchUpConversationAfterSeq(convId) : Promise.resolve(),
+            convId ? loadConversationDetails(convId) : Promise.resolve(),
+            refreshOutbox(scope),
+          ])
+          if (gen !== switchGeneration || scopeKey !== buildScopePrefix(currentScope())) continue
+          if (threadRootId.value && convId && channelBearer.value && !threadRootId.value.startsWith('local_')) {
+            const rootId = threadRootId.value
+            const refreshed = await getConversationThread(convId, rootId)
+            if (gen === switchGeneration && threadRootId.value === rootId) thread.value = refreshed
+          }
+          if (!convId) await replayScopedOutbox(scope)
+        } catch (err) {
+          recordError('realtime_recovery_failed', err instanceof Error ? err.message : String(err))
+        }
+      }
+    })().finally(() => { recovery = null })
+  }
+
+  const realtimeDisposers = [
+    adapter.onStatus((status) => {
+      if (status === 'ws_connected') recoverRealtimeSnapshot()
+      else typingUsersByConvId.value = {}
+    }),
+    onWireEvent(WireOp.CtrlHelloOk, recoverRealtimeSnapshot),
+    onWireEvent(WireOp.ImEvent, (_op, data) => {
+      if (!isRecord(data) || !isRecord(data.message) || typeof data.message.id !== 'string') return
+      const message = data.message as unknown as MessageDto
+      applyIncomingMessageDto(message)
+    }),
+    onWireEvent('message.updated', (_op, data) => {
+      if (!isRecord(data)) return
+      const raw = isRecord(data.message) ? data.message : data
+      if (typeof raw.id !== 'string') return
+      const message = raw as unknown as MessageDto
+      applyIncomingMessageDto(message)
+    }),
+    onWireEvent('typing.update', (_op, data) => handleTypingWirePayload(data)),
+    onWireEvent(WireOp.SignalTyping, (_op, data) => handleTypingWirePayload(data)),
+    onWireEvent('read_ack.sync', (_op, data) => {
+      if (isRecord(data)) {
+        applyReadAckSync(data as { conversation_id?: string; last_read_seq?: number; source_device_id?: string })
+      }
+    }),
+    onWireEvent(WireOp.NodeManifestSync, (op, data) => handleNodeBusRealtimeEvent(op, data)),
+    onWireEvent(WireOp.SessionDelta, (op, data) => handleNodeBusRealtimeEvent(op, data)),
+    onWireEvent(WireOp.SessionProgress, (op, data) => handleNodeBusRealtimeEvent(op, data)),
+    onWireEvent(WireOp.SessionArtifact, (op, data) => handleNodeBusRealtimeEvent(op, data)),
+    onWireEvent(WireOp.SessionComplete, (op, data) => handleNodeBusRealtimeEvent(op, data)),
+    onWireEvent(WireOp.SessionError, (op, data) => handleNodeBusRealtimeEvent(op, data)),
+    onWireEvent(WireOp.SessionArchive, (op, data) => handleNodeBusRealtimeEvent(op, data)),
+    onWireEvent(WireOp.InteractionGateRequested, (op, data) => handleNodeBusRealtimeEvent(op, data)),
+    onWireEvent(WireOp.InteractionGateDecided, (op, data) => handleNodeBusRealtimeEvent(op, data)),
+  ]
+  onScopeDispose(() => {
+    for (const dispose of realtimeDisposers) dispose()
+    clearInterval(typingCleanupTimer ?? undefined)
+    switchGeneration += 1
+    recoveryRequested = false
+  })
+
+  configureOutboxCallbacks({
+    executor: async (rec) => {
+      try {
+        const persisted = await postConversationMessage(rec.conversationId, {
+          client_msg_id: rec.clientMsgId,
+          kind: 'text',
+          body_text: rec.body || rec.previewText,
+          thread_root_id: rec.threadRootId,
+          reply_to_id: rec.replyToId,
+          payload_json: rec.payloadJson,
+        })
+        return { ok: true, message: persisted }
+      } catch (err: unknown) {
+        const status = err instanceof ApiRequestError ? err.status : 0
+        return {
+          ok: false,
+          status,
+          message: err instanceof Error ? err.message : String(err),
+        }
+      }
+    },
+    onAcked: (rec, persisted) => {
+      mergeMessagesForConversation(rec.conversationId, [persisted])
+    },
+  })
+
+  return {
+    spaces,
+    channels,
+    conversations,
+    messages,
+    directoryMembers,
+    directoryGroups,
+    conversationMembersByConvId,
+    activeConversationMembers,
+    principals,
+    principalAvatars,
+    selfUserId,
+    activeSpaceId,
+    activeBackendSpaceId,
+    activeConvId,
+    activeCanvasBoardId,
+    activeChannelId,
+    activeConversationStyleKind,
+    mainView,
+    chatStyle,
+    kindStyleDefaults,
+    convFilter,
+    hydrating,
+    messagesLoading,
+    workspaceError,
+    visibleConversations,
+    activeConversation,
+    activeMessages,
+    mentionCandidates,
+    updateDispatches,
+    chatAgents,
+    refreshWorkerAgents,
+    principalName,
+    principalAvatar,
+    setPrincipalAvatar,
+    resolveAuthorProfile,
+    hydrateWorkspace,
+    switchChannelEntry,
+    syncSpacesFromRegistry,
+    resetWorkspace,
+    refreshDirectory,
+    toggleMemberStar,
+    loadMessagesForConversation,
+    loadConversationDetails,
+    createRealSpace,
+    createRealConversation,
+    updateConversationSettings,
+    addMembersToConversation,
+    removeMemberFromConversation,
+    openMemberDm,
+    openDirectory,
+    selectSpace,
+    selectConversation,
+    togglePinConversation,
+    toggleMuteConversation,
+    markConversationRead,
+    renameConversation,
+    leaveConversation,
+    openAgentDm,
+    openChatView,
+    openWorkCenter,
+    openCanvasView,
+    openAutomationView,
+    openWorkThreadInChat,
+    openChannelMembers,
+    openActionInbox,
+    setConversationNotificationPref,
+    applyReadAckSync,
+    globalUnreadSummary,
+    hasMoreBeforeByConvId,
+    loadingOlderByConvId,
+    lastJumpNotice,
+    loadOlderMessages,
+    catchUpConversationAfterSeq,
+    jumpToMessageWithAroundSeq,
+    applySelfProfileSync,
+    openThread,
+    expandTopicToFocus,
+    dockTopicToDrawer,
+    closeThread,
+    openWorkItemDetail,
+    expandWorkItemToFocus,
+    dockWorkItemToDrawer,
+    closeWorkItemDetail,
+    saveChatScrollTop,
+    getSavedChatScrollTop,
+    clearSavedChatScrollTop,
+    setTopicTitle,
+    sendThreadReply,
+    startNewTopic,
+    thread,
+    threadRootId,
+    threadError,
+    topicViewMode,
+    isTopicFocusMode,
+    isTopicDrawerOpen,
+    activeWorkItemId,
+    activeWorkItem,
+    workItemViewMode,
+    workItemReturnView,
+    isWorkItemFocusMode,
+    isWorkItemDrawerOpen,
+    hasActiveFocusLayer,
+    savedChatScrollTopByConv,
+    topicSummariesByMsgId,
+    mirroredTopicRefs,
+    activeTopicRootMessage,
+    activeTopicReplies,
+    activeTopicLinkedWorkItems,
+    activeTopicTitle,
+    quotedMessage,
+    editingMessageId,
+    pinnedMessages,
+    pinnedMessageIds,
+    reactionsByMsgId,
+    lastOwnActiveMessage,
+    lastOwnTopicReply,
+    setQuotedMessage,
+    clearQuotedMessage,
+    startEditingMessage,
+    cancelEditingMessage,
+    toggleReaction,
+    togglePinMessage,
+    editMessage,
+    deleteMessage,
+    clearActiveConversationMessages,
+    searchActiveMessages,
+    toggleChatStyle,
+    setChatStyle,
+    setKindChatStyle,
+    clearStyleOverride,
+    styleOverrides,
+    channelKindOverrides,
+    messageDeliveryById,
+    failedActiveMessages,
+    failedActiveTopicReplies,
+    retryFailedMessage,
+    discardFailedMessage,
+    sendMessage,
+    sendVoiceMessage,
+    sendFileViaBlobStore,
+    sendUnifiedFiles,
+    typingUsersByConvId,
+    activeTypingUsers,
+    emitTypingStatus,
+    ingestPublishedMessage,
+    jumpToSearchResult,
+  }
+})

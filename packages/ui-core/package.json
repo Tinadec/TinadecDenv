@@ -1,0 +1,16 @@
+{
+  "name": "@denv/ui-core",
+  "version": "0.1.0",
+  "private": true,
+  "license": "LicenseRef-TinadecDenv-OpenSource-1.0",
+  "type": "module",
+  "description": "Generated wire contracts and the client transport adapters for the TinadecDenv client UI. src/generated is written by scripts/gen-contracts.mjs — do not hand-edit.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./generated/contracts.gen": "./src/generated/contracts.gen.ts",
+    "./adapter": "./src/adapter/index.ts",
+    "./socialAdminClient": "./src/socialAdminClient.ts",
+    "./officeBridgeClient": "./src/officeBridgeClient.ts",
+    "./*": "./src/*"
+  }
+}

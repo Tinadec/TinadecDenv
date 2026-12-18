@@ -1,0 +1,18 @@
+{
+  "name": "TinadecDenv",
+  "short_name": "Tinadec",
+  "description": "TinadecDenv Real-Time Team & AI Companion Workspace",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#18181b",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
