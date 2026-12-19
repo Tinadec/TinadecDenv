@@ -59,6 +59,8 @@ var projectDoc07Columns = []struct {
 }{
 	{Name: "governance_mode", Def: "TEXT NOT NULL DEFAULT 'lightweight'"},
 	{Name: "require_spec_review", Def: "INTEGER NOT NULL DEFAULT 0"},
+	{Name: "department_id", Def: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "permission_scheme_id", Def: "TEXT NOT NULL DEFAULT ''"},
 }
 
 var projectSchemaTables = []string{
@@ -73,6 +75,8 @@ var projectSchemaTables = []string{
 		default_mode_slug TEXT NOT NULL DEFAULT 'team',
 		governance_mode TEXT NOT NULL DEFAULT 'lightweight',
 		require_spec_review INTEGER NOT NULL DEFAULT 0,
+		department_id TEXT NOT NULL DEFAULT '',
+		permission_scheme_id TEXT NOT NULL DEFAULT '',
 		workflow_config_json TEXT NOT NULL DEFAULT '{}',
 		archived INTEGER NOT NULL DEFAULT 0,
 		created_at BIGINT NOT NULL,

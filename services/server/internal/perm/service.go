@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"tinadec.dev/denv/server/internal/protocol"
@@ -31,6 +32,11 @@ type Service struct {
 	eval     *Evaluator
 	gate     LicenseWriteGate
 	clock    func() int64
+
+	orgDBMu       sync.Mutex
+	orgDB         *orgDBHandle
+	orgSchemaOnce sync.Once
+	orgSchemaErr  error
 }
 
 func NewService(

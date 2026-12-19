@@ -201,6 +201,27 @@ export const API_ROUTES: readonly RouteDef[] = [
   { name: "ProjectAssistantDigestPost", method: "POST", path: "/api/v1/projects/{projectId}/assistant-digest/post", scope: "channel", response: "PostAssistantDigestResponse" },
   { name: "IssueTrackerWebhookSync", method: "POST", path: "/api/v1/webhooks/issue-trackers/{provider}/{projectId}", scope: "channel", response: "IssueTrackerWebhookSyncResponse" },
 
+  // Doc 09: Org Hierarchy (Department Tree), Delegated Admin Roles, Permission Schemes & NL Org Delegation
+  { name: "OrgDepartmentsList", method: "GET", path: "/api/v1/org/departments", scope: "channel", response: "DepartmentsListResponse" },
+  { name: "OrgDepartmentsCreate", method: "POST", path: "/api/v1/org/departments", scope: "channel", request: "CreateDepartmentRequest", response: "DepartmentDto" },
+  { name: "OrgDepartmentPatch", method: "PATCH", path: "/api/v1/org/departments/{departmentId}", scope: "channel", request: "PatchDepartmentRequest", response: "DepartmentDto" },
+  { name: "OrgDepartmentDelete", method: "DELETE", path: "/api/v1/org/departments/{departmentId}", scope: "channel", response: "DeleteResult" },
+  { name: "OrgDepartmentMemberPut", method: "PUT", path: "/api/v1/org/departments/{departmentId}/members", scope: "channel", request: "AssignDepartmentMemberRequest", response: "DepartmentDto" },
+  { name: "OrgDepartmentMemberDelete", method: "DELETE", path: "/api/v1/org/departments/{departmentId}/members/{userId}", scope: "channel", response: "DepartmentDto" },
+  { name: "OrgDelegatedRolesList", method: "GET", path: "/api/v1/org/delegated-roles", scope: "channel", response: "DelegatedAdminRolesListResponse" },
+  { name: "OrgDelegatedRolesCreate", method: "POST", path: "/api/v1/org/delegated-roles", scope: "channel", request: "CreateDelegatedAdminRoleRequest", response: "DelegatedAdminRoleDto" },
+  { name: "OrgDelegatedRolePatch", method: "PATCH", path: "/api/v1/org/delegated-roles/{roleId}", scope: "channel", request: "PatchDelegatedAdminRoleRequest", response: "DelegatedAdminRoleDto" },
+  { name: "OrgDelegatedRoleDelete", method: "DELETE", path: "/api/v1/org/delegated-roles/{roleId}", scope: "channel", response: "DeleteResult" },
+  { name: "OrgPermissionSchemesList", method: "GET", path: "/api/v1/org/permission-schemes", scope: "channel", response: "PermissionSchemesListResponse" },
+  { name: "OrgPermissionSchemesCreate", method: "POST", path: "/api/v1/org/permission-schemes", scope: "channel", request: "CreatePermissionSchemeRequest", response: "PermissionSchemeDto" },
+  { name: "OrgPermissionSchemePatch", method: "PATCH", path: "/api/v1/org/permission-schemes/{schemeId}", scope: "channel", request: "PatchPermissionSchemeRequest", response: "PermissionSchemeDto" },
+  { name: "OrgPermissionSchemeDelete", method: "DELETE", path: "/api/v1/org/permission-schemes/{schemeId}", scope: "channel", response: "DeleteResult" },
+  { name: "ProjectPermissionBindingGet", method: "GET", path: "/api/v1/projects/{projectId}/permission-binding", scope: "channel", response: "ProjectPermissionBindingDto" },
+  { name: "ProjectPermissionBindingPut", method: "PUT", path: "/api/v1/projects/{projectId}/permission-binding", scope: "channel", request: "PutProjectPermissionBindingRequest", response: "ProjectPermissionBindingDto" },
+  { name: "OrgEffectivePermissionsGet", method: "GET", path: "/api/v1/org/effective-permissions", scope: "channel", response: "EffectivePermissionsSummaryResponse" },
+  { name: "OrgDelegationCompile", method: "POST", path: "/api/v1/org/nl-compile", scope: "channel", request: "CompileOrgDelegationRequest", response: "CompileOrgDelegationResponse" },
+  { name: "OrgDelegationApply", method: "POST", path: "/api/v1/org/nl-apply", scope: "channel", request: "ApplyOrgDelegationRequest", response: "ApplyOrgDelegationResponse" },
+
   // Unified Node Bus: Space Catalog, Collapsible Work Threads & Interaction Gates (Doc 02)
   { name: "OfficeBridgeWs", method: "WS", path: "/ws/v1/office-bridge", scope: "channel" },
   { name: "OfficeBridgeSpaceCatalog", method: "GET", path: "/api/v1/office-bridge/spaces/{spaceId}/catalog", scope: "channel", response: "SpaceCatalogResponse" },

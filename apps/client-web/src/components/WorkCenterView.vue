@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BookOpen,
+  Building2,
   ChartGantt,
   Funnel,
   GitPullRequest,
@@ -43,6 +44,7 @@ import {
 } from '../lib/work'
 import { allWorkThreads, loadSpaceCatalog } from '../lib/workThreads'
 import { useWorkspaceStore } from '../stores/workspace'
+import OrgGovernanceView from './OrgGovernanceView.vue'
 import ProjectKnowledgeAssetsView from './ProjectKnowledgeAssetsView.vue'
 import ProjectPrCiFlowView from './ProjectPrCiFlowView.vue'
 import ProjectSidebarPanel from './ProjectSidebarPanel.vue'
@@ -65,7 +67,7 @@ const priorityOptions = computed(() =>
   })),
 )
 
-type WorkTab = 'kanban' | 'table' | 'gantt' | 'pr_ci' | 'canvas' | 'knowledge'
+type WorkTab = 'kanban' | 'table' | 'gantt' | 'pr_ci' | 'canvas' | 'knowledge' | 'org'
 const tab = ref<WorkTab>('kanban')
 const copy = (zh: string, en: string) => (isZh.value ? zh : en)
 
@@ -352,6 +354,7 @@ watch(channelBearer, async (hasBearer) => {
         :locale="locale"
         @open-automation="workspace.openAutomationView"
         @open-knowledge="tab = 'knowledge'"
+        @open-org="tab = 'org'"
       />
 
       <div class="work-workbench-main">
@@ -426,6 +429,16 @@ watch(channelBearer, async (hasBearer) => {
             >
               <BookOpen class="ui-icon" />
               {{ copy('知识与资产', 'Wiki & Assets') }}
+            </button>
+            <button
+              type="button"
+              class="shell-button ui-pressable"
+              data-testid="work-tab-org"
+              :aria-pressed="tab === 'org'"
+              @click="tab = 'org'"
+            >
+              <Building2 class="ui-icon" />
+              {{ copy('组织与分权', 'Org & Roles') }}
             </button>
           </nav>
 
@@ -560,6 +573,11 @@ watch(channelBearer, async (hasBearer) => {
 
         <ProjectKnowledgeAssetsView
           v-else-if="tab === 'knowledge'"
+          :locale="locale"
+        />
+
+        <OrgGovernanceView
+          v-else-if="tab === 'org'"
           :locale="locale"
         />
 

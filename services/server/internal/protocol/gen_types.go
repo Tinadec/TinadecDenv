@@ -43,6 +43,9 @@ const (
 	IdPrefixWorkItemComment      string = "wcm_"
 	IdPrefixCompanionPolicy      string = "cpl_"
 	IdPrefixConfigPlan           string = "cfg_"
+	IdPrefixDepartment           string = "dpt_"
+	IdPrefixDelegatedAdminRole   string = "dar_"
+	IdPrefixPermissionScheme     string = "psc_"
 )
 
 // NodeBusFrame: Unified Node Bus WebSocket frame type constants (Doc 02)
@@ -351,6 +354,25 @@ const (
 	ApiRouteProjectAssistantConfigPatch     string = "/api/v1/projects/{projectId}/assistant-config"
 	ApiRouteProjectAssistantDigestPost      string = "/api/v1/projects/{projectId}/assistant-digest/post"
 	ApiRouteIssueTrackerWebhookSync         string = "/api/v1/webhooks/issue-trackers/{provider}/{projectId}"
+	ApiRouteOrgDepartmentsList              string = "/api/v1/org/departments"
+	ApiRouteOrgDepartmentsCreate            string = "/api/v1/org/departments"
+	ApiRouteOrgDepartmentPatch              string = "/api/v1/org/departments/{departmentId}"
+	ApiRouteOrgDepartmentDelete             string = "/api/v1/org/departments/{departmentId}"
+	ApiRouteOrgDepartmentMemberPut          string = "/api/v1/org/departments/{departmentId}/members"
+	ApiRouteOrgDepartmentMemberDelete       string = "/api/v1/org/departments/{departmentId}/members/{userId}"
+	ApiRouteOrgDelegatedRolesList           string = "/api/v1/org/delegated-roles"
+	ApiRouteOrgDelegatedRolesCreate         string = "/api/v1/org/delegated-roles"
+	ApiRouteOrgDelegatedRolePatch           string = "/api/v1/org/delegated-roles/{roleId}"
+	ApiRouteOrgDelegatedRoleDelete          string = "/api/v1/org/delegated-roles/{roleId}"
+	ApiRouteOrgPermissionSchemesList        string = "/api/v1/org/permission-schemes"
+	ApiRouteOrgPermissionSchemesCreate      string = "/api/v1/org/permission-schemes"
+	ApiRouteOrgPermissionSchemePatch        string = "/api/v1/org/permission-schemes/{schemeId}"
+	ApiRouteOrgPermissionSchemeDelete       string = "/api/v1/org/permission-schemes/{schemeId}"
+	ApiRouteProjectPermissionBindingGet     string = "/api/v1/projects/{projectId}/permission-binding"
+	ApiRouteProjectPermissionBindingPut     string = "/api/v1/projects/{projectId}/permission-binding"
+	ApiRouteOrgEffectivePermissionsGet      string = "/api/v1/org/effective-permissions"
+	ApiRouteOrgDelegationCompile            string = "/api/v1/org/nl-compile"
+	ApiRouteOrgDelegationApply              string = "/api/v1/org/nl-apply"
 	ApiRouteOfficeBridgeWS                  string = "/ws/v1/office-bridge"
 	ApiRouteOfficeBridgeSpaceCatalog        string = "/api/v1/office-bridge/spaces/{spaceId}/catalog"
 	ApiRouteConversationWorkThreadsList     string = "/api/v1/conversations/{convId}/work-threads"
@@ -869,15 +891,18 @@ func (v PermissionTargetType) Valid() bool {
 type PermissionSubjectKind string
 
 const (
-	PermissionSubjectKindUser           PermissionSubjectKind = "user"
-	PermissionSubjectKindRoleTag        PermissionSubjectKind = "role_tag"
-	PermissionSubjectKindAgent          PermissionSubjectKind = "agent"
-	PermissionSubjectKindEveryoneMember PermissionSubjectKind = "everyone_member"
+	PermissionSubjectKindUser              PermissionSubjectKind = "user"
+	PermissionSubjectKindRoleTag           PermissionSubjectKind = "role_tag"
+	PermissionSubjectKindAgent             PermissionSubjectKind = "agent"
+	PermissionSubjectKindEveryoneMember    PermissionSubjectKind = "everyone_member"
+	PermissionSubjectKindDepartment        PermissionSubjectKind = "department"
+	PermissionSubjectKindDepartmentSubtree PermissionSubjectKind = "department_subtree"
+	PermissionSubjectKindDepartmentHead    PermissionSubjectKind = "department_head"
 )
 
 func (v PermissionSubjectKind) Valid() bool {
 	switch v {
-	case PermissionSubjectKindUser, PermissionSubjectKindRoleTag, PermissionSubjectKindAgent, PermissionSubjectKindEveryoneMember:
+	case PermissionSubjectKindUser, PermissionSubjectKindRoleTag, PermissionSubjectKindAgent, PermissionSubjectKindEveryoneMember, PermissionSubjectKindDepartment, PermissionSubjectKindDepartmentSubtree, PermissionSubjectKindDepartmentHead:
 		return true
 	default:
 		return false
@@ -892,11 +917,15 @@ const (
 	PermissionResourceKindWorkItem      PermissionResourceKind = "work_item"
 	PermissionResourceKindMilestone     PermissionResourceKind = "milestone"
 	PermissionResourceKindRepoWorkspace PermissionResourceKind = "repo_workspace"
+	PermissionResourceKindDepartment    PermissionResourceKind = "department"
+	PermissionResourceKindProject       PermissionResourceKind = "project"
+	PermissionResourceKindCompanion     PermissionResourceKind = "companion"
+	PermissionResourceKindNodePool      PermissionResourceKind = "node_pool"
 )
 
 func (v PermissionResourceKind) Valid() bool {
 	switch v {
-	case PermissionResourceKindAgent, PermissionResourceKindConversation, PermissionResourceKindWorkItem, PermissionResourceKindMilestone, PermissionResourceKindRepoWorkspace:
+	case PermissionResourceKindAgent, PermissionResourceKindConversation, PermissionResourceKindWorkItem, PermissionResourceKindMilestone, PermissionResourceKindRepoWorkspace, PermissionResourceKindDepartment, PermissionResourceKindProject, PermissionResourceKindCompanion, PermissionResourceKindNodePool:
 		return true
 	default:
 		return false
@@ -914,6 +943,77 @@ const (
 func (v PermissionDiffOp) Valid() bool {
 	switch v {
 	case PermissionDiffOpAdd, PermissionDiffOpRemove, PermissionDiffOpModify:
+		return true
+	default:
+		return false
+	}
+}
+
+type DepartmentVisibilityMode string
+
+const (
+	DepartmentVisibilityModeStandard     DepartmentVisibilityMode = "standard"
+	DepartmentVisibilityModeConfidential DepartmentVisibilityMode = "confidential"
+)
+
+func (v DepartmentVisibilityMode) Valid() bool {
+	switch v {
+	case DepartmentVisibilityModeStandard, DepartmentVisibilityModeConfidential:
+		return true
+	default:
+		return false
+	}
+}
+
+type DepartmentMemberRole string
+
+const (
+	DepartmentMemberRoleHead     DepartmentMemberRole = "head"
+	DepartmentMemberRoleSubAdmin DepartmentMemberRole = "sub_admin"
+	DepartmentMemberRoleMember   DepartmentMemberRole = "member"
+)
+
+func (v DepartmentMemberRole) Valid() bool {
+	switch v {
+	case DepartmentMemberRoleHead, DepartmentMemberRoleSubAdmin, DepartmentMemberRoleMember:
+		return true
+	default:
+		return false
+	}
+}
+
+type DelegatedCapability string
+
+const (
+	DelegatedCapabilityDeptManageMembers       DelegatedCapability = "dept.manage_members"
+	DelegatedCapabilityDeptManageStructure     DelegatedCapability = "dept.manage_structure"
+	DelegatedCapabilityDeptDelegatePermissions DelegatedCapability = "dept.delegate_permissions"
+	DelegatedCapabilityDeptManageProjects      DelegatedCapability = "dept.manage_projects"
+	DelegatedCapabilityDeptManageAgentsNodes   DelegatedCapability = "dept.manage_agents_nodes"
+	DelegatedCapabilityDeptApproveGates        DelegatedCapability = "dept.approve_gates"
+	DelegatedCapabilityDeptPublishPreview      DelegatedCapability = "dept.publish_preview"
+)
+
+func (v DelegatedCapability) Valid() bool {
+	switch v {
+	case DelegatedCapabilityDeptManageMembers, DelegatedCapabilityDeptManageStructure, DelegatedCapabilityDeptDelegatePermissions, DelegatedCapabilityDeptManageProjects, DelegatedCapabilityDeptManageAgentsNodes, DelegatedCapabilityDeptApproveGates, DelegatedCapabilityDeptPublishPreview:
+		return true
+	default:
+		return false
+	}
+}
+
+type ProjectRoleKey string
+
+const (
+	ProjectRoleKeyProjectAdmin ProjectRoleKey = "project_admin"
+	ProjectRoleKeyDeveloper    ProjectRoleKey = "developer"
+	ProjectRoleKeyViewer       ProjectRoleKey = "viewer"
+)
+
+func (v ProjectRoleKey) Valid() bool {
+	switch v {
+	case ProjectRoleKeyProjectAdmin, ProjectRoleKeyDeveloper, ProjectRoleKeyViewer:
 		return true
 	default:
 		return false
@@ -2754,6 +2854,197 @@ type PermissionGrantsResponse struct {
 	Items []PermissionGrantDto `json:"items"`
 }
 
+type DepartmentMemberDto struct {
+	DepartmentID string               `json:"department_id"`
+	UserID       string               `json:"user_id"`
+	Role         DepartmentMemberRole `json:"role"`
+	IsPrimary    bool                 `json:"is_primary"`
+	Title        string               `json:"title"`
+	JoinedAt     int64                `json:"joined_at"`
+}
+
+type DepartmentDto struct {
+	ID                     string                   `json:"id"`
+	ChannelID              string                   `json:"channel_id"`
+	ParentID               *string                  `json:"parent_id,omitempty"`
+	Name                   string                   `json:"name"`
+	Slug                   string                   `json:"slug"`
+	Description            string                   `json:"description"`
+	VisibilityMode         DepartmentVisibilityMode `json:"visibility_mode"`
+	AllowParentLeadInherit bool                     `json:"allow_parent_lead_inherit"`
+	SortOrder              int32                    `json:"sort_order"`
+	HeadUserIds            []string                 `json:"head_user_ids"`
+	Members                []DepartmentMemberDto    `json:"members"`
+	CreatedAt              int64                    `json:"created_at"`
+	UpdatedAt              int64                    `json:"updated_at"`
+}
+
+type DepartmentsListResponse struct {
+	Items []DepartmentDto `json:"items"`
+}
+
+type CreateDepartmentRequest struct {
+	ParentID               *string                   `json:"parent_id,omitempty"`
+	Name                   string                    `json:"name"`
+	Slug                   *string                   `json:"slug,omitempty"`
+	Description            *string                   `json:"description,omitempty"`
+	VisibilityMode         *DepartmentVisibilityMode `json:"visibility_mode,omitempty"`
+	AllowParentLeadInherit *bool                     `json:"allow_parent_lead_inherit,omitempty"`
+	SortOrder              *int32                    `json:"sort_order,omitempty"`
+}
+
+type PatchDepartmentRequest struct {
+	ParentID               *string                   `json:"parent_id,omitempty"`
+	Name                   *string                   `json:"name,omitempty"`
+	Description            *string                   `json:"description,omitempty"`
+	VisibilityMode         *DepartmentVisibilityMode `json:"visibility_mode,omitempty"`
+	AllowParentLeadInherit *bool                     `json:"allow_parent_lead_inherit,omitempty"`
+	SortOrder              *int32                    `json:"sort_order,omitempty"`
+}
+
+type AssignDepartmentMemberRequest struct {
+	UserID    string                `json:"user_id"`
+	Role      *DepartmentMemberRole `json:"role,omitempty"`
+	IsPrimary *bool                 `json:"is_primary,omitempty"`
+	Title     *string               `json:"title,omitempty"`
+}
+
+type DelegatedAdminRoleDto struct {
+	ID                    string                `json:"id"`
+	ChannelID             string                `json:"channel_id"`
+	Name                  string                `json:"name"`
+	Description           string                `json:"description"`
+	ParentRoleID          *string               `json:"parent_role_id,omitempty"`
+	Capabilities          []DelegatedCapability `json:"capabilities"`
+	ScopeDepartmentIds    []string              `json:"scope_department_ids"`
+	IncludeSubDepartments bool                  `json:"include_sub_departments"`
+	MemberUserIds         []string              `json:"member_user_ids"`
+	CreatedBy             string                `json:"created_by"`
+	CreatedAt             int64                 `json:"created_at"`
+	UpdatedAt             int64                 `json:"updated_at"`
+}
+
+type DelegatedAdminRolesListResponse struct {
+	Items []DelegatedAdminRoleDto `json:"items"`
+}
+
+type CreateDelegatedAdminRoleRequest struct {
+	Name                  string                `json:"name"`
+	Description           *string               `json:"description,omitempty"`
+	ParentRoleID          *string               `json:"parent_role_id,omitempty"`
+	Capabilities          []DelegatedCapability `json:"capabilities"`
+	ScopeDepartmentIds    []string              `json:"scope_department_ids"`
+	IncludeSubDepartments *bool                 `json:"include_sub_departments,omitempty"`
+	MemberUserIds         []string              `json:"member_user_ids,omitempty"`
+}
+
+type PatchDelegatedAdminRoleRequest struct {
+	Name                  *string               `json:"name,omitempty"`
+	Description           *string               `json:"description,omitempty"`
+	Capabilities          []DelegatedCapability `json:"capabilities,omitempty"`
+	ScopeDepartmentIds    []string              `json:"scope_department_ids,omitempty"`
+	IncludeSubDepartments *bool                 `json:"include_sub_departments,omitempty"`
+	MemberUserIds         []string              `json:"member_user_ids,omitempty"`
+}
+
+type PermissionSchemeRoleRuleDto struct {
+	RoleKey ProjectRoleKey `json:"role_key"`
+	Actions []string       `json:"actions"`
+}
+
+type PermissionSchemeDto struct {
+	ID          string                        `json:"id"`
+	ChannelID   string                        `json:"channel_id"`
+	Key         string                        `json:"key"`
+	Name        string                        `json:"name"`
+	Description string                        `json:"description"`
+	IsBuiltin   bool                          `json:"is_builtin"`
+	RoleRules   []PermissionSchemeRoleRuleDto `json:"role_rules"`
+	CreatedAt   int64                         `json:"created_at"`
+	UpdatedAt   int64                         `json:"updated_at"`
+}
+
+type PermissionSchemesListResponse struct {
+	Items []PermissionSchemeDto `json:"items"`
+}
+
+type CreatePermissionSchemeRequest struct {
+	Key         string                        `json:"key"`
+	Name        string                        `json:"name"`
+	Description *string                       `json:"description,omitempty"`
+	RoleRules   []PermissionSchemeRoleRuleDto `json:"role_rules"`
+}
+
+type PatchPermissionSchemeRequest struct {
+	Name        *string                       `json:"name,omitempty"`
+	Description *string                       `json:"description,omitempty"`
+	RoleRules   []PermissionSchemeRoleRuleDto `json:"role_rules,omitempty"`
+}
+
+type ProjectRoleBindingDto struct {
+	RoleKey     ProjectRoleKey        `json:"role_key"`
+	SubjectKind PermissionSubjectKind `json:"subject_kind"`
+	SubjectID   string                `json:"subject_id"`
+}
+
+type ProjectPermissionBindingDto struct {
+	ProjectID    string                  `json:"project_id"`
+	ChannelID    string                  `json:"channel_id"`
+	DepartmentID *string                 `json:"department_id,omitempty"`
+	SchemeID     string                  `json:"scheme_id"`
+	RoleBindings []ProjectRoleBindingDto `json:"role_bindings"`
+	UpdatedAt    int64                   `json:"updated_at"`
+}
+
+type PutProjectPermissionBindingRequest struct {
+	DepartmentID *string                 `json:"department_id,omitempty"`
+	SchemeID     string                  `json:"scheme_id"`
+	RoleBindings []ProjectRoleBindingDto `json:"role_bindings"`
+}
+
+type EffectiveDelegatedGrantDto struct {
+	SourceRoleID          string                `json:"source_role_id"`
+	SourceRoleName        string                `json:"source_role_name"`
+	Capabilities          []DelegatedCapability `json:"capabilities"`
+	GovernedDepartmentIds []string              `json:"governed_department_ids"`
+}
+
+type EffectivePermissionsSummaryResponse struct {
+	UserID                string                       `json:"user_id"`
+	BaseRole              BaseRole                     `json:"base_role"`
+	IsOrgAdmin            bool                         `json:"is_org_admin"`
+	MemberDepartmentIds   []string                     `json:"member_department_ids"`
+	HeadDepartmentIds     []string                     `json:"head_department_ids"`
+	GovernedDepartmentIds []string                     `json:"governed_department_ids"`
+	EffectiveCapabilities []DelegatedCapability        `json:"effective_capabilities"`
+	DelegatedGrants       []EffectiveDelegatedGrantDto `json:"delegated_grants"`
+}
+
+type CompileOrgDelegationRequest struct {
+	Instruction string `json:"instruction"`
+}
+
+type CompileOrgDelegationResponse struct {
+	PlanID                    string                           `json:"plan_id"`
+	SummaryMD                 string                           `json:"summary_md"`
+	DiffSummary               []PermissionDiffEntry            `json:"diff_summary"`
+	Warnings                  []string                         `json:"warnings"`
+	ProposedRole              *CreateDelegatedAdminRoleRequest `json:"proposed_role,omitempty"`
+	ConfidentialDepartmentIds []string                         `json:"confidential_department_ids"`
+}
+
+type ApplyOrgDelegationRequest struct {
+	PlanID                    string                           `json:"plan_id"`
+	ProposedRole              *CreateDelegatedAdminRoleRequest `json:"proposed_role,omitempty"`
+	ConfidentialDepartmentIds []string                         `json:"confidential_department_ids,omitempty"`
+}
+
+type ApplyOrgDelegationResponse struct {
+	Ok                               bool                   `json:"ok"`
+	CreatedRole                      *DelegatedAdminRoleDto `json:"created_role,omitempty"`
+	UpdatedConfidentialDepartmentIds []string               `json:"updated_confidential_department_ids"`
+}
+
 type WorkItemDto struct {
 	ID                   string                    `json:"id"`
 	ChannelID            string                    `json:"channel_id"`
@@ -2984,6 +3275,8 @@ type ProjectDto struct {
 	DefaultModeSlug    string                     `json:"default_mode_slug"`
 	GovernanceMode     *ProjectGovernanceMode     `json:"governance_mode,omitempty"`
 	RequireSpecReview  *bool                      `json:"require_spec_review,omitempty"`
+	DepartmentID       *string                    `json:"department_id,omitempty"`
+	PermissionSchemeID *string                    `json:"permission_scheme_id,omitempty"`
 	WorkflowConfigJSON map[string]json.RawMessage `json:"workflow_config_json"`
 	Archived           bool                       `json:"archived"`
 	CreatedAt          int64                      `json:"created_at"`
@@ -3003,6 +3296,8 @@ type CreateProjectRequest struct {
 	DefaultModeSlug    *string                    `json:"default_mode_slug,omitempty"`
 	GovernanceMode     *ProjectGovernanceMode     `json:"governance_mode,omitempty"`
 	RequireSpecReview  *bool                      `json:"require_spec_review,omitempty"`
+	DepartmentID       *string                    `json:"department_id,omitempty"`
+	PermissionSchemeID *string                    `json:"permission_scheme_id,omitempty"`
 	WorkflowConfigJSON map[string]json.RawMessage `json:"workflow_config_json,omitempty"`
 }
 
@@ -3014,6 +3309,8 @@ type PatchProjectRequest struct {
 	DefaultModeSlug    *string                    `json:"default_mode_slug,omitempty"`
 	GovernanceMode     *ProjectGovernanceMode     `json:"governance_mode,omitempty"`
 	RequireSpecReview  *bool                      `json:"require_spec_review,omitempty"`
+	DepartmentID       *string                    `json:"department_id,omitempty"`
+	PermissionSchemeID *string                    `json:"permission_scheme_id,omitempty"`
 	WorkflowConfigJSON map[string]json.RawMessage `json:"workflow_config_json,omitempty"`
 	Archived           *bool                      `json:"archived,omitempty"`
 }

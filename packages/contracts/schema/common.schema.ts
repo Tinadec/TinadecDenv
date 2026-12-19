@@ -38,6 +38,9 @@ export const ID_PREFIXES = {
   work_item_comment: "wcm_",
   companion_policy: "cpl_",
   config_plan: "cfg_",
+  department: "dpt_",
+  delegated_admin_role: "dar_",
+  permission_scheme: "psc_",
 } as const;
 
 export const COMMON_CONSTANTS: readonly ConstantGroup[] = [
@@ -83,6 +86,9 @@ export const COMMON_CONSTANTS: readonly ConstantGroup[] = [
       WorkItemComment: ID_PREFIXES.work_item_comment,
       CompanionPolicy: ID_PREFIXES.companion_policy,
       ConfigPlan: ID_PREFIXES.config_plan,
+      Department: ID_PREFIXES.department,
+      DelegatedAdminRole: ID_PREFIXES.delegated_admin_role,
+      PermissionScheme: ID_PREFIXES.permission_scheme,
     },
   },
 ];

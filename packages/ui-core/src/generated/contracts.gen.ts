@@ -39,6 +39,9 @@ export const IdPrefix = {
   WorkItemComment: "wcm_",
   CompanionPolicy: "cpl_",
   ConfigPlan: "cfg_",
+  Department: "dpt_",
+  DelegatedAdminRole: "dar_",
+  PermissionScheme: "psc_",
 } as const;
 
 /** Unified Node Bus WebSocket frame type constants (Doc 02) */
@@ -347,6 +350,25 @@ export const ApiRoute = {
   ProjectAssistantConfigPatch: "/api/v1/projects/{projectId}/assistant-config",
   ProjectAssistantDigestPost: "/api/v1/projects/{projectId}/assistant-digest/post",
   IssueTrackerWebhookSync: "/api/v1/webhooks/issue-trackers/{provider}/{projectId}",
+  OrgDepartmentsList: "/api/v1/org/departments",
+  OrgDepartmentsCreate: "/api/v1/org/departments",
+  OrgDepartmentPatch: "/api/v1/org/departments/{departmentId}",
+  OrgDepartmentDelete: "/api/v1/org/departments/{departmentId}",
+  OrgDepartmentMemberPut: "/api/v1/org/departments/{departmentId}/members",
+  OrgDepartmentMemberDelete: "/api/v1/org/departments/{departmentId}/members/{userId}",
+  OrgDelegatedRolesList: "/api/v1/org/delegated-roles",
+  OrgDelegatedRolesCreate: "/api/v1/org/delegated-roles",
+  OrgDelegatedRolePatch: "/api/v1/org/delegated-roles/{roleId}",
+  OrgDelegatedRoleDelete: "/api/v1/org/delegated-roles/{roleId}",
+  OrgPermissionSchemesList: "/api/v1/org/permission-schemes",
+  OrgPermissionSchemesCreate: "/api/v1/org/permission-schemes",
+  OrgPermissionSchemePatch: "/api/v1/org/permission-schemes/{schemeId}",
+  OrgPermissionSchemeDelete: "/api/v1/org/permission-schemes/{schemeId}",
+  ProjectPermissionBindingGet: "/api/v1/projects/{projectId}/permission-binding",
+  ProjectPermissionBindingPut: "/api/v1/projects/{projectId}/permission-binding",
+  OrgEffectivePermissionsGet: "/api/v1/org/effective-permissions",
+  OrgDelegationCompile: "/api/v1/org/nl-compile",
+  OrgDelegationApply: "/api/v1/org/nl-apply",
   OfficeBridgeWs: "/ws/v1/office-bridge",
   OfficeBridgeSpaceCatalog: "/api/v1/office-bridge/spaces/{spaceId}/catalog",
   ConversationWorkThreadsList: "/api/v1/conversations/{convId}/work-threads",
@@ -587,6 +609,9 @@ export const PermissionSubjectKindValues = [
   "role_tag",
   "agent",
   "everyone_member",
+  "department",
+  "department_subtree",
+  "department_head",
 ] as const;
 export type PermissionSubjectKind = (typeof PermissionSubjectKindValues)[number];
 
@@ -596,6 +621,10 @@ export const PermissionResourceKindValues = [
   "work_item",
   "milestone",
   "repo_workspace",
+  "department",
+  "project",
+  "companion",
+  "node_pool",
 ] as const;
 export type PermissionResourceKind = (typeof PermissionResourceKindValues)[number];
 
@@ -605,6 +634,37 @@ export const PermissionDiffOpValues = [
   "modify",
 ] as const;
 export type PermissionDiffOp = (typeof PermissionDiffOpValues)[number];
+
+export const DepartmentVisibilityModeValues = [
+  "standard",
+  "confidential",
+] as const;
+export type DepartmentVisibilityMode = (typeof DepartmentVisibilityModeValues)[number];
+
+export const DepartmentMemberRoleValues = [
+  "head",
+  "sub_admin",
+  "member",
+] as const;
+export type DepartmentMemberRole = (typeof DepartmentMemberRoleValues)[number];
+
+export const DelegatedCapabilityValues = [
+  "dept.manage_members",
+  "dept.manage_structure",
+  "dept.delegate_permissions",
+  "dept.manage_projects",
+  "dept.manage_agents_nodes",
+  "dept.approve_gates",
+  "dept.publish_preview",
+] as const;
+export type DelegatedCapability = (typeof DelegatedCapabilityValues)[number];
+
+export const ProjectRoleKeyValues = [
+  "project_admin",
+  "developer",
+  "viewer",
+] as const;
+export type ProjectRoleKey = (typeof ProjectRoleKeyValues)[number];
 
 export const WorkItemStatusValues = [
   "backlog",
@@ -1830,6 +1890,197 @@ export interface PermissionGrantsResponse {
   items: PermissionGrantDto[];
 }
 
+export interface DepartmentMemberDto {
+  department_id: string;
+  user_id: string;
+  role: DepartmentMemberRole;
+  is_primary: boolean;
+  title: string;
+  joined_at: number;
+}
+
+export interface DepartmentDto {
+  id: string;
+  channel_id: string;
+  parent_id?: string;
+  name: string;
+  slug: string;
+  description: string;
+  visibility_mode: DepartmentVisibilityMode;
+  allow_parent_lead_inherit: boolean;
+  sort_order: number;
+  head_user_ids: string[];
+  members: DepartmentMemberDto[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DepartmentsListResponse {
+  items: DepartmentDto[];
+}
+
+export interface CreateDepartmentRequest {
+  parent_id?: string;
+  name: string;
+  slug?: string;
+  description?: string;
+  visibility_mode?: DepartmentVisibilityMode;
+  allow_parent_lead_inherit?: boolean;
+  sort_order?: number;
+}
+
+export interface PatchDepartmentRequest {
+  parent_id?: string | null;
+  name?: string;
+  description?: string;
+  visibility_mode?: DepartmentVisibilityMode;
+  allow_parent_lead_inherit?: boolean;
+  sort_order?: number;
+}
+
+export interface AssignDepartmentMemberRequest {
+  user_id: string;
+  role?: DepartmentMemberRole;
+  is_primary?: boolean;
+  title?: string;
+}
+
+export interface DelegatedAdminRoleDto {
+  id: string;
+  channel_id: string;
+  name: string;
+  description: string;
+  parent_role_id?: string;
+  capabilities: DelegatedCapability[];
+  scope_department_ids: string[];
+  include_sub_departments: boolean;
+  member_user_ids: string[];
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DelegatedAdminRolesListResponse {
+  items: DelegatedAdminRoleDto[];
+}
+
+export interface CreateDelegatedAdminRoleRequest {
+  name: string;
+  description?: string;
+  parent_role_id?: string;
+  capabilities: DelegatedCapability[];
+  scope_department_ids: string[];
+  include_sub_departments?: boolean;
+  member_user_ids?: string[];
+}
+
+export interface PatchDelegatedAdminRoleRequest {
+  name?: string;
+  description?: string;
+  capabilities?: DelegatedCapability[];
+  scope_department_ids?: string[];
+  include_sub_departments?: boolean;
+  member_user_ids?: string[];
+}
+
+export interface PermissionSchemeRoleRuleDto {
+  role_key: ProjectRoleKey;
+  actions: string[];
+}
+
+export interface PermissionSchemeDto {
+  id: string;
+  channel_id: string;
+  key: string;
+  name: string;
+  description: string;
+  is_builtin: boolean;
+  role_rules: PermissionSchemeRoleRuleDto[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PermissionSchemesListResponse {
+  items: PermissionSchemeDto[];
+}
+
+export interface CreatePermissionSchemeRequest {
+  key: string;
+  name: string;
+  description?: string;
+  role_rules: PermissionSchemeRoleRuleDto[];
+}
+
+export interface PatchPermissionSchemeRequest {
+  name?: string;
+  description?: string;
+  role_rules?: PermissionSchemeRoleRuleDto[];
+}
+
+export interface ProjectRoleBindingDto {
+  role_key: ProjectRoleKey;
+  subject_kind: PermissionSubjectKind;
+  subject_id: string;
+}
+
+export interface ProjectPermissionBindingDto {
+  project_id: string;
+  channel_id: string;
+  department_id?: string;
+  scheme_id: string;
+  role_bindings: ProjectRoleBindingDto[];
+  updated_at: number;
+}
+
+export interface PutProjectPermissionBindingRequest {
+  department_id?: string | null;
+  scheme_id: string;
+  role_bindings: ProjectRoleBindingDto[];
+}
+
+export interface EffectiveDelegatedGrantDto {
+  source_role_id: string;
+  source_role_name: string;
+  capabilities: DelegatedCapability[];
+  governed_department_ids: string[];
+}
+
+export interface EffectivePermissionsSummaryResponse {
+  user_id: string;
+  base_role: BaseRole;
+  is_org_admin: boolean;
+  member_department_ids: string[];
+  head_department_ids: string[];
+  governed_department_ids: string[];
+  effective_capabilities: DelegatedCapability[];
+  delegated_grants: EffectiveDelegatedGrantDto[];
+}
+
+export interface CompileOrgDelegationRequest {
+  instruction: string;
+}
+
+export interface CompileOrgDelegationResponse {
+  plan_id: string;
+  summary_md: string;
+  diff_summary: PermissionDiffEntry[];
+  warnings: string[];
+  proposed_role?: CreateDelegatedAdminRoleRequest;
+  confidential_department_ids: string[];
+}
+
+export interface ApplyOrgDelegationRequest {
+  plan_id: string;
+  proposed_role?: CreateDelegatedAdminRoleRequest;
+  confidential_department_ids?: string[];
+}
+
+export interface ApplyOrgDelegationResponse {
+  ok: boolean;
+  created_role?: DelegatedAdminRoleDto;
+  updated_confidential_department_ids: string[];
+}
+
 export interface WorkItemDto {
   id: string;
   channel_id: string;
@@ -2060,6 +2311,8 @@ export interface ProjectDto {
   default_mode_slug: string;
   governance_mode?: ProjectGovernanceMode;
   require_spec_review?: boolean;
+  department_id?: string;
+  permission_scheme_id?: string;
   workflow_config_json: Record<string, unknown>;
   archived: boolean;
   created_at: number;
@@ -2079,6 +2332,8 @@ export interface CreateProjectRequest {
   default_mode_slug?: string;
   governance_mode?: ProjectGovernanceMode;
   require_spec_review?: boolean;
+  department_id?: string;
+  permission_scheme_id?: string;
   workflow_config_json?: Record<string, unknown>;
 }
 
@@ -2090,6 +2345,8 @@ export interface PatchProjectRequest {
   default_mode_slug?: string;
   governance_mode?: ProjectGovernanceMode;
   require_spec_review?: boolean;
+  department_id?: string | null;
+  permission_scheme_id?: string | null;
   workflow_config_json?: Record<string, unknown>;
   archived?: boolean;
 }
@@ -3931,6 +4188,25 @@ export const API_ROUTE_SPECS: readonly ApiRouteSpec[] = [
   { name: "ProjectAssistantConfigPatch", method: "PATCH", path: "/api/v1/projects/{projectId}/assistant-config", scope: "channel", request: "PatchProjectAssistantConfigRequest", response: "ProjectAssistantConfigDto" },
   { name: "ProjectAssistantDigestPost", method: "POST", path: "/api/v1/projects/{projectId}/assistant-digest/post", scope: "channel", response: "PostAssistantDigestResponse" },
   { name: "IssueTrackerWebhookSync", method: "POST", path: "/api/v1/webhooks/issue-trackers/{provider}/{projectId}", scope: "channel", response: "IssueTrackerWebhookSyncResponse" },
+  { name: "OrgDepartmentsList", method: "GET", path: "/api/v1/org/departments", scope: "channel", response: "DepartmentsListResponse" },
+  { name: "OrgDepartmentsCreate", method: "POST", path: "/api/v1/org/departments", scope: "channel", request: "CreateDepartmentRequest", response: "DepartmentDto" },
+  { name: "OrgDepartmentPatch", method: "PATCH", path: "/api/v1/org/departments/{departmentId}", scope: "channel", request: "PatchDepartmentRequest", response: "DepartmentDto" },
+  { name: "OrgDepartmentDelete", method: "DELETE", path: "/api/v1/org/departments/{departmentId}", scope: "channel", response: "DeleteResult" },
+  { name: "OrgDepartmentMemberPut", method: "PUT", path: "/api/v1/org/departments/{departmentId}/members", scope: "channel", request: "AssignDepartmentMemberRequest", response: "DepartmentDto" },
+  { name: "OrgDepartmentMemberDelete", method: "DELETE", path: "/api/v1/org/departments/{departmentId}/members/{userId}", scope: "channel", response: "DepartmentDto" },
+  { name: "OrgDelegatedRolesList", method: "GET", path: "/api/v1/org/delegated-roles", scope: "channel", response: "DelegatedAdminRolesListResponse" },
+  { name: "OrgDelegatedRolesCreate", method: "POST", path: "/api/v1/org/delegated-roles", scope: "channel", request: "CreateDelegatedAdminRoleRequest", response: "DelegatedAdminRoleDto" },
+  { name: "OrgDelegatedRolePatch", method: "PATCH", path: "/api/v1/org/delegated-roles/{roleId}", scope: "channel", request: "PatchDelegatedAdminRoleRequest", response: "DelegatedAdminRoleDto" },
+  { name: "OrgDelegatedRoleDelete", method: "DELETE", path: "/api/v1/org/delegated-roles/{roleId}", scope: "channel", response: "DeleteResult" },
+  { name: "OrgPermissionSchemesList", method: "GET", path: "/api/v1/org/permission-schemes", scope: "channel", response: "PermissionSchemesListResponse" },
+  { name: "OrgPermissionSchemesCreate", method: "POST", path: "/api/v1/org/permission-schemes", scope: "channel", request: "CreatePermissionSchemeRequest", response: "PermissionSchemeDto" },
+  { name: "OrgPermissionSchemePatch", method: "PATCH", path: "/api/v1/org/permission-schemes/{schemeId}", scope: "channel", request: "PatchPermissionSchemeRequest", response: "PermissionSchemeDto" },
+  { name: "OrgPermissionSchemeDelete", method: "DELETE", path: "/api/v1/org/permission-schemes/{schemeId}", scope: "channel", response: "DeleteResult" },
+  { name: "ProjectPermissionBindingGet", method: "GET", path: "/api/v1/projects/{projectId}/permission-binding", scope: "channel", response: "ProjectPermissionBindingDto" },
+  { name: "ProjectPermissionBindingPut", method: "PUT", path: "/api/v1/projects/{projectId}/permission-binding", scope: "channel", request: "PutProjectPermissionBindingRequest", response: "ProjectPermissionBindingDto" },
+  { name: "OrgEffectivePermissionsGet", method: "GET", path: "/api/v1/org/effective-permissions", scope: "channel", response: "EffectivePermissionsSummaryResponse" },
+  { name: "OrgDelegationCompile", method: "POST", path: "/api/v1/org/nl-compile", scope: "channel", request: "CompileOrgDelegationRequest", response: "CompileOrgDelegationResponse" },
+  { name: "OrgDelegationApply", method: "POST", path: "/api/v1/org/nl-apply", scope: "channel", request: "ApplyOrgDelegationRequest", response: "ApplyOrgDelegationResponse" },
   { name: "OfficeBridgeWs", method: "WS", path: "/ws/v1/office-bridge", scope: "channel" },
   { name: "OfficeBridgeSpaceCatalog", method: "GET", path: "/api/v1/office-bridge/spaces/{spaceId}/catalog", scope: "channel", response: "SpaceCatalogResponse" },
   { name: "ConversationWorkThreadsList", method: "GET", path: "/api/v1/conversations/{convId}/work-threads", scope: "channel", response: "WorkThreadsListResponse" },

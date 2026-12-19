@@ -50,6 +50,9 @@ public static class IdPrefix
     public const string WorkItemComment = "wcm_";
     public const string CompanionPolicy = "cpl_";
     public const string ConfigPlan = "cfg_";
+    public const string Department = "dpt_";
+    public const string DelegatedAdminRole = "dar_";
+    public const string PermissionScheme = "psc_";
 }
 
 /// <summary>Unified Node Bus WebSocket frame type constants (Doc 02)</summary>
@@ -367,6 +370,25 @@ public static class ApiRoute
     public const string ProjectAssistantConfigPatch = "/api/v1/projects/{projectId}/assistant-config";
     public const string ProjectAssistantDigestPost = "/api/v1/projects/{projectId}/assistant-digest/post";
     public const string IssueTrackerWebhookSync = "/api/v1/webhooks/issue-trackers/{provider}/{projectId}";
+    public const string OrgDepartmentsList = "/api/v1/org/departments";
+    public const string OrgDepartmentsCreate = "/api/v1/org/departments";
+    public const string OrgDepartmentPatch = "/api/v1/org/departments/{departmentId}";
+    public const string OrgDepartmentDelete = "/api/v1/org/departments/{departmentId}";
+    public const string OrgDepartmentMemberPut = "/api/v1/org/departments/{departmentId}/members";
+    public const string OrgDepartmentMemberDelete = "/api/v1/org/departments/{departmentId}/members/{userId}";
+    public const string OrgDelegatedRolesList = "/api/v1/org/delegated-roles";
+    public const string OrgDelegatedRolesCreate = "/api/v1/org/delegated-roles";
+    public const string OrgDelegatedRolePatch = "/api/v1/org/delegated-roles/{roleId}";
+    public const string OrgDelegatedRoleDelete = "/api/v1/org/delegated-roles/{roleId}";
+    public const string OrgPermissionSchemesList = "/api/v1/org/permission-schemes";
+    public const string OrgPermissionSchemesCreate = "/api/v1/org/permission-schemes";
+    public const string OrgPermissionSchemePatch = "/api/v1/org/permission-schemes/{schemeId}";
+    public const string OrgPermissionSchemeDelete = "/api/v1/org/permission-schemes/{schemeId}";
+    public const string ProjectPermissionBindingGet = "/api/v1/projects/{projectId}/permission-binding";
+    public const string ProjectPermissionBindingPut = "/api/v1/projects/{projectId}/permission-binding";
+    public const string OrgEffectivePermissionsGet = "/api/v1/org/effective-permissions";
+    public const string OrgDelegationCompile = "/api/v1/org/nl-compile";
+    public const string OrgDelegationApply = "/api/v1/org/nl-apply";
     public const string OfficeBridgeWs = "/ws/v1/office-bridge";
     public const string OfficeBridgeSpaceCatalog = "/api/v1/office-bridge/spaces/{spaceId}/catalog";
     public const string ConversationWorkThreadsList = "/api/v1/conversations/{convId}/work-threads";
@@ -664,8 +686,11 @@ public static class PermissionSubjectKindValues
     public const string RoleTag = "role_tag";
     public const string Agent = "agent";
     public const string EveryoneMember = "everyone_member";
-    public static readonly IReadOnlyList<string> AllValues = new[] { User, RoleTag, Agent, EveryoneMember };
-    public static bool IsValid(string? value) => value switch { User => true, RoleTag => true, Agent => true, EveryoneMember => true, _ => false };
+    public const string Department = "department";
+    public const string DepartmentSubtree = "department_subtree";
+    public const string DepartmentHead = "department_head";
+    public static readonly IReadOnlyList<string> AllValues = new[] { User, RoleTag, Agent, EveryoneMember, Department, DepartmentSubtree, DepartmentHead };
+    public static bool IsValid(string? value) => value switch { User => true, RoleTag => true, Agent => true, EveryoneMember => true, Department => true, DepartmentSubtree => true, DepartmentHead => true, _ => false };
 }
 
 public static class PermissionResourceKindValues
@@ -675,8 +700,12 @@ public static class PermissionResourceKindValues
     public const string WorkItem = "work_item";
     public const string Milestone = "milestone";
     public const string RepoWorkspace = "repo_workspace";
-    public static readonly IReadOnlyList<string> AllValues = new[] { Agent, Conversation, WorkItem, Milestone, RepoWorkspace };
-    public static bool IsValid(string? value) => value switch { Agent => true, Conversation => true, WorkItem => true, Milestone => true, RepoWorkspace => true, _ => false };
+    public const string Department = "department";
+    public const string Project = "project";
+    public const string Companion = "companion";
+    public const string NodePool = "node_pool";
+    public static readonly IReadOnlyList<string> AllValues = new[] { Agent, Conversation, WorkItem, Milestone, RepoWorkspace, Department, Project, Companion, NodePool };
+    public static bool IsValid(string? value) => value switch { Agent => true, Conversation => true, WorkItem => true, Milestone => true, RepoWorkspace => true, Department => true, Project => true, Companion => true, NodePool => true, _ => false };
 }
 
 public static class PermissionDiffOpValues
@@ -686,6 +715,45 @@ public static class PermissionDiffOpValues
     public const string Modify = "modify";
     public static readonly IReadOnlyList<string> AllValues = new[] { Add, Remove, Modify };
     public static bool IsValid(string? value) => value switch { Add => true, Remove => true, Modify => true, _ => false };
+}
+
+public static class DepartmentVisibilityModeValues
+{
+    public const string Standard = "standard";
+    public const string Confidential = "confidential";
+    public static readonly IReadOnlyList<string> AllValues = new[] { Standard, Confidential };
+    public static bool IsValid(string? value) => value switch { Standard => true, Confidential => true, _ => false };
+}
+
+public static class DepartmentMemberRoleValues
+{
+    public const string Head = "head";
+    public const string SubAdmin = "sub_admin";
+    public const string Member = "member";
+    public static readonly IReadOnlyList<string> AllValues = new[] { Head, SubAdmin, Member };
+    public static bool IsValid(string? value) => value switch { Head => true, SubAdmin => true, Member => true, _ => false };
+}
+
+public static class DelegatedCapabilityValues
+{
+    public const string DeptManageMembers = "dept.manage_members";
+    public const string DeptManageStructure = "dept.manage_structure";
+    public const string DeptDelegatePermissions = "dept.delegate_permissions";
+    public const string DeptManageProjects = "dept.manage_projects";
+    public const string DeptManageAgentsNodes = "dept.manage_agents_nodes";
+    public const string DeptApproveGates = "dept.approve_gates";
+    public const string DeptPublishPreview = "dept.publish_preview";
+    public static readonly IReadOnlyList<string> AllValues = new[] { DeptManageMembers, DeptManageStructure, DeptDelegatePermissions, DeptManageProjects, DeptManageAgentsNodes, DeptApproveGates, DeptPublishPreview };
+    public static bool IsValid(string? value) => value switch { DeptManageMembers => true, DeptManageStructure => true, DeptDelegatePermissions => true, DeptManageProjects => true, DeptManageAgentsNodes => true, DeptApproveGates => true, DeptPublishPreview => true, _ => false };
+}
+
+public static class ProjectRoleKeyValues
+{
+    public const string ProjectAdmin = "project_admin";
+    public const string Developer = "developer";
+    public const string Viewer = "viewer";
+    public static readonly IReadOnlyList<string> AllValues = new[] { ProjectAdmin, Developer, Viewer };
+    public static bool IsValid(string? value) => value switch { ProjectAdmin => true, Developer => true, Viewer => true, _ => false };
 }
 
 public static class WorkItemStatusValues
@@ -2582,6 +2650,340 @@ public sealed record PermissionGrantsResponse
     public required IReadOnlyList<PermissionGrantDto> Items { get; init; }
 }
 
+public sealed record DepartmentMemberDto
+{
+    [JsonPropertyName("department_id")]
+    public required string DepartmentId { get; init; }
+    [JsonPropertyName("user_id")]
+    public required string UserId { get; init; }
+    [JsonPropertyName("role")]
+    public required string Role { get; init; }
+    [JsonPropertyName("is_primary")]
+    public required bool IsPrimary { get; init; }
+    [JsonPropertyName("title")]
+    public required string Title { get; init; }
+    [JsonPropertyName("joined_at")]
+    public required long JoinedAt { get; init; }
+}
+
+public sealed record DepartmentDto
+{
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("parent_id")]
+    public string? ParentId { get; init; }
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+    [JsonPropertyName("slug")]
+    public required string Slug { get; init; }
+    [JsonPropertyName("description")]
+    public required string Description { get; init; }
+    [JsonPropertyName("visibility_mode")]
+    public required string VisibilityMode { get; init; }
+    [JsonPropertyName("allow_parent_lead_inherit")]
+    public required bool AllowParentLeadInherit { get; init; }
+    [JsonPropertyName("sort_order")]
+    public required int SortOrder { get; init; }
+    [JsonPropertyName("head_user_ids")]
+    public required IReadOnlyList<string> HeadUserIds { get; init; }
+    [JsonPropertyName("members")]
+    public required IReadOnlyList<DepartmentMemberDto> Members { get; init; }
+    [JsonPropertyName("created_at")]
+    public required long CreatedAt { get; init; }
+    [JsonPropertyName("updated_at")]
+    public required long UpdatedAt { get; init; }
+}
+
+public sealed record DepartmentsListResponse
+{
+    [JsonPropertyName("items")]
+    public required IReadOnlyList<DepartmentDto> Items { get; init; }
+}
+
+public sealed record CreateDepartmentRequest
+{
+    [JsonPropertyName("parent_id")]
+    public string? ParentId { get; init; }
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+    [JsonPropertyName("slug")]
+    public string? Slug { get; init; }
+    [JsonPropertyName("description")]
+    public string? Description { get; init; }
+    [JsonPropertyName("visibility_mode")]
+    public string? VisibilityMode { get; init; }
+    [JsonPropertyName("allow_parent_lead_inherit")]
+    public bool? AllowParentLeadInherit { get; init; }
+    [JsonPropertyName("sort_order")]
+    public int? SortOrder { get; init; }
+}
+
+public sealed record PatchDepartmentRequest
+{
+    [JsonPropertyName("parent_id")]
+    public string? ParentId { get; init; }
+    [JsonPropertyName("name")]
+    public string? Name { get; init; }
+    [JsonPropertyName("description")]
+    public string? Description { get; init; }
+    [JsonPropertyName("visibility_mode")]
+    public string? VisibilityMode { get; init; }
+    [JsonPropertyName("allow_parent_lead_inherit")]
+    public bool? AllowParentLeadInherit { get; init; }
+    [JsonPropertyName("sort_order")]
+    public int? SortOrder { get; init; }
+}
+
+public sealed record AssignDepartmentMemberRequest
+{
+    [JsonPropertyName("user_id")]
+    public required string UserId { get; init; }
+    [JsonPropertyName("role")]
+    public string? Role { get; init; }
+    [JsonPropertyName("is_primary")]
+    public bool? IsPrimary { get; init; }
+    [JsonPropertyName("title")]
+    public string? Title { get; init; }
+}
+
+public sealed record DelegatedAdminRoleDto
+{
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+    [JsonPropertyName("description")]
+    public required string Description { get; init; }
+    [JsonPropertyName("parent_role_id")]
+    public string? ParentRoleId { get; init; }
+    [JsonPropertyName("capabilities")]
+    public required IReadOnlyList<string> Capabilities { get; init; }
+    [JsonPropertyName("scope_department_ids")]
+    public required IReadOnlyList<string> ScopeDepartmentIds { get; init; }
+    [JsonPropertyName("include_sub_departments")]
+    public required bool IncludeSubDepartments { get; init; }
+    [JsonPropertyName("member_user_ids")]
+    public required IReadOnlyList<string> MemberUserIds { get; init; }
+    [JsonPropertyName("created_by")]
+    public required string CreatedBy { get; init; }
+    [JsonPropertyName("created_at")]
+    public required long CreatedAt { get; init; }
+    [JsonPropertyName("updated_at")]
+    public required long UpdatedAt { get; init; }
+}
+
+public sealed record DelegatedAdminRolesListResponse
+{
+    [JsonPropertyName("items")]
+    public required IReadOnlyList<DelegatedAdminRoleDto> Items { get; init; }
+}
+
+public sealed record CreateDelegatedAdminRoleRequest
+{
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+    [JsonPropertyName("description")]
+    public string? Description { get; init; }
+    [JsonPropertyName("parent_role_id")]
+    public string? ParentRoleId { get; init; }
+    [JsonPropertyName("capabilities")]
+    public required IReadOnlyList<string> Capabilities { get; init; }
+    [JsonPropertyName("scope_department_ids")]
+    public required IReadOnlyList<string> ScopeDepartmentIds { get; init; }
+    [JsonPropertyName("include_sub_departments")]
+    public bool? IncludeSubDepartments { get; init; }
+    [JsonPropertyName("member_user_ids")]
+    public IReadOnlyList<string>? MemberUserIds { get; init; }
+}
+
+public sealed record PatchDelegatedAdminRoleRequest
+{
+    [JsonPropertyName("name")]
+    public string? Name { get; init; }
+    [JsonPropertyName("description")]
+    public string? Description { get; init; }
+    [JsonPropertyName("capabilities")]
+    public IReadOnlyList<string>? Capabilities { get; init; }
+    [JsonPropertyName("scope_department_ids")]
+    public IReadOnlyList<string>? ScopeDepartmentIds { get; init; }
+    [JsonPropertyName("include_sub_departments")]
+    public bool? IncludeSubDepartments { get; init; }
+    [JsonPropertyName("member_user_ids")]
+    public IReadOnlyList<string>? MemberUserIds { get; init; }
+}
+
+public sealed record PermissionSchemeRoleRuleDto
+{
+    [JsonPropertyName("role_key")]
+    public required string RoleKey { get; init; }
+    [JsonPropertyName("actions")]
+    public required IReadOnlyList<string> Actions { get; init; }
+}
+
+public sealed record PermissionSchemeDto
+{
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("key")]
+    public required string Key { get; init; }
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+    [JsonPropertyName("description")]
+    public required string Description { get; init; }
+    [JsonPropertyName("is_builtin")]
+    public required bool IsBuiltin { get; init; }
+    [JsonPropertyName("role_rules")]
+    public required IReadOnlyList<PermissionSchemeRoleRuleDto> RoleRules { get; init; }
+    [JsonPropertyName("created_at")]
+    public required long CreatedAt { get; init; }
+    [JsonPropertyName("updated_at")]
+    public required long UpdatedAt { get; init; }
+}
+
+public sealed record PermissionSchemesListResponse
+{
+    [JsonPropertyName("items")]
+    public required IReadOnlyList<PermissionSchemeDto> Items { get; init; }
+}
+
+public sealed record CreatePermissionSchemeRequest
+{
+    [JsonPropertyName("key")]
+    public required string Key { get; init; }
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+    [JsonPropertyName("description")]
+    public string? Description { get; init; }
+    [JsonPropertyName("role_rules")]
+    public required IReadOnlyList<PermissionSchemeRoleRuleDto> RoleRules { get; init; }
+}
+
+public sealed record PatchPermissionSchemeRequest
+{
+    [JsonPropertyName("name")]
+    public string? Name { get; init; }
+    [JsonPropertyName("description")]
+    public string? Description { get; init; }
+    [JsonPropertyName("role_rules")]
+    public IReadOnlyList<PermissionSchemeRoleRuleDto>? RoleRules { get; init; }
+}
+
+public sealed record ProjectRoleBindingDto
+{
+    [JsonPropertyName("role_key")]
+    public required string RoleKey { get; init; }
+    [JsonPropertyName("subject_kind")]
+    public required string SubjectKind { get; init; }
+    [JsonPropertyName("subject_id")]
+    public required string SubjectId { get; init; }
+}
+
+public sealed record ProjectPermissionBindingDto
+{
+    [JsonPropertyName("project_id")]
+    public required string ProjectId { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("department_id")]
+    public string? DepartmentId { get; init; }
+    [JsonPropertyName("scheme_id")]
+    public required string SchemeId { get; init; }
+    [JsonPropertyName("role_bindings")]
+    public required IReadOnlyList<ProjectRoleBindingDto> RoleBindings { get; init; }
+    [JsonPropertyName("updated_at")]
+    public required long UpdatedAt { get; init; }
+}
+
+public sealed record PutProjectPermissionBindingRequest
+{
+    [JsonPropertyName("department_id")]
+    public string? DepartmentId { get; init; }
+    [JsonPropertyName("scheme_id")]
+    public required string SchemeId { get; init; }
+    [JsonPropertyName("role_bindings")]
+    public required IReadOnlyList<ProjectRoleBindingDto> RoleBindings { get; init; }
+}
+
+public sealed record EffectiveDelegatedGrantDto
+{
+    [JsonPropertyName("source_role_id")]
+    public required string SourceRoleId { get; init; }
+    [JsonPropertyName("source_role_name")]
+    public required string SourceRoleName { get; init; }
+    [JsonPropertyName("capabilities")]
+    public required IReadOnlyList<string> Capabilities { get; init; }
+    [JsonPropertyName("governed_department_ids")]
+    public required IReadOnlyList<string> GovernedDepartmentIds { get; init; }
+}
+
+public sealed record EffectivePermissionsSummaryResponse
+{
+    [JsonPropertyName("user_id")]
+    public required string UserId { get; init; }
+    [JsonPropertyName("base_role")]
+    public required string BaseRole { get; init; }
+    [JsonPropertyName("is_org_admin")]
+    public required bool IsOrgAdmin { get; init; }
+    [JsonPropertyName("member_department_ids")]
+    public required IReadOnlyList<string> MemberDepartmentIds { get; init; }
+    [JsonPropertyName("head_department_ids")]
+    public required IReadOnlyList<string> HeadDepartmentIds { get; init; }
+    [JsonPropertyName("governed_department_ids")]
+    public required IReadOnlyList<string> GovernedDepartmentIds { get; init; }
+    [JsonPropertyName("effective_capabilities")]
+    public required IReadOnlyList<string> EffectiveCapabilities { get; init; }
+    [JsonPropertyName("delegated_grants")]
+    public required IReadOnlyList<EffectiveDelegatedGrantDto> DelegatedGrants { get; init; }
+}
+
+public sealed record CompileOrgDelegationRequest
+{
+    [JsonPropertyName("instruction")]
+    public required string Instruction { get; init; }
+}
+
+public sealed record CompileOrgDelegationResponse
+{
+    [JsonPropertyName("plan_id")]
+    public required string PlanId { get; init; }
+    [JsonPropertyName("summary_md")]
+    public required string SummaryMd { get; init; }
+    [JsonPropertyName("diff_summary")]
+    public required IReadOnlyList<PermissionDiffEntry> DiffSummary { get; init; }
+    [JsonPropertyName("warnings")]
+    public required IReadOnlyList<string> Warnings { get; init; }
+    [JsonPropertyName("proposed_role")]
+    public CreateDelegatedAdminRoleRequest? ProposedRole { get; init; }
+    [JsonPropertyName("confidential_department_ids")]
+    public required IReadOnlyList<string> ConfidentialDepartmentIds { get; init; }
+}
+
+public sealed record ApplyOrgDelegationRequest
+{
+    [JsonPropertyName("plan_id")]
+    public required string PlanId { get; init; }
+    [JsonPropertyName("proposed_role")]
+    public CreateDelegatedAdminRoleRequest? ProposedRole { get; init; }
+    [JsonPropertyName("confidential_department_ids")]
+    public IReadOnlyList<string>? ConfidentialDepartmentIds { get; init; }
+}
+
+public sealed record ApplyOrgDelegationResponse
+{
+    [JsonPropertyName("ok")]
+    public required bool Ok { get; init; }
+    [JsonPropertyName("created_role")]
+    public DelegatedAdminRoleDto? CreatedRole { get; init; }
+    [JsonPropertyName("updated_confidential_department_ids")]
+    public required IReadOnlyList<string> UpdatedConfidentialDepartmentIds { get; init; }
+}
+
 public sealed record WorkItemDto
 {
     [JsonPropertyName("id")]
@@ -3009,6 +3411,10 @@ public sealed record ProjectDto
     public string? GovernanceMode { get; init; }
     [JsonPropertyName("require_spec_review")]
     public bool? RequireSpecReview { get; init; }
+    [JsonPropertyName("department_id")]
+    public string? DepartmentId { get; init; }
+    [JsonPropertyName("permission_scheme_id")]
+    public string? PermissionSchemeId { get; init; }
     [JsonPropertyName("workflow_config_json")]
     public required IReadOnlyDictionary<string, JsonElement> WorkflowConfigJson { get; init; }
     [JsonPropertyName("archived")]
@@ -3043,6 +3449,10 @@ public sealed record CreateProjectRequest
     public string? GovernanceMode { get; init; }
     [JsonPropertyName("require_spec_review")]
     public bool? RequireSpecReview { get; init; }
+    [JsonPropertyName("department_id")]
+    public string? DepartmentId { get; init; }
+    [JsonPropertyName("permission_scheme_id")]
+    public string? PermissionSchemeId { get; init; }
     [JsonPropertyName("workflow_config_json")]
     public IReadOnlyDictionary<string, JsonElement>? WorkflowConfigJson { get; init; }
 }
@@ -3063,6 +3473,10 @@ public sealed record PatchProjectRequest
     public string? GovernanceMode { get; init; }
     [JsonPropertyName("require_spec_review")]
     public bool? RequireSpecReview { get; init; }
+    [JsonPropertyName("department_id")]
+    public string? DepartmentId { get; init; }
+    [JsonPropertyName("permission_scheme_id")]
+    public string? PermissionSchemeId { get; init; }
     [JsonPropertyName("workflow_config_json")]
     public IReadOnlyDictionary<string, JsonElement>? WorkflowConfigJson { get; init; }
     [JsonPropertyName("archived")]
@@ -6096,6 +6510,30 @@ public sealed record CoreApprovalDecisionResponse
 [JsonSerializable(typeof(CompileNlPermissionsResponse))]
 [JsonSerializable(typeof(PutPermissionGrantsRequest))]
 [JsonSerializable(typeof(PermissionGrantsResponse))]
+[JsonSerializable(typeof(DepartmentMemberDto))]
+[JsonSerializable(typeof(DepartmentDto))]
+[JsonSerializable(typeof(DepartmentsListResponse))]
+[JsonSerializable(typeof(CreateDepartmentRequest))]
+[JsonSerializable(typeof(PatchDepartmentRequest))]
+[JsonSerializable(typeof(AssignDepartmentMemberRequest))]
+[JsonSerializable(typeof(DelegatedAdminRoleDto))]
+[JsonSerializable(typeof(DelegatedAdminRolesListResponse))]
+[JsonSerializable(typeof(CreateDelegatedAdminRoleRequest))]
+[JsonSerializable(typeof(PatchDelegatedAdminRoleRequest))]
+[JsonSerializable(typeof(PermissionSchemeRoleRuleDto))]
+[JsonSerializable(typeof(PermissionSchemeDto))]
+[JsonSerializable(typeof(PermissionSchemesListResponse))]
+[JsonSerializable(typeof(CreatePermissionSchemeRequest))]
+[JsonSerializable(typeof(PatchPermissionSchemeRequest))]
+[JsonSerializable(typeof(ProjectRoleBindingDto))]
+[JsonSerializable(typeof(ProjectPermissionBindingDto))]
+[JsonSerializable(typeof(PutProjectPermissionBindingRequest))]
+[JsonSerializable(typeof(EffectiveDelegatedGrantDto))]
+[JsonSerializable(typeof(EffectivePermissionsSummaryResponse))]
+[JsonSerializable(typeof(CompileOrgDelegationRequest))]
+[JsonSerializable(typeof(CompileOrgDelegationResponse))]
+[JsonSerializable(typeof(ApplyOrgDelegationRequest))]
+[JsonSerializable(typeof(ApplyOrgDelegationResponse))]
 [JsonSerializable(typeof(WorkItemDto))]
 [JsonSerializable(typeof(WorkMilestoneDto))]
 [JsonSerializable(typeof(WorkItemDependencyDto))]

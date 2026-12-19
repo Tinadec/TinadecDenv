@@ -385,6 +385,7 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []Ro
 	registerHubRoutes(mux, s)
 	registerChannelAndIMRoutes(mux, s)
 	registerPermRoutes(mux, s)
+	registerOrgRoutes(mux, s)
 	registerWorkRoutes(mux, s)
 	registerProjectRoutes(mux, s)
 	registerCanvasRoutes(mux, s)

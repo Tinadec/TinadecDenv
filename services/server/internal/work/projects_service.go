@@ -106,7 +106,7 @@ func (s *Service) ListProjects(ctx context.Context, channelID, actorID, spaceID 
 	if !includeArchived {
 		conds = append(conds, "archived = 0")
 	}
-	q := `SELECT id, channel_id, space_id, slug, name, description_md, default_node_id, default_mode_slug, COALESCE(governance_mode, 'lightweight'), COALESCE(require_spec_review, 0), workflow_config_json, archived, created_at, updated_at
+	q := `SELECT id, channel_id, space_id, slug, name, description_md, default_node_id, default_mode_slug, COALESCE(governance_mode, 'lightweight'), COALESCE(require_spec_review, 0), COALESCE(department_id, ''), COALESCE(permission_scheme_id, ''), workflow_config_json, archived, created_at, updated_at
 		FROM projects WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY updated_at DESC, created_at DESC`
 	rows, err := h.db.QueryContext(ctx, h.q(q), args...)
 	if err != nil {
@@ -180,10 +180,12 @@ func (s *Service) CreateProject(ctx context.Context, channelID, actorID string, 
 		INSERT INTO projects (
 			id, channel_id, space_id, slug, name, description_md,
 			default_node_id, default_mode_slug, governance_mode, require_spec_review,
+			department_id, permission_scheme_id,
 			workflow_config_json, archived, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`),
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`),
 		id, cid, spaceID, slug, name, derefStrOrEmpty(req.DescriptionMD),
 		derefStrOrEmpty(req.DefaultNodeID), defaultMode, string(govMode), boolToIntVal(reqSpec),
+		derefStrOrEmpty(req.DepartmentID), derefStrOrEmpty(req.PermissionSchemeID),
 		wfJSON, nowMs, nowMs,
 	)
 	if err != nil {
@@ -212,7 +214,7 @@ func (s *Service) getProjectRaw(ctx context.Context, channelID, projectID string
 		return protocol.ProjectDto{}, ErrNotFound
 	}
 	row := h.db.QueryRowContext(ctx, h.q(`
-		SELECT id, channel_id, space_id, slug, name, description_md, default_node_id, default_mode_slug, COALESCE(governance_mode, 'lightweight'), COALESCE(require_spec_review, 0), workflow_config_json, archived, created_at, updated_at
+		SELECT id, channel_id, space_id, slug, name, description_md, default_node_id, default_mode_slug, COALESCE(governance_mode, 'lightweight'), COALESCE(require_spec_review, 0), COALESCE(department_id, ''), COALESCE(permission_scheme_id, ''), workflow_config_json, archived, created_at, updated_at
 		FROM projects WHERE channel_id = ? AND id = ?`), channelID, strings.TrimSpace(projectID))
 	dto, err := scanProjectDto(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -285,6 +287,14 @@ func (s *Service) PatchProject(ctx context.Context, channelID, actorID, projectI
 	if req.RequireSpecReview != nil {
 		reqSpec = *req.RequireSpecReview
 	}
+	deptID := derefStrOrEmpty(cur.DepartmentID)
+	if req.DepartmentID != nil {
+		deptID = strings.TrimSpace(*req.DepartmentID)
+	}
+	schemeID := derefStrOrEmpty(cur.PermissionSchemeID)
+	if req.PermissionSchemeID != nil {
+		schemeID = strings.TrimSpace(*req.PermissionSchemeID)
+	}
 	wf := cur.WorkflowConfigJSON
 	if req.WorkflowConfigJSON != nil {
 		wf = req.WorkflowConfigJSON
@@ -297,9 +307,9 @@ func (s *Service) PatchProject(ctx context.Context, channelID, actorID, projectI
 	_, err = h.db.ExecContext(ctx, h.q(`
 		UPDATE projects
 		SET slug = ?, name = ?, description_md = ?, default_node_id = ?, default_mode_slug = ?,
-		    governance_mode = ?, require_spec_review = ?, workflow_config_json = ?, archived = ?, updated_at = ?
+		    governance_mode = ?, require_spec_review = ?, department_id = ?, permission_scheme_id = ?, workflow_config_json = ?, archived = ?, updated_at = ?
 		WHERE channel_id = ? AND id = ?`),
-		slug, name, desc, defNode, defMode, string(govMode), boolToIntVal(reqSpec), marshalJSONMap(wf), boolToIntVal(arch), s.clock(), cid, cur.ID,
+		slug, name, desc, defNode, defMode, string(govMode), boolToIntVal(reqSpec), deptID, schemeID, marshalJSONMap(wf), boolToIntVal(arch), s.clock(), cid, cur.ID,
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -804,11 +814,11 @@ type sqlRowScanner interface {
 
 func scanProjectDto(sc sqlRowScanner) (protocol.ProjectDto, error) {
 	var dto protocol.ProjectDto
-	var defNode, govModeStr, wfJSON string
+	var defNode, govModeStr, deptID, schemeID, wfJSON string
 	var reqSpec, arch int
 	err := sc.Scan(
 		&dto.ID, &dto.ChannelID, &dto.SpaceID, &dto.Slug, &dto.Name, &dto.DescriptionMD,
-		&defNode, &dto.DefaultModeSlug, &govModeStr, &reqSpec, &wfJSON, &arch, &dto.CreatedAt, &dto.UpdatedAt,
+		&defNode, &dto.DefaultModeSlug, &govModeStr, &reqSpec, &deptID, &schemeID, &wfJSON, &arch, &dto.CreatedAt, &dto.UpdatedAt,
 	)
 	if err != nil {
 		return protocol.ProjectDto{}, err
@@ -821,6 +831,8 @@ func scanProjectDto(sc sqlRowScanner) (protocol.ProjectDto, error) {
 	dto.GovernanceMode = &gm
 	rs := reqSpec != 0
 	dto.RequireSpecReview = &rs
+	dto.DepartmentID = strPtrOrNil(deptID)
+	dto.PermissionSchemeID = strPtrOrNil(schemeID)
 	dto.WorkflowConfigJSON = unmarshalJSONMap(wfJSON)
 	dto.Archived = arch != 0
 	return dto, nil

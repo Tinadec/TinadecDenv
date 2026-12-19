@@ -175,6 +175,8 @@ export async function createProject(input: CreateProjectRequest): Promise<Projec
       default_mode_slug: input.default_mode_slug ?? 'team',
       governance_mode: input.governance_mode ?? 'lightweight',
       require_spec_review: input.require_spec_review ?? false,
+      department_id: input.department_id,
+      permission_scheme_id: input.permission_scheme_id,
       workflow_config_json: input.workflow_config_json ?? {},
       archived: false,
       created_at: now,
@@ -201,6 +203,9 @@ export async function patchProject(projectId: string, patch: PatchProjectRequest
       ...existing,
       ...patch,
       default_node_id: patch.default_node_id === null ? undefined : (patch.default_node_id ?? existing.default_node_id),
+      department_id: patch.department_id === null ? undefined : (patch.department_id ?? existing.department_id),
+      permission_scheme_id:
+        patch.permission_scheme_id === null ? undefined : (patch.permission_scheme_id ?? existing.permission_scheme_id),
       updated_at: Date.now(),
     }
     projects.value = projects.value.map((p) => (p.id === projectId ? updated : p))

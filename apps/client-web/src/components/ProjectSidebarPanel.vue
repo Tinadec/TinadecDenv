@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import {
   BookOpen,
   Bot,
+  Building2,
   Cpu,
   FolderArchive,
   FolderGit2,
@@ -50,6 +51,7 @@ import {
   catalogExternalAgents,
   catalogNodes,
 } from '../lib/workThreads'
+import { departmentTreeRows, departments, loadOrgDepartments } from '../lib/org'
 import { useWorkspaceStore } from '../stores/workspace'
 
 const props = withDefaults(
@@ -65,6 +67,7 @@ const emit = defineEmits<{
   'select-project': [projectId: string]
   'open-automation': []
   'open-knowledge': []
+  'open-org': []
 }>()
 
 const workspace = useWorkspaceStore()
@@ -77,6 +80,15 @@ const newProjectSlug = ref('')
 const newProjectMode = ref('team')
 const newProjectGovernance = ref<ProjectGovernanceMode>('lightweight')
 const newProjectSpecReview = ref(false)
+const newProjectDeptId = ref('')
+
+const deptOptions = computed(() => [
+  { value: '', label: copy('所属部门 (可选)', 'Department (optional)') },
+  ...departmentTreeRows.value.map((r) => ({
+    value: r.dept.id,
+    label: `${'  '.repeat(r.depth)}${r.dept.name}`,
+  })),
+])
 
 const governanceOptions = computed(() =>
   ProjectGovernanceModeValues.map((m) => ({
@@ -124,6 +136,7 @@ function selectProject(projectId: string): void {
 
 onMounted(() => {
   void loadIssueTrackerConnectors()
+  void loadOrgDepartments()
 })
 
 function onScmProviderChange(value: string): void {
@@ -149,11 +162,13 @@ async function submitCreateProject(): Promise<void> {
     default_mode_slug: newProjectMode.value,
     governance_mode: newProjectGovernance.value,
     require_spec_review: newProjectSpecReview.value,
+    department_id: newProjectDeptId.value || undefined,
   })
   newProjectName.value = ''
   newProjectSlug.value = ''
   newProjectGovernance.value = 'lightweight'
   newProjectSpecReview.value = false
+  newProjectDeptId.value = ''
   creatingProject.value = false
   selectProject(created.id)
 }
@@ -258,6 +273,13 @@ const activeWorkThreadsCount = computed(() =>
         :options="governanceOptions"
         data-testid="project-governance-select"
         @change="newProjectGovernance = $event as ProjectGovernanceMode"
+      />
+      <UiSelectField
+        v-if="departments.length > 0"
+        :value="newProjectDeptId"
+        :options="deptOptions"
+        data-testid="project-dept-select"
+        @change="newProjectDeptId = $event"
       />
       <label class="ps-check-row">
         <input v-model="newProjectSpecReview" type="checkbox" data-testid="project-spec-review-toggle" />
@@ -428,6 +450,25 @@ const activeWorkThreadsCount = computed(() =>
         >
           {{ trk.name }}
         </span>
+      </div>
+    </div>
+
+    <!-- Org Hierarchy & Delegated Permissions Summary (Doc 09) -->
+    <div class="ps-section" data-testid="project-org-summary">
+      <div class="ps-section-head">
+        <span>{{ copy('组织部门与分权', 'Org & Delegation') }}</span>
+        <button
+          type="button"
+          class="ps-mini-link"
+          data-testid="project-open-org-btn"
+          @click="emit('open-org')"
+        >
+          {{ copy('管理', 'Manage') }}
+        </button>
+      </div>
+      <div class="ps-stat-row">
+        <Building2 :size="12" aria-hidden="true" />
+        <span>{{ copy('部门层级', 'Departments') }}: {{ departments.length }}</span>
       </div>
     </div>
 

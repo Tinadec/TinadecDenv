@@ -359,6 +359,8 @@ export const ProjectDto = T.Object(
     default_mode_slug: T.String(),
     governance_mode: T.Optional(T.Ref("ProjectGovernanceMode")),
     require_spec_review: T.Optional(T.Bool()),
+    department_id: T.Optional(T.String()),
+    permission_scheme_id: T.Optional(T.String()),
     workflow_config_json: T.JsonMap(),
     archived: T.Bool(),
     created_at: T.Int64(),
@@ -380,6 +382,8 @@ export const CreateProjectRequest = T.Object("CreateProjectRequest", {
   default_mode_slug: T.Optional(T.String()),
   governance_mode: T.Optional(T.Ref("ProjectGovernanceMode")),
   require_spec_review: T.Optional(T.Bool()),
+  department_id: T.Optional(T.String()),
+  permission_scheme_id: T.Optional(T.String()),
   workflow_config_json: T.Optional(T.JsonMap()),
 });
 
@@ -391,6 +395,8 @@ export const PatchProjectRequest = T.Object("PatchProjectRequest", {
   default_mode_slug: T.Optional(T.String()),
   governance_mode: T.Optional(T.Ref("ProjectGovernanceMode")),
   require_spec_review: T.Optional(T.Bool()),
+  department_id: T.Optional(T.Nullable(T.String())),
+  permission_scheme_id: T.Optional(T.Nullable(T.String())),
   workflow_config_json: T.Optional(T.JsonMap()),
   archived: T.Optional(T.Bool()),
 });

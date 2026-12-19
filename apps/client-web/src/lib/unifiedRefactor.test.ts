@@ -72,6 +72,19 @@ import {
   threadRuntimeById,
   unarchiveConversationWorkThread,
 } from './workThreads'
+import {
+  applyOrgDelegation,
+  assignDepartmentMember,
+  compileOrgDelegation,
+  createDelegatedRole,
+  createOrgDepartment,
+  delegatedRoles,
+  departmentTreeRows,
+  departments,
+  loadPermissionSchemes,
+  permissionSchemes,
+  resetOrgStateForTest,
+} from './org'
 import { useWorkspaceStore } from '../stores/workspace'
 
 describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 7 Gates, Network Wizard)', () => {
@@ -82,6 +95,7 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
     session.clear()
     resetWorkThreadsStateForTest()
     resetProjectsStateForTest()
+    resetOrgStateForTest()
     resetNetworkWizardForTest()
   })
 
@@ -346,6 +360,7 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
       'ProjectPrCiFlowView.vue',
       'ProjectKnowledgeAssetsView.vue',
       'CompanionPolicyConfigPanel.vue',
+      'OrgGovernanceView.vue',
       'CanvasWorkspaceView.vue',
       'AutomationNodesView.vue',
       'NetworkSetupWizard.vue',
@@ -533,5 +548,50 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
 
     const posted = await postProjectAssistantDigest(project.id)
     expect(posted.posted).toBe(true)
+  })
+
+  it('supports Doc 09 Department Hierarchy Tree, Multi-Dept Membership, Delegated Admin Roles, Permission Schemes & NL Org Delegation', async () => {
+    const eng = await createOrgDepartment({ name: '研发中心', slug: 'engineering' })
+    const backend = await createOrgDepartment({ parent_id: eng.id, name: '后端组', slug: 'backend' })
+    expect(departments.value).toHaveLength(2)
+    expect(departmentTreeRows.value.map((r) => [r.dept.name, r.depth])).toEqual([
+      ['研发中心', 0],
+      ['后端组', 1],
+    ])
+
+    const updatedEng = await assignDepartmentMember(eng.id, {
+      user_id: 'usr_alice',
+      role: 'head',
+      is_primary: true,
+      title: 'VP Engineering',
+    })
+    expect(updatedEng?.head_user_ids).toEqual(['usr_alice'])
+
+    const role = await createDelegatedRole({
+      name: '研发中心分级管理员',
+      capabilities: ['dept.manage_members', 'dept.manage_projects', 'dept.delegate_permissions'],
+      scope_department_ids: [eng.id],
+      include_sub_departments: true,
+      member_user_ids: ['usr_alice'],
+    })
+    expect(delegatedRoles.value[0]?.id).toBe(role.id)
+
+    const schemes = await loadPermissionSchemes()
+    expect(schemes.length).toBeGreaterThanOrEqual(3)
+    expect(permissionSchemes.value.some((s) => s.key === 'confidential_dept')).toBe(true)
+
+    const nlPlan = await compileOrgDelegation({
+      instruction: '把后端组设为机密部门，并下放成员管理和项目管理权限',
+    })
+    expect(nlPlan.proposed_role?.scope_department_ids).toContain(backend.id)
+    expect(nlPlan.confidential_department_ids).toContain(backend.id)
+
+    const applied = await applyOrgDelegation({
+      plan_id: nlPlan.plan_id,
+      proposed_role: nlPlan.proposed_role,
+      confidential_department_ids: nlPlan.confidential_department_ids,
+    })
+    expect(applied.ok).toBe(true)
+    expect(departments.value.find((d) => d.id === backend.id)?.visibility_mode).toBe('confidential')
   })
 })

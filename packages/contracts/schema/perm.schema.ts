@@ -9,6 +9,9 @@ export const PermissionSubjectKind = T.Enum("PermissionSubjectKind", [
   "role_tag",
   "agent",
   "everyone_member",
+  "department",
+  "department_subtree",
+  "department_head",
 ]);
 export const PermissionResourceKind = T.Enum("PermissionResourceKind", [
   "agent",
@@ -16,6 +19,10 @@ export const PermissionResourceKind = T.Enum("PermissionResourceKind", [
   "work_item",
   "milestone",
   "repo_workspace",
+  "department",
+  "project",
+  "companion",
+  "node_pool",
 ]);
 export const PermissionDiffOp = T.Enum("PermissionDiffOp", ["add", "remove", "modify"]);
 
@@ -182,6 +189,226 @@ export const PermissionGrantsResponse = T.Object("PermissionGrantsResponse", {
   items: T.Array(T.Ref("PermissionGrantDto")),
 });
 
+// --- Doc 09: Org Hierarchy (Department Tree), Feishu-Style Delegated Admin Chains & Jira/QwenWork Permission Schemes ---
+
+export const DepartmentVisibilityMode = T.Enum("DepartmentVisibilityMode", [
+  "standard",
+  "confidential",
+]);
+
+export const DepartmentMemberRole = T.Enum("DepartmentMemberRole", [
+  "head",
+  "sub_admin",
+  "member",
+]);
+
+export const DelegatedCapability = T.Enum("DelegatedCapability", [
+  "dept.manage_members",
+  "dept.manage_structure",
+  "dept.delegate_permissions",
+  "dept.manage_projects",
+  "dept.manage_agents_nodes",
+  "dept.approve_gates",
+  "dept.publish_preview",
+]);
+
+export const ProjectRoleKey = T.Enum("ProjectRoleKey", [
+  "project_admin",
+  "developer",
+  "viewer",
+]);
+
+export const DepartmentMemberDto = T.Object("DepartmentMemberDto", {
+  department_id: T.String(),
+  user_id: T.String(),
+  role: T.Ref("DepartmentMemberRole"),
+  is_primary: T.Bool(),
+  title: T.String(),
+  joined_at: T.Int64(),
+});
+
+export const DepartmentDto = T.Object("DepartmentDto", {
+  id: T.String(),
+  channel_id: T.String(),
+  parent_id: T.Optional(T.String()),
+  name: T.String(),
+  slug: T.String(),
+  description: T.String(),
+  visibility_mode: T.Ref("DepartmentVisibilityMode"),
+  allow_parent_lead_inherit: T.Bool(),
+  sort_order: T.Int32(),
+  head_user_ids: T.Array(T.String()),
+  members: T.Array(T.Ref("DepartmentMemberDto")),
+  created_at: T.Int64(),
+  updated_at: T.Int64(),
+});
+
+export const DepartmentsListResponse = T.Object("DepartmentsListResponse", {
+  items: T.Array(T.Ref("DepartmentDto")),
+});
+
+export const CreateDepartmentRequest = T.Object("CreateDepartmentRequest", {
+  parent_id: T.Optional(T.String()),
+  name: T.String(),
+  slug: T.Optional(T.String()),
+  description: T.Optional(T.String()),
+  visibility_mode: T.Optional(T.Ref("DepartmentVisibilityMode")),
+  allow_parent_lead_inherit: T.Optional(T.Bool()),
+  sort_order: T.Optional(T.Int32()),
+});
+
+export const PatchDepartmentRequest = T.Object("PatchDepartmentRequest", {
+  parent_id: T.Optional(T.Nullable(T.String())),
+  name: T.Optional(T.String()),
+  description: T.Optional(T.String()),
+  visibility_mode: T.Optional(T.Ref("DepartmentVisibilityMode")),
+  allow_parent_lead_inherit: T.Optional(T.Bool()),
+  sort_order: T.Optional(T.Int32()),
+});
+
+export const AssignDepartmentMemberRequest = T.Object("AssignDepartmentMemberRequest", {
+  user_id: T.String(),
+  role: T.Optional(T.Ref("DepartmentMemberRole")),
+  is_primary: T.Optional(T.Bool()),
+  title: T.Optional(T.String()),
+});
+
+export const DelegatedAdminRoleDto = T.Object("DelegatedAdminRoleDto", {
+  id: T.String(),
+  channel_id: T.String(),
+  name: T.String(),
+  description: T.String(),
+  parent_role_id: T.Optional(T.String()),
+  capabilities: T.Array(T.Ref("DelegatedCapability")),
+  scope_department_ids: T.Array(T.String()),
+  include_sub_departments: T.Bool(),
+  member_user_ids: T.Array(T.String()),
+  created_by: T.String(),
+  created_at: T.Int64(),
+  updated_at: T.Int64(),
+});
+
+export const DelegatedAdminRolesListResponse = T.Object("DelegatedAdminRolesListResponse", {
+  items: T.Array(T.Ref("DelegatedAdminRoleDto")),
+});
+
+export const CreateDelegatedAdminRoleRequest = T.Object("CreateDelegatedAdminRoleRequest", {
+  name: T.String(),
+  description: T.Optional(T.String()),
+  parent_role_id: T.Optional(T.String()),
+  capabilities: T.Array(T.Ref("DelegatedCapability")),
+  scope_department_ids: T.Array(T.String()),
+  include_sub_departments: T.Optional(T.Bool()),
+  member_user_ids: T.Optional(T.Array(T.String())),
+});
+
+export const PatchDelegatedAdminRoleRequest = T.Object("PatchDelegatedAdminRoleRequest", {
+  name: T.Optional(T.String()),
+  description: T.Optional(T.String()),
+  capabilities: T.Optional(T.Array(T.Ref("DelegatedCapability"))),
+  scope_department_ids: T.Optional(T.Array(T.String())),
+  include_sub_departments: T.Optional(T.Bool()),
+  member_user_ids: T.Optional(T.Array(T.String())),
+});
+
+export const PermissionSchemeRoleRuleDto = T.Object("PermissionSchemeRoleRuleDto", {
+  role_key: T.Ref("ProjectRoleKey"),
+  actions: T.Array(T.String()),
+});
+
+export const PermissionSchemeDto = T.Object("PermissionSchemeDto", {
+  id: T.String(),
+  channel_id: T.String(),
+  key: T.String(),
+  name: T.String(),
+  description: T.String(),
+  is_builtin: T.Bool(),
+  role_rules: T.Array(T.Ref("PermissionSchemeRoleRuleDto")),
+  created_at: T.Int64(),
+  updated_at: T.Int64(),
+});
+
+export const PermissionSchemesListResponse = T.Object("PermissionSchemesListResponse", {
+  items: T.Array(T.Ref("PermissionSchemeDto")),
+});
+
+export const CreatePermissionSchemeRequest = T.Object("CreatePermissionSchemeRequest", {
+  key: T.String(),
+  name: T.String(),
+  description: T.Optional(T.String()),
+  role_rules: T.Array(T.Ref("PermissionSchemeRoleRuleDto")),
+});
+
+export const PatchPermissionSchemeRequest = T.Object("PatchPermissionSchemeRequest", {
+  name: T.Optional(T.String()),
+  description: T.Optional(T.String()),
+  role_rules: T.Optional(T.Array(T.Ref("PermissionSchemeRoleRuleDto"))),
+});
+
+export const ProjectRoleBindingDto = T.Object("ProjectRoleBindingDto", {
+  role_key: T.Ref("ProjectRoleKey"),
+  subject_kind: T.Ref("PermissionSubjectKind"),
+  subject_id: T.String(),
+});
+
+export const ProjectPermissionBindingDto = T.Object("ProjectPermissionBindingDto", {
+  project_id: T.String(),
+  channel_id: T.String(),
+  department_id: T.Optional(T.String()),
+  scheme_id: T.String(),
+  role_bindings: T.Array(T.Ref("ProjectRoleBindingDto")),
+  updated_at: T.Int64(),
+});
+
+export const PutProjectPermissionBindingRequest = T.Object("PutProjectPermissionBindingRequest", {
+  department_id: T.Optional(T.Nullable(T.String())),
+  scheme_id: T.String(),
+  role_bindings: T.Array(T.Ref("ProjectRoleBindingDto")),
+});
+
+export const EffectiveDelegatedGrantDto = T.Object("EffectiveDelegatedGrantDto", {
+  source_role_id: T.String(),
+  source_role_name: T.String(),
+  capabilities: T.Array(T.Ref("DelegatedCapability")),
+  governed_department_ids: T.Array(T.String()),
+});
+
+export const EffectivePermissionsSummaryResponse = T.Object("EffectivePermissionsSummaryResponse", {
+  user_id: T.String(),
+  base_role: T.Ref("BaseRole"),
+  is_org_admin: T.Bool(),
+  member_department_ids: T.Array(T.String()),
+  head_department_ids: T.Array(T.String()),
+  governed_department_ids: T.Array(T.String()),
+  effective_capabilities: T.Array(T.Ref("DelegatedCapability")),
+  delegated_grants: T.Array(T.Ref("EffectiveDelegatedGrantDto")),
+});
+
+export const CompileOrgDelegationRequest = T.Object("CompileOrgDelegationRequest", {
+  instruction: T.String(),
+});
+
+export const CompileOrgDelegationResponse = T.Object("CompileOrgDelegationResponse", {
+  plan_id: T.String(),
+  summary_md: T.String(),
+  diff_summary: T.Array(T.Ref("PermissionDiffEntry")),
+  warnings: T.Array(T.String()),
+  proposed_role: T.Optional(T.Ref("CreateDelegatedAdminRoleRequest")),
+  confidential_department_ids: T.Array(T.String()),
+});
+
+export const ApplyOrgDelegationRequest = T.Object("ApplyOrgDelegationRequest", {
+  plan_id: T.String(),
+  proposed_role: T.Optional(T.Ref("CreateDelegatedAdminRoleRequest")),
+  confidential_department_ids: T.Optional(T.Array(T.String())),
+});
+
+export const ApplyOrgDelegationResponse = T.Object("ApplyOrgDelegationResponse", {
+  ok: T.Bool(),
+  created_role: T.Optional(T.Ref("DelegatedAdminRoleDto")),
+  updated_confidential_department_ids: T.Array(T.String()),
+});
+
 export const PERM_ENUMS: readonly EnumSchema[] = [
   AgentReplyMode,
   ApprovalTarget,
@@ -190,6 +417,10 @@ export const PERM_ENUMS: readonly EnumSchema[] = [
   PermissionSubjectKind,
   PermissionResourceKind,
   PermissionDiffOp,
+  DepartmentVisibilityMode,
+  DepartmentMemberRole,
+  DelegatedCapability,
+  ProjectRoleKey,
 ];
 
 export const PERM_OBJECTS: readonly ObjectSchema[] = [
@@ -212,4 +443,28 @@ export const PERM_OBJECTS: readonly ObjectSchema[] = [
   CompileNlPermissionsResponse,
   PutPermissionGrantsRequest,
   PermissionGrantsResponse,
+  DepartmentMemberDto,
+  DepartmentDto,
+  DepartmentsListResponse,
+  CreateDepartmentRequest,
+  PatchDepartmentRequest,
+  AssignDepartmentMemberRequest,
+  DelegatedAdminRoleDto,
+  DelegatedAdminRolesListResponse,
+  CreateDelegatedAdminRoleRequest,
+  PatchDelegatedAdminRoleRequest,
+  PermissionSchemeRoleRuleDto,
+  PermissionSchemeDto,
+  PermissionSchemesListResponse,
+  CreatePermissionSchemeRequest,
+  PatchPermissionSchemeRequest,
+  ProjectRoleBindingDto,
+  ProjectPermissionBindingDto,
+  PutProjectPermissionBindingRequest,
+  EffectiveDelegatedGrantDto,
+  EffectivePermissionsSummaryResponse,
+  CompileOrgDelegationRequest,
+  CompileOrgDelegationResponse,
+  ApplyOrgDelegationRequest,
+  ApplyOrgDelegationResponse,
 ];
