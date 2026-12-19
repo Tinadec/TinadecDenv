@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
+  BookOpen,
   ChartGantt,
   Funnel,
   GitPullRequest,
@@ -42,6 +43,7 @@ import {
 } from '../lib/work'
 import { allWorkThreads, loadSpaceCatalog } from '../lib/workThreads'
 import { useWorkspaceStore } from '../stores/workspace'
+import ProjectKnowledgeAssetsView from './ProjectKnowledgeAssetsView.vue'
 import ProjectPrCiFlowView from './ProjectPrCiFlowView.vue'
 import ProjectSidebarPanel from './ProjectSidebarPanel.vue'
 
@@ -63,7 +65,7 @@ const priorityOptions = computed(() =>
   })),
 )
 
-type WorkTab = 'kanban' | 'table' | 'gantt' | 'pr_ci' | 'canvas'
+type WorkTab = 'kanban' | 'table' | 'gantt' | 'pr_ci' | 'canvas' | 'knowledge'
 const tab = ref<WorkTab>('kanban')
 const copy = (zh: string, en: string) => (isZh.value ? zh : en)
 
@@ -124,6 +126,8 @@ const filtered = computed<WorkItemDto[]>(() => {
           return (item.milestone_id ?? '').toLowerCase() === value
         case 'label':
           return item.labels.some((label) => label.toLowerCase() === value)
+        case 'kind':
+          return (item.issue_kind ?? 'task').toLowerCase() === value
         default:
           return item.title.toLowerCase().includes(token.toLowerCase())
       }
@@ -347,6 +351,7 @@ watch(channelBearer, async (hasBearer) => {
       <ProjectSidebarPanel
         :locale="locale"
         @open-automation="workspace.openAutomationView"
+        @open-knowledge="tab = 'knowledge'"
       />
 
       <div class="work-workbench-main">
@@ -412,6 +417,16 @@ watch(channelBearer, async (hasBearer) => {
               <LayoutDashboard class="ui-icon" />
               {{ copy('项目画布', 'Project Canvas') }}
             </button>
+            <button
+              type="button"
+              class="shell-button ui-pressable"
+              data-testid="work-tab-knowledge"
+              :aria-pressed="tab === 'knowledge'"
+              @click="tab = 'knowledge'"
+            >
+              <BookOpen class="ui-icon" />
+              {{ copy('知识与资产', 'Wiki & Assets') }}
+            </button>
           </nav>
 
           <div class="work-new">
@@ -456,7 +471,9 @@ watch(channelBearer, async (hasBearer) => {
               <span class="kanban-card-meta">
                 {{ formatWorkPriorityLabel(item.priority, isZh) }}{{ item.assignee_id ? `${isZh ? '，' : ', '}${workspace.principalName(item.assignee_id)}` : '' }}
               </span>
-              <div v-if="item.git_branch || item.ci_status || item.acceptance_status || scmBadge(item.id)" class="kanban-card-badges">
+              <div v-if="item.issue_kind || item.preview_url || item.git_branch || item.ci_status || item.acceptance_status || scmBadge(item.id)" class="kanban-card-badges">
+                <span v-if="item.issue_kind" class="kanban-pill" data-testid="kanban-issue-kind">{{ item.issue_kind }}</span>
+                <span v-if="item.preview_url" class="kanban-pill" data-testid="kanban-preview-pill">{{ copy('预览就绪', 'Preview') }}</span>
                 <span v-if="item.git_branch" class="kanban-pill">{{ item.git_branch }}</span>
                 <span v-if="item.ci_status" class="kanban-pill" :data-ci="item.ci_status">CI {{ item.ci_status }}</span>
                 <span v-if="item.acceptance_status" class="kanban-pill">{{ item.acceptance_status }}</span>
@@ -540,6 +557,11 @@ watch(channelBearer, async (hasBearer) => {
             @open-work-item="workspace.openWorkItemDetail"
           />
         </div>
+
+        <ProjectKnowledgeAssetsView
+          v-else-if="tab === 'knowledge'"
+          :locale="locale"
+        />
 
         <div v-else class="work-table-wrap">
           <div v-if="selected.size > 0" class="batch-bar">

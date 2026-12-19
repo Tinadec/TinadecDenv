@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   ArrowLeft,
+  BellRing,
+  BookOpen,
   Bot,
   Calendar,
   Check,
@@ -11,27 +13,43 @@ import {
   ExternalLink,
   GitBranch,
   GitPullRequest,
+  Globe,
   ListTodo,
   Maximize2,
   MessageSquare,
   PanelRight,
   RotateCcw,
   Send,
+  Shield,
   ShieldCheck,
   Tag,
+  Trash2,
   UserRound,
   X,
   XCircle,
 } from '@lucide/vue'
 import {
+  WakeupTriggerKindValues,
   WorkItemStatusValues,
+  type WakeupTriggerKind,
   type WorkItemAcceptanceStatus,
   type WorkItemDto,
   type WorkItemStatus,
 } from '@denv/ui-core/generated/contracts.gen'
 import { MarkdownRender } from '@denv/chat-kit'
-import { UiButton, UiInput } from '@denv/tinadec-ui/ui'
-import { addWorkItemComment, commentsByWorkItemId } from '../lib/projects'
+import { UiButton, UiInput, UiSelectField } from '@denv/tinadec-ui/ui'
+import {
+  addWorkItemComment,
+  cancelWorkItemWakeup,
+  commentsByWorkItemId,
+  contextPackByWorkItemId,
+  createWorkItemWakeup,
+  invokeScopeLabel,
+  loadWorkItemContextPack,
+  loadWorkItemWakeups,
+  submitWorkItemAcceptance,
+  wakeupsByWorkItemId,
+} from '../lib/projects'
 import { patchWorkItem, workScmLinks } from '../lib/work'
 import {
   allWorkThreads,
@@ -165,12 +183,101 @@ async function spawnWorkThreadForIssue(): Promise<void> {
   })
 }
 
+const acceptanceNote = ref('')
+const autoArchiveOnApprove = ref(true)
+const acceptanceNotice = ref('')
+const previewUrlDraft = ref('')
+const editingPreviewUrl = ref(false)
+const previewExpanded = ref(false)
+
+const wakeups = computed(() => wakeupsByWorkItemId.value[props.item.id] ?? [])
+const wakeupKind = ref<WakeupTriggerKind>('scheduled_at')
+const wakeupPrompt = ref('')
+const wakeupMinutes = ref('30')
+const wakeupWatchId = ref('')
+const wakeupKindOptions = computed(() =>
+  WakeupTriggerKindValues.map((k) => ({
+    value: k,
+    label:
+      k === 'scheduled_at'
+        ? isZh.value
+          ? '定时唤醒'
+          : 'Scheduled'
+        : k === 'dependency_resolved'
+          ? isZh.value
+            ? '依赖完成唤醒'
+            : 'Dependency Resolved'
+          : isZh.value
+            ? 'CI 完成唤醒'
+            : 'CI Finished',
+  })),
+)
+
+const contextPackOpen = ref(false)
+const contextPack = computed(() => contextPackByWorkItemId.value[props.item.id] ?? null)
+
+watch(
+  () => props.item.id,
+  (id) => {
+    acceptanceNotice.value = ''
+    previewUrlDraft.value = props.item.preview_url ?? ''
+    if (id) {
+      void loadWorkItemWakeups(id)
+    }
+  },
+  { immediate: true },
+)
+
+async function savePreviewUrl(): Promise<void> {
+  const url = previewUrlDraft.value.trim()
+  await patchWorkItem(props.item.id, { preview_url: url || null })
+  editingPreviewUrl.value = false
+}
+
 async function setAcceptance(decision: WorkItemAcceptanceStatus): Promise<void> {
-  await patchWorkItem(props.item.id, {
-    acceptance_status: decision,
-    ...(decision === 'approved' ? { status: 'done', progress_pct: 100 } : {}),
-    ...(decision === 'changes_requested' ? { status: 'in_progress' } : {}),
+  const res = await submitWorkItemAcceptance(props.item.id, {
+    decision,
+    comment_md: acceptanceNote.value.trim() || undefined,
+    auto_archive_thread: decision === 'approved' ? autoArchiveOnApprove.value : undefined,
+    auto_rerun_on_reject: decision === 'changes_requested' ? true : undefined,
   })
+  acceptanceNote.value = ''
+  if (res.rerun_dispatch_id) {
+    acceptanceNotice.value = isZh.value
+      ? `已退回并在同线程入队续跑 (${res.rerun_dispatch_id})`
+      : `Changes requested and re-queued on same thread (${res.rerun_dispatch_id})`
+  } else if (res.archived_thread_id) {
+    acceptanceNotice.value = isZh.value
+      ? `验收通过并已归档线程 (${res.archived_thread_id})`
+      : `Approved and archived thread (${res.archived_thread_id})`
+  } else {
+    acceptanceNotice.value = isZh.value ? '验收状态已更新' : 'Acceptance updated'
+  }
+}
+
+async function submitWakeup(): Promise<void> {
+  const prompt = wakeupPrompt.value.trim()
+  if (!prompt) return
+  const mins = Math.max(1, Number.parseInt(wakeupMinutes.value, 10) || 30)
+  await createWorkItemWakeup(props.item.id, {
+    trigger_kind: wakeupKind.value,
+    trigger_at: wakeupKind.value === 'scheduled_at' ? Date.now() + mins * 60_000 : undefined,
+    watch_work_item_id: wakeupKind.value === 'dependency_resolved' ? wakeupWatchId.value.trim() || undefined : undefined,
+    prompt_md: prompt,
+  })
+  wakeupPrompt.value = ''
+  wakeupWatchId.value = ''
+}
+
+async function removeWakeup(wakeupId: string): Promise<void> {
+  await cancelWorkItemWakeup(props.item.id, wakeupId)
+}
+
+async function toggleContextPack(): Promise<void> {
+  contextPackOpen.value = !contextPackOpen.value
+  if (contextPackOpen.value) {
+    await loadWorkItemContextPack(props.item.id)
+  }
 }
 
 async function submitComment(): Promise<void> {
@@ -278,6 +385,16 @@ async function submitComment(): Promise<void> {
             </span>
             <span class="work-meta-pill">{{ priorityLabel(item.priority) }}</span>
             <span class="work-meta-pill">{{ progressPct }}%</span>
+            <span v-if="item.issue_kind" class="work-meta-pill" data-testid="work-detail-issue-kind">
+              {{ item.issue_kind }}
+            </span>
+            <span v-if="item.parent_id" class="work-meta-pill" data-testid="work-detail-parent-id">
+              {{ isZh ? '父任务' : 'Parent' }}: {{ item.parent_id }}
+            </span>
+            <span v-if="item.invoke_scope" class="work-meta-pill" data-testid="work-detail-invoke-scope">
+              <Shield :size="11" aria-hidden="true" />
+              <span>{{ invokeScopeLabel(item.invoke_scope, isZh) }}</span>
+            </span>
           </div>
 
           <h2 class="work-detail-title" data-testid="work-detail-title">{{ item.title }}</h2>
@@ -388,6 +505,35 @@ async function submitComment(): Promise<void> {
               <span>{{ isZh ? '查看 Pull Request' : 'Open Pull Request' }}</span>
               <ExternalLink :size="10" aria-hidden="true" />
             </a>
+            <a
+              v-if="item.preview_url"
+              :href="item.preview_url"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="work-meta-pill work-meta-pill--link"
+              data-testid="work-detail-preview-link"
+            >
+              <Globe :size="11" aria-hidden="true" />
+              <span>{{ isZh ? '打开在线预览' : 'Open Live Preview' }}</span>
+              <ExternalLink :size="10" aria-hidden="true" />
+            </a>
+            <button
+              v-if="item.preview_url"
+              type="button"
+              class="work-meta-pill"
+              data-testid="work-detail-preview-embed-toggle"
+              @click="previewExpanded = !previewExpanded"
+            >
+              <span>{{ previewExpanded ? (isZh ? '收起内嵌预览' : 'Hide Inline Preview') : (isZh ? '内嵌预览验收' : 'Inline Preview') }}</span>
+            </button>
+            <button
+              type="button"
+              class="work-meta-pill"
+              data-testid="work-detail-preview-edit-btn"
+              @click="editingPreviewUrl = !editingPreviewUrl"
+            >
+              <span>{{ item.preview_url ? (isZh ? '修改预览链接' : 'Edit Preview') : (isZh ? '+ 绑定预览链接' : '+ Live Preview') }}</span>
+            </button>
             <span
               v-if="item.ci_status"
               class="work-meta-pill work-meta-pill--ci"
@@ -399,6 +545,28 @@ async function submitComment(): Promise<void> {
               <Clock v-else :size="11" aria-hidden="true" />
               <span>CI {{ item.ci_status }}</span>
             </span>
+          </div>
+
+          <form v-if="editingPreviewUrl" class="work-comment-form" data-testid="work-detail-preview-form" @submit.prevent="savePreviewUrl">
+            <UiInput
+              v-model="previewUrlDraft"
+              class="work-comment-input"
+              data-testid="work-detail-preview-input"
+              placeholder="https://preview.example.com/pr-12"
+            />
+            <UiButton type="submit" variant="default" size="xs" data-testid="work-detail-preview-save-btn">
+              <span>{{ isZh ? '保存' : 'Save' }}</span>
+            </UiButton>
+          </form>
+
+          <div v-if="previewExpanded && item.preview_url" class="work-preview-embed" data-testid="work-detail-preview-iframe-wrap">
+            <iframe
+              :src="item.preview_url"
+              :title="`${item.title} Live Preview`"
+              class="work-preview-iframe"
+              sandbox="allow-scripts allow-same-origin allow-forms"
+              referrerpolicy="no-referrer"
+            />
           </div>
 
           <div class="work-thread-link-row" data-testid="work-detail-linked-thread">
@@ -425,12 +593,21 @@ async function submitComment(): Promise<void> {
           </div>
         </section>
 
-        <!-- Human Acceptance Gate Controls -->
+        <!-- Human Acceptance Gate Controls (HiFox Review Loop) -->
         <section class="work-detail-section" data-testid="work-detail-acceptance-gate">
           <h3 class="work-detail-section-title">
             <ShieldCheck :size="12" aria-hidden="true" />
-            <span>{{ isZh ? '人工验收门控' : 'Human Acceptance Gate' }}</span>
+            <span>{{ isZh ? '人工验收与返工闭环' : 'Human Acceptance & Re-run Loop' }}</span>
           </h3>
+          <UiInput
+            v-model="acceptanceNote"
+            data-testid="work-detail-acceptance-comment"
+            :placeholder="isZh ? '填写验收意见或退回修改要求…' : 'Add acceptance feedback or change requests…'"
+          />
+          <label class="work-detail-check">
+            <input v-model="autoArchiveOnApprove" type="checkbox" data-testid="work-detail-auto-archive" />
+            <span>{{ isZh ? '验收通过后自动归档关联工作子线程' : 'Auto-archive linked work thread on approve' }}</span>
+          </label>
           <div class="work-acceptance-row">
             <span class="work-meta-pill" data-testid="work-detail-acceptance-status">
               {{ item.acceptance_status || (isZh ? '待验收' : 'pending') }}
@@ -451,8 +628,89 @@ async function submitComment(): Promise<void> {
               @click="setAcceptance('changes_requested')"
             >
               <RotateCcw :size="12" aria-hidden="true" />
-              <span>{{ isZh ? '退回修改' : 'Request Changes' }}</span>
+              <span>{{ isZh ? '退回修改并续跑' : 'Request Changes & Re-run' }}</span>
             </UiButton>
+          </div>
+          <p v-if="acceptanceNotice" class="work-detail-notice" data-testid="work-detail-acceptance-notice">
+            {{ acceptanceNotice }}
+          </p>
+        </section>
+
+        <!-- Per-Issue Wakeups (Multica) -->
+        <section class="work-detail-section" data-testid="work-detail-wakeups">
+          <h3 class="work-detail-section-title">
+            <BellRing :size="12" aria-hidden="true" />
+            <span>{{ isZh ? '任务唤醒触发器 (Wakeups)' : 'Issue Wakeups' }}</span>
+          </h3>
+
+          <form class="work-wakeup-form" data-testid="work-detail-wakeup-form" @submit.prevent="submitWakeup">
+            <UiSelectField
+              :value="wakeupKind"
+              :options="wakeupKindOptions"
+              data-testid="work-detail-wakeup-kind"
+              @change="wakeupKind = $event as WakeupTriggerKind"
+            />
+            <UiInput
+              v-if="wakeupKind === 'scheduled_at'"
+              v-model="wakeupMinutes"
+              data-testid="work-detail-wakeup-mins"
+              :placeholder="isZh ? '延迟分钟数 (默认30)' : 'Minutes from now (30)'"
+            />
+            <UiInput
+              v-else-if="wakeupKind === 'dependency_resolved'"
+              v-model="wakeupWatchId"
+              data-testid="work-detail-wakeup-watch-id"
+              :placeholder="isZh ? '监听前置任务 ID (wrk_...)' : 'Watch work item ID (wrk_...)'"
+            />
+            <UiInput
+              v-model="wakeupPrompt"
+              data-testid="work-detail-wakeup-prompt"
+              :placeholder="isZh ? '唤醒后执行的指示…' : 'Follow-up prompt when woken…'"
+            />
+            <UiButton type="submit" variant="outline" size="xs" data-testid="work-detail-wakeup-submit" :disabled="!wakeupPrompt.trim()">
+              <span>{{ isZh ? '添加唤醒' : 'Add Wakeup' }}</span>
+            </UiButton>
+          </form>
+
+          <div v-if="wakeups.length > 0" class="work-comments-list">
+            <div v-for="w in wakeups" :key="w.id" class="work-comment-item" :data-testid="`work-wakeup-${w.id}`">
+              <div class="work-comment-head">
+                <span class="work-meta-pill">{{ w.trigger_kind }}</span>
+                <span class="work-meta-pill">{{ w.status }}</span>
+                <button
+                  v-if="w.status === 'pending'"
+                  type="button"
+                  class="work-detail-icon-btn"
+                  :title="isZh ? '取消唤醒' : 'Cancel wakeup'"
+                  @click="removeWakeup(w.id)"
+                >
+                  <Trash2 :size="12" aria-hidden="true" />
+                </button>
+              </div>
+              <p class="work-comment-body">{{ w.prompt_md }}</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Dispatch Context Pack Preview (Qoder Repo Wiki + Living Memory) -->
+        <section class="work-detail-section" data-testid="work-detail-context-pack">
+          <div class="work-context-head">
+            <h3 class="work-detail-section-title">
+              <BookOpen :size="12" aria-hidden="true" />
+              <span>{{ isZh ? '派发上下文包 (Context Pack)' : 'Dispatch Context Pack' }}</span>
+            </h3>
+            <UiButton variant="ghost" size="xs" data-testid="work-detail-context-pack-toggle" @click="toggleContextPack">
+              <span>{{ contextPackOpen ? (isZh ? '收起' : 'Hide') : (isZh ? '预览注入上下文' : 'Preview Context Pack') }}</span>
+            </UiButton>
+          </div>
+          <div v-if="contextPackOpen && contextPack" class="work-context-body" data-testid="work-detail-context-pack-body">
+            <div class="work-delivery-pills">
+              <span class="work-meta-pill">{{ isZh ? '知识卡片' : 'Knowledge' }}: {{ contextPack.knowledge_cards.length }}</span>
+              <span class="work-meta-pill">{{ isZh ? '关联资产' : 'Assets' }}: {{ contextPack.recent_assets.length }}</span>
+              <span class="work-meta-pill">{{ isZh ? '子任务' : 'Subtasks' }}: {{ contextPack.subtask_titles.length }}</span>
+              <span v-if="contextPack.require_spec_review" class="work-meta-pill">Spec Gate</span>
+            </div>
+            <pre class="work-context-pre">{{ contextPack.assembled_prompt_md }}</pre>
           </div>
         </section>
 
@@ -941,5 +1199,68 @@ async function submitComment(): Promise<void> {
 
 .work-comment-input {
   flex: 1 1 auto;
+}
+
+.work-detail-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.work-detail-notice {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.work-wakeup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.work-context-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.work-context-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.work-context-pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-raised);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+}
+
+.work-preview-embed {
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  overflow: hidden;
+  background: var(--surface-raised);
+}
+
+.work-preview-iframe {
+  display: block;
+  width: 100%;
+  height: 320px;
+  border: 0;
 }
 </style>

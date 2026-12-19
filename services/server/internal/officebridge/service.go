@@ -219,6 +219,7 @@ type Service struct {
 
 	workSessMu   sync.Mutex
 	workSessions map[string]*activeWorkSession
+	workHooks    WorkSessionHooks
 
 	remoteToolMu      sync.Mutex
 	remoteToolCallers map[string]string

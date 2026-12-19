@@ -31,6 +31,13 @@ export const ID_PREFIXES = {
   work_thread: "wth_",
   interaction_gate: "gat_",
   canvas_board: "brd_",
+  project_knowledge_card: "pkc_",
+  project_asset: "pas_",
+  project_squad: "sqd_",
+  work_item_wakeup: "wkp_",
+  work_item_comment: "wcm_",
+  companion_policy: "cpl_",
+  config_plan: "cfg_",
 } as const;
 
 export const COMMON_CONSTANTS: readonly ConstantGroup[] = [
@@ -69,6 +76,13 @@ export const COMMON_CONSTANTS: readonly ConstantGroup[] = [
       WorkThread: ID_PREFIXES.work_thread,
       InteractionGate: ID_PREFIXES.interaction_gate,
       CanvasBoard: ID_PREFIXES.canvas_board,
+      ProjectKnowledgeCard: ID_PREFIXES.project_knowledge_card,
+      ProjectAsset: ID_PREFIXES.project_asset,
+      ProjectSquad: ID_PREFIXES.project_squad,
+      WorkItemWakeup: ID_PREFIXES.work_item_wakeup,
+      WorkItemComment: ID_PREFIXES.work_item_comment,
+      CompanionPolicy: ID_PREFIXES.companion_policy,
+      ConfigPlan: ID_PREFIXES.config_plan,
     },
   },
 ];

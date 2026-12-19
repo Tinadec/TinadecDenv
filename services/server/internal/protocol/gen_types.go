@@ -36,6 +36,13 @@ const (
 	IdPrefixWorkThread           string = "wth_"
 	IdPrefixInteractionGate      string = "gat_"
 	IdPrefixCanvasBoard          string = "brd_"
+	IdPrefixProjectKnowledgeCard string = "pkc_"
+	IdPrefixProjectAsset         string = "pas_"
+	IdPrefixProjectSquad         string = "sqd_"
+	IdPrefixWorkItemWakeup       string = "wkp_"
+	IdPrefixWorkItemComment      string = "wcm_"
+	IdPrefixCompanionPolicy      string = "cpl_"
+	IdPrefixConfigPlan           string = "cfg_"
 )
 
 // NodeBusFrame: Unified Node Bus WebSocket frame type constants (Doc 02)
@@ -315,6 +322,35 @@ const (
 	ApiRouteProjectAutopilotRulesCreate     string = "/api/v1/projects/{projectId}/autopilot-rules"
 	ApiRouteProjectAutopilotRulePatch       string = "/api/v1/projects/{projectId}/autopilot-rules/{ruleId}"
 	ApiRouteProjectAutopilotRuleDelete      string = "/api/v1/projects/{projectId}/autopilot-rules/{ruleId}"
+	ApiRouteWorkItemAcceptance              string = "/api/v1/work/items/{id}/acceptance"
+	ApiRouteWorkItemWakeupsList             string = "/api/v1/work/items/{id}/wakeups"
+	ApiRouteWorkItemWakeupsCreate           string = "/api/v1/work/items/{id}/wakeups"
+	ApiRouteWorkItemWakeupCancel            string = "/api/v1/work/items/{id}/wakeups/{wakeupId}"
+	ApiRouteWorkItemContextPack             string = "/api/v1/work/items/{id}/context-pack"
+	ApiRouteProjectKnowledgeCardsList       string = "/api/v1/projects/{projectId}/knowledge-cards"
+	ApiRouteProjectKnowledgeCardsCreate     string = "/api/v1/projects/{projectId}/knowledge-cards"
+	ApiRouteProjectKnowledgeCardPatch       string = "/api/v1/projects/{projectId}/knowledge-cards/{cardId}"
+	ApiRouteProjectKnowledgeCardDelete      string = "/api/v1/projects/{projectId}/knowledge-cards/{cardId}"
+	ApiRouteProjectAssetsList               string = "/api/v1/projects/{projectId}/assets"
+	ApiRouteProjectAssetsCreate             string = "/api/v1/projects/{projectId}/assets"
+	ApiRouteProjectAssetDelete              string = "/api/v1/projects/{projectId}/assets/{assetId}"
+	ApiRouteProjectSquadsList               string = "/api/v1/projects/{projectId}/squads"
+	ApiRouteProjectSquadsCreate             string = "/api/v1/projects/{projectId}/squads"
+	ApiRouteProjectSquadPatch               string = "/api/v1/projects/{projectId}/squads/{squadId}"
+	ApiRouteProjectSquadDelete              string = "/api/v1/projects/{projectId}/squads/{squadId}"
+	ApiRouteProjectAssistantDigest          string = "/api/v1/projects/{projectId}/assistant-digest"
+	ApiRouteIssueTrackerConnectorsList      string = "/api/v1/work/issue-trackers"
+	ApiRouteCompanionPoliciesList           string = "/api/v1/companions/policies"
+	ApiRouteCompanionPolicyUpsert           string = "/api/v1/companions/{companionId}/policy"
+	ApiRouteCompanionPolicyDelete           string = "/api/v1/companions/{companionId}/policy"
+	ApiRouteAgentConfigCompile              string = "/api/v1/config/agent-compile"
+	ApiRouteAgentConfigApply                string = "/api/v1/config/agent-apply"
+	ApiRouteProjectSquadDispatch            string = "/api/v1/projects/{projectId}/squads/{squadId}/dispatch"
+	ApiRouteProjectRepoWikiBootstrap        string = "/api/v1/projects/{projectId}/repo-wiki/bootstrap"
+	ApiRouteProjectAssistantConfigGet       string = "/api/v1/projects/{projectId}/assistant-config"
+	ApiRouteProjectAssistantConfigPatch     string = "/api/v1/projects/{projectId}/assistant-config"
+	ApiRouteProjectAssistantDigestPost      string = "/api/v1/projects/{projectId}/assistant-digest/post"
+	ApiRouteIssueTrackerWebhookSync         string = "/api/v1/webhooks/issue-trackers/{provider}/{projectId}"
 	ApiRouteOfficeBridgeWS                  string = "/ws/v1/office-bridge"
 	ApiRouteOfficeBridgeSpaceCatalog        string = "/api/v1/office-bridge/spaces/{spaceId}/catalog"
 	ApiRouteConversationWorkThreadsList     string = "/api/v1/conversations/{convId}/work-threads"
@@ -1036,6 +1072,217 @@ const (
 func (v AutopilotTriggerKind) Valid() bool {
 	switch v {
 	case AutopilotTriggerKindCron, AutopilotTriggerKindSCMIssue, AutopilotTriggerKindSCMPRComment, AutopilotTriggerKindSCMCIFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+type ProjectGovernanceMode string
+
+const (
+	ProjectGovernanceModeLightweight ProjectGovernanceMode = "lightweight"
+	ProjectGovernanceModeStructured  ProjectGovernanceMode = "structured"
+)
+
+func (v ProjectGovernanceMode) Valid() bool {
+	switch v {
+	case ProjectGovernanceModeLightweight, ProjectGovernanceModeStructured:
+		return true
+	default:
+		return false
+	}
+}
+
+type WorkItemKind string
+
+const (
+	WorkItemKindEpic    WorkItemKind = "epic"
+	WorkItemKindStory   WorkItemKind = "story"
+	WorkItemKindTask    WorkItemKind = "task"
+	WorkItemKindBug     WorkItemKind = "bug"
+	WorkItemKindSubtask WorkItemKind = "subtask"
+)
+
+func (v WorkItemKind) Valid() bool {
+	switch v {
+	case WorkItemKindEpic, WorkItemKindStory, WorkItemKindTask, WorkItemKindBug, WorkItemKindSubtask:
+		return true
+	default:
+		return false
+	}
+}
+
+type WakeupTriggerKind string
+
+const (
+	WakeupTriggerKindScheduledAt        WakeupTriggerKind = "scheduled_at"
+	WakeupTriggerKindDependencyResolved WakeupTriggerKind = "dependency_resolved"
+	WakeupTriggerKindCIFinished         WakeupTriggerKind = "ci_finished"
+)
+
+func (v WakeupTriggerKind) Valid() bool {
+	switch v {
+	case WakeupTriggerKindScheduledAt, WakeupTriggerKindDependencyResolved, WakeupTriggerKindCIFinished:
+		return true
+	default:
+		return false
+	}
+}
+
+type WakeupStatus string
+
+const (
+	WakeupStatusPending   WakeupStatus = "pending"
+	WakeupStatusFired     WakeupStatus = "fired"
+	WakeupStatusCancelled WakeupStatus = "cancelled"
+)
+
+func (v WakeupStatus) Valid() bool {
+	switch v {
+	case WakeupStatusPending, WakeupStatusFired, WakeupStatusCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+type KnowledgeCardKind string
+
+const (
+	KnowledgeCardKindRepoWiki     KnowledgeCardKind = "repo_wiki"
+	KnowledgeCardKindArchitecture KnowledgeCardKind = "architecture"
+	KnowledgeCardKindRule         KnowledgeCardKind = "rule"
+	KnowledgeCardKindDecision     KnowledgeCardKind = "decision"
+	KnowledgeCardKindLivingMemory KnowledgeCardKind = "living_memory"
+)
+
+func (v KnowledgeCardKind) Valid() bool {
+	switch v {
+	case KnowledgeCardKindRepoWiki, KnowledgeCardKindArchitecture, KnowledgeCardKindRule, KnowledgeCardKindDecision, KnowledgeCardKindLivingMemory:
+		return true
+	default:
+		return false
+	}
+}
+
+type ProjectAssetKind string
+
+const (
+	ProjectAssetKindPR       ProjectAssetKind = "pr"
+	ProjectAssetKindPreview  ProjectAssetKind = "preview"
+	ProjectAssetKindSpec     ProjectAssetKind = "spec"
+	ProjectAssetKindDoc      ProjectAssetKind = "doc"
+	ProjectAssetKindCanvas   ProjectAssetKind = "canvas"
+	ProjectAssetKindReport   ProjectAssetKind = "report"
+	ProjectAssetKindArtifact ProjectAssetKind = "artifact"
+)
+
+func (v ProjectAssetKind) Valid() bool {
+	switch v {
+	case ProjectAssetKindPR, ProjectAssetKindPreview, ProjectAssetKindSpec, ProjectAssetKindDoc, ProjectAssetKindCanvas, ProjectAssetKindReport, ProjectAssetKindArtifact:
+		return true
+	default:
+		return false
+	}
+}
+
+type SquadRoleKind string
+
+const (
+	SquadRoleKindDelivery         SquadRoleKind = "delivery"
+	SquadRoleKindProjectAssistant SquadRoleKind = "project_assistant"
+	SquadRoleKindReview           SquadRoleKind = "review"
+)
+
+func (v SquadRoleKind) Valid() bool {
+	switch v {
+	case SquadRoleKindDelivery, SquadRoleKindProjectAssistant, SquadRoleKindReview:
+		return true
+	default:
+		return false
+	}
+}
+
+type AgentInvokeScope string
+
+const (
+	AgentInvokeScopeOwnerOnly           AgentInvokeScope = "owner_only"
+	AgentInvokeScopeAuthorizedTeammates AgentInvokeScope = "authorized_teammates"
+	AgentInvokeScopeProjectShared       AgentInvokeScope = "project_shared"
+)
+
+func (v AgentInvokeScope) Valid() bool {
+	switch v {
+	case AgentInvokeScopeOwnerOnly, AgentInvokeScopeAuthorizedTeammates, AgentInvokeScopeProjectShared:
+		return true
+	default:
+		return false
+	}
+}
+
+type CompanionOwnershipKind string
+
+const (
+	CompanionOwnershipKindPersonalMounted CompanionOwnershipKind = "personal_mounted"
+	CompanionOwnershipKindProjectShared   CompanionOwnershipKind = "project_shared"
+)
+
+func (v CompanionOwnershipKind) Valid() bool {
+	switch v {
+	case CompanionOwnershipKindPersonalMounted, CompanionOwnershipKindProjectShared:
+		return true
+	default:
+		return false
+	}
+}
+
+type CompanionTopologyMode string
+
+const (
+	CompanionTopologyModeUnifiedSoul    CompanionTopologyMode = "unified_soul"
+	CompanionTopologyModePerDeviceClone CompanionTopologyMode = "per_device_clone"
+)
+
+func (v CompanionTopologyMode) Valid() bool {
+	switch v {
+	case CompanionTopologyModeUnifiedSoul, CompanionTopologyModePerDeviceClone:
+		return true
+	default:
+		return false
+	}
+}
+
+type MemorySharePolicy string
+
+const (
+	MemorySharePolicyPrivateOnly              MemorySharePolicy = "private_only"
+	MemorySharePolicyProjectSharedRead        MemorySharePolicy = "project_shared_read"
+	MemorySharePolicyBidirectionalProjectSync MemorySharePolicy = "bidirectional_project_sync"
+	MemorySharePolicyCustomTags               MemorySharePolicy = "custom_tags"
+)
+
+func (v MemorySharePolicy) Valid() bool {
+	switch v {
+	case MemorySharePolicyPrivateOnly, MemorySharePolicyProjectSharedRead, MemorySharePolicyBidirectionalProjectSync, MemorySharePolicyCustomTags:
+		return true
+	default:
+		return false
+	}
+}
+
+type CompanionPresetKind string
+
+const (
+	CompanionPresetKindPersonalCompanion      CompanionPresetKind = "personal_companion"
+	CompanionPresetKindTeamCollabCompanion    CompanionPresetKind = "team_collab_companion"
+	CompanionPresetKindProjectSharedAssistant CompanionPresetKind = "project_shared_assistant"
+	CompanionPresetKindDeviceDedicatedClone   CompanionPresetKind = "device_dedicated_clone"
+)
+
+func (v CompanionPresetKind) Valid() bool {
+	switch v {
+	case CompanionPresetKindPersonalCompanion, CompanionPresetKindTeamCollabCompanion, CompanionPresetKindProjectSharedAssistant, CompanionPresetKindDeviceDedicatedClone:
 		return true
 	default:
 		return false
@@ -2526,11 +2773,15 @@ type WorkItemDto struct {
 	SourceConversationID *string                   `json:"source_conversation_id,omitempty"`
 	SourceMessageIds     []string                  `json:"source_message_ids,omitempty"`
 	ProjectID            *string                   `json:"project_id,omitempty"`
+	IssueKind            *WorkItemKind             `json:"issue_kind,omitempty"`
+	ParentID             *string                   `json:"parent_id,omitempty"`
 	LinkedThreadID       *string                   `json:"linked_thread_id,omitempty"`
 	GitBranch            *string                   `json:"git_branch,omitempty"`
 	PRURL                *string                   `json:"pr_url,omitempty"`
+	PreviewURL           *string                   `json:"preview_url,omitempty"`
 	CIStatus             *WorkItemCiStatus         `json:"ci_status,omitempty"`
 	AcceptanceStatus     *WorkItemAcceptanceStatus `json:"acceptance_status,omitempty"`
+	InvokeScope          *AgentInvokeScope         `json:"invoke_scope,omitempty"`
 	CreatedBy            string                    `json:"created_by"`
 	CreatedAt            int64                     `json:"created_at"`
 	UpdatedAt            int64                     `json:"updated_at"`
@@ -2592,11 +2843,15 @@ type CreateWorkItemRequest struct {
 	SourceConversationID *string                   `json:"source_conversation_id,omitempty"`
 	SourceMessageIds     []string                  `json:"source_message_ids,omitempty"`
 	ProjectID            *string                   `json:"project_id,omitempty"`
+	IssueKind            *WorkItemKind             `json:"issue_kind,omitempty"`
+	ParentID             *string                   `json:"parent_id,omitempty"`
 	LinkedThreadID       *string                   `json:"linked_thread_id,omitempty"`
 	GitBranch            *string                   `json:"git_branch,omitempty"`
 	PRURL                *string                   `json:"pr_url,omitempty"`
+	PreviewURL           *string                   `json:"preview_url,omitempty"`
 	CIStatus             *WorkItemCiStatus         `json:"ci_status,omitempty"`
 	AcceptanceStatus     *WorkItemAcceptanceStatus `json:"acceptance_status,omitempty"`
+	InvokeScope          *AgentInvokeScope         `json:"invoke_scope,omitempty"`
 	CreateSCMIssue       *bool                     `json:"create_scm_issue,omitempty"`
 	SCMConnectionID      *string                   `json:"scm_connection_id,omitempty"`
 }
@@ -2616,11 +2871,15 @@ type PatchWorkItemRequest struct {
 	BoardOrder       *int32                    `json:"board_order,omitempty"`
 	Labels           []string                  `json:"labels,omitempty"`
 	ProjectID        *string                   `json:"project_id,omitempty"`
+	IssueKind        *WorkItemKind             `json:"issue_kind,omitempty"`
+	ParentID         *string                   `json:"parent_id,omitempty"`
 	LinkedThreadID   *string                   `json:"linked_thread_id,omitempty"`
 	GitBranch        *string                   `json:"git_branch,omitempty"`
 	PRURL            *string                   `json:"pr_url,omitempty"`
+	PreviewURL       *string                   `json:"preview_url,omitempty"`
 	CIStatus         *WorkItemCiStatus         `json:"ci_status,omitempty"`
 	AcceptanceStatus *WorkItemAcceptanceStatus `json:"acceptance_status,omitempty"`
+	InvokeScope      *AgentInvokeScope         `json:"invoke_scope,omitempty"`
 }
 
 type CreateWorkDependencyRequest struct {
@@ -2723,6 +2982,8 @@ type ProjectDto struct {
 	DescriptionMD      string                     `json:"description_md"`
 	DefaultNodeID      *string                    `json:"default_node_id,omitempty"`
 	DefaultModeSlug    string                     `json:"default_mode_slug"`
+	GovernanceMode     *ProjectGovernanceMode     `json:"governance_mode,omitempty"`
+	RequireSpecReview  *bool                      `json:"require_spec_review,omitempty"`
 	WorkflowConfigJSON map[string]json.RawMessage `json:"workflow_config_json"`
 	Archived           bool                       `json:"archived"`
 	CreatedAt          int64                      `json:"created_at"`
@@ -2740,6 +3001,8 @@ type CreateProjectRequest struct {
 	DescriptionMD      *string                    `json:"description_md,omitempty"`
 	DefaultNodeID      *string                    `json:"default_node_id,omitempty"`
 	DefaultModeSlug    *string                    `json:"default_mode_slug,omitempty"`
+	GovernanceMode     *ProjectGovernanceMode     `json:"governance_mode,omitempty"`
+	RequireSpecReview  *bool                      `json:"require_spec_review,omitempty"`
 	WorkflowConfigJSON map[string]json.RawMessage `json:"workflow_config_json,omitempty"`
 }
 
@@ -2749,6 +3012,8 @@ type PatchProjectRequest struct {
 	DescriptionMD      *string                    `json:"description_md,omitempty"`
 	DefaultNodeID      *string                    `json:"default_node_id,omitempty"`
 	DefaultModeSlug    *string                    `json:"default_mode_slug,omitempty"`
+	GovernanceMode     *ProjectGovernanceMode     `json:"governance_mode,omitempty"`
+	RequireSpecReview  *bool                      `json:"require_spec_review,omitempty"`
 	WorkflowConfigJSON map[string]json.RawMessage `json:"workflow_config_json,omitempty"`
 	Archived           *bool                      `json:"archived,omitempty"`
 }
@@ -2834,6 +3099,337 @@ type PatchProjectAutopilotRuleRequest struct {
 	TargetModeSlug    *string                    `json:"target_mode_slug,omitempty"`
 	TargetSquadID     *string                    `json:"target_squad_id,omitempty"`
 	Enabled           *bool                      `json:"enabled,omitempty"`
+}
+
+type WorkItemAcceptanceRequest struct {
+	Decision          WorkItemAcceptanceStatus `json:"decision"`
+	CommentMD         *string                  `json:"comment_md,omitempty"`
+	AutoArchiveThread *bool                    `json:"auto_archive_thread,omitempty"`
+	AutoRerunOnReject *bool                    `json:"auto_rerun_on_reject,omitempty"`
+}
+
+type WorkItemAcceptanceResponse struct {
+	Item              WorkItemDto `json:"item"`
+	RerunDispatchID   *string     `json:"rerun_dispatch_id,omitempty"`
+	ArchivedThreadID  *string     `json:"archived_thread_id,omitempty"`
+	RecordedCommentMD *string     `json:"recorded_comment_md,omitempty"`
+}
+
+type WorkItemWakeupDto struct {
+	ID              string            `json:"id"`
+	ChannelID       string            `json:"channel_id"`
+	ProjectID       *string           `json:"project_id,omitempty"`
+	WorkItemID      string            `json:"work_item_id"`
+	TriggerKind     WakeupTriggerKind `json:"trigger_kind"`
+	TriggerAt       *int64            `json:"trigger_at,omitempty"`
+	WatchWorkItemID *string           `json:"watch_work_item_id,omitempty"`
+	PromptMD        string            `json:"prompt_md"`
+	TargetNodeID    *string           `json:"target_node_id,omitempty"`
+	TargetModeSlug  string            `json:"target_mode_slug"`
+	Status          WakeupStatus      `json:"status"`
+	FiredDispatchID *string           `json:"fired_dispatch_id,omitempty"`
+	CreatedByUserID string            `json:"created_by_user_id"`
+	CreatedAt       int64             `json:"created_at"`
+	FiredAt         *int64            `json:"fired_at,omitempty"`
+}
+
+type WorkItemWakeupsListResponse struct {
+	Items []WorkItemWakeupDto `json:"items"`
+}
+
+type CreateWorkItemWakeupRequest struct {
+	TriggerKind     WakeupTriggerKind `json:"trigger_kind"`
+	TriggerAt       *int64            `json:"trigger_at,omitempty"`
+	WatchWorkItemID *string           `json:"watch_work_item_id,omitempty"`
+	PromptMD        string            `json:"prompt_md"`
+	TargetNodeID    *string           `json:"target_node_id,omitempty"`
+	TargetModeSlug  *string           `json:"target_mode_slug,omitempty"`
+}
+
+type ProjectKnowledgeCardDto struct {
+	ID         string            `json:"id"`
+	ProjectID  string            `json:"project_id"`
+	ChannelID  string            `json:"channel_id"`
+	Kind       KnowledgeCardKind `json:"kind"`
+	Title      string            `json:"title"`
+	ContentMD  string            `json:"content_md"`
+	SourceRef  *string           `json:"source_ref,omitempty"`
+	AutoInject bool              `json:"auto_inject"`
+	CreatedBy  string            `json:"created_by"`
+	CreatedAt  int64             `json:"created_at"`
+	UpdatedAt  int64             `json:"updated_at"`
+}
+
+type ProjectKnowledgeCardsListResponse struct {
+	Items []ProjectKnowledgeCardDto `json:"items"`
+}
+
+type CreateProjectKnowledgeCardRequest struct {
+	Kind       KnowledgeCardKind `json:"kind"`
+	Title      string            `json:"title"`
+	ContentMD  string            `json:"content_md"`
+	SourceRef  *string           `json:"source_ref,omitempty"`
+	AutoInject *bool             `json:"auto_inject,omitempty"`
+}
+
+type PatchProjectKnowledgeCardRequest struct {
+	Kind       *KnowledgeCardKind `json:"kind,omitempty"`
+	Title      *string            `json:"title,omitempty"`
+	ContentMD  *string            `json:"content_md,omitempty"`
+	SourceRef  *string            `json:"source_ref,omitempty"`
+	AutoInject *bool              `json:"auto_inject,omitempty"`
+}
+
+type ProjectAssetDto struct {
+	ID          string           `json:"id"`
+	ProjectID   string           `json:"project_id"`
+	ChannelID   string           `json:"channel_id"`
+	Kind        ProjectAssetKind `json:"kind"`
+	Title       string           `json:"title"`
+	Summary     string           `json:"summary"`
+	URIOrBlobID string           `json:"uri_or_blob_id"`
+	WorkItemID  *string          `json:"work_item_id,omitempty"`
+	ThreadID    *string          `json:"thread_id,omitempty"`
+	CreatedBy   string           `json:"created_by"`
+	CreatedAt   int64            `json:"created_at"`
+}
+
+type ProjectAssetsListResponse struct {
+	Items []ProjectAssetDto `json:"items"`
+}
+
+type CreateProjectAssetRequest struct {
+	Kind        ProjectAssetKind `json:"kind"`
+	Title       string           `json:"title"`
+	Summary     *string          `json:"summary,omitempty"`
+	URIOrBlobID string           `json:"uri_or_blob_id"`
+	WorkItemID  *string          `json:"work_item_id,omitempty"`
+	ThreadID    *string          `json:"thread_id,omitempty"`
+}
+
+type ProjectSquadDto struct {
+	ID            string           `json:"id"`
+	ProjectID     string           `json:"project_id"`
+	ChannelID     string           `json:"channel_id"`
+	Name          string           `json:"name"`
+	RoleKind      SquadRoleKind    `json:"role_kind"`
+	LeaderID      string           `json:"leader_id"`
+	MemberRefs    []string         `json:"member_refs"`
+	InvokeScope   AgentInvokeScope `json:"invoke_scope"`
+	DescriptionMD string           `json:"description_md"`
+	CreatedAt     int64            `json:"created_at"`
+	UpdatedAt     int64            `json:"updated_at"`
+}
+
+type ProjectSquadsListResponse struct {
+	Items []ProjectSquadDto `json:"items"`
+}
+
+type CreateProjectSquadRequest struct {
+	Name          string            `json:"name"`
+	RoleKind      *SquadRoleKind    `json:"role_kind,omitempty"`
+	LeaderID      string            `json:"leader_id"`
+	MemberRefs    []string          `json:"member_refs,omitempty"`
+	InvokeScope   *AgentInvokeScope `json:"invoke_scope,omitempty"`
+	DescriptionMD *string           `json:"description_md,omitempty"`
+}
+
+type PatchProjectSquadRequest struct {
+	Name          *string           `json:"name,omitempty"`
+	RoleKind      *SquadRoleKind    `json:"role_kind,omitempty"`
+	LeaderID      *string           `json:"leader_id,omitempty"`
+	MemberRefs    []string          `json:"member_refs,omitempty"`
+	InvokeScope   *AgentInvokeScope `json:"invoke_scope,omitempty"`
+	DescriptionMD *string           `json:"description_md,omitempty"`
+}
+
+type ProjectAssistantDigestResponse struct {
+	ProjectID              string   `json:"project_id"`
+	GeneratedAt            int64    `json:"generated_at"`
+	SummaryMD              string   `json:"summary_md"`
+	TotalItems             int32    `json:"total_items"`
+	InProgressCount        int32    `json:"in_progress_count"`
+	InReviewCount          int32    `json:"in_review_count"`
+	BlockedCount           int32    `json:"blocked_count"`
+	PendingAcceptanceCount int32    `json:"pending_acceptance_count"`
+	FailingCICount         int32    `json:"failing_ci_count"`
+	Highlights             []string `json:"highlights"`
+}
+
+type DispatchContextPackResponse struct {
+	ProjectID         *string                   `json:"project_id,omitempty"`
+	WorkItemID        string                    `json:"work_item_id"`
+	RequireSpecReview bool                      `json:"require_spec_review"`
+	KnowledgeCards    []ProjectKnowledgeCardDto `json:"knowledge_cards"`
+	RecentAssets      []ProjectAssetDto         `json:"recent_assets"`
+	SubtaskTitles     []string                  `json:"subtask_titles"`
+	AssembledPromptMD string                    `json:"assembled_prompt_md"`
+}
+
+type IssueTrackerConnectorInfoDto struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Capabilities []string `json:"capabilities"`
+}
+
+type IssueTrackerConnectorsResponse struct {
+	Items []IssueTrackerConnectorInfoDto `json:"items"`
+}
+
+type CompanionProfilePolicyDto struct {
+	ID                    string                 `json:"id"`
+	ChannelID             string                 `json:"channel_id"`
+	CompanionID           string                 `json:"companion_id"`
+	DisplayName           string                 `json:"display_name"`
+	ProjectID             *string                `json:"project_id,omitempty"`
+	OwnerUserID           string                 `json:"owner_user_id"`
+	OwnershipKind         CompanionOwnershipKind `json:"ownership_kind"`
+	TopologyMode          CompanionTopologyMode  `json:"topology_mode"`
+	MemoryPolicy          MemorySharePolicy      `json:"memory_policy"`
+	SharedMemoryTags      []string               `json:"shared_memory_tags"`
+	InvokeScope           AgentInvokeScope       `json:"invoke_scope"`
+	AuthorizedUserIds     []string               `json:"authorized_user_ids"`
+	DefaultModeSlug       string                 `json:"default_mode_slug"`
+	AllowedModes          []string               `json:"allowed_modes"`
+	AllowedExternalAgents []string               `json:"allowed_external_agents"`
+	PreferredNodeIds      []string               `json:"preferred_node_ids"`
+	FallbackToOnlinePool  bool                   `json:"fallback_to_online_pool"`
+	PresetKind            *CompanionPresetKind   `json:"preset_kind,omitempty"`
+	PersonaSummary        string                 `json:"persona_summary"`
+	CreatedAt             int64                  `json:"created_at"`
+	UpdatedAt             int64                  `json:"updated_at"`
+}
+
+type CompanionPoliciesListResponse struct {
+	Items []CompanionProfilePolicyDto `json:"items"`
+}
+
+type UpsertCompanionPolicyRequest struct {
+	DisplayName           *string                 `json:"display_name,omitempty"`
+	ProjectID             *string                 `json:"project_id,omitempty"`
+	OwnershipKind         *CompanionOwnershipKind `json:"ownership_kind,omitempty"`
+	TopologyMode          *CompanionTopologyMode  `json:"topology_mode,omitempty"`
+	MemoryPolicy          *MemorySharePolicy      `json:"memory_policy,omitempty"`
+	SharedMemoryTags      []string                `json:"shared_memory_tags,omitempty"`
+	InvokeScope           *AgentInvokeScope       `json:"invoke_scope,omitempty"`
+	AuthorizedUserIds     []string                `json:"authorized_user_ids,omitempty"`
+	DefaultModeSlug       *string                 `json:"default_mode_slug,omitempty"`
+	AllowedModes          []string                `json:"allowed_modes,omitempty"`
+	AllowedExternalAgents []string                `json:"allowed_external_agents,omitempty"`
+	PreferredNodeIds      []string                `json:"preferred_node_ids,omitempty"`
+	FallbackToOnlinePool  *bool                   `json:"fallback_to_online_pool,omitempty"`
+	PresetKind            *CompanionPresetKind    `json:"preset_kind,omitempty"`
+	PersonaSummary        *string                 `json:"persona_summary,omitempty"`
+}
+
+type ProjectAssistantConfigDto struct {
+	ProjectID                string  `json:"project_id"`
+	ChannelID                string  `json:"channel_id"`
+	Enabled                  bool    `json:"enabled"`
+	AssistantCompanionID     *string `json:"assistant_companion_id,omitempty"`
+	TargetConversationID     *string `json:"target_conversation_id,omitempty"`
+	AlertOnCIFailed          bool    `json:"alert_on_ci_failed"`
+	AlertOnBlockedMinutes    int32   `json:"alert_on_blocked_minutes"`
+	AlertOnPendingAcceptance int32   `json:"alert_on_pending_acceptance"`
+	DailyDigestCron          string  `json:"daily_digest_cron"`
+	LastNotifiedAt           int64   `json:"last_notified_at"`
+	UpdatedAt                int64   `json:"updated_at"`
+}
+
+type PatchProjectAssistantConfigRequest struct {
+	Enabled                  *bool   `json:"enabled,omitempty"`
+	AssistantCompanionID     *string `json:"assistant_companion_id,omitempty"`
+	TargetConversationID     *string `json:"target_conversation_id,omitempty"`
+	AlertOnCIFailed          *bool   `json:"alert_on_ci_failed,omitempty"`
+	AlertOnBlockedMinutes    *int32  `json:"alert_on_blocked_minutes,omitempty"`
+	AlertOnPendingAcceptance *int32  `json:"alert_on_pending_acceptance,omitempty"`
+	DailyDigestCron          *string `json:"daily_digest_cron,omitempty"`
+}
+
+type ConfigDiffEntryDto struct {
+	Target      string `json:"target"`
+	Field       string `json:"field"`
+	BeforeValue string `json:"before_value"`
+	AfterValue  string `json:"after_value"`
+	Reason      string `json:"reason"`
+}
+
+type CompileAgentConfigRequest struct {
+	InstructionText string  `json:"instruction_text"`
+	ProjectID       *string `json:"project_id,omitempty"`
+	CompanionID     *string `json:"companion_id,omitempty"`
+}
+
+type CompileAgentConfigResponse struct {
+	PlanID                  string                              `json:"plan_id"`
+	SummaryMD               string                              `json:"summary_md"`
+	Diffs                   []ConfigDiffEntryDto                `json:"diffs"`
+	CompanionID             *string                             `json:"companion_id,omitempty"`
+	ProjectID               *string                             `json:"project_id,omitempty"`
+	CompiledCompanionPolicy *UpsertCompanionPolicyRequest       `json:"compiled_companion_policy,omitempty"`
+	CompiledProjectPatch    *PatchProjectRequest                `json:"compiled_project_patch,omitempty"`
+	CompiledAssistantConfig *PatchProjectAssistantConfigRequest `json:"compiled_assistant_config,omitempty"`
+}
+
+type ApplyAgentConfigRequest struct {
+	PlanID                  string                              `json:"plan_id"`
+	CompanionID             *string                             `json:"companion_id,omitempty"`
+	ProjectID               *string                             `json:"project_id,omitempty"`
+	CompiledCompanionPolicy *UpsertCompanionPolicyRequest       `json:"compiled_companion_policy,omitempty"`
+	CompiledProjectPatch    *PatchProjectRequest                `json:"compiled_project_patch,omitempty"`
+	CompiledAssistantConfig *PatchProjectAssistantConfigRequest `json:"compiled_assistant_config,omitempty"`
+}
+
+type ApplyAgentConfigResponse struct {
+	Ok              bool                       `json:"ok"`
+	AppliedTargets  []string                   `json:"applied_targets"`
+	CompanionPolicy *CompanionProfilePolicyDto `json:"companion_policy,omitempty"`
+	Project         *ProjectDto                `json:"project,omitempty"`
+	AssistantConfig *ProjectAssistantConfigDto `json:"assistant_config,omitempty"`
+}
+
+type TriggerSquadDispatchRequest struct {
+	WorkItemID     *string `json:"work_item_id,omitempty"`
+	ConversationID *string `json:"conversation_id,omitempty"`
+	PromptMD       string  `json:"prompt_md"`
+	NodeID         *string `json:"node_id,omitempty"`
+	ModeSlug       *string `json:"mode_slug,omitempty"`
+}
+
+type TriggerSquadDispatchResponse struct {
+	DispatchID     string                  `json:"dispatch_id"`
+	SquadID        string                  `json:"squad_id"`
+	LeaderID       string                  `json:"leader_id"`
+	ThreadID       *string                 `json:"thread_id,omitempty"`
+	NodeID         *string                 `json:"node_id,omitempty"`
+	Status         DispatchLifecycleStatus `json:"status"`
+	DispatchedLive bool                    `json:"dispatched_live"`
+}
+
+type BootstrapRepoWikiRequest struct {
+	NodeID         *string  `json:"node_id,omitempty"`
+	ConversationID *string  `json:"conversation_id,omitempty"`
+	FocusPaths     []string `json:"focus_paths,omitempty"`
+}
+
+type BootstrapRepoWikiResponse struct {
+	DispatchID     string  `json:"dispatch_id"`
+	ThreadID       *string `json:"thread_id,omitempty"`
+	DispatchedLive bool    `json:"dispatched_live"`
+}
+
+type PostAssistantDigestResponse struct {
+	Posted         bool                           `json:"posted"`
+	ConversationID string                         `json:"conversation_id"`
+	MessageID      *string                        `json:"message_id,omitempty"`
+	Digest         ProjectAssistantDigestResponse `json:"digest"`
+}
+
+type IssueTrackerWebhookSyncResponse struct {
+	Provider    string      `json:"provider"`
+	ExternalKey string      `json:"external_key"`
+	WorkItem    WorkItemDto `json:"work_item"`
+	Created     bool        `json:"created"`
 }
 
 // NodeProbeDto: Auto-discovered hardware and toolchain environment probe reported by a node

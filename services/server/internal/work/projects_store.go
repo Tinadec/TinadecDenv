@@ -21,14 +21,18 @@ import (
 	"tinadec.dev/denv/server/internal/protocol"
 )
 
-// WorkItemDeliveryFields captures the Doc 06 delivery/project columns added onto work_items.
+// WorkItemDeliveryFields captures the Doc 06 & Doc 07 delivery/project columns added onto work_items.
 type WorkItemDeliveryFields struct {
 	ProjectID        string
+	IssueKind        string
+	ParentID         string
 	LinkedThreadID   string
 	GitBranch        string
 	PRURL            string
+	PreviewURL       string
 	CIStatus         string
 	AcceptanceStatus string
+	InvokeScope      string
 }
 
 var workItemDeliveryColumns = []struct {
@@ -36,11 +40,25 @@ var workItemDeliveryColumns = []struct {
 	Def  string
 }{
 	{Name: "project_id", Def: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "issue_kind", Def: "TEXT NOT NULL DEFAULT 'task'"},
+	{Name: "parent_id", Def: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "linked_thread_id", Def: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "git_branch", Def: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "pr_url", Def: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "preview_url", Def: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "ci_status", Def: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "acceptance_status", Def: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "invoke_scope", Def: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "external_tracker_provider", Def: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "external_tracker_key", Def: "TEXT NOT NULL DEFAULT ''"},
+}
+
+var projectDoc07Columns = []struct {
+	Name string
+	Def  string
+}{
+	{Name: "governance_mode", Def: "TEXT NOT NULL DEFAULT 'lightweight'"},
+	{Name: "require_spec_review", Def: "INTEGER NOT NULL DEFAULT 0"},
 }
 
 var projectSchemaTables = []string{
@@ -53,6 +71,8 @@ var projectSchemaTables = []string{
 		description_md TEXT NOT NULL DEFAULT '',
 		default_node_id TEXT NOT NULL DEFAULT '',
 		default_mode_slug TEXT NOT NULL DEFAULT 'team',
+		governance_mode TEXT NOT NULL DEFAULT 'lightweight',
+		require_spec_review INTEGER NOT NULL DEFAULT 0,
 		workflow_config_json TEXT NOT NULL DEFAULT '{}',
 		archived INTEGER NOT NULL DEFAULT 0,
 		created_at BIGINT NOT NULL,
@@ -116,17 +136,121 @@ var projectSchemaTables = []string{
 		updated_at BIGINT NOT NULL
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_work_dispatch_queue_proj_status ON work_dispatch_queue(channel_id, project_id, status, updated_at DESC);`,
+	`CREATE TABLE IF NOT EXISTS project_knowledge_cards (
+		id TEXT PRIMARY KEY,
+		project_id TEXT NOT NULL,
+		channel_id TEXT NOT NULL,
+		kind TEXT NOT NULL DEFAULT 'repo_wiki',
+		title TEXT NOT NULL,
+		content_md TEXT NOT NULL DEFAULT '',
+		source_ref TEXT NOT NULL DEFAULT '',
+		auto_inject INTEGER NOT NULL DEFAULT 1,
+		created_by TEXT NOT NULL DEFAULT '',
+		created_at BIGINT NOT NULL,
+		updated_at BIGINT NOT NULL
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_project_knowledge_cards_proj ON project_knowledge_cards(channel_id, project_id, auto_inject, updated_at DESC);`,
+	`CREATE TABLE IF NOT EXISTS project_assets (
+		id TEXT PRIMARY KEY,
+		project_id TEXT NOT NULL,
+		channel_id TEXT NOT NULL,
+		kind TEXT NOT NULL DEFAULT 'artifact',
+		title TEXT NOT NULL,
+		summary TEXT NOT NULL DEFAULT '',
+		uri_or_blob_id TEXT NOT NULL,
+		work_item_id TEXT NOT NULL DEFAULT '',
+		thread_id TEXT NOT NULL DEFAULT '',
+		created_by TEXT NOT NULL DEFAULT '',
+		created_at BIGINT NOT NULL
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_project_assets_proj ON project_assets(channel_id, project_id, created_at DESC);`,
+	`CREATE TABLE IF NOT EXISTS project_squads (
+		id TEXT PRIMARY KEY,
+		project_id TEXT NOT NULL,
+		channel_id TEXT NOT NULL,
+		name TEXT NOT NULL,
+		role_kind TEXT NOT NULL DEFAULT 'delivery',
+		leader_id TEXT NOT NULL,
+		member_refs_json TEXT NOT NULL DEFAULT '[]',
+		invoke_scope TEXT NOT NULL DEFAULT 'project_shared',
+		description_md TEXT NOT NULL DEFAULT '',
+		created_at BIGINT NOT NULL,
+		updated_at BIGINT NOT NULL
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_project_squads_proj ON project_squads(channel_id, project_id, updated_at DESC);`,
+	`CREATE TABLE IF NOT EXISTS work_item_wakeups (
+		id TEXT PRIMARY KEY,
+		channel_id TEXT NOT NULL,
+		project_id TEXT NOT NULL DEFAULT '',
+		work_item_id TEXT NOT NULL,
+		trigger_kind TEXT NOT NULL,
+		trigger_at BIGINT NOT NULL DEFAULT 0,
+		watch_work_item_id TEXT NOT NULL DEFAULT '',
+		prompt_md TEXT NOT NULL DEFAULT '',
+		target_node_id TEXT NOT NULL DEFAULT '',
+		target_mode_slug TEXT NOT NULL DEFAULT 'team',
+		status TEXT NOT NULL DEFAULT 'pending',
+		fired_dispatch_id TEXT NOT NULL DEFAULT '',
+		created_by_user_id TEXT NOT NULL DEFAULT '',
+		created_at BIGINT NOT NULL,
+		fired_at BIGINT NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_work_item_wakeups_item ON work_item_wakeups(channel_id, work_item_id, status);`,
+	`CREATE INDEX IF NOT EXISTS idx_work_item_wakeups_watch ON work_item_wakeups(channel_id, watch_work_item_id, status);`,
+	`CREATE TABLE IF NOT EXISTS companion_policies (
+		id TEXT PRIMARY KEY,
+		channel_id TEXT NOT NULL,
+		companion_id TEXT NOT NULL,
+		display_name TEXT NOT NULL DEFAULT '',
+		project_id TEXT NOT NULL DEFAULT '',
+		owner_user_id TEXT NOT NULL DEFAULT '',
+		ownership_kind TEXT NOT NULL DEFAULT 'personal_mounted',
+		topology_mode TEXT NOT NULL DEFAULT 'unified_soul',
+		memory_policy TEXT NOT NULL DEFAULT 'project_shared_read',
+		shared_memory_tags_json TEXT NOT NULL DEFAULT '[]',
+		invoke_scope TEXT NOT NULL DEFAULT 'owner_only',
+		authorized_user_ids_json TEXT NOT NULL DEFAULT '[]',
+		default_mode_slug TEXT NOT NULL DEFAULT 'team',
+		allowed_modes_json TEXT NOT NULL DEFAULT '["solo","plan","team","spec","review","correction","artex"]',
+		allowed_external_agents_json TEXT NOT NULL DEFAULT '[]',
+		preferred_node_ids_json TEXT NOT NULL DEFAULT '[]',
+		fallback_to_online_pool INTEGER NOT NULL DEFAULT 1,
+		preset_kind TEXT NOT NULL DEFAULT '',
+		persona_summary TEXT NOT NULL DEFAULT '',
+		created_at BIGINT NOT NULL,
+		updated_at BIGINT NOT NULL,
+		UNIQUE(channel_id, companion_id)
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_companion_policies_chan_proj ON companion_policies(channel_id, project_id, updated_at DESC);`,
+	`CREATE TABLE IF NOT EXISTS project_assistant_configs (
+		project_id TEXT PRIMARY KEY,
+		channel_id TEXT NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		assistant_companion_id TEXT NOT NULL DEFAULT '',
+		target_conversation_id TEXT NOT NULL DEFAULT '',
+		alert_on_ci_failed INTEGER NOT NULL DEFAULT 1,
+		alert_on_blocked_minutes INTEGER NOT NULL DEFAULT 120,
+		alert_on_pending_acceptance INTEGER NOT NULL DEFAULT 3,
+		daily_digest_cron TEXT NOT NULL DEFAULT '',
+		last_notified_at BIGINT NOT NULL DEFAULT 0,
+		updated_at BIGINT NOT NULL
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_project_assistant_configs_chan ON project_assistant_configs(channel_id, enabled);`,
 }
 
 // BuildPGProjectSchemaSQL returns the idempotent PostgreSQL DDL statements for Projects,
-// SCM Bindings, Autopilot Rules, Dispatch Queue, and work_items delivery columns (Doc 06).
+// SCM Bindings, Autopilot Rules, Dispatch Queue, Doc 07 Collaboration tables, and work_items columns.
 func BuildPGProjectSchemaSQL() []string {
-	stmts := make([]string, 0, len(projectSchemaTables)+len(workItemDeliveryColumns)+1)
+	stmts := make([]string, 0, len(projectSchemaTables)+len(workItemDeliveryColumns)+len(projectDoc07Columns)+2)
 	stmts = append(stmts, projectSchemaTables...)
+	for _, col := range projectDoc07Columns {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE projects ADD COLUMN IF NOT EXISTS %s %s;", col.Name, col.Def))
+	}
 	for _, col := range workItemDeliveryColumns {
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE work_items ADD COLUMN IF NOT EXISTS %s %s;", col.Name, col.Def))
 	}
 	stmts = append(stmts, `CREATE INDEX IF NOT EXISTS idx_work_items_project ON work_items(channel_id, project_id);`)
+	stmts = append(stmts, `CREATE INDEX IF NOT EXISTS idx_work_items_parent ON work_items(channel_id, parent_id);`)
 	return stmts
 }
 
@@ -221,6 +345,33 @@ func (s *Service) EnsureProjectSchema(ctx context.Context) error {
 					}
 				}
 				_, _ = h.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_work_items_project ON work_items(channel_id, project_id);`)
+				_, _ = h.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_work_items_parent ON work_items(channel_id, parent_id);`)
+			}
+		}
+		// Add Doc 07 columns onto projects idempotently on SQLite for existing DBs.
+		projCols := make(map[string]bool)
+		if pRows, err := h.db.QueryContext(ctx, `PRAGMA table_info(projects)`); err == nil {
+			for pRows.Next() {
+				var cid int
+				var name, colType string
+				var notNull, pk int
+				var dflt sql.NullString
+				if pRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil {
+					projCols[strings.ToLower(strings.TrimSpace(name))] = true
+				}
+			}
+			pRows.Close()
+			if len(projCols) > 0 {
+				for _, col := range projectDoc07Columns {
+					if projCols[col.Name] {
+						continue
+					}
+					stmt := fmt.Sprintf("ALTER TABLE projects ADD COLUMN %s %s;", col.Name, col.Def)
+					if _, err := h.db.ExecContext(ctx, stmt); err != nil {
+						s.schemaErr = fmt.Errorf("work: alter projects.%s: %w", col.Name, err)
+						return
+					}
+				}
 			}
 		}
 	})
@@ -286,6 +437,14 @@ func (s *Service) persistWorkItemDeliveryFields(ctx context.Context, channelID, 
 		sets = append(sets, "project_id = ?")
 		args = append(args, strings.TrimSpace(*patch.ProjectID))
 	}
+	if patch.IssueKind != nil {
+		sets = append(sets, "issue_kind = ?")
+		args = append(args, strings.TrimSpace(string(*patch.IssueKind)))
+	}
+	if patch.ParentID != nil {
+		sets = append(sets, "parent_id = ?")
+		args = append(args, strings.TrimSpace(*patch.ParentID))
+	}
 	if patch.LinkedThreadID != nil {
 		sets = append(sets, "linked_thread_id = ?")
 		args = append(args, strings.TrimSpace(*patch.LinkedThreadID))
@@ -298,6 +457,10 @@ func (s *Service) persistWorkItemDeliveryFields(ctx context.Context, channelID, 
 		sets = append(sets, "pr_url = ?")
 		args = append(args, strings.TrimSpace(*patch.PRURL))
 	}
+	if patch.PreviewURL != nil {
+		sets = append(sets, "preview_url = ?")
+		args = append(args, strings.TrimSpace(*patch.PreviewURL))
+	}
 	if patch.CIStatus != nil {
 		sets = append(sets, "ci_status = ?")
 		args = append(args, strings.TrimSpace(string(*patch.CIStatus)))
@@ -305,6 +468,10 @@ func (s *Service) persistWorkItemDeliveryFields(ctx context.Context, channelID, 
 	if patch.AcceptanceStatus != nil {
 		sets = append(sets, "acceptance_status = ?")
 		args = append(args, strings.TrimSpace(string(*patch.AcceptanceStatus)))
+	}
+	if patch.InvokeScope != nil {
+		sets = append(sets, "invoke_scope = ?")
+		args = append(args, strings.TrimSpace(string(*patch.InvokeScope)))
 	}
 	if len(sets) == 0 {
 		return nil
@@ -317,15 +484,19 @@ func (s *Service) persistWorkItemDeliveryFields(ctx context.Context, channelID, 
 
 type WorkItemDeliveryPatch struct {
 	ProjectID        *string
+	IssueKind        *protocol.WorkItemKind
+	ParentID         *string
 	LinkedThreadID   *string
 	GitBranch        *string
 	PRURL            *string
+	PreviewURL       *string
 	CIStatus         *protocol.WorkItemCiStatus
 	AcceptanceStatus *protocol.WorkItemAcceptanceStatus
+	InvokeScope      *protocol.AgentInvokeScope
 }
 
 func (p WorkItemDeliveryPatch) hasAny() bool {
-	return p.ProjectID != nil || p.LinkedThreadID != nil || p.GitBranch != nil || p.PRURL != nil || p.CIStatus != nil || p.AcceptanceStatus != nil
+	return p.ProjectID != nil || p.IssueKind != nil || p.ParentID != nil || p.LinkedThreadID != nil || p.GitBranch != nil || p.PRURL != nil || p.PreviewURL != nil || p.CIStatus != nil || p.AcceptanceStatus != nil || p.InvokeScope != nil
 }
 
 func (s *Service) hydrateWorkItemDelivery(ctx context.Context, channelID string, dto *protocol.WorkItemDto) {
@@ -341,11 +512,13 @@ func (s *Service) hydrateWorkItemDelivery(ctx context.Context, channelID string,
 	}
 	var f WorkItemDeliveryFields
 	err := h.db.QueryRowContext(ctx, h.q(`
-		SELECT COALESCE(project_id, ''), COALESCE(linked_thread_id, ''), COALESCE(git_branch, ''),
-		       COALESCE(pr_url, ''), COALESCE(ci_status, ''), COALESCE(acceptance_status, '')
+		SELECT COALESCE(project_id, ''), COALESCE(issue_kind, 'task'), COALESCE(parent_id, ''),
+		       COALESCE(linked_thread_id, ''), COALESCE(git_branch, ''), COALESCE(pr_url, ''),
+		       COALESCE(preview_url, ''), COALESCE(ci_status, ''), COALESCE(acceptance_status, ''),
+		       COALESCE(invoke_scope, '')
 		FROM work_items WHERE channel_id = ? AND id = ?`),
 		channelID, dto.ID,
-	).Scan(&f.ProjectID, &f.LinkedThreadID, &f.GitBranch, &f.PRURL, &f.CIStatus, &f.AcceptanceStatus)
+	).Scan(&f.ProjectID, &f.IssueKind, &f.ParentID, &f.LinkedThreadID, &f.GitBranch, &f.PRURL, &f.PreviewURL, &f.CIStatus, &f.AcceptanceStatus, &f.InvokeScope)
 	if err != nil {
 		return
 	}
@@ -364,8 +537,10 @@ func (s *Service) hydrateWorkItemsDeliveryBatch(ctx context.Context, channelID s
 		return
 	}
 	rows, err := h.db.QueryContext(ctx, h.q(`
-		SELECT id, COALESCE(project_id, ''), COALESCE(linked_thread_id, ''), COALESCE(git_branch, ''),
-		       COALESCE(pr_url, ''), COALESCE(ci_status, ''), COALESCE(acceptance_status, '')
+		SELECT id, COALESCE(project_id, ''), COALESCE(issue_kind, 'task'), COALESCE(parent_id, ''),
+		       COALESCE(linked_thread_id, ''), COALESCE(git_branch, ''), COALESCE(pr_url, ''),
+		       COALESCE(preview_url, ''), COALESCE(ci_status, ''), COALESCE(acceptance_status, ''),
+		       COALESCE(invoke_scope, '')
 		FROM work_items WHERE channel_id = ?`), channelID)
 	if err != nil {
 		return
@@ -375,7 +550,7 @@ func (s *Service) hydrateWorkItemsDeliveryBatch(ctx context.Context, channelID s
 	for rows.Next() {
 		var id string
 		var f WorkItemDeliveryFields
-		if rows.Scan(&id, &f.ProjectID, &f.LinkedThreadID, &f.GitBranch, &f.PRURL, &f.CIStatus, &f.AcceptanceStatus) == nil {
+		if rows.Scan(&id, &f.ProjectID, &f.IssueKind, &f.ParentID, &f.LinkedThreadID, &f.GitBranch, &f.PRURL, &f.PreviewURL, &f.CIStatus, &f.AcceptanceStatus, &f.InvokeScope) == nil {
 			byID[id] = f
 		}
 	}
@@ -391,6 +566,14 @@ func applyDeliveryFieldsToDto(dto *protocol.WorkItemDto, f WorkItemDeliveryField
 		v := f.ProjectID
 		dto.ProjectID = &v
 	}
+	if f.IssueKind != "" {
+		v := protocol.WorkItemKind(f.IssueKind)
+		dto.IssueKind = &v
+	}
+	if f.ParentID != "" {
+		v := f.ParentID
+		dto.ParentID = &v
+	}
 	if f.LinkedThreadID != "" {
 		v := f.LinkedThreadID
 		dto.LinkedThreadID = &v
@@ -403,6 +586,10 @@ func applyDeliveryFieldsToDto(dto *protocol.WorkItemDto, f WorkItemDeliveryField
 		v := f.PRURL
 		dto.PRURL = &v
 	}
+	if f.PreviewURL != "" {
+		v := f.PreviewURL
+		dto.PreviewURL = &v
+	}
 	if f.CIStatus != "" {
 		v := protocol.WorkItemCiStatus(f.CIStatus)
 		dto.CIStatus = &v
@@ -410,6 +597,10 @@ func applyDeliveryFieldsToDto(dto *protocol.WorkItemDto, f WorkItemDeliveryField
 	if f.AcceptanceStatus != "" {
 		v := protocol.WorkItemAcceptanceStatus(f.AcceptanceStatus)
 		dto.AcceptanceStatus = &v
+	}
+	if f.InvokeScope != "" {
+		v := protocol.AgentInvokeScope(f.InvokeScope)
+		dto.InvokeScope = &v
 	}
 }
 

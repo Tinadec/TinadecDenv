@@ -86,6 +86,26 @@ type activeWorkSession struct {
 	createdAt       int64
 }
 
+// WorkSessionHooks connects Unified Node Bus session/node events to the Work Center closure loops (Doc 08).
+type WorkSessionHooks struct {
+	OnNodeOnline      func(ctx context.Context, channelID, spaceID, nodeID string)
+	OnSessionArtifact func(ctx context.Context, channelID, spaceID, threadID, dispatchID string, artifact protocol.SessionArtifactPayload)
+	OnSessionComplete func(ctx context.Context, channelID, spaceID, threadID, dispatchID, summary string, artifacts []protocol.SessionArtifactPayload)
+}
+
+func (s *Service) SetWorkSessionHooks(h WorkSessionHooks) {
+	s.workSessMu.Lock()
+	s.workHooks = h
+	s.workSessMu.Unlock()
+}
+
+func (s *Service) getWorkSessionHooks() WorkSessionHooks {
+	s.workSessMu.Lock()
+	h := s.workHooks
+	s.workSessMu.Unlock()
+	return h
+}
+
 // SetP2PBroker wires or replaces the netbridge P2pSignalingBroker used for p2p.offer/answer/ice.
 func (s *Service) SetP2PBroker(broker *netbridge.P2pSignalingBroker) {
 	s.hookMu.Lock()
@@ -174,6 +194,12 @@ func (s *Service) handleNodeManifestSync(ctx context.Context, nc *nodeConn, p pr
 		"external_agents": len(p.ExternalAgents),
 		"companions":      len(p.Companions),
 	})
+
+	if hooks := s.getWorkSessionHooks(); hooks.OnNodeOnline != nil {
+		if chID, err := s.cfg.Store.LookupSpaceChannelID(ctx, node.SpaceID); err == nil && chID != "" {
+			hooks.OnNodeOnline(ctx, chID, node.SpaceID, nc.nodeID)
+		}
+	}
 }
 
 // GetSpaceCatalog returns all nodes, companions, workspaces, modes, and external agents for a space.
@@ -525,6 +551,113 @@ func (s *Service) CreateWorkThreadAndDispatch(
 	}, nil
 }
 
+// DispatchWorkThreadSession pushes a session.dispatch frame onto an existing WorkThread (preserving
+// office_session_id continuity for Acceptance re-runs / Wakeups) or creates a new WorkThread when empty.
+func (s *Service) DispatchWorkThreadSession(
+	ctx context.Context,
+	channelID, convID, actorUserID, existingThreadID string,
+	req protocol.CreateWorkThreadRequest,
+) (protocol.CreateWorkThreadResponse, error) {
+	tid := strings.TrimSpace(existingThreadID)
+	if tid == "" {
+		return s.CreateWorkThreadAndDispatch(ctx, channelID, convID, actorUserID, false, req)
+	}
+	existing, err := s.cfg.Store.GetWorkThread(ctx, tid)
+	if err != nil {
+		return s.CreateWorkThreadAndDispatch(ctx, channelID, convID, actorUserID, false, req)
+	}
+	nodeID := strings.TrimSpace(req.NodeID)
+	if nodeID == "" {
+		nodeID = existing.NodeID
+	}
+	nc, online := s.getNodeConn(nodeID)
+	if !online || nc == nil {
+		return protocol.CreateWorkThreadResponse{}, ErrNodeOffline
+	}
+	execKind := protocol.SessionExecutorKindTinadecMode
+	if req.ExecutorKind != nil && req.ExecutorKind.Valid() {
+		execKind = *req.ExecutorKind
+	} else if existing.ExecutorKind != "" {
+		execKind = protocol.SessionExecutorKind(existing.ExecutorKind)
+	}
+	permModeReq := ""
+	if req.PermissionMode != nil {
+		permModeReq = *req.PermissionMode
+	}
+	effectivePermMode, err := ResolveTrustFirstPermissionMode(permModeReq, false)
+	if err != nil {
+		return protocol.CreateWorkThreadResponse{}, err
+	}
+	nowMs := s.cfg.Clock()
+	dispatchID := "wdisp_" + randomHex(12)
+	bindingKey := fmt.Sprintf("%s:%s:%s", nodeID, existing.ProjectID, existing.ThreadID)
+	_ = s.cfg.Store.UpdateWorkThreadStatus(ctx, existing.ThreadID, string(protocol.WorkThreadStatusRunning), existing.OfficeSessionID, nowMs)
+
+	var officeSessPtr *string
+	if strings.TrimSpace(existing.OfficeSessionID) != "" {
+		v := strings.TrimSpace(existing.OfficeSessionID)
+		officeSessPtr = &v
+	}
+	modeVerID := ""
+	if req.ModeVersionID != nil {
+		modeVerID = strings.TrimSpace(*req.ModeVersionID)
+	} else {
+		modeVerID = existing.ModeVersionID
+	}
+	extAgentID := ""
+	if req.ExternalAgentID != nil {
+		extAgentID = strings.TrimSpace(*req.ExternalAgentID)
+	} else {
+		extAgentID = existing.ExternalAgentID
+	}
+
+	s.workSessMu.Lock()
+	s.workSessions[dispatchID] = &activeWorkSession{
+		dispatchID:      dispatchID,
+		threadID:        existing.ThreadID,
+		spaceID:         existing.SpaceID,
+		channelID:       channelID,
+		conversationID:  existing.ParentConversationID,
+		nodeID:          nodeID,
+		projectID:       existing.ProjectID,
+		officeSessionID: existing.OfficeSessionID,
+		executorKind:    execKind,
+		modeVersionID:   modeVerID,
+		externalAgentID: extAgentID,
+		createdByUserID: strings.TrimSpace(actorUserID),
+		createdAt:       nowMs,
+	}
+	s.workSessMu.Unlock()
+
+	payload := protocol.SessionDispatchPayload{
+		DispatchID:       dispatchID,
+		BindingKey:       &bindingKey,
+		ThreadID:         existing.ThreadID,
+		ConversationID:   existing.ParentConversationID,
+		ProjectID:        existing.ProjectID,
+		ExecutorKind:     execKind,
+		ModeVersionID:    req.ModeVersionID,
+		ExternalAgentID:  req.ExternalAgentID,
+		OfficeSessionID:  officeSessPtr,
+		ActorCompanionID: req.ActorCompanionID,
+		PermissionMode:   effectivePermMode,
+		Text:             strings.TrimSpace(req.Text),
+		Attachments:      req.Attachments,
+	}
+	if err := s.sendFrame(nc, FrameTypeSessionDispatch, dispatchID, payload); err != nil {
+		s.workSessMu.Lock()
+		delete(s.workSessions, dispatchID)
+		s.workSessMu.Unlock()
+		return protocol.CreateWorkThreadResponse{}, err
+	}
+	dto := existing.ToDto()
+	dto.Status = protocol.WorkThreadStatusRunning
+	return protocol.CreateWorkThreadResponse{
+		Thread:     dto,
+		DispatchID: dispatchID,
+	}, nil
+}
+
 func (s *Service) ArchiveWorkThread(
 	ctx context.Context,
 	channelID, convID, threadID, actorUserID string,
@@ -724,6 +857,15 @@ func (s *Service) handleSessionArtifact(ctx context.Context, nc *nodeConn, p pro
 		return
 	}
 	s.publishSSETagged(ws.spaceID, ws.conversationID, p.DispatchID, "office.session_artifact", p)
+	if hooks := s.getWorkSessionHooks(); hooks.OnSessionArtifact != nil {
+		chID := ws.channelID
+		if chID == "" {
+			chID, _ = s.cfg.Store.LookupSpaceChannelID(ctx, ws.spaceID)
+		}
+		if chID != "" {
+			hooks.OnSessionArtifact(ctx, chID, ws.spaceID, ws.threadID, p.DispatchID, p)
+		}
+	}
 }
 
 func (s *Service) handleSessionComplete(ctx context.Context, nc *nodeConn, p protocol.SessionCompletePayload) {
@@ -791,6 +933,16 @@ func (s *Service) handleSessionComplete(ctx context.Context, nc *nodeConn, p pro
 				Seq:            msgDto.Seq,
 				Message:        &dtoCopy,
 			})
+		}
+	}
+
+	if hooks := s.getWorkSessionHooks(); hooks.OnSessionComplete != nil {
+		chID := ws.channelID
+		if chID == "" {
+			chID, _ = s.cfg.Store.LookupSpaceChannelID(ctx, ws.spaceID)
+		}
+		if chID != "" {
+			hooks.OnSessionComplete(ctx, chID, ws.spaceID, ws.threadID, p.DispatchID, summary, artifacts)
 		}
 	}
 

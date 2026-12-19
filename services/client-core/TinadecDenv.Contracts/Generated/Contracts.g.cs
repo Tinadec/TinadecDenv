@@ -43,6 +43,13 @@ public static class IdPrefix
     public const string WorkThread = "wth_";
     public const string InteractionGate = "gat_";
     public const string CanvasBoard = "brd_";
+    public const string ProjectKnowledgeCard = "pkc_";
+    public const string ProjectAsset = "pas_";
+    public const string ProjectSquad = "sqd_";
+    public const string WorkItemWakeup = "wkp_";
+    public const string WorkItemComment = "wcm_";
+    public const string CompanionPolicy = "cpl_";
+    public const string ConfigPlan = "cfg_";
 }
 
 /// <summary>Unified Node Bus WebSocket frame type constants (Doc 02)</summary>
@@ -331,6 +338,35 @@ public static class ApiRoute
     public const string ProjectAutopilotRulesCreate = "/api/v1/projects/{projectId}/autopilot-rules";
     public const string ProjectAutopilotRulePatch = "/api/v1/projects/{projectId}/autopilot-rules/{ruleId}";
     public const string ProjectAutopilotRuleDelete = "/api/v1/projects/{projectId}/autopilot-rules/{ruleId}";
+    public const string WorkItemAcceptance = "/api/v1/work/items/{id}/acceptance";
+    public const string WorkItemWakeupsList = "/api/v1/work/items/{id}/wakeups";
+    public const string WorkItemWakeupsCreate = "/api/v1/work/items/{id}/wakeups";
+    public const string WorkItemWakeupCancel = "/api/v1/work/items/{id}/wakeups/{wakeupId}";
+    public const string WorkItemContextPack = "/api/v1/work/items/{id}/context-pack";
+    public const string ProjectKnowledgeCardsList = "/api/v1/projects/{projectId}/knowledge-cards";
+    public const string ProjectKnowledgeCardsCreate = "/api/v1/projects/{projectId}/knowledge-cards";
+    public const string ProjectKnowledgeCardPatch = "/api/v1/projects/{projectId}/knowledge-cards/{cardId}";
+    public const string ProjectKnowledgeCardDelete = "/api/v1/projects/{projectId}/knowledge-cards/{cardId}";
+    public const string ProjectAssetsList = "/api/v1/projects/{projectId}/assets";
+    public const string ProjectAssetsCreate = "/api/v1/projects/{projectId}/assets";
+    public const string ProjectAssetDelete = "/api/v1/projects/{projectId}/assets/{assetId}";
+    public const string ProjectSquadsList = "/api/v1/projects/{projectId}/squads";
+    public const string ProjectSquadsCreate = "/api/v1/projects/{projectId}/squads";
+    public const string ProjectSquadPatch = "/api/v1/projects/{projectId}/squads/{squadId}";
+    public const string ProjectSquadDelete = "/api/v1/projects/{projectId}/squads/{squadId}";
+    public const string ProjectAssistantDigest = "/api/v1/projects/{projectId}/assistant-digest";
+    public const string IssueTrackerConnectorsList = "/api/v1/work/issue-trackers";
+    public const string CompanionPoliciesList = "/api/v1/companions/policies";
+    public const string CompanionPolicyUpsert = "/api/v1/companions/{companionId}/policy";
+    public const string CompanionPolicyDelete = "/api/v1/companions/{companionId}/policy";
+    public const string AgentConfigCompile = "/api/v1/config/agent-compile";
+    public const string AgentConfigApply = "/api/v1/config/agent-apply";
+    public const string ProjectSquadDispatch = "/api/v1/projects/{projectId}/squads/{squadId}/dispatch";
+    public const string ProjectRepoWikiBootstrap = "/api/v1/projects/{projectId}/repo-wiki/bootstrap";
+    public const string ProjectAssistantConfigGet = "/api/v1/projects/{projectId}/assistant-config";
+    public const string ProjectAssistantConfigPatch = "/api/v1/projects/{projectId}/assistant-config";
+    public const string ProjectAssistantDigestPost = "/api/v1/projects/{projectId}/assistant-digest/post";
+    public const string IssueTrackerWebhookSync = "/api/v1/webhooks/issue-trackers/{provider}/{projectId}";
     public const string OfficeBridgeWs = "/ws/v1/office-bridge";
     public const string OfficeBridgeSpaceCatalog = "/api/v1/office-bridge/spaces/{spaceId}/catalog";
     public const string ConversationWorkThreadsList = "/api/v1/conversations/{convId}/work-threads";
@@ -736,6 +772,121 @@ public static class AutopilotTriggerKindValues
     public const string ScmCiFailed = "scm_ci_failed";
     public static readonly IReadOnlyList<string> AllValues = new[] { Cron, ScmIssue, ScmPrComment, ScmCiFailed };
     public static bool IsValid(string? value) => value switch { Cron => true, ScmIssue => true, ScmPrComment => true, ScmCiFailed => true, _ => false };
+}
+
+public static class ProjectGovernanceModeValues
+{
+    public const string Lightweight = "lightweight";
+    public const string Structured = "structured";
+    public static readonly IReadOnlyList<string> AllValues = new[] { Lightweight, Structured };
+    public static bool IsValid(string? value) => value switch { Lightweight => true, Structured => true, _ => false };
+}
+
+public static class WorkItemKindValues
+{
+    public const string Epic = "epic";
+    public const string Story = "story";
+    public const string Task = "task";
+    public const string Bug = "bug";
+    public const string Subtask = "subtask";
+    public static readonly IReadOnlyList<string> AllValues = new[] { Epic, Story, Task, Bug, Subtask };
+    public static bool IsValid(string? value) => value switch { Epic => true, Story => true, Task => true, Bug => true, Subtask => true, _ => false };
+}
+
+public static class WakeupTriggerKindValues
+{
+    public const string ScheduledAt = "scheduled_at";
+    public const string DependencyResolved = "dependency_resolved";
+    public const string CiFinished = "ci_finished";
+    public static readonly IReadOnlyList<string> AllValues = new[] { ScheduledAt, DependencyResolved, CiFinished };
+    public static bool IsValid(string? value) => value switch { ScheduledAt => true, DependencyResolved => true, CiFinished => true, _ => false };
+}
+
+public static class WakeupStatusValues
+{
+    public const string Pending = "pending";
+    public const string Fired = "fired";
+    public const string Cancelled = "cancelled";
+    public static readonly IReadOnlyList<string> AllValues = new[] { Pending, Fired, Cancelled };
+    public static bool IsValid(string? value) => value switch { Pending => true, Fired => true, Cancelled => true, _ => false };
+}
+
+public static class KnowledgeCardKindValues
+{
+    public const string RepoWiki = "repo_wiki";
+    public const string Architecture = "architecture";
+    public const string Rule = "rule";
+    public const string Decision = "decision";
+    public const string LivingMemory = "living_memory";
+    public static readonly IReadOnlyList<string> AllValues = new[] { RepoWiki, Architecture, Rule, Decision, LivingMemory };
+    public static bool IsValid(string? value) => value switch { RepoWiki => true, Architecture => true, Rule => true, Decision => true, LivingMemory => true, _ => false };
+}
+
+public static class ProjectAssetKindValues
+{
+    public const string Pr = "pr";
+    public const string Preview = "preview";
+    public const string Spec = "spec";
+    public const string Doc = "doc";
+    public const string Canvas = "canvas";
+    public const string Report = "report";
+    public const string Artifact = "artifact";
+    public static readonly IReadOnlyList<string> AllValues = new[] { Pr, Preview, Spec, Doc, Canvas, Report, Artifact };
+    public static bool IsValid(string? value) => value switch { Pr => true, Preview => true, Spec => true, Doc => true, Canvas => true, Report => true, Artifact => true, _ => false };
+}
+
+public static class SquadRoleKindValues
+{
+    public const string Delivery = "delivery";
+    public const string ProjectAssistant = "project_assistant";
+    public const string Review = "review";
+    public static readonly IReadOnlyList<string> AllValues = new[] { Delivery, ProjectAssistant, Review };
+    public static bool IsValid(string? value) => value switch { Delivery => true, ProjectAssistant => true, Review => true, _ => false };
+}
+
+public static class AgentInvokeScopeValues
+{
+    public const string OwnerOnly = "owner_only";
+    public const string AuthorizedTeammates = "authorized_teammates";
+    public const string ProjectShared = "project_shared";
+    public static readonly IReadOnlyList<string> AllValues = new[] { OwnerOnly, AuthorizedTeammates, ProjectShared };
+    public static bool IsValid(string? value) => value switch { OwnerOnly => true, AuthorizedTeammates => true, ProjectShared => true, _ => false };
+}
+
+public static class CompanionOwnershipKindValues
+{
+    public const string PersonalMounted = "personal_mounted";
+    public const string ProjectShared = "project_shared";
+    public static readonly IReadOnlyList<string> AllValues = new[] { PersonalMounted, ProjectShared };
+    public static bool IsValid(string? value) => value switch { PersonalMounted => true, ProjectShared => true, _ => false };
+}
+
+public static class CompanionTopologyModeValues
+{
+    public const string UnifiedSoul = "unified_soul";
+    public const string PerDeviceClone = "per_device_clone";
+    public static readonly IReadOnlyList<string> AllValues = new[] { UnifiedSoul, PerDeviceClone };
+    public static bool IsValid(string? value) => value switch { UnifiedSoul => true, PerDeviceClone => true, _ => false };
+}
+
+public static class MemorySharePolicyValues
+{
+    public const string PrivateOnly = "private_only";
+    public const string ProjectSharedRead = "project_shared_read";
+    public const string BidirectionalProjectSync = "bidirectional_project_sync";
+    public const string CustomTags = "custom_tags";
+    public static readonly IReadOnlyList<string> AllValues = new[] { PrivateOnly, ProjectSharedRead, BidirectionalProjectSync, CustomTags };
+    public static bool IsValid(string? value) => value switch { PrivateOnly => true, ProjectSharedRead => true, BidirectionalProjectSync => true, CustomTags => true, _ => false };
+}
+
+public static class CompanionPresetKindValues
+{
+    public const string PersonalCompanion = "personal_companion";
+    public const string TeamCollabCompanion = "team_collab_companion";
+    public const string ProjectSharedAssistant = "project_shared_assistant";
+    public const string DeviceDedicatedClone = "device_dedicated_clone";
+    public static readonly IReadOnlyList<string> AllValues = new[] { PersonalCompanion, TeamCollabCompanion, ProjectSharedAssistant, DeviceDedicatedClone };
+    public static bool IsValid(string? value) => value switch { PersonalCompanion => true, TeamCollabCompanion => true, ProjectSharedAssistant => true, DeviceDedicatedClone => true, _ => false };
 }
 
 public static class DispatchLifecycleStatusValues
@@ -2469,16 +2620,24 @@ public sealed record WorkItemDto
     public IReadOnlyList<string>? SourceMessageIds { get; init; }
     [JsonPropertyName("project_id")]
     public string? ProjectId { get; init; }
+    [JsonPropertyName("issue_kind")]
+    public string? IssueKind { get; init; }
+    [JsonPropertyName("parent_id")]
+    public string? ParentId { get; init; }
     [JsonPropertyName("linked_thread_id")]
     public string? LinkedThreadId { get; init; }
     [JsonPropertyName("git_branch")]
     public string? GitBranch { get; init; }
     [JsonPropertyName("pr_url")]
     public string? PrUrl { get; init; }
+    [JsonPropertyName("preview_url")]
+    public string? PreviewUrl { get; init; }
     [JsonPropertyName("ci_status")]
     public string? CiStatus { get; init; }
     [JsonPropertyName("acceptance_status")]
     public string? AcceptanceStatus { get; init; }
+    [JsonPropertyName("invoke_scope")]
+    public string? InvokeScope { get; init; }
     [JsonPropertyName("created_by")]
     public required string CreatedBy { get; init; }
     [JsonPropertyName("created_at")]
@@ -2591,16 +2750,24 @@ public sealed record CreateWorkItemRequest
     public IReadOnlyList<string>? SourceMessageIds { get; init; }
     [JsonPropertyName("project_id")]
     public string? ProjectId { get; init; }
+    [JsonPropertyName("issue_kind")]
+    public string? IssueKind { get; init; }
+    [JsonPropertyName("parent_id")]
+    public string? ParentId { get; init; }
     [JsonPropertyName("linked_thread_id")]
     public string? LinkedThreadId { get; init; }
     [JsonPropertyName("git_branch")]
     public string? GitBranch { get; init; }
     [JsonPropertyName("pr_url")]
     public string? PrUrl { get; init; }
+    [JsonPropertyName("preview_url")]
+    public string? PreviewUrl { get; init; }
     [JsonPropertyName("ci_status")]
     public string? CiStatus { get; init; }
     [JsonPropertyName("acceptance_status")]
     public string? AcceptanceStatus { get; init; }
+    [JsonPropertyName("invoke_scope")]
+    public string? InvokeScope { get; init; }
     [JsonPropertyName("create_scm_issue")]
     public bool? CreateScmIssue { get; init; }
     [JsonPropertyName("scm_connection_id")]
@@ -2637,16 +2804,24 @@ public sealed record PatchWorkItemRequest
     public IReadOnlyList<string>? Labels { get; init; }
     [JsonPropertyName("project_id")]
     public string? ProjectId { get; init; }
+    [JsonPropertyName("issue_kind")]
+    public string? IssueKind { get; init; }
+    [JsonPropertyName("parent_id")]
+    public string? ParentId { get; init; }
     [JsonPropertyName("linked_thread_id")]
     public string? LinkedThreadId { get; init; }
     [JsonPropertyName("git_branch")]
     public string? GitBranch { get; init; }
     [JsonPropertyName("pr_url")]
     public string? PrUrl { get; init; }
+    [JsonPropertyName("preview_url")]
+    public string? PreviewUrl { get; init; }
     [JsonPropertyName("ci_status")]
     public string? CiStatus { get; init; }
     [JsonPropertyName("acceptance_status")]
     public string? AcceptanceStatus { get; init; }
+    [JsonPropertyName("invoke_scope")]
+    public string? InvokeScope { get; init; }
 }
 
 public sealed record CreateWorkDependencyRequest
@@ -2830,6 +3005,10 @@ public sealed record ProjectDto
     public string? DefaultNodeId { get; init; }
     [JsonPropertyName("default_mode_slug")]
     public required string DefaultModeSlug { get; init; }
+    [JsonPropertyName("governance_mode")]
+    public string? GovernanceMode { get; init; }
+    [JsonPropertyName("require_spec_review")]
+    public bool? RequireSpecReview { get; init; }
     [JsonPropertyName("workflow_config_json")]
     public required IReadOnlyDictionary<string, JsonElement> WorkflowConfigJson { get; init; }
     [JsonPropertyName("archived")]
@@ -2860,6 +3039,10 @@ public sealed record CreateProjectRequest
     public string? DefaultNodeId { get; init; }
     [JsonPropertyName("default_mode_slug")]
     public string? DefaultModeSlug { get; init; }
+    [JsonPropertyName("governance_mode")]
+    public string? GovernanceMode { get; init; }
+    [JsonPropertyName("require_spec_review")]
+    public bool? RequireSpecReview { get; init; }
     [JsonPropertyName("workflow_config_json")]
     public IReadOnlyDictionary<string, JsonElement>? WorkflowConfigJson { get; init; }
 }
@@ -2876,6 +3059,10 @@ public sealed record PatchProjectRequest
     public string? DefaultNodeId { get; init; }
     [JsonPropertyName("default_mode_slug")]
     public string? DefaultModeSlug { get; init; }
+    [JsonPropertyName("governance_mode")]
+    public string? GovernanceMode { get; init; }
+    [JsonPropertyName("require_spec_review")]
+    public bool? RequireSpecReview { get; init; }
     [JsonPropertyName("workflow_config_json")]
     public IReadOnlyDictionary<string, JsonElement>? WorkflowConfigJson { get; init; }
     [JsonPropertyName("archived")]
@@ -3026,6 +3213,596 @@ public sealed record PatchProjectAutopilotRuleRequest
     public string? TargetSquadId { get; init; }
     [JsonPropertyName("enabled")]
     public bool? Enabled { get; init; }
+}
+
+public sealed record WorkItemAcceptanceRequest
+{
+    [JsonPropertyName("decision")]
+    public required string Decision { get; init; }
+    [JsonPropertyName("comment_md")]
+    public string? CommentMd { get; init; }
+    [JsonPropertyName("auto_archive_thread")]
+    public bool? AutoArchiveThread { get; init; }
+    [JsonPropertyName("auto_rerun_on_reject")]
+    public bool? AutoRerunOnReject { get; init; }
+}
+
+public sealed record WorkItemAcceptanceResponse
+{
+    [JsonPropertyName("item")]
+    public required WorkItemDto Item { get; init; }
+    [JsonPropertyName("rerun_dispatch_id")]
+    public string? RerunDispatchId { get; init; }
+    [JsonPropertyName("archived_thread_id")]
+    public string? ArchivedThreadId { get; init; }
+    [JsonPropertyName("recorded_comment_md")]
+    public string? RecordedCommentMd { get; init; }
+}
+
+public sealed record WorkItemWakeupDto
+{
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("project_id")]
+    public string? ProjectId { get; init; }
+    [JsonPropertyName("work_item_id")]
+    public required string WorkItemId { get; init; }
+    [JsonPropertyName("trigger_kind")]
+    public required string TriggerKind { get; init; }
+    [JsonPropertyName("trigger_at")]
+    public long? TriggerAt { get; init; }
+    [JsonPropertyName("watch_work_item_id")]
+    public string? WatchWorkItemId { get; init; }
+    [JsonPropertyName("prompt_md")]
+    public required string PromptMd { get; init; }
+    [JsonPropertyName("target_node_id")]
+    public string? TargetNodeId { get; init; }
+    [JsonPropertyName("target_mode_slug")]
+    public required string TargetModeSlug { get; init; }
+    [JsonPropertyName("status")]
+    public required string Status { get; init; }
+    [JsonPropertyName("fired_dispatch_id")]
+    public string? FiredDispatchId { get; init; }
+    [JsonPropertyName("created_by_user_id")]
+    public required string CreatedByUserId { get; init; }
+    [JsonPropertyName("created_at")]
+    public required long CreatedAt { get; init; }
+    [JsonPropertyName("fired_at")]
+    public long? FiredAt { get; init; }
+}
+
+public sealed record WorkItemWakeupsListResponse
+{
+    [JsonPropertyName("items")]
+    public required IReadOnlyList<WorkItemWakeupDto> Items { get; init; }
+}
+
+public sealed record CreateWorkItemWakeupRequest
+{
+    [JsonPropertyName("trigger_kind")]
+    public required string TriggerKind { get; init; }
+    [JsonPropertyName("trigger_at")]
+    public long? TriggerAt { get; init; }
+    [JsonPropertyName("watch_work_item_id")]
+    public string? WatchWorkItemId { get; init; }
+    [JsonPropertyName("prompt_md")]
+    public required string PromptMd { get; init; }
+    [JsonPropertyName("target_node_id")]
+    public string? TargetNodeId { get; init; }
+    [JsonPropertyName("target_mode_slug")]
+    public string? TargetModeSlug { get; init; }
+}
+
+public sealed record ProjectKnowledgeCardDto
+{
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+    [JsonPropertyName("project_id")]
+    public required string ProjectId { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("kind")]
+    public required string Kind { get; init; }
+    [JsonPropertyName("title")]
+    public required string Title { get; init; }
+    [JsonPropertyName("content_md")]
+    public required string ContentMd { get; init; }
+    [JsonPropertyName("source_ref")]
+    public string? SourceRef { get; init; }
+    [JsonPropertyName("auto_inject")]
+    public required bool AutoInject { get; init; }
+    [JsonPropertyName("created_by")]
+    public required string CreatedBy { get; init; }
+    [JsonPropertyName("created_at")]
+    public required long CreatedAt { get; init; }
+    [JsonPropertyName("updated_at")]
+    public required long UpdatedAt { get; init; }
+}
+
+public sealed record ProjectKnowledgeCardsListResponse
+{
+    [JsonPropertyName("items")]
+    public required IReadOnlyList<ProjectKnowledgeCardDto> Items { get; init; }
+}
+
+public sealed record CreateProjectKnowledgeCardRequest
+{
+    [JsonPropertyName("kind")]
+    public required string Kind { get; init; }
+    [JsonPropertyName("title")]
+    public required string Title { get; init; }
+    [JsonPropertyName("content_md")]
+    public required string ContentMd { get; init; }
+    [JsonPropertyName("source_ref")]
+    public string? SourceRef { get; init; }
+    [JsonPropertyName("auto_inject")]
+    public bool? AutoInject { get; init; }
+}
+
+public sealed record PatchProjectKnowledgeCardRequest
+{
+    [JsonPropertyName("kind")]
+    public string? Kind { get; init; }
+    [JsonPropertyName("title")]
+    public string? Title { get; init; }
+    [JsonPropertyName("content_md")]
+    public string? ContentMd { get; init; }
+    [JsonPropertyName("source_ref")]
+    public string? SourceRef { get; init; }
+    [JsonPropertyName("auto_inject")]
+    public bool? AutoInject { get; init; }
+}
+
+public sealed record ProjectAssetDto
+{
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+    [JsonPropertyName("project_id")]
+    public required string ProjectId { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("kind")]
+    public required string Kind { get; init; }
+    [JsonPropertyName("title")]
+    public required string Title { get; init; }
+    [JsonPropertyName("summary")]
+    public required string Summary { get; init; }
+    [JsonPropertyName("uri_or_blob_id")]
+    public required string UriOrBlobId { get; init; }
+    [JsonPropertyName("work_item_id")]
+    public string? WorkItemId { get; init; }
+    [JsonPropertyName("thread_id")]
+    public string? ThreadId { get; init; }
+    [JsonPropertyName("created_by")]
+    public required string CreatedBy { get; init; }
+    [JsonPropertyName("created_at")]
+    public required long CreatedAt { get; init; }
+}
+
+public sealed record ProjectAssetsListResponse
+{
+    [JsonPropertyName("items")]
+    public required IReadOnlyList<ProjectAssetDto> Items { get; init; }
+}
+
+public sealed record CreateProjectAssetRequest
+{
+    [JsonPropertyName("kind")]
+    public required string Kind { get; init; }
+    [JsonPropertyName("title")]
+    public required string Title { get; init; }
+    [JsonPropertyName("summary")]
+    public string? Summary { get; init; }
+    [JsonPropertyName("uri_or_blob_id")]
+    public required string UriOrBlobId { get; init; }
+    [JsonPropertyName("work_item_id")]
+    public string? WorkItemId { get; init; }
+    [JsonPropertyName("thread_id")]
+    public string? ThreadId { get; init; }
+}
+
+public sealed record ProjectSquadDto
+{
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+    [JsonPropertyName("project_id")]
+    public required string ProjectId { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+    [JsonPropertyName("role_kind")]
+    public required string RoleKind { get; init; }
+    [JsonPropertyName("leader_id")]
+    public required string LeaderId { get; init; }
+    [JsonPropertyName("member_refs")]
+    public required IReadOnlyList<string> MemberRefs { get; init; }
+    [JsonPropertyName("invoke_scope")]
+    public required string InvokeScope { get; init; }
+    [JsonPropertyName("description_md")]
+    public required string DescriptionMd { get; init; }
+    [JsonPropertyName("created_at")]
+    public required long CreatedAt { get; init; }
+    [JsonPropertyName("updated_at")]
+    public required long UpdatedAt { get; init; }
+}
+
+public sealed record ProjectSquadsListResponse
+{
+    [JsonPropertyName("items")]
+    public required IReadOnlyList<ProjectSquadDto> Items { get; init; }
+}
+
+public sealed record CreateProjectSquadRequest
+{
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+    [JsonPropertyName("role_kind")]
+    public string? RoleKind { get; init; }
+    [JsonPropertyName("leader_id")]
+    public required string LeaderId { get; init; }
+    [JsonPropertyName("member_refs")]
+    public IReadOnlyList<string>? MemberRefs { get; init; }
+    [JsonPropertyName("invoke_scope")]
+    public string? InvokeScope { get; init; }
+    [JsonPropertyName("description_md")]
+    public string? DescriptionMd { get; init; }
+}
+
+public sealed record PatchProjectSquadRequest
+{
+    [JsonPropertyName("name")]
+    public string? Name { get; init; }
+    [JsonPropertyName("role_kind")]
+    public string? RoleKind { get; init; }
+    [JsonPropertyName("leader_id")]
+    public string? LeaderId { get; init; }
+    [JsonPropertyName("member_refs")]
+    public IReadOnlyList<string>? MemberRefs { get; init; }
+    [JsonPropertyName("invoke_scope")]
+    public string? InvokeScope { get; init; }
+    [JsonPropertyName("description_md")]
+    public string? DescriptionMd { get; init; }
+}
+
+public sealed record ProjectAssistantDigestResponse
+{
+    [JsonPropertyName("project_id")]
+    public required string ProjectId { get; init; }
+    [JsonPropertyName("generated_at")]
+    public required long GeneratedAt { get; init; }
+    [JsonPropertyName("summary_md")]
+    public required string SummaryMd { get; init; }
+    [JsonPropertyName("total_items")]
+    public required int TotalItems { get; init; }
+    [JsonPropertyName("in_progress_count")]
+    public required int InProgressCount { get; init; }
+    [JsonPropertyName("in_review_count")]
+    public required int InReviewCount { get; init; }
+    [JsonPropertyName("blocked_count")]
+    public required int BlockedCount { get; init; }
+    [JsonPropertyName("pending_acceptance_count")]
+    public required int PendingAcceptanceCount { get; init; }
+    [JsonPropertyName("failing_ci_count")]
+    public required int FailingCiCount { get; init; }
+    [JsonPropertyName("highlights")]
+    public required IReadOnlyList<string> Highlights { get; init; }
+}
+
+public sealed record DispatchContextPackResponse
+{
+    [JsonPropertyName("project_id")]
+    public string? ProjectId { get; init; }
+    [JsonPropertyName("work_item_id")]
+    public required string WorkItemId { get; init; }
+    [JsonPropertyName("require_spec_review")]
+    public required bool RequireSpecReview { get; init; }
+    [JsonPropertyName("knowledge_cards")]
+    public required IReadOnlyList<ProjectKnowledgeCardDto> KnowledgeCards { get; init; }
+    [JsonPropertyName("recent_assets")]
+    public required IReadOnlyList<ProjectAssetDto> RecentAssets { get; init; }
+    [JsonPropertyName("subtask_titles")]
+    public required IReadOnlyList<string> SubtaskTitles { get; init; }
+    [JsonPropertyName("assembled_prompt_md")]
+    public required string AssembledPromptMd { get; init; }
+}
+
+public sealed record IssueTrackerConnectorInfoDto
+{
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+    [JsonPropertyName("capabilities")]
+    public required IReadOnlyList<string> Capabilities { get; init; }
+}
+
+public sealed record IssueTrackerConnectorsResponse
+{
+    [JsonPropertyName("items")]
+    public required IReadOnlyList<IssueTrackerConnectorInfoDto> Items { get; init; }
+}
+
+public sealed record CompanionProfilePolicyDto
+{
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("companion_id")]
+    public required string CompanionId { get; init; }
+    [JsonPropertyName("display_name")]
+    public required string DisplayName { get; init; }
+    [JsonPropertyName("project_id")]
+    public string? ProjectId { get; init; }
+    [JsonPropertyName("owner_user_id")]
+    public required string OwnerUserId { get; init; }
+    [JsonPropertyName("ownership_kind")]
+    public required string OwnershipKind { get; init; }
+    [JsonPropertyName("topology_mode")]
+    public required string TopologyMode { get; init; }
+    [JsonPropertyName("memory_policy")]
+    public required string MemoryPolicy { get; init; }
+    [JsonPropertyName("shared_memory_tags")]
+    public required IReadOnlyList<string> SharedMemoryTags { get; init; }
+    [JsonPropertyName("invoke_scope")]
+    public required string InvokeScope { get; init; }
+    [JsonPropertyName("authorized_user_ids")]
+    public required IReadOnlyList<string> AuthorizedUserIds { get; init; }
+    [JsonPropertyName("default_mode_slug")]
+    public required string DefaultModeSlug { get; init; }
+    [JsonPropertyName("allowed_modes")]
+    public required IReadOnlyList<string> AllowedModes { get; init; }
+    [JsonPropertyName("allowed_external_agents")]
+    public required IReadOnlyList<string> AllowedExternalAgents { get; init; }
+    [JsonPropertyName("preferred_node_ids")]
+    public required IReadOnlyList<string> PreferredNodeIds { get; init; }
+    [JsonPropertyName("fallback_to_online_pool")]
+    public required bool FallbackToOnlinePool { get; init; }
+    [JsonPropertyName("preset_kind")]
+    public string? PresetKind { get; init; }
+    [JsonPropertyName("persona_summary")]
+    public required string PersonaSummary { get; init; }
+    [JsonPropertyName("created_at")]
+    public required long CreatedAt { get; init; }
+    [JsonPropertyName("updated_at")]
+    public required long UpdatedAt { get; init; }
+}
+
+public sealed record CompanionPoliciesListResponse
+{
+    [JsonPropertyName("items")]
+    public required IReadOnlyList<CompanionProfilePolicyDto> Items { get; init; }
+}
+
+public sealed record UpsertCompanionPolicyRequest
+{
+    [JsonPropertyName("display_name")]
+    public string? DisplayName { get; init; }
+    [JsonPropertyName("project_id")]
+    public string? ProjectId { get; init; }
+    [JsonPropertyName("ownership_kind")]
+    public string? OwnershipKind { get; init; }
+    [JsonPropertyName("topology_mode")]
+    public string? TopologyMode { get; init; }
+    [JsonPropertyName("memory_policy")]
+    public string? MemoryPolicy { get; init; }
+    [JsonPropertyName("shared_memory_tags")]
+    public IReadOnlyList<string>? SharedMemoryTags { get; init; }
+    [JsonPropertyName("invoke_scope")]
+    public string? InvokeScope { get; init; }
+    [JsonPropertyName("authorized_user_ids")]
+    public IReadOnlyList<string>? AuthorizedUserIds { get; init; }
+    [JsonPropertyName("default_mode_slug")]
+    public string? DefaultModeSlug { get; init; }
+    [JsonPropertyName("allowed_modes")]
+    public IReadOnlyList<string>? AllowedModes { get; init; }
+    [JsonPropertyName("allowed_external_agents")]
+    public IReadOnlyList<string>? AllowedExternalAgents { get; init; }
+    [JsonPropertyName("preferred_node_ids")]
+    public IReadOnlyList<string>? PreferredNodeIds { get; init; }
+    [JsonPropertyName("fallback_to_online_pool")]
+    public bool? FallbackToOnlinePool { get; init; }
+    [JsonPropertyName("preset_kind")]
+    public string? PresetKind { get; init; }
+    [JsonPropertyName("persona_summary")]
+    public string? PersonaSummary { get; init; }
+}
+
+public sealed record ProjectAssistantConfigDto
+{
+    [JsonPropertyName("project_id")]
+    public required string ProjectId { get; init; }
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("enabled")]
+    public required bool Enabled { get; init; }
+    [JsonPropertyName("assistant_companion_id")]
+    public string? AssistantCompanionId { get; init; }
+    [JsonPropertyName("target_conversation_id")]
+    public string? TargetConversationId { get; init; }
+    [JsonPropertyName("alert_on_ci_failed")]
+    public required bool AlertOnCiFailed { get; init; }
+    [JsonPropertyName("alert_on_blocked_minutes")]
+    public required int AlertOnBlockedMinutes { get; init; }
+    [JsonPropertyName("alert_on_pending_acceptance")]
+    public required int AlertOnPendingAcceptance { get; init; }
+    [JsonPropertyName("daily_digest_cron")]
+    public required string DailyDigestCron { get; init; }
+    [JsonPropertyName("last_notified_at")]
+    public required long LastNotifiedAt { get; init; }
+    [JsonPropertyName("updated_at")]
+    public required long UpdatedAt { get; init; }
+}
+
+public sealed record PatchProjectAssistantConfigRequest
+{
+    [JsonPropertyName("enabled")]
+    public bool? Enabled { get; init; }
+    [JsonPropertyName("assistant_companion_id")]
+    public string? AssistantCompanionId { get; init; }
+    [JsonPropertyName("target_conversation_id")]
+    public string? TargetConversationId { get; init; }
+    [JsonPropertyName("alert_on_ci_failed")]
+    public bool? AlertOnCiFailed { get; init; }
+    [JsonPropertyName("alert_on_blocked_minutes")]
+    public int? AlertOnBlockedMinutes { get; init; }
+    [JsonPropertyName("alert_on_pending_acceptance")]
+    public int? AlertOnPendingAcceptance { get; init; }
+    [JsonPropertyName("daily_digest_cron")]
+    public string? DailyDigestCron { get; init; }
+}
+
+public sealed record ConfigDiffEntryDto
+{
+    [JsonPropertyName("target")]
+    public required string Target { get; init; }
+    [JsonPropertyName("field")]
+    public required string Field { get; init; }
+    [JsonPropertyName("before_value")]
+    public required string BeforeValue { get; init; }
+    [JsonPropertyName("after_value")]
+    public required string AfterValue { get; init; }
+    [JsonPropertyName("reason")]
+    public required string Reason { get; init; }
+}
+
+public sealed record CompileAgentConfigRequest
+{
+    [JsonPropertyName("instruction_text")]
+    public required string InstructionText { get; init; }
+    [JsonPropertyName("project_id")]
+    public string? ProjectId { get; init; }
+    [JsonPropertyName("companion_id")]
+    public string? CompanionId { get; init; }
+}
+
+public sealed record CompileAgentConfigResponse
+{
+    [JsonPropertyName("plan_id")]
+    public required string PlanId { get; init; }
+    [JsonPropertyName("summary_md")]
+    public required string SummaryMd { get; init; }
+    [JsonPropertyName("diffs")]
+    public required IReadOnlyList<ConfigDiffEntryDto> Diffs { get; init; }
+    [JsonPropertyName("companion_id")]
+    public string? CompanionId { get; init; }
+    [JsonPropertyName("project_id")]
+    public string? ProjectId { get; init; }
+    [JsonPropertyName("compiled_companion_policy")]
+    public UpsertCompanionPolicyRequest? CompiledCompanionPolicy { get; init; }
+    [JsonPropertyName("compiled_project_patch")]
+    public PatchProjectRequest? CompiledProjectPatch { get; init; }
+    [JsonPropertyName("compiled_assistant_config")]
+    public PatchProjectAssistantConfigRequest? CompiledAssistantConfig { get; init; }
+}
+
+public sealed record ApplyAgentConfigRequest
+{
+    [JsonPropertyName("plan_id")]
+    public required string PlanId { get; init; }
+    [JsonPropertyName("companion_id")]
+    public string? CompanionId { get; init; }
+    [JsonPropertyName("project_id")]
+    public string? ProjectId { get; init; }
+    [JsonPropertyName("compiled_companion_policy")]
+    public UpsertCompanionPolicyRequest? CompiledCompanionPolicy { get; init; }
+    [JsonPropertyName("compiled_project_patch")]
+    public PatchProjectRequest? CompiledProjectPatch { get; init; }
+    [JsonPropertyName("compiled_assistant_config")]
+    public PatchProjectAssistantConfigRequest? CompiledAssistantConfig { get; init; }
+}
+
+public sealed record ApplyAgentConfigResponse
+{
+    [JsonPropertyName("ok")]
+    public required bool Ok { get; init; }
+    [JsonPropertyName("applied_targets")]
+    public required IReadOnlyList<string> AppliedTargets { get; init; }
+    [JsonPropertyName("companion_policy")]
+    public CompanionProfilePolicyDto? CompanionPolicy { get; init; }
+    [JsonPropertyName("project")]
+    public ProjectDto? Project { get; init; }
+    [JsonPropertyName("assistant_config")]
+    public ProjectAssistantConfigDto? AssistantConfig { get; init; }
+}
+
+public sealed record TriggerSquadDispatchRequest
+{
+    [JsonPropertyName("work_item_id")]
+    public string? WorkItemId { get; init; }
+    [JsonPropertyName("conversation_id")]
+    public string? ConversationId { get; init; }
+    [JsonPropertyName("prompt_md")]
+    public required string PromptMd { get; init; }
+    [JsonPropertyName("node_id")]
+    public string? NodeId { get; init; }
+    [JsonPropertyName("mode_slug")]
+    public string? ModeSlug { get; init; }
+}
+
+public sealed record TriggerSquadDispatchResponse
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+    [JsonPropertyName("squad_id")]
+    public required string SquadId { get; init; }
+    [JsonPropertyName("leader_id")]
+    public required string LeaderId { get; init; }
+    [JsonPropertyName("thread_id")]
+    public string? ThreadId { get; init; }
+    [JsonPropertyName("node_id")]
+    public string? NodeId { get; init; }
+    [JsonPropertyName("status")]
+    public required string Status { get; init; }
+    [JsonPropertyName("dispatched_live")]
+    public required bool DispatchedLive { get; init; }
+}
+
+public sealed record BootstrapRepoWikiRequest
+{
+    [JsonPropertyName("node_id")]
+    public string? NodeId { get; init; }
+    [JsonPropertyName("conversation_id")]
+    public string? ConversationId { get; init; }
+    [JsonPropertyName("focus_paths")]
+    public IReadOnlyList<string>? FocusPaths { get; init; }
+}
+
+public sealed record BootstrapRepoWikiResponse
+{
+    [JsonPropertyName("dispatch_id")]
+    public required string DispatchId { get; init; }
+    [JsonPropertyName("thread_id")]
+    public string? ThreadId { get; init; }
+    [JsonPropertyName("dispatched_live")]
+    public required bool DispatchedLive { get; init; }
+}
+
+public sealed record PostAssistantDigestResponse
+{
+    [JsonPropertyName("posted")]
+    public required bool Posted { get; init; }
+    [JsonPropertyName("conversation_id")]
+    public required string ConversationId { get; init; }
+    [JsonPropertyName("message_id")]
+    public string? MessageId { get; init; }
+    [JsonPropertyName("digest")]
+    public required ProjectAssistantDigestResponse Digest { get; init; }
+}
+
+public sealed record IssueTrackerWebhookSyncResponse
+{
+    [JsonPropertyName("provider")]
+    public required string Provider { get; init; }
+    [JsonPropertyName("external_key")]
+    public required string ExternalKey { get; init; }
+    [JsonPropertyName("work_item")]
+    public required WorkItemDto WorkItem { get; init; }
+    [JsonPropertyName("created")]
+    public required bool Created { get; init; }
 }
 
 /// <summary>Auto-discovered hardware and toolchain environment probe reported by a node</summary>
@@ -5348,6 +6125,42 @@ public sealed record CoreApprovalDecisionResponse
 [JsonSerializable(typeof(ProjectAutopilotRulesListResponse))]
 [JsonSerializable(typeof(CreateProjectAutopilotRuleRequest))]
 [JsonSerializable(typeof(PatchProjectAutopilotRuleRequest))]
+[JsonSerializable(typeof(WorkItemAcceptanceRequest))]
+[JsonSerializable(typeof(WorkItemAcceptanceResponse))]
+[JsonSerializable(typeof(WorkItemWakeupDto))]
+[JsonSerializable(typeof(WorkItemWakeupsListResponse))]
+[JsonSerializable(typeof(CreateWorkItemWakeupRequest))]
+[JsonSerializable(typeof(ProjectKnowledgeCardDto))]
+[JsonSerializable(typeof(ProjectKnowledgeCardsListResponse))]
+[JsonSerializable(typeof(CreateProjectKnowledgeCardRequest))]
+[JsonSerializable(typeof(PatchProjectKnowledgeCardRequest))]
+[JsonSerializable(typeof(ProjectAssetDto))]
+[JsonSerializable(typeof(ProjectAssetsListResponse))]
+[JsonSerializable(typeof(CreateProjectAssetRequest))]
+[JsonSerializable(typeof(ProjectSquadDto))]
+[JsonSerializable(typeof(ProjectSquadsListResponse))]
+[JsonSerializable(typeof(CreateProjectSquadRequest))]
+[JsonSerializable(typeof(PatchProjectSquadRequest))]
+[JsonSerializable(typeof(ProjectAssistantDigestResponse))]
+[JsonSerializable(typeof(DispatchContextPackResponse))]
+[JsonSerializable(typeof(IssueTrackerConnectorInfoDto))]
+[JsonSerializable(typeof(IssueTrackerConnectorsResponse))]
+[JsonSerializable(typeof(CompanionProfilePolicyDto))]
+[JsonSerializable(typeof(CompanionPoliciesListResponse))]
+[JsonSerializable(typeof(UpsertCompanionPolicyRequest))]
+[JsonSerializable(typeof(ProjectAssistantConfigDto))]
+[JsonSerializable(typeof(PatchProjectAssistantConfigRequest))]
+[JsonSerializable(typeof(ConfigDiffEntryDto))]
+[JsonSerializable(typeof(CompileAgentConfigRequest))]
+[JsonSerializable(typeof(CompileAgentConfigResponse))]
+[JsonSerializable(typeof(ApplyAgentConfigRequest))]
+[JsonSerializable(typeof(ApplyAgentConfigResponse))]
+[JsonSerializable(typeof(TriggerSquadDispatchRequest))]
+[JsonSerializable(typeof(TriggerSquadDispatchResponse))]
+[JsonSerializable(typeof(BootstrapRepoWikiRequest))]
+[JsonSerializable(typeof(BootstrapRepoWikiResponse))]
+[JsonSerializable(typeof(PostAssistantDigestResponse))]
+[JsonSerializable(typeof(IssueTrackerWebhookSyncResponse))]
 [JsonSerializable(typeof(NodeProbeDto))]
 [JsonSerializable(typeof(NodeWorkspaceDto))]
 [JsonSerializable(typeof(NodeModeDto))]

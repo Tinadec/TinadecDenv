@@ -17,6 +17,7 @@ import (
 	"tinadec.dev/denv/server/internal/gateway"
 	"tinadec.dev/denv/server/internal/im"
 	"tinadec.dev/denv/server/internal/license"
+	"tinadec.dev/denv/server/internal/officebridge"
 	"tinadec.dev/denv/server/internal/perm"
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/scm"
@@ -320,6 +321,34 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		obSvc.SetGroupCompanionAdderWithChannel(srv.AddCompanionToConversation)
 		obSvc.SetSessionValidator(srv.ValidateOfficeSession)
 		workSvc.SetRuntimeNodeSource(officeRuntimeAdapter{ob: obSvc})
+		workSvc.SetNodeSessionDispatcher(officeNodeDispatcherAdapter{ob: obSvc})
+		obSvc.SetWorkSessionHooks(officebridge.WorkSessionHooks{
+			OnNodeOnline: func(oCtx context.Context, channelID, _, _ string) {
+				_, _ = workSvc.PumpDispatchQueue(oCtx, channelID)
+			},
+			OnSessionArtifact: func(aCtx context.Context, channelID, _, threadID, dispatchID string, art protocol.SessionArtifactPayload) {
+				workSvc.OnNodeSessionArtifact(aCtx, channelID, threadID, dispatchID, art)
+			},
+			OnSessionComplete: func(cCtx context.Context, channelID, _, threadID, dispatchID, summary string, artifacts []protocol.SessionArtifactPayload) {
+				workSvc.OnNodeSessionComplete(cCtx, channelID, threadID, dispatchID, summary, artifacts)
+			},
+		})
+		srv.onStart = append(srv.onStart, func(runCtx context.Context) {
+			workSvc.StartBackgroundScheduler(runCtx, 15*time.Second)
+		})
+		workSvc.SetWorkThreadArchiver(func(aCtx context.Context, channelID, threadID string, archived bool) error {
+			threads, tErr := obSvc.ListActiveWorkThreadsForChannel(aCtx, channelID, "")
+			if tErr != nil {
+				return tErr
+			}
+			for _, th := range threads {
+				if th.ThreadID == threadID {
+					_, err := obSvc.ArchiveWorkThread(aCtx, channelID, th.ParentConversationID, threadID, th.CreatedByUserID, false, archived)
+					return err
+				}
+			}
+			return nil
+		})
 		imSvc.SetCompanionRouter(srv)
 		srv.registerSessionEvictionHook(
 			func(sessionID string) { _ = obSvc.EvictSSESession(sessionID) },

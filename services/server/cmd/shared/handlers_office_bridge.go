@@ -1047,3 +1047,51 @@ func (a officeRuntimeAdapter) ListRuntimeActiveThreads(ctx context.Context, chan
 	}
 	return out, nil
 }
+
+// officeNodeDispatcherAdapter bridges work.NodeSessionDispatcher to officebridge.Service
+// so DispatchQueue, Wakeups, Acceptance re-runs, Squad dispatches, and Repo Wiki scans
+// push real session.dispatch frames onto the Unified Node Bus (Doc 08).
+type officeNodeDispatcherAdapter struct {
+	ob *officebridge.Service
+}
+
+func (a officeNodeDispatcherAdapter) DispatchWorkSession(ctx context.Context, req work.NodeDispatchRequest) (work.NodeDispatchResult, error) {
+	if a.ob == nil {
+		return work.NodeDispatchResult{}, fmt.Errorf("officebridge unavailable")
+	}
+	execKind := req.ExecutorKind
+	if !execKind.Valid() {
+		execKind = protocol.SessionExecutorKindTinadecMode
+	}
+	createReq := protocol.CreateWorkThreadRequest{
+		NodeID:       req.NodeID,
+		ProjectID:    req.ProjectID,
+		ExecutorKind: &execKind,
+		Text:         req.PromptMD,
+	}
+	if strings.TrimSpace(req.Title) != "" {
+		t := strings.TrimSpace(req.Title)
+		createReq.Title = &t
+	}
+	if strings.TrimSpace(req.ModeSlug) != "" {
+		m := strings.TrimSpace(req.ModeSlug)
+		createReq.ModeSlug = &m
+	}
+	if strings.TrimSpace(req.ExternalAgentID) != "" {
+		e := strings.TrimSpace(req.ExternalAgentID)
+		createReq.ExternalAgentID = &e
+	}
+	if strings.TrimSpace(req.ActorCompanionID) != "" {
+		c := strings.TrimSpace(req.ActorCompanionID)
+		createReq.ActorCompanionID = &c
+	}
+	res, err := a.ob.DispatchWorkThreadSession(ctx, req.ChannelID, req.ConversationID, req.ActorUserID, req.ThreadID, createReq)
+	if err != nil {
+		return work.NodeDispatchResult{}, err
+	}
+	return work.NodeDispatchResult{
+		ThreadID:   res.Thread.ThreadID,
+		DispatchID: res.DispatchID,
+		NodeID:     res.Thread.NodeID,
+	}, nil
+}

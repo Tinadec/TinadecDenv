@@ -19,19 +19,42 @@ import {
   activeProjectId,
   addWorkItemComment,
   allAutopilotRules,
+  applyAgentConfig,
+  assetsByProjectId,
+  assistantDigestByProjectId,
+  bootstrapProjectRepoWiki,
+  cancelWorkItemWakeup,
   commentsByWorkItemId,
+  companionPolicies,
+  compileAgentConfig,
+  createPersistedProjectSquad,
   createProject,
+  createProjectAsset,
   createProjectAutopilotRule,
+  createProjectKnowledgeCard,
   createProjectScmBinding,
   createProjectSquad,
+  createWorkItemWakeup,
   defaultBaseUrlForScmProvider,
+  knowledgeCardsByProjectId,
+  lastCompiledConfigPlan,
+  loadIssueTrackerConnectors,
+  loadProjectAssistantDigest,
+  loadWorkItemContextPack,
+  persistedSquadsByProjectId,
+  postProjectAssistantDigest,
   projects,
   projectSquadsByProjectId,
   resetProjectsStateForTest,
   scmBindingsByProjectId,
   scmProviderLabel,
+  submitWorkItemAcceptance,
   toggleProjectAutopilotRule,
+  triggerProjectSquadDispatch,
+  upsertCompanionPolicy,
+  wakeupsByWorkItemId,
 } from './projects'
+import { workItems } from './work'
 import {
   activeThreadsForConversation,
   activeWorkThreadId,
@@ -321,6 +344,8 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
       'ComposerDispatchCapsule.vue',
       'ProjectSidebarPanel.vue',
       'ProjectPrCiFlowView.vue',
+      'ProjectKnowledgeAssetsView.vue',
+      'CompanionPolicyConfigPanel.vue',
       'CanvasWorkspaceView.vue',
       'AutomationNodesView.vue',
       'NetworkSetupWizard.vue',
@@ -357,5 +382,156 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
     expect(detailSrc).toContain('work-detail-linked-thread')
     expect(detailSrc).toContain('work-detail-acceptance-gate')
     expect(detailSrc).toContain('work-detail-comment-stream')
+    expect(detailSrc).toContain('work-detail-preview-link')
+    expect(detailSrc).toContain('work-detail-wakeups')
+    expect(detailSrc).toContain('work-detail-context-pack')
+  })
+
+  it('supports Doc 07 Knowledge Cards, Project Assets, Persisted Squads, Issue Wakeups, Context Pack, Digest, and Acceptance Loop', async () => {
+    const project = await createProject({
+      space_id: 'spc_doc07',
+      slug: 'doc07-ui',
+      name: 'Doc07 UI',
+      governance_mode: 'structured',
+      require_spec_review: true,
+    })
+    expect(project.governance_mode).toBe('structured')
+    expect(project.require_spec_review).toBe(true)
+
+    const card = await createProjectKnowledgeCard(project.id, {
+      kind: 'repo_wiki',
+      title: 'Frontend UI Contract',
+      content_md: 'Use UiSelectField instead of native select.',
+      auto_inject: true,
+    })
+    expect(knowledgeCardsByProjectId.value[project.id]?.[0]?.id).toBe(card.id)
+
+    const asset = await createProjectAsset(project.id, {
+      kind: 'preview',
+      title: 'Staging Preview',
+      uri_or_blob_id: 'https://preview.tinadec.dev/pr-7',
+    })
+    expect(assetsByProjectId.value[project.id]?.[0]?.id).toBe(asset.id)
+
+    const squad = await createPersistedProjectSquad(project.id, {
+      name: 'PM Assistant Squad',
+      role_kind: 'project_assistant',
+      leader_id: 'agt_pm',
+      member_refs: ['usr_me'],
+      invoke_scope: 'authorized_teammates',
+    })
+    expect(persistedSquadsByProjectId.value[project.id]?.[0]?.id).toBe(squad.id)
+
+    workItems.value = [
+      {
+        id: 'wrk_doc07_1',
+        channel_id: 'chn_local',
+        project_id: project.id,
+        title: 'Ship Doc 07 UI',
+        description_md: 'Verify acceptance loop and context pack',
+        status: 'in_review',
+        priority: 'high',
+        progress_pct: 90,
+        labels: [],
+        board_order: 0,
+        issue_kind: 'story',
+        linked_thread_id: 'wth_doc07_ui',
+        preview_url: 'https://preview.tinadec.dev/pr-7',
+        acceptance_status: 'pending',
+        created_by: 'usr_me',
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      },
+    ]
+
+    const wakeup = await createWorkItemWakeup('wrk_doc07_1', {
+      trigger_kind: 'ci_finished',
+      prompt_md: 'Report CI outcome in thread',
+    })
+    expect(wakeupsByWorkItemId.value['wrk_doc07_1']?.[0]?.id).toBe(wakeup.id)
+    await cancelWorkItemWakeup('wrk_doc07_1', wakeup.id)
+    expect(wakeupsByWorkItemId.value['wrk_doc07_1']?.[0]?.status).toBe('cancelled')
+
+    const pack = await loadWorkItemContextPack('wrk_doc07_1')
+    expect(pack?.require_spec_review).toBe(true)
+    expect(pack?.knowledge_cards).toHaveLength(1)
+
+    const digest = await loadProjectAssistantDigest(project.id)
+    expect(digest?.pending_acceptance_count).toBe(1)
+    expect(assistantDigestByProjectId.value[project.id]?.total_items).toBe(1)
+
+    const trackers = await loadIssueTrackerConnectors()
+    expect(trackers.map((t) => t.id)).toContain('jira')
+    expect(trackers.map((t) => t.id)).toContain('linear')
+
+    const rej = await submitWorkItemAcceptance('wrk_doc07_1', {
+      decision: 'changes_requested',
+      comment_md: 'Adjust spacing',
+    })
+    expect(rej.item.status).toBe('in_progress')
+    expect(rej.rerun_dispatch_id).toBeTruthy()
+
+    const app = await submitWorkItemAcceptance('wrk_doc07_1', {
+      decision: 'approved',
+      auto_archive_thread: true,
+    })
+    expect(app.item.status).toBe('done')
+    expect(app.archived_thread_id).toBe('wth_doc07_ui')
+  })
+
+  it('supports Doc 08 3-Tier Companion Config (Presets + NL Diff Compile/Apply), Repo Wiki Bootstrap, Squad Dispatch & Digest Post', async () => {
+    const project = await createProject({
+      space_id: 'spc_doc08',
+      slug: 'doc08-ui',
+      name: 'Doc08 UI',
+    })
+
+    // Tier 1 Preset: Project Shared Assistant
+    const pol = await upsertCompanionPolicy('cmp_shared_1', {
+      project_id: project.id,
+      display_name: 'Project Steward',
+      preset_kind: 'project_shared_assistant',
+    })
+    expect(pol.ownership_kind).toBe('project_shared')
+    expect(pol.memory_policy).toBe('bidirectional_project_sync')
+    expect(companionPolicies.value[0]?.companion_id).toBe('cmp_shared_1')
+
+    // Tier 2 NL Agent Config Compile -> Diff -> Confirm Apply
+    const plan = await compileAgentConfig({
+      project_id: project.id,
+      companion_id: 'cmp_shared_1',
+      instruction_text: 'Enable ArtEx autonomous mode, structured governance, and CI failure alerts',
+    })
+    expect(plan.diffs.length).toBeGreaterThanOrEqual(2)
+    expect(lastCompiledConfigPlan.value?.plan_id).toBe(plan.plan_id)
+
+    const applied = await applyAgentConfig({
+      plan_id: plan.plan_id,
+      companion_id: plan.companion_id,
+      project_id: plan.project_id,
+      compiled_companion_policy: plan.compiled_companion_policy,
+      compiled_project_patch: plan.compiled_project_patch,
+      compiled_assistant_config: plan.compiled_assistant_config,
+    })
+    expect(applied.ok).toBe(true)
+    expect(lastCompiledConfigPlan.value).toBeNull()
+
+    // Live Repo Wiki Bootstrap + Squad Dispatch + Digest Post
+    const wiki = await bootstrapProjectRepoWiki(project.id)
+    expect(wiki.dispatched_live).toBe(true)
+
+    const sq = await createPersistedProjectSquad(project.id, {
+      name: 'ArtEx Squad',
+      leader_id: 'cmp_shared_1',
+      member_refs: ['cli_codex'],
+    })
+    const sqDisp = await triggerProjectSquadDispatch(project.id, sq.id, {
+      prompt_md: 'Explore and fix build flake',
+    })
+    expect(sqDisp.dispatched_live).toBe(true)
+    expect(sqDisp.leader_id).toBe('cmp_shared_1')
+
+    const posted = await postProjectAssistantDigest(project.id)
+    expect(posted.posted).toBe(true)
   })
 })

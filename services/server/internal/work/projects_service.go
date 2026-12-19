@@ -106,7 +106,7 @@ func (s *Service) ListProjects(ctx context.Context, channelID, actorID, spaceID 
 	if !includeArchived {
 		conds = append(conds, "archived = 0")
 	}
-	q := `SELECT id, channel_id, space_id, slug, name, description_md, default_node_id, default_mode_slug, workflow_config_json, archived, created_at, updated_at
+	q := `SELECT id, channel_id, space_id, slug, name, description_md, default_node_id, default_mode_slug, COALESCE(governance_mode, 'lightweight'), COALESCE(require_spec_review, 0), workflow_config_json, archived, created_at, updated_at
 		FROM projects WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY updated_at DESC, created_at DESC`
 	rows, err := h.db.QueryContext(ctx, h.q(q), args...)
 	if err != nil {
@@ -161,6 +161,17 @@ func (s *Service) CreateProject(ctx context.Context, channelID, actorID string, 
 	if defaultMode == "" {
 		defaultMode = "team"
 	}
+	govMode := protocol.ProjectGovernanceModeLightweight
+	if req.GovernanceMode != nil {
+		if !req.GovernanceMode.Valid() {
+			return protocol.ProjectDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid governance_mode", nil)
+		}
+		govMode = *req.GovernanceMode
+	}
+	reqSpec := govMode == protocol.ProjectGovernanceModeStructured
+	if req.RequireSpecReview != nil {
+		reqSpec = *req.RequireSpecReview
+	}
 	nowMs := s.clock()
 	id := protocol.NewID(protocol.IdPrefixProject)
 	wfJSON := marshalJSONMap(req.WorkflowConfigJSON)
@@ -168,10 +179,12 @@ func (s *Service) CreateProject(ctx context.Context, channelID, actorID string, 
 	_, err = h.db.ExecContext(ctx, h.q(`
 		INSERT INTO projects (
 			id, channel_id, space_id, slug, name, description_md,
-			default_node_id, default_mode_slug, workflow_config_json, archived, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`),
+			default_node_id, default_mode_slug, governance_mode, require_spec_review,
+			workflow_config_json, archived, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`),
 		id, cid, spaceID, slug, name, derefStrOrEmpty(req.DescriptionMD),
-		derefStrOrEmpty(req.DefaultNodeID), defaultMode, wfJSON, nowMs, nowMs,
+		derefStrOrEmpty(req.DefaultNodeID), defaultMode, string(govMode), boolToIntVal(reqSpec),
+		wfJSON, nowMs, nowMs,
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -199,7 +212,7 @@ func (s *Service) getProjectRaw(ctx context.Context, channelID, projectID string
 		return protocol.ProjectDto{}, ErrNotFound
 	}
 	row := h.db.QueryRowContext(ctx, h.q(`
-		SELECT id, channel_id, space_id, slug, name, description_md, default_node_id, default_mode_slug, workflow_config_json, archived, created_at, updated_at
+		SELECT id, channel_id, space_id, slug, name, description_md, default_node_id, default_mode_slug, COALESCE(governance_mode, 'lightweight'), COALESCE(require_spec_review, 0), workflow_config_json, archived, created_at, updated_at
 		FROM projects WHERE channel_id = ? AND id = ?`), channelID, strings.TrimSpace(projectID))
 	dto, err := scanProjectDto(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -258,6 +271,20 @@ func (s *Service) PatchProject(ctx context.Context, channelID, actorID, projectI
 	if req.DefaultModeSlug != nil && strings.TrimSpace(*req.DefaultModeSlug) != "" {
 		defMode = strings.TrimSpace(*req.DefaultModeSlug)
 	}
+	govMode := protocol.ProjectGovernanceModeLightweight
+	if cur.GovernanceMode != nil && cur.GovernanceMode.Valid() {
+		govMode = *cur.GovernanceMode
+	}
+	if req.GovernanceMode != nil {
+		if !req.GovernanceMode.Valid() {
+			return protocol.ProjectDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid governance_mode", nil)
+		}
+		govMode = *req.GovernanceMode
+	}
+	reqSpec := cur.RequireSpecReview != nil && *cur.RequireSpecReview
+	if req.RequireSpecReview != nil {
+		reqSpec = *req.RequireSpecReview
+	}
 	wf := cur.WorkflowConfigJSON
 	if req.WorkflowConfigJSON != nil {
 		wf = req.WorkflowConfigJSON
@@ -270,9 +297,9 @@ func (s *Service) PatchProject(ctx context.Context, channelID, actorID, projectI
 	_, err = h.db.ExecContext(ctx, h.q(`
 		UPDATE projects
 		SET slug = ?, name = ?, description_md = ?, default_node_id = ?, default_mode_slug = ?,
-		    workflow_config_json = ?, archived = ?, updated_at = ?
+		    governance_mode = ?, require_spec_review = ?, workflow_config_json = ?, archived = ?, updated_at = ?
 		WHERE channel_id = ? AND id = ?`),
-		slug, name, desc, defNode, defMode, marshalJSONMap(wf), boolToIntVal(arch), s.clock(), cid, cur.ID,
+		slug, name, desc, defNode, defMode, string(govMode), boolToIntVal(reqSpec), marshalJSONMap(wf), boolToIntVal(arch), s.clock(), cid, cur.ID,
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
@@ -316,6 +343,10 @@ func (s *Service) DeleteProject(ctx context.Context, channelID, actorID, project
 	}
 	_, _ = h.db.ExecContext(ctx, h.q(`DELETE FROM project_scm_bindings WHERE channel_id = ? AND project_id = ?`), cid, pid)
 	_, _ = h.db.ExecContext(ctx, h.q(`DELETE FROM project_autopilot_rules WHERE channel_id = ? AND project_id = ?`), cid, pid)
+	_, _ = h.db.ExecContext(ctx, h.q(`DELETE FROM project_knowledge_cards WHERE channel_id = ? AND project_id = ?`), cid, pid)
+	_, _ = h.db.ExecContext(ctx, h.q(`DELETE FROM project_assets WHERE channel_id = ? AND project_id = ?`), cid, pid)
+	_, _ = h.db.ExecContext(ctx, h.q(`DELETE FROM project_squads WHERE channel_id = ? AND project_id = ?`), cid, pid)
+	_, _ = h.db.ExecContext(ctx, h.q(`DELETE FROM work_item_wakeups WHERE channel_id = ? AND project_id = ?`), cid, pid)
 	return protocol.DeleteResult{Deleted: true, ID: pid}, nil
 }
 
@@ -773,16 +804,23 @@ type sqlRowScanner interface {
 
 func scanProjectDto(sc sqlRowScanner) (protocol.ProjectDto, error) {
 	var dto protocol.ProjectDto
-	var defNode, wfJSON string
-	var arch int
+	var defNode, govModeStr, wfJSON string
+	var reqSpec, arch int
 	err := sc.Scan(
 		&dto.ID, &dto.ChannelID, &dto.SpaceID, &dto.Slug, &dto.Name, &dto.DescriptionMD,
-		&defNode, &dto.DefaultModeSlug, &wfJSON, &arch, &dto.CreatedAt, &dto.UpdatedAt,
+		&defNode, &dto.DefaultModeSlug, &govModeStr, &reqSpec, &wfJSON, &arch, &dto.CreatedAt, &dto.UpdatedAt,
 	)
 	if err != nil {
 		return protocol.ProjectDto{}, err
 	}
 	dto.DefaultNodeID = strPtrOrNil(defNode)
+	gm := protocol.ProjectGovernanceMode(strings.TrimSpace(govModeStr))
+	if !gm.Valid() {
+		gm = protocol.ProjectGovernanceModeLightweight
+	}
+	dto.GovernanceMode = &gm
+	rs := reqSpec != 0
+	dto.RequireSpecReview = &rs
 	dto.WorkflowConfigJSON = unmarshalJSONMap(wfJSON)
 	dto.Archived = arch != 0
 	return dto, nil

@@ -1,30 +1,45 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import {
+  BookOpen,
   Bot,
   Cpu,
+  FolderArchive,
   FolderGit2,
   GitBranch,
   Plus,
+  Sparkles,
   Terminal,
   Users,
   Zap,
 } from '@lucide/vue'
 import {
+  ProjectGovernanceModeValues,
   ScmProviderValues,
   type ProjectDto,
+  type ProjectGovernanceMode,
   type ScmProvider,
 } from '@denv/ui-core/generated/contracts.gen'
 import { UiButton, UiInput, UiSelectField } from '@denv/tinadec-ui/ui'
 import { officeNodes } from '../lib/officeBridge'
 import {
   activeProjectId,
+  assetsByProjectId,
+  assistantDigestByProjectId,
   autopilotRulesByProjectId,
   createProject,
   createProjectScmBinding,
   defaultBaseUrlForScmProvider,
+  issueTrackerConnectors,
+  knowledgeCardsByProjectId,
+  loadIssueTrackerConnectors,
+  loadProjectAssets,
+  loadProjectAssistantDigest,
   loadProjectAutopilotRules,
+  loadProjectKnowledgeCards,
   loadProjectScmBindings,
+  loadProjectSquads,
+  persistedSquadsByProjectId,
   projectSquadsByProjectId,
   projects,
   scmBindingsByProjectId,
@@ -49,6 +64,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   'select-project': [projectId: string]
   'open-automation': []
+  'open-knowledge': []
 }>()
 
 const workspace = useWorkspaceStore()
@@ -59,6 +75,15 @@ const creatingProject = ref(false)
 const newProjectName = ref('')
 const newProjectSlug = ref('')
 const newProjectMode = ref('team')
+const newProjectGovernance = ref<ProjectGovernanceMode>('lightweight')
+const newProjectSpecReview = ref(false)
+
+const governanceOptions = computed(() =>
+  ProjectGovernanceModeValues.map((m) => ({
+    value: m,
+    label: m === 'structured' ? copy('严谨模式 (Structured)', 'Structured') : copy('轻量模式 (Lightweight)', 'Lightweight'),
+  })),
+)
 
 const bindingScm = ref(false)
 const scmProvider = ref<ScmProvider>('cnb')
@@ -89,9 +114,17 @@ function selectProject(projectId: string): void {
     void Promise.all([
       loadProjectScmBindings(projectId),
       loadProjectAutopilotRules(projectId),
+      loadProjectKnowledgeCards(projectId),
+      loadProjectAssets(projectId),
+      loadProjectSquads(projectId),
+      loadProjectAssistantDigest(projectId),
     ])
   }
 }
+
+onMounted(() => {
+  void loadIssueTrackerConnectors()
+})
 
 function onScmProviderChange(value: string): void {
   const provider = value as ScmProvider
@@ -114,9 +147,13 @@ async function submitCreateProject(): Promise<void> {
     name,
     slug,
     default_mode_slug: newProjectMode.value,
+    governance_mode: newProjectGovernance.value,
+    require_spec_review: newProjectSpecReview.value,
   })
   newProjectName.value = ''
   newProjectSlug.value = ''
+  newProjectGovernance.value = 'lightweight'
+  newProjectSpecReview.value = false
   creatingProject.value = false
   selectProject(created.id)
 }
@@ -152,8 +189,23 @@ const activeRules = computed(() =>
   activeProjectId.value === 'all' ? [] : autopilotRulesByProjectId.value[activeProjectId.value] ?? [],
 )
 
-const activeSquads = computed(() =>
-  activeProjectId.value === 'all' ? [] : projectSquadsByProjectId.value[activeProjectId.value] ?? [],
+const activeSquads = computed(() => {
+  if (activeProjectId.value === 'all') return []
+  const persisted = persistedSquadsByProjectId.value[activeProjectId.value] ?? []
+  const local = projectSquadsByProjectId.value[activeProjectId.value] ?? []
+  return persisted.length > 0 ? persisted : local
+})
+
+const activeKnowledgeCount = computed(() =>
+  activeProjectId.value === 'all' ? 0 : (knowledgeCardsByProjectId.value[activeProjectId.value] ?? []).length,
+)
+
+const activeAssetsCount = computed(() =>
+  activeProjectId.value === 'all' ? 0 : (assetsByProjectId.value[activeProjectId.value] ?? []).length,
+)
+
+const activeDigest = computed(() =>
+  activeProjectId.value === 'all' ? null : assistantDigestByProjectId.value[activeProjectId.value] ?? null,
 )
 
 const runtimeNodesCount = computed(() =>
@@ -201,6 +253,16 @@ const activeWorkThreadsCount = computed(() =>
         data-testid="project-mode-select"
         @change="newProjectMode = $event"
       />
+      <UiSelectField
+        :value="newProjectGovernance"
+        :options="governanceOptions"
+        data-testid="project-governance-select"
+        @change="newProjectGovernance = $event as ProjectGovernanceMode"
+      />
+      <label class="ps-check-row">
+        <input v-model="newProjectSpecReview" type="checkbox" data-testid="project-spec-review-toggle" />
+        <span>{{ copy('强制 Spec 评审门控', 'Require Spec Review') }}</span>
+      </label>
       <div class="ps-form-actions">
         <UiButton type="button" variant="ghost" size="xs" @click="creatingProject = false">
           {{ copy('取消', 'Cancel') }}
@@ -243,7 +305,13 @@ const activeWorkThreadsCount = computed(() =>
           <span class="ps-item-name">{{ prj.name }}</span>
           <span class="ps-mode-tag">{{ prj.default_mode_slug }}</span>
         </div>
-        <div v-if="projectBindings(prj).length > 0" class="ps-badges">
+        <div v-if="prj.governance_mode === 'structured' || prj.require_spec_review || projectBindings(prj).length > 0" class="ps-badges">
+          <span v-if="prj.governance_mode === 'structured'" class="ps-scm-badge">
+            {{ copy('严谨', 'Structured') }}
+          </span>
+          <span v-if="prj.require_spec_review" class="ps-scm-badge">
+            Spec
+          </span>
           <span
             v-for="b in projectBindings(prj)"
             :key="b.id"
@@ -316,6 +384,50 @@ const activeWorkThreadsCount = computed(() =>
       <div v-for="b in activeBindings" :key="b.id" class="ps-repo-row">
         <span class="ps-scm-badge" :data-provider="b.provider">{{ scmProviderLabel(b.provider) }}</span>
         <span class="ps-repo-name" :title="b.repo_full_name">{{ b.repo_full_name }}</span>
+      </div>
+    </div>
+
+    <!-- Knowledge Wiki, Project Assets & Project Assistant Digest (Doc 07) -->
+    <div v-if="activeProjectId !== 'all'" class="ps-section" data-testid="project-knowledge-summary">
+      <div class="ps-section-head">
+        <span>{{ copy('知识与交付资产', 'Wiki & Assets') }}</span>
+        <button
+          type="button"
+          class="ps-mini-link"
+          data-testid="project-open-knowledge-btn"
+          @click="emit('open-knowledge')"
+        >
+          {{ copy('打开', 'Open') }}
+        </button>
+      </div>
+      <div class="ps-stat-row">
+        <BookOpen :size="12" aria-hidden="true" />
+        <span>{{ copy('知识卡片', 'Knowledge cards') }}: {{ activeKnowledgeCount }}</span>
+      </div>
+      <div class="ps-stat-row">
+        <FolderArchive :size="12" aria-hidden="true" />
+        <span>{{ copy('交付资产', 'Assets') }}: {{ activeAssetsCount }}</span>
+      </div>
+      <div v-if="activeDigest" class="ps-stat-row" data-testid="project-sidebar-digest">
+        <Sparkles :size="12" aria-hidden="true" />
+        <span>{{ copy('待验收', 'Acceptance') }}: {{ activeDigest.pending_acceptance_count }} | CI {{ copy('失败', 'Fail') }}: {{ activeDigest.failing_ci_count }}</span>
+      </div>
+    </div>
+
+    <!-- Issue Trackers (Plugin-ready Jira / Linear Registry) -->
+    <div v-if="issueTrackerConnectors.length > 0" class="ps-section" data-testid="project-issue-trackers">
+      <div class="ps-section-head">
+        <span>{{ copy('外部 Issue 连接器', 'Issue Trackers') }}</span>
+      </div>
+      <div class="ps-badges">
+        <span
+          v-for="trk in issueTrackerConnectors"
+          :key="trk.id"
+          class="ps-scm-badge"
+          :data-testid="`issue-tracker-badge-${trk.id}`"
+        >
+          {{ trk.name }}
+        </span>
       </div>
     </div>
 
@@ -404,6 +516,14 @@ const activeWorkThreadsCount = computed(() =>
   display: flex;
   justify-content: flex-end;
   gap: 4px;
+}
+
+.ps-check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 
 .ps-list {

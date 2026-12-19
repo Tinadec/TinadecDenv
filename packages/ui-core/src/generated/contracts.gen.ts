@@ -32,6 +32,13 @@ export const IdPrefix = {
   WorkThread: "wth_",
   InteractionGate: "gat_",
   CanvasBoard: "brd_",
+  ProjectKnowledgeCard: "pkc_",
+  ProjectAsset: "pas_",
+  ProjectSquad: "sqd_",
+  WorkItemWakeup: "wkp_",
+  WorkItemComment: "wcm_",
+  CompanionPolicy: "cpl_",
+  ConfigPlan: "cfg_",
 } as const;
 
 /** Unified Node Bus WebSocket frame type constants (Doc 02) */
@@ -311,6 +318,35 @@ export const ApiRoute = {
   ProjectAutopilotRulesCreate: "/api/v1/projects/{projectId}/autopilot-rules",
   ProjectAutopilotRulePatch: "/api/v1/projects/{projectId}/autopilot-rules/{ruleId}",
   ProjectAutopilotRuleDelete: "/api/v1/projects/{projectId}/autopilot-rules/{ruleId}",
+  WorkItemAcceptance: "/api/v1/work/items/{id}/acceptance",
+  WorkItemWakeupsList: "/api/v1/work/items/{id}/wakeups",
+  WorkItemWakeupsCreate: "/api/v1/work/items/{id}/wakeups",
+  WorkItemWakeupCancel: "/api/v1/work/items/{id}/wakeups/{wakeupId}",
+  WorkItemContextPack: "/api/v1/work/items/{id}/context-pack",
+  ProjectKnowledgeCardsList: "/api/v1/projects/{projectId}/knowledge-cards",
+  ProjectKnowledgeCardsCreate: "/api/v1/projects/{projectId}/knowledge-cards",
+  ProjectKnowledgeCardPatch: "/api/v1/projects/{projectId}/knowledge-cards/{cardId}",
+  ProjectKnowledgeCardDelete: "/api/v1/projects/{projectId}/knowledge-cards/{cardId}",
+  ProjectAssetsList: "/api/v1/projects/{projectId}/assets",
+  ProjectAssetsCreate: "/api/v1/projects/{projectId}/assets",
+  ProjectAssetDelete: "/api/v1/projects/{projectId}/assets/{assetId}",
+  ProjectSquadsList: "/api/v1/projects/{projectId}/squads",
+  ProjectSquadsCreate: "/api/v1/projects/{projectId}/squads",
+  ProjectSquadPatch: "/api/v1/projects/{projectId}/squads/{squadId}",
+  ProjectSquadDelete: "/api/v1/projects/{projectId}/squads/{squadId}",
+  ProjectAssistantDigest: "/api/v1/projects/{projectId}/assistant-digest",
+  IssueTrackerConnectorsList: "/api/v1/work/issue-trackers",
+  CompanionPoliciesList: "/api/v1/companions/policies",
+  CompanionPolicyUpsert: "/api/v1/companions/{companionId}/policy",
+  CompanionPolicyDelete: "/api/v1/companions/{companionId}/policy",
+  AgentConfigCompile: "/api/v1/config/agent-compile",
+  AgentConfigApply: "/api/v1/config/agent-apply",
+  ProjectSquadDispatch: "/api/v1/projects/{projectId}/squads/{squadId}/dispatch",
+  ProjectRepoWikiBootstrap: "/api/v1/projects/{projectId}/repo-wiki/bootstrap",
+  ProjectAssistantConfigGet: "/api/v1/projects/{projectId}/assistant-config",
+  ProjectAssistantConfigPatch: "/api/v1/projects/{projectId}/assistant-config",
+  ProjectAssistantDigestPost: "/api/v1/projects/{projectId}/assistant-digest/post",
+  IssueTrackerWebhookSync: "/api/v1/webhooks/issue-trackers/{provider}/{projectId}",
   OfficeBridgeWs: "/ws/v1/office-bridge",
   OfficeBridgeSpaceCatalog: "/api/v1/office-bridge/spaces/{spaceId}/catalog",
   ConversationWorkThreadsList: "/api/v1/conversations/{convId}/work-threads",
@@ -637,6 +673,97 @@ export const AutopilotTriggerKindValues = [
   "scm_ci_failed",
 ] as const;
 export type AutopilotTriggerKind = (typeof AutopilotTriggerKindValues)[number];
+
+export const ProjectGovernanceModeValues = [
+  "lightweight",
+  "structured",
+] as const;
+export type ProjectGovernanceMode = (typeof ProjectGovernanceModeValues)[number];
+
+export const WorkItemKindValues = [
+  "epic",
+  "story",
+  "task",
+  "bug",
+  "subtask",
+] as const;
+export type WorkItemKind = (typeof WorkItemKindValues)[number];
+
+export const WakeupTriggerKindValues = [
+  "scheduled_at",
+  "dependency_resolved",
+  "ci_finished",
+] as const;
+export type WakeupTriggerKind = (typeof WakeupTriggerKindValues)[number];
+
+export const WakeupStatusValues = [
+  "pending",
+  "fired",
+  "cancelled",
+] as const;
+export type WakeupStatus = (typeof WakeupStatusValues)[number];
+
+export const KnowledgeCardKindValues = [
+  "repo_wiki",
+  "architecture",
+  "rule",
+  "decision",
+  "living_memory",
+] as const;
+export type KnowledgeCardKind = (typeof KnowledgeCardKindValues)[number];
+
+export const ProjectAssetKindValues = [
+  "pr",
+  "preview",
+  "spec",
+  "doc",
+  "canvas",
+  "report",
+  "artifact",
+] as const;
+export type ProjectAssetKind = (typeof ProjectAssetKindValues)[number];
+
+export const SquadRoleKindValues = [
+  "delivery",
+  "project_assistant",
+  "review",
+] as const;
+export type SquadRoleKind = (typeof SquadRoleKindValues)[number];
+
+export const AgentInvokeScopeValues = [
+  "owner_only",
+  "authorized_teammates",
+  "project_shared",
+] as const;
+export type AgentInvokeScope = (typeof AgentInvokeScopeValues)[number];
+
+export const CompanionOwnershipKindValues = [
+  "personal_mounted",
+  "project_shared",
+] as const;
+export type CompanionOwnershipKind = (typeof CompanionOwnershipKindValues)[number];
+
+export const CompanionTopologyModeValues = [
+  "unified_soul",
+  "per_device_clone",
+] as const;
+export type CompanionTopologyMode = (typeof CompanionTopologyModeValues)[number];
+
+export const MemorySharePolicyValues = [
+  "private_only",
+  "project_shared_read",
+  "bidirectional_project_sync",
+  "custom_tags",
+] as const;
+export type MemorySharePolicy = (typeof MemorySharePolicyValues)[number];
+
+export const CompanionPresetKindValues = [
+  "personal_companion",
+  "team_collab_companion",
+  "project_shared_assistant",
+  "device_dedicated_clone",
+] as const;
+export type CompanionPresetKind = (typeof CompanionPresetKindValues)[number];
 
 export const DispatchLifecycleStatusValues = [
   "queued",
@@ -1722,11 +1849,15 @@ export interface WorkItemDto {
   source_conversation_id?: string | null;
   source_message_ids?: string[];
   project_id?: string | null;
+  issue_kind?: WorkItemKind;
+  parent_id?: string | null;
   linked_thread_id?: string | null;
   git_branch?: string | null;
   pr_url?: string | null;
+  preview_url?: string | null;
   ci_status?: WorkItemCiStatus | null;
   acceptance_status?: WorkItemAcceptanceStatus | null;
+  invoke_scope?: AgentInvokeScope | null;
   created_by: string;
   created_at: number;
   updated_at: number;
@@ -1788,11 +1919,15 @@ export interface CreateWorkItemRequest {
   source_conversation_id?: string;
   source_message_ids?: string[];
   project_id?: string;
+  issue_kind?: WorkItemKind;
+  parent_id?: string;
   linked_thread_id?: string;
   git_branch?: string;
   pr_url?: string;
+  preview_url?: string;
   ci_status?: WorkItemCiStatus;
   acceptance_status?: WorkItemAcceptanceStatus;
+  invoke_scope?: AgentInvokeScope;
   create_scm_issue?: boolean;
   scm_connection_id?: string;
 }
@@ -1812,11 +1947,15 @@ export interface PatchWorkItemRequest {
   board_order?: number;
   labels?: string[];
   project_id?: string | null;
+  issue_kind?: WorkItemKind;
+  parent_id?: string | null;
   linked_thread_id?: string | null;
   git_branch?: string | null;
   pr_url?: string | null;
+  preview_url?: string | null;
   ci_status?: WorkItemCiStatus | null;
   acceptance_status?: WorkItemAcceptanceStatus | null;
+  invoke_scope?: AgentInvokeScope | null;
 }
 
 export interface CreateWorkDependencyRequest {
@@ -1919,6 +2058,8 @@ export interface ProjectDto {
   description_md: string;
   default_node_id?: string;
   default_mode_slug: string;
+  governance_mode?: ProjectGovernanceMode;
+  require_spec_review?: boolean;
   workflow_config_json: Record<string, unknown>;
   archived: boolean;
   created_at: number;
@@ -1936,6 +2077,8 @@ export interface CreateProjectRequest {
   description_md?: string;
   default_node_id?: string;
   default_mode_slug?: string;
+  governance_mode?: ProjectGovernanceMode;
+  require_spec_review?: boolean;
   workflow_config_json?: Record<string, unknown>;
 }
 
@@ -1945,6 +2088,8 @@ export interface PatchProjectRequest {
   description_md?: string;
   default_node_id?: string | null;
   default_mode_slug?: string;
+  governance_mode?: ProjectGovernanceMode;
+  require_spec_review?: boolean;
   workflow_config_json?: Record<string, unknown>;
   archived?: boolean;
 }
@@ -2030,6 +2175,337 @@ export interface PatchProjectAutopilotRuleRequest {
   target_mode_slug?: string;
   target_squad_id?: string | null;
   enabled?: boolean;
+}
+
+export interface WorkItemAcceptanceRequest {
+  decision: WorkItemAcceptanceStatus;
+  comment_md?: string;
+  auto_archive_thread?: boolean;
+  auto_rerun_on_reject?: boolean;
+}
+
+export interface WorkItemAcceptanceResponse {
+  item: WorkItemDto;
+  rerun_dispatch_id?: string;
+  archived_thread_id?: string;
+  recorded_comment_md?: string;
+}
+
+export interface WorkItemWakeupDto {
+  id: string;
+  channel_id: string;
+  project_id?: string;
+  work_item_id: string;
+  trigger_kind: WakeupTriggerKind;
+  trigger_at?: number;
+  watch_work_item_id?: string;
+  prompt_md: string;
+  target_node_id?: string;
+  target_mode_slug: string;
+  status: WakeupStatus;
+  fired_dispatch_id?: string;
+  created_by_user_id: string;
+  created_at: number;
+  fired_at?: number;
+}
+
+export interface WorkItemWakeupsListResponse {
+  items: WorkItemWakeupDto[];
+}
+
+export interface CreateWorkItemWakeupRequest {
+  trigger_kind: WakeupTriggerKind;
+  trigger_at?: number;
+  watch_work_item_id?: string;
+  prompt_md: string;
+  target_node_id?: string;
+  target_mode_slug?: string;
+}
+
+export interface ProjectKnowledgeCardDto {
+  id: string;
+  project_id: string;
+  channel_id: string;
+  kind: KnowledgeCardKind;
+  title: string;
+  content_md: string;
+  source_ref?: string;
+  auto_inject: boolean;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProjectKnowledgeCardsListResponse {
+  items: ProjectKnowledgeCardDto[];
+}
+
+export interface CreateProjectKnowledgeCardRequest {
+  kind: KnowledgeCardKind;
+  title: string;
+  content_md: string;
+  source_ref?: string;
+  auto_inject?: boolean;
+}
+
+export interface PatchProjectKnowledgeCardRequest {
+  kind?: KnowledgeCardKind;
+  title?: string;
+  content_md?: string;
+  source_ref?: string | null;
+  auto_inject?: boolean;
+}
+
+export interface ProjectAssetDto {
+  id: string;
+  project_id: string;
+  channel_id: string;
+  kind: ProjectAssetKind;
+  title: string;
+  summary: string;
+  uri_or_blob_id: string;
+  work_item_id?: string;
+  thread_id?: string;
+  created_by: string;
+  created_at: number;
+}
+
+export interface ProjectAssetsListResponse {
+  items: ProjectAssetDto[];
+}
+
+export interface CreateProjectAssetRequest {
+  kind: ProjectAssetKind;
+  title: string;
+  summary?: string;
+  uri_or_blob_id: string;
+  work_item_id?: string;
+  thread_id?: string;
+}
+
+export interface ProjectSquadDto {
+  id: string;
+  project_id: string;
+  channel_id: string;
+  name: string;
+  role_kind: SquadRoleKind;
+  leader_id: string;
+  member_refs: string[];
+  invoke_scope: AgentInvokeScope;
+  description_md: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProjectSquadsListResponse {
+  items: ProjectSquadDto[];
+}
+
+export interface CreateProjectSquadRequest {
+  name: string;
+  role_kind?: SquadRoleKind;
+  leader_id: string;
+  member_refs?: string[];
+  invoke_scope?: AgentInvokeScope;
+  description_md?: string;
+}
+
+export interface PatchProjectSquadRequest {
+  name?: string;
+  role_kind?: SquadRoleKind;
+  leader_id?: string;
+  member_refs?: string[];
+  invoke_scope?: AgentInvokeScope;
+  description_md?: string;
+}
+
+export interface ProjectAssistantDigestResponse {
+  project_id: string;
+  generated_at: number;
+  summary_md: string;
+  total_items: number;
+  in_progress_count: number;
+  in_review_count: number;
+  blocked_count: number;
+  pending_acceptance_count: number;
+  failing_ci_count: number;
+  highlights: string[];
+}
+
+export interface DispatchContextPackResponse {
+  project_id?: string;
+  work_item_id: string;
+  require_spec_review: boolean;
+  knowledge_cards: ProjectKnowledgeCardDto[];
+  recent_assets: ProjectAssetDto[];
+  subtask_titles: string[];
+  assembled_prompt_md: string;
+}
+
+export interface IssueTrackerConnectorInfoDto {
+  id: string;
+  name: string;
+  capabilities: string[];
+}
+
+export interface IssueTrackerConnectorsResponse {
+  items: IssueTrackerConnectorInfoDto[];
+}
+
+export interface CompanionProfilePolicyDto {
+  id: string;
+  channel_id: string;
+  companion_id: string;
+  display_name: string;
+  project_id?: string;
+  owner_user_id: string;
+  ownership_kind: CompanionOwnershipKind;
+  topology_mode: CompanionTopologyMode;
+  memory_policy: MemorySharePolicy;
+  shared_memory_tags: string[];
+  invoke_scope: AgentInvokeScope;
+  authorized_user_ids: string[];
+  default_mode_slug: string;
+  allowed_modes: string[];
+  allowed_external_agents: string[];
+  preferred_node_ids: string[];
+  fallback_to_online_pool: boolean;
+  preset_kind?: CompanionPresetKind;
+  persona_summary: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CompanionPoliciesListResponse {
+  items: CompanionProfilePolicyDto[];
+}
+
+export interface UpsertCompanionPolicyRequest {
+  display_name?: string;
+  project_id?: string;
+  ownership_kind?: CompanionOwnershipKind;
+  topology_mode?: CompanionTopologyMode;
+  memory_policy?: MemorySharePolicy;
+  shared_memory_tags?: string[];
+  invoke_scope?: AgentInvokeScope;
+  authorized_user_ids?: string[];
+  default_mode_slug?: string;
+  allowed_modes?: string[];
+  allowed_external_agents?: string[];
+  preferred_node_ids?: string[];
+  fallback_to_online_pool?: boolean;
+  preset_kind?: CompanionPresetKind;
+  persona_summary?: string;
+}
+
+export interface ProjectAssistantConfigDto {
+  project_id: string;
+  channel_id: string;
+  enabled: boolean;
+  assistant_companion_id?: string;
+  target_conversation_id?: string;
+  alert_on_ci_failed: boolean;
+  alert_on_blocked_minutes: number;
+  alert_on_pending_acceptance: number;
+  daily_digest_cron: string;
+  last_notified_at: number;
+  updated_at: number;
+}
+
+export interface PatchProjectAssistantConfigRequest {
+  enabled?: boolean;
+  assistant_companion_id?: string;
+  target_conversation_id?: string;
+  alert_on_ci_failed?: boolean;
+  alert_on_blocked_minutes?: number;
+  alert_on_pending_acceptance?: number;
+  daily_digest_cron?: string;
+}
+
+export interface ConfigDiffEntryDto {
+  target: string;
+  field: string;
+  before_value: string;
+  after_value: string;
+  reason: string;
+}
+
+export interface CompileAgentConfigRequest {
+  instruction_text: string;
+  project_id?: string;
+  companion_id?: string;
+}
+
+export interface CompileAgentConfigResponse {
+  plan_id: string;
+  summary_md: string;
+  diffs: ConfigDiffEntryDto[];
+  companion_id?: string;
+  project_id?: string;
+  compiled_companion_policy?: UpsertCompanionPolicyRequest;
+  compiled_project_patch?: PatchProjectRequest;
+  compiled_assistant_config?: PatchProjectAssistantConfigRequest;
+}
+
+export interface ApplyAgentConfigRequest {
+  plan_id: string;
+  companion_id?: string;
+  project_id?: string;
+  compiled_companion_policy?: UpsertCompanionPolicyRequest;
+  compiled_project_patch?: PatchProjectRequest;
+  compiled_assistant_config?: PatchProjectAssistantConfigRequest;
+}
+
+export interface ApplyAgentConfigResponse {
+  ok: boolean;
+  applied_targets: string[];
+  companion_policy?: CompanionProfilePolicyDto;
+  project?: ProjectDto;
+  assistant_config?: ProjectAssistantConfigDto;
+}
+
+export interface TriggerSquadDispatchRequest {
+  work_item_id?: string;
+  conversation_id?: string;
+  prompt_md: string;
+  node_id?: string;
+  mode_slug?: string;
+}
+
+export interface TriggerSquadDispatchResponse {
+  dispatch_id: string;
+  squad_id: string;
+  leader_id: string;
+  thread_id?: string;
+  node_id?: string;
+  status: DispatchLifecycleStatus;
+  dispatched_live: boolean;
+}
+
+export interface BootstrapRepoWikiRequest {
+  node_id?: string;
+  conversation_id?: string;
+  focus_paths?: string[];
+}
+
+export interface BootstrapRepoWikiResponse {
+  dispatch_id: string;
+  thread_id?: string;
+  dispatched_live: boolean;
+}
+
+export interface PostAssistantDigestResponse {
+  posted: boolean;
+  conversation_id: string;
+  message_id?: string;
+  digest: ProjectAssistantDigestResponse;
+}
+
+export interface IssueTrackerWebhookSyncResponse {
+  provider: string;
+  external_key: string;
+  work_item: WorkItemDto;
+  created: boolean;
 }
 
 /** Auto-discovered hardware and toolchain environment probe reported by a node */
@@ -3426,6 +3902,35 @@ export const API_ROUTE_SPECS: readonly ApiRouteSpec[] = [
   { name: "ProjectAutopilotRulesCreate", method: "POST", path: "/api/v1/projects/{projectId}/autopilot-rules", scope: "channel", request: "CreateProjectAutopilotRuleRequest", response: "ProjectAutopilotRuleDto" },
   { name: "ProjectAutopilotRulePatch", method: "PATCH", path: "/api/v1/projects/{projectId}/autopilot-rules/{ruleId}", scope: "channel", request: "PatchProjectAutopilotRuleRequest", response: "ProjectAutopilotRuleDto" },
   { name: "ProjectAutopilotRuleDelete", method: "DELETE", path: "/api/v1/projects/{projectId}/autopilot-rules/{ruleId}", scope: "channel", response: "DeleteResult" },
+  { name: "WorkItemAcceptance", method: "POST", path: "/api/v1/work/items/{id}/acceptance", scope: "channel", request: "WorkItemAcceptanceRequest", response: "WorkItemAcceptanceResponse" },
+  { name: "WorkItemWakeupsList", method: "GET", path: "/api/v1/work/items/{id}/wakeups", scope: "channel", response: "WorkItemWakeupsListResponse" },
+  { name: "WorkItemWakeupsCreate", method: "POST", path: "/api/v1/work/items/{id}/wakeups", scope: "channel", request: "CreateWorkItemWakeupRequest", response: "WorkItemWakeupDto" },
+  { name: "WorkItemWakeupCancel", method: "DELETE", path: "/api/v1/work/items/{id}/wakeups/{wakeupId}", scope: "channel", response: "DeleteResult" },
+  { name: "WorkItemContextPack", method: "GET", path: "/api/v1/work/items/{id}/context-pack", scope: "channel", response: "DispatchContextPackResponse" },
+  { name: "ProjectKnowledgeCardsList", method: "GET", path: "/api/v1/projects/{projectId}/knowledge-cards", scope: "channel", response: "ProjectKnowledgeCardsListResponse" },
+  { name: "ProjectKnowledgeCardsCreate", method: "POST", path: "/api/v1/projects/{projectId}/knowledge-cards", scope: "channel", request: "CreateProjectKnowledgeCardRequest", response: "ProjectKnowledgeCardDto" },
+  { name: "ProjectKnowledgeCardPatch", method: "PATCH", path: "/api/v1/projects/{projectId}/knowledge-cards/{cardId}", scope: "channel", request: "PatchProjectKnowledgeCardRequest", response: "ProjectKnowledgeCardDto" },
+  { name: "ProjectKnowledgeCardDelete", method: "DELETE", path: "/api/v1/projects/{projectId}/knowledge-cards/{cardId}", scope: "channel", response: "DeleteResult" },
+  { name: "ProjectAssetsList", method: "GET", path: "/api/v1/projects/{projectId}/assets", scope: "channel", response: "ProjectAssetsListResponse" },
+  { name: "ProjectAssetsCreate", method: "POST", path: "/api/v1/projects/{projectId}/assets", scope: "channel", request: "CreateProjectAssetRequest", response: "ProjectAssetDto" },
+  { name: "ProjectAssetDelete", method: "DELETE", path: "/api/v1/projects/{projectId}/assets/{assetId}", scope: "channel", response: "DeleteResult" },
+  { name: "ProjectSquadsList", method: "GET", path: "/api/v1/projects/{projectId}/squads", scope: "channel", response: "ProjectSquadsListResponse" },
+  { name: "ProjectSquadsCreate", method: "POST", path: "/api/v1/projects/{projectId}/squads", scope: "channel", request: "CreateProjectSquadRequest", response: "ProjectSquadDto" },
+  { name: "ProjectSquadPatch", method: "PATCH", path: "/api/v1/projects/{projectId}/squads/{squadId}", scope: "channel", request: "PatchProjectSquadRequest", response: "ProjectSquadDto" },
+  { name: "ProjectSquadDelete", method: "DELETE", path: "/api/v1/projects/{projectId}/squads/{squadId}", scope: "channel", response: "DeleteResult" },
+  { name: "ProjectAssistantDigest", method: "GET", path: "/api/v1/projects/{projectId}/assistant-digest", scope: "channel", response: "ProjectAssistantDigestResponse" },
+  { name: "IssueTrackerConnectorsList", method: "GET", path: "/api/v1/work/issue-trackers", scope: "channel", response: "IssueTrackerConnectorsResponse" },
+  { name: "CompanionPoliciesList", method: "GET", path: "/api/v1/companions/policies", scope: "channel", response: "CompanionPoliciesListResponse" },
+  { name: "CompanionPolicyUpsert", method: "PUT", path: "/api/v1/companions/{companionId}/policy", scope: "channel", request: "UpsertCompanionPolicyRequest", response: "CompanionProfilePolicyDto" },
+  { name: "CompanionPolicyDelete", method: "DELETE", path: "/api/v1/companions/{companionId}/policy", scope: "channel", response: "DeleteResult" },
+  { name: "AgentConfigCompile", method: "POST", path: "/api/v1/config/agent-compile", scope: "channel", request: "CompileAgentConfigRequest", response: "CompileAgentConfigResponse" },
+  { name: "AgentConfigApply", method: "POST", path: "/api/v1/config/agent-apply", scope: "channel", request: "ApplyAgentConfigRequest", response: "ApplyAgentConfigResponse" },
+  { name: "ProjectSquadDispatch", method: "POST", path: "/api/v1/projects/{projectId}/squads/{squadId}/dispatch", scope: "channel", request: "TriggerSquadDispatchRequest", response: "TriggerSquadDispatchResponse" },
+  { name: "ProjectRepoWikiBootstrap", method: "POST", path: "/api/v1/projects/{projectId}/repo-wiki/bootstrap", scope: "channel", request: "BootstrapRepoWikiRequest", response: "BootstrapRepoWikiResponse" },
+  { name: "ProjectAssistantConfigGet", method: "GET", path: "/api/v1/projects/{projectId}/assistant-config", scope: "channel", response: "ProjectAssistantConfigDto" },
+  { name: "ProjectAssistantConfigPatch", method: "PATCH", path: "/api/v1/projects/{projectId}/assistant-config", scope: "channel", request: "PatchProjectAssistantConfigRequest", response: "ProjectAssistantConfigDto" },
+  { name: "ProjectAssistantDigestPost", method: "POST", path: "/api/v1/projects/{projectId}/assistant-digest/post", scope: "channel", response: "PostAssistantDigestResponse" },
+  { name: "IssueTrackerWebhookSync", method: "POST", path: "/api/v1/webhooks/issue-trackers/{provider}/{projectId}", scope: "channel", response: "IssueTrackerWebhookSyncResponse" },
   { name: "OfficeBridgeWs", method: "WS", path: "/ws/v1/office-bridge", scope: "channel" },
   { name: "OfficeBridgeSpaceCatalog", method: "GET", path: "/api/v1/office-bridge/spaces/{spaceId}/catalog", scope: "channel", response: "SpaceCatalogResponse" },
   { name: "ConversationWorkThreadsList", method: "GET", path: "/api/v1/conversations/{convId}/work-threads", scope: "channel", response: "WorkThreadsListResponse" },

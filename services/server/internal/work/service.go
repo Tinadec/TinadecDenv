@@ -39,9 +39,12 @@ type Service struct {
 	wiringMu     sync.RWMutex
 	im           IMBridge
 	hooks        DomainHooks
-	broadcaster   ExecBroadcaster
-	runtimeNodes  RuntimeNodeSource
-	repoValidator RepoValidatorFunc
+	broadcaster    ExecBroadcaster
+	runtimeNodes   RuntimeNodeSource
+	nodeDispatcher NodeSessionDispatcher
+	repoValidator  RepoValidatorFunc
+	threadArchiver WorkThreadArchiverFunc
+	trackerReg     *IssueTrackerRegistry
 	clock         func() int64
 
 	approvalsMu   sync.RWMutex
@@ -76,6 +79,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		broadcaster:   cfg.Broadcaster,
 		runtimeNodes:  cfg.RuntimeNodes,
 		clock:         cfg.Clock,
+		trackerReg:    DefaultIssueTrackerRegistry(),
 		execApprovals: make(map[string][]string),
 		encKeyInput:   append([]byte(nil), cfg.EncryptionKey...),
 	}
@@ -102,6 +106,19 @@ func (s *Service) SetIMBridge(bridge IMBridge) {
 	s.wiringMu.Lock()
 	s.im = bridge
 	s.wiringMu.Unlock()
+}
+
+func (s *Service) SetNodeSessionDispatcher(d NodeSessionDispatcher) {
+	s.wiringMu.Lock()
+	s.nodeDispatcher = d
+	s.wiringMu.Unlock()
+}
+
+func (s *Service) getNodeSessionDispatcher() NodeSessionDispatcher {
+	s.wiringMu.RLock()
+	d := s.nodeDispatcher
+	s.wiringMu.RUnlock()
+	return d
 }
 
 func (s *Service) getHooks() DomainHooks {
@@ -433,6 +450,25 @@ func (s *Service) CreateWorkItem(ctx context.Context, channelID, actorID string,
 	if req.AcceptanceStatus != nil && !req.AcceptanceStatus.Valid() {
 		return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid acceptance_status", nil)
 	}
+	if req.IssueKind != nil && !req.IssueKind.Valid() {
+		return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid issue_kind", nil)
+	}
+	if req.InvokeScope != nil && !req.InvokeScope.Valid() {
+		return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid invoke_scope", nil)
+	}
+	if req.PreviewURL != nil && strings.TrimSpace(*req.PreviewURL) != "" {
+		if err := validateHTTPURL(*req.PreviewURL); err != nil {
+			return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "preview_url must be a valid http/https URL", err)
+		}
+	}
+	if req.ParentID != nil && strings.TrimSpace(*req.ParentID) != "" {
+		if _, err := s.store.GetWorkItem(ctx, cid, strings.TrimSpace(*req.ParentID)); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "parent work item not found", err)
+			}
+			return protocol.WorkItemDto{}, err
+		}
+	}
 
 	nowMs := s.clock()
 	var srcMsgFirst *string
@@ -466,17 +502,23 @@ func (s *Service) CreateWorkItem(ctx context.Context, channelID, actorID string,
 	if err != nil {
 		return protocol.WorkItemDto{}, err
 	}
+
 	if err := s.persistWorkItemDeliveryFields(ctx, cid, dto.ID, WorkItemDeliveryPatch{
 		ProjectID:        req.ProjectID,
+		IssueKind:        req.IssueKind,
+		ParentID:         req.ParentID,
 		LinkedThreadID:   req.LinkedThreadID,
 		GitBranch:        req.GitBranch,
 		PRURL:            req.PRURL,
+		PreviewURL:       req.PreviewURL,
 		CIStatus:         req.CIStatus,
 		AcceptanceStatus: req.AcceptanceStatus,
+		InvokeScope:      req.InvokeScope,
 	}); err != nil {
 		return protocol.WorkItemDto{}, err
 	}
 	s.hydrateWorkItemDelivery(ctx, cid, &dto)
+	s.recordDeliveryAssetsIfAny(ctx, cid, actorID, dto)
 
 	if b := s.getBroadcaster(); b != nil {
 		dtoCopy := dto
@@ -600,6 +642,22 @@ func (s *Service) PatchWorkItem(ctx context.Context, channelID, actorID, itemID 
 	if req.AcceptanceStatus != nil && !req.AcceptanceStatus.Valid() {
 		return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid acceptance_status", nil)
 	}
+	if req.IssueKind != nil && !req.IssueKind.Valid() {
+		return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid issue_kind", nil)
+	}
+	if req.InvokeScope != nil && !req.InvokeScope.Valid() {
+		return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid invoke_scope", nil)
+	}
+	if req.PreviewURL != nil && strings.TrimSpace(*req.PreviewURL) != "" {
+		if err := validateHTTPURL(*req.PreviewURL); err != nil {
+			return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "preview_url must be a valid http/https URL", err)
+		}
+	}
+	if req.ParentID != nil && strings.TrimSpace(*req.ParentID) != "" {
+		if err := s.validateParentNoCycle(ctx, cid, itemID, strings.TrimSpace(*req.ParentID)); err != nil {
+			return protocol.WorkItemDto{}, err
+		}
+	}
 
 	effStart := cur.StartAt
 	if req.StartAt != nil {
@@ -669,17 +727,30 @@ func (s *Service) PatchWorkItem(ctx context.Context, channelID, actorID, itemID 
 		}
 		return protocol.WorkItemDto{}, err
 	}
+	prevStatus := cur.Status
+	s.hydrateWorkItemDelivery(ctx, cid, &cur)
+	var prevCI protocol.WorkItemCiStatus
+	if cur.CIStatus != nil {
+		prevCI = *cur.CIStatus
+	}
+
 	if err := s.persistWorkItemDeliveryFields(ctx, cid, updated.ID, WorkItemDeliveryPatch{
 		ProjectID:        req.ProjectID,
+		IssueKind:        req.IssueKind,
+		ParentID:         req.ParentID,
 		LinkedThreadID:   req.LinkedThreadID,
 		GitBranch:        req.GitBranch,
 		PRURL:            req.PRURL,
+		PreviewURL:       req.PreviewURL,
 		CIStatus:         req.CIStatus,
 		AcceptanceStatus: req.AcceptanceStatus,
+		InvokeScope:      req.InvokeScope,
 	}); err != nil {
 		return protocol.WorkItemDto{}, err
 	}
 	s.hydrateWorkItemDelivery(ctx, cid, &updated)
+	s.recordDeliveryAssetsIfAny(ctx, cid, actorID, updated)
+	s.runWorkflowTransitionHooks(ctx, cid, actorID, prevStatus, prevCI, updated)
 
 	if b := s.getBroadcaster(); b != nil {
 		upCopy := updated
