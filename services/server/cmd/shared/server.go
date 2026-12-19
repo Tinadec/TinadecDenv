@@ -37,10 +37,11 @@ type ServerConfig struct {
 	LicensePrivateKey ed25519.PrivateKey // optional for official license minting
 	LicenseKeyID      string
 	OIDCConfigs       []auth.OIDCProviderConfig
-	OfficialURL       string
-	OfficialIssuer    string
-	OfficialJWKS      []auth.JWK
-	DataDir           string
+	OfficialURL         string
+	OfficialIssuer      string
+	OfficialJWKS        []auth.JWK
+	EnforceOfficialAuth bool
+	DataDir             string
 	ServeWebUI           bool
 	ServeAdminUI         bool
 	ServeOpsUI           bool
@@ -75,9 +76,12 @@ type Server struct {
 	mux         *http.ServeMux
 	handler     http.Handler
 	clock          func() int64
-	dataDir        string
-	issuerURL      string
-	licensePrivKey ed25519.PrivateKey
+	dataDir             string
+	issuerURL           string
+	officialURL         string
+	enforceOfficialAuth bool
+	officialHandoff     *officialHandoffStore
+	licensePrivKey      ed25519.PrivateKey
 	licenseKeyID   string
 	originPatterns       []string
 	mediaTokenSecret     []byte
@@ -291,9 +295,12 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		jwksMgr:        jwksMgr,
 		mux:            http.NewServeMux(),
 		clock:          cfg.Clock,
-		dataDir:        cfg.DataDir,
-		issuerURL:      cfg.IssuerURL,
-		licensePrivKey: cfg.LicensePrivateKey,
+		dataDir:             cfg.DataDir,
+		issuerURL:           cfg.IssuerURL,
+		officialURL:         strings.TrimRight(strings.TrimSpace(cfg.OfficialURL), "/"),
+		enforceOfficialAuth: cfg.EnforceOfficialAuth,
+		officialHandoff:     newOfficialHandoffStore(),
+		licensePrivKey:      cfg.LicensePrivateKey,
 		licenseKeyID:   licKid,
 		originPatterns:   append(([]string)(nil), cfg.OriginPatterns...),
 		mediaTokenSecret: mediaTokSecret,
@@ -382,6 +389,7 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []Ro
 	mux := s.mux
 
 	registerAuthRoutes(mux, s)
+	registerOfficialSSORoutes(mux, s)
 	registerHubRoutes(mux, s)
 	registerChannelAndIMRoutes(mux, s)
 	registerPermRoutes(mux, s)

@@ -360,6 +360,19 @@ func (s *Server) handleSetupInit(w http.ResponseWriter, r *http.Request) {
 		WriteProblem(w, http.StatusNotFound, "not_found", "setup/init is only available on denv-selfhost", GetRequestID(r.Context()), nil)
 		return
 	}
+	if s.enforceOfficialAuth {
+		WriteProblem(
+			w,
+			http.StatusForbidden,
+			"official_account_required",
+			"self-hosted workspaces require binding with a Tinadec Official account (POST /api/v1/setup/official-bind) or an enterprise offline license",
+			GetRequestID(r.Context()),
+			map[string]any{
+				"official_url": s.resolvedOfficialURL(r.Context()),
+			},
+		)
+		return
+	}
 	ctx := r.Context()
 	if _, err := s.store.GetSingletonChannel(ctx); err == nil {
 		WriteProblem(w, http.StatusConflict, "singleton_channel_locked", "server is already initialized", GetRequestID(ctx), nil)

@@ -32,6 +32,9 @@ export interface SetupStatusDto {
   registration_policy?: RegistrationPolicy
   instance_pubkey_hex?: string
   policy?: EffectivePolicy
+  official_url?: string
+  official_auth_required?: boolean
+  allow_local_auth?: boolean
 }
 
 export interface ChannelPreviewDto {
@@ -388,6 +391,91 @@ export function getChannelPreview(baseUrl?: string, signal?: AbortSignal): Promi
 
 export function postSetupInit(payload: SetupInitRequest, baseUrl?: string): Promise<SetupInitResponse> {
   return requestJson<SetupInitResponse>('/api/v1/setup/init', {
+    method: 'POST',
+    auth: false,
+    baseUrl: baseUrl ?? '',
+    body: {
+      device_id: deviceId(),
+      device_name: DEVICE_NAME,
+      client_kind: 'pwa_wasm',
+      ...payload,
+    },
+  })
+}
+
+export interface OfficialHandoffCreateRequest {
+  intent: 'setup_bind' | 'channel_login'
+  return_to: string
+  channel_id?: string
+  instance_pubkey_hex?: string
+  invite_code?: string
+}
+
+export interface OfficialHandoffCreateResponse {
+  code: string
+  intent: 'setup_bind' | 'channel_login'
+  expires_at: number
+  return_url: string
+}
+
+export function postOfficialHandoffCreate(
+  payload: OfficialHandoffCreateRequest,
+  baseUrl?: string,
+): Promise<OfficialHandoffCreateResponse> {
+  return requestJson<OfficialHandoffCreateResponse>('/api/v1/official/handoff/create', {
+    method: 'POST',
+    baseUrl: baseUrl ?? '',
+    body: payload,
+  })
+}
+
+export interface SetupOfficialBindRequest {
+  code: string
+  workspace_name: string
+  description?: string
+  registration_policy?: RegistrationPolicy
+}
+
+export function postSetupOfficialBind(
+  payload: SetupOfficialBindRequest,
+  baseUrl?: string,
+): Promise<SetupInitResponse> {
+  return requestJson<SetupInitResponse>('/api/v1/setup/official-bind', {
+    method: 'POST',
+    auth: false,
+    baseUrl: baseUrl ?? '',
+    body: {
+      device_id: deviceId(),
+      device_name: DEVICE_NAME,
+      client_kind: 'pwa_wasm',
+      ...payload,
+    },
+  })
+}
+
+export interface OfficialAuthExchangeRequest {
+  code: string
+  invite_code?: string
+  note?: string
+}
+
+export interface OfficialAuthExchangeResponse {
+  status?: 'pending_approval'
+  access_token?: string
+  refresh_token?: string
+  expires_in?: number
+  user?: UserDto
+  channel?: ChannelDto
+  space_id?: string
+  official_url?: string
+  admission?: { id: string; status: string }
+}
+
+export function postAuthOfficialExchange(
+  payload: OfficialAuthExchangeRequest,
+  baseUrl?: string,
+): Promise<OfficialAuthExchangeResponse> {
+  return requestJson<OfficialAuthExchangeResponse>('/api/v1/auth/official/exchange', {
     method: 'POST',
     auth: false,
     baseUrl: baseUrl ?? '',

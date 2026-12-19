@@ -14,10 +14,13 @@ import {
   ApiRequestError,
   getAuthMe,
   getSetupStatus,
+  postAuthOfficialExchange,
   postAuthRefresh,
+  postSetupOfficialBind,
   previewInvite,
   type AuthMeResponse,
   type InvitePreviewDto,
+  type RegistrationPolicy,
   type SetupStatusDto,
 } from './realApi'
 import { useUserProfile } from './userProfile'
@@ -28,9 +31,26 @@ export type AppGateState =
   | 'offline'
   | 'setup'
   | 'auth'
+  | 'official_handoff'
   | 'invite_landing'
   | 'pending_approval'
   | 'ready'
+
+export interface PendingOfficialHandoff {
+  intent: 'setup_bind' | 'channel_login'
+  returnTo: string
+  channelId?: string
+  instancePubkeyHex?: string
+  inviteCode?: string
+}
+
+export interface PendingOfficialSetupDraft {
+  workspaceName: string
+  description: string
+  registrationPolicy: RegistrationPolicy
+}
+
+const PENDING_OFFICIAL_SETUP_KEY = 'tinadec.denv.pending_official_setup'
 
 export const appGateState = ref<AppGateState>('booting')
 export const setupStatus = ref<SetupStatusDto | null>(null)
@@ -43,6 +63,98 @@ export const pendingInviteCode = ref<string | null>(null)
 export const pendingInviteServerUrl = ref<string>('')
 export const pendingInvitePreview = ref<InvitePreviewDto | null>(null)
 export const pendingApprovalNote = ref<string | null>(null)
+export const pendingOfficialHandoff = ref<PendingOfficialHandoff | null>(null)
+
+export function savePendingOfficialSetup(draft: PendingOfficialSetupDraft): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.setItem(PENDING_OFFICIAL_SETUP_KEY, JSON.stringify(draft))
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function consumePendingOfficialSetup(): PendingOfficialSetupDraft | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_OFFICIAL_SETUP_KEY)
+    window.sessionStorage.removeItem(PENDING_OFFICIAL_SETUP_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<PendingOfficialSetupDraft>
+    return {
+      workspaceName: parsed.workspaceName?.trim() || 'Tinadec Workspace',
+      description: parsed.description?.trim() || '',
+      registrationPolicy: parsed.registrationPolicy || 'open',
+    }
+  } catch {
+    return null
+  }
+}
+
+export function readOfficialHandoffFromUrl(): PendingOfficialHandoff | null {
+  if (typeof window === 'undefined') return null
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('official_handoff') !== '1') return null
+  const returnTo = params.get('return_to')?.trim() || ''
+  const rawIntent = params.get('intent')?.trim()
+  const intent: 'setup_bind' | 'channel_login' =
+    rawIntent === 'setup_bind' ? 'setup_bind' : 'channel_login'
+  if (!returnTo) return null
+  return {
+    intent,
+    returnTo,
+    channelId: params.get('channel_id')?.trim() || undefined,
+    instancePubkeyHex: params.get('instance_pubkey')?.trim() || undefined,
+    inviteCode: params.get('invite')?.trim() || undefined,
+  }
+}
+
+export function readOfficialCallbackFromUrl(): {
+  code: string
+  intent: 'setup_bind' | 'channel_login'
+  inviteCode?: string
+} | null {
+  if (typeof window === 'undefined') return null
+  const params = new URLSearchParams(window.location.search)
+  const code = params.get('official_code')?.trim() || ''
+  if (!code) return null
+  const rawIntent = params.get('official_intent')?.trim()
+  const intent: 'setup_bind' | 'channel_login' =
+    rawIntent === 'setup_bind' ? 'setup_bind' : 'channel_login'
+  return {
+    code,
+    intent,
+    inviteCode: params.get('invite')?.trim() || undefined,
+  }
+}
+
+export function clearOfficialQueryParams(): void {
+  if (typeof window === 'undefined') return
+  try {
+    const url = new URL(window.location.href)
+    const keys = [
+      'official_code',
+      'official_intent',
+      'official_handoff',
+      'return_to',
+      'intent',
+      'channel_id',
+      'instance_pubkey',
+    ]
+    let changed = false
+    for (const k of keys) {
+      if (url.searchParams.has(k)) {
+        url.searchParams.delete(k)
+        changed = true
+      }
+    }
+    if (changed) {
+      window.history.replaceState({}, '', url.toString())
+    }
+  } catch {
+    // Ignore history API restrictions
+  }
+}
 
 export function readInviteFromUrl(): { code: string; serverUrl: string } | null {
   if (typeof window === 'undefined') return null
@@ -180,6 +292,11 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
       pendingInviteCode.value = inviteFromUrl.code
       pendingInviteServerUrl.value = inviteFromUrl.serverUrl
     }
+    const officialHandoffFromUrl = readOfficialHandoffFromUrl()
+    if (officialHandoffFromUrl) {
+      pendingOfficialHandoff.value = officialHandoffFromUrl
+    }
+    const officialCallbackFromUrl = readOfficialCallbackFromUrl()
 
     const desktop = isDesktopClient()
     const configuredTarget = normalizeServerBaseUrl(
@@ -243,6 +360,57 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
       }
     }
 
+    // Handle one-time Official Hub callback (`?official_code=ohc_...`) returning to SelfHost.
+    if (officialCallbackFromUrl) {
+      clearOfficialQueryParams()
+      try {
+        if (officialCallbackFromUrl.intent === 'setup_bind' && !status.initialized) {
+          const draft = consumePendingOfficialSetup()
+          const bindRes = await postSetupOfficialBind(
+            {
+              code: officialCallbackFromUrl.code,
+              workspace_name: draft?.workspaceName || 'Tinadec Workspace',
+              description: draft?.description || undefined,
+              registration_policy: draft?.registrationPolicy || 'open',
+            },
+            targetBaseUrl,
+          )
+          session.saveAuth(bindRes.access_token, bindRes.refresh_token, bindRes.user.id)
+          if (bindRes.channel?.id) {
+            session.saveChannelTicket(bindRes.channel.id, '', 0)
+          }
+          status = await getSetupStatus({ baseUrl: targetBaseUrl })
+          setupStatus.value = status
+        } else if (status.initialized) {
+          const exRes = await postAuthOfficialExchange(
+            {
+              code: officialCallbackFromUrl.code,
+              invite_code: officialCallbackFromUrl.inviteCode || pendingInviteCode.value || undefined,
+            },
+            targetBaseUrl,
+          )
+          if (exRes.status === 'pending_approval') {
+            pendingApprovalNote.value =
+              '已使用 Tinadec 官方账号提交加入申请，请等待该工作区管理员批准后重新登录。'
+            appGateState.value = 'pending_approval'
+            return 'pending_approval'
+          }
+          if (exRes.access_token && exRes.refresh_token && exRes.user?.id) {
+            session.saveAuth(exRes.access_token, exRes.refresh_token, exRes.user.id)
+            if (exRes.channel?.id) {
+              session.saveChannelTicket(exRes.channel.id, '', 0)
+            }
+            pendingInviteCode.value = null
+            pendingInvitePreview.value = null
+            clearInviteQueryParam()
+          }
+        }
+      } catch (err: unknown) {
+        bootError.value =
+          err instanceof Error ? err.message : 'Official account authorization exchange failed.'
+      }
+    }
+
     if (!status.initialized) {
       appGateState.value = 'setup'
       return 'setup'
@@ -270,6 +438,11 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
       if (!me) {
         appGateState.value = 'auth'
         return 'auth'
+      }
+      if (hostMode === 'official' && pendingOfficialHandoff.value) {
+        currentAuthUser.value = me.user
+        appGateState.value = 'official_handoff'
+        return 'official_handoff'
       }
       if (me.status === 'pending' || me.status === 'pending_approval') {
         currentAuthUser.value = me.user

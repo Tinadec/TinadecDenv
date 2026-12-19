@@ -32,6 +32,7 @@ import { formatRoleLabel } from '../lib/labels'
 import {
   postAuthLogin,
   postAuthRegister,
+  postOfficialHandoffCreate,
   postSetupInit,
   previewInvite,
   redeemInvite,
@@ -42,11 +43,15 @@ import {
   appGateState,
   bootError,
   clearInviteQueryParam,
+  clearOfficialQueryParams,
+  currentAuthUser,
   pendingApprovalNote,
   pendingConnectServerUrl,
   pendingInviteCode,
   pendingInvitePreview,
   pendingInviteServerUrl,
+  pendingOfficialHandoff,
+  savePendingOfficialSetup,
   setupStatus,
 } from '../lib/sessionBoot'
 
@@ -68,6 +73,95 @@ const inDesktop = computed(() => isDesktopClient())
 const activeServerBaseUrl = computed(() =>
   normalizeServerBaseUrl(pendingConnectServerUrl.value || pendingInviteServerUrl.value || ''),
 )
+const isOfficialHub = computed(
+  () => setupStatus.value?.host_mode === 'official_cloud' || setupStatus.value?.host_mode === 'official',
+)
+const officialAuthRequired = computed(
+  () => Boolean(setupStatus.value?.official_auth_required) && !setupStatus.value?.allow_local_auth,
+)
+const officialHubUrl = computed(() =>
+  (setupStatus.value?.official_url || 'https://official.tinadec.dev').replace(/\/+$/, ''),
+)
+const officialInviteCode = ref(pendingInviteCode.value ?? '')
+
+function currentSelfhostReturnUrl(): string {
+  if (activeServerBaseUrl.value) return activeServerBaseUrl.value
+  if (typeof window !== 'undefined') return window.location.origin
+  return setupStatus.value?.server_url || ''
+}
+
+function redirectToOfficialSetupBind(): void {
+  if (!workspaceName.value.trim()) {
+    formError.value = copy('请填写工作区名称', 'Please enter a workspace name')
+    return
+  }
+  formError.value = ''
+  savePendingOfficialSetup({
+    workspaceName: workspaceName.value.trim(),
+    description: workspaceDesc.value.trim(),
+    registrationPolicy: setupRegPolicy.value,
+  })
+  const params = new URLSearchParams({
+    official_handoff: '1',
+    intent: 'setup_bind',
+    return_to: currentSelfhostReturnUrl(),
+  })
+  if (setupStatus.value?.instance_pubkey_hex) {
+    params.set('instance_pubkey', setupStatus.value.instance_pubkey_hex)
+  }
+  window.location.assign(`${officialHubUrl.value}/?${params.toString()}`)
+}
+
+function redirectToOfficialChannelLogin(explicitInvite?: string): void {
+  formError.value = ''
+  const invite = (explicitInvite ?? officialInviteCode.value ?? pendingInviteCode.value ?? '').trim()
+  const params = new URLSearchParams({
+    official_handoff: '1',
+    intent: 'channel_login',
+    return_to: currentSelfhostReturnUrl(),
+  })
+  if (setupStatus.value?.channel_id) {
+    params.set('channel_id', setupStatus.value.channel_id)
+  }
+  if (invite) {
+    params.set('invite', invite)
+  }
+  window.location.assign(`${officialHubUrl.value}/?${params.toString()}`)
+}
+
+async function approveOfficialHandoff(): Promise<void> {
+  const handoff = pendingOfficialHandoff.value
+  if (!handoff || busy.value) return
+  busy.value = true
+  formError.value = ''
+  try {
+    const res = await postOfficialHandoffCreate(
+      {
+        intent: handoff.intent,
+        return_to: handoff.returnTo,
+        channel_id: handoff.channelId,
+        instance_pubkey_hex: handoff.instancePubkeyHex,
+        invite_code: handoff.inviteCode,
+      },
+      activeServerBaseUrl.value,
+    )
+    pendingOfficialHandoff.value = null
+    clearOfficialQueryParams()
+    window.location.assign(res.return_url)
+  } catch (err: unknown) {
+    formError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+function switchOfficialAccountForHandoff(): void {
+  session.clear()
+  currentAuthUser.value = null
+  formError.value = ''
+  authTab.value = 'login'
+  appGateState.value = 'auth'
+}
 
 // ---- Desktop Connect Server form (B1) ----
 const connectServerInput = ref(pendingConnectServerUrl.value || '')
@@ -267,6 +361,11 @@ async function submitLogin(): Promise<void> {
       activeServerBaseUrl.value,
     )
     session.saveAuth(res.access_token, res.refresh_token, res.user.id)
+    if (isOfficialHub.value && pendingOfficialHandoff.value) {
+      busy.value = false
+      await approveOfficialHandoff()
+      return
+    }
     emit('authenticated')
   } catch (err: unknown) {
     formError.value = err instanceof Error ? err.message : String(err)
@@ -303,6 +402,11 @@ async function submitRegister(): Promise<void> {
     }
     if (res.access_token && res.refresh_token && res.user?.id) {
       session.saveAuth(res.access_token, res.refresh_token, res.user.id)
+      if (isOfficialHub.value && pendingOfficialHandoff.value) {
+        busy.value = false
+        await approveOfficialHandoff()
+        return
+      }
       emit('authenticated')
     } else {
       formSuccess.value = copy('注册成功，请登录', 'Account created. Please sign in.')
@@ -633,6 +737,73 @@ onMounted(() => {
         </div>
       </div>
 
+      <!-- Official Hub Handoff Consent (already signed into Tinadec Official Account) -->
+      <div
+        v-else-if="appGateState === 'official_handoff' && pendingOfficialHandoff"
+        class="auth-form"
+        data-testid="gate-official-handoff"
+      >
+        <div class="auth-head-block">
+          <span class="auth-invite-badge">
+            <ShieldCheck :size="12" aria-hidden="true" />
+            <span>{{ copy('Tinadec 官方统一身份授权', 'Tinadec Official Unified Identity') }}</span>
+          </span>
+          <h1 class="auth-title">
+            {{
+              pendingOfficialHandoff.intent === 'setup_bind'
+                ? copy('授权绑定自部署工作区', 'Authorize Self-Hosted Instance Binding')
+                : copy('授权登录自部署工作区', 'Sign in to Self-Hosted Workspace')
+            }}
+          </h1>
+          <p class="auth-subtitle">
+            {{
+              copy(
+                `当前官方账号：@${currentAuthUser?.handle || currentAuthUser?.display_name || 'user'}。确认后将向以下自部署实例签发一次性官方凭证，密码不会离开官方中心。`,
+                `Signed in as @${currentAuthUser?.handle || currentAuthUser?.display_name || 'user'}. Confirm to issue a one-time official credential to the self-hosted server below.`,
+              )
+            }}
+          </p>
+        </div>
+
+        <div class="auth-server-banner">
+          <Server :size="12" aria-hidden="true" />
+          <span class="auth-server-url">{{ pendingOfficialHandoff.returnTo }}</span>
+        </div>
+
+        <div v-if="formError" class="auth-alert auth-alert--error" role="alert">
+          <AlertCircle :size="14" aria-hidden="true" />
+          <span>{{ formError }}</span>
+        </div>
+
+        <UiButton
+          type="button"
+          variant="default"
+          size="sm"
+          class="auth-submit-btn auth-inline-btn"
+          data-testid="official-handoff-approve-btn"
+          :disabled="busy"
+          @click="approveOfficialHandoff"
+        >
+          <ShieldCheck :size="14" aria-hidden="true" />
+          <span>
+            {{
+              busy
+                ? copy('正在签发官方凭证…', 'Issuing official credential…')
+                : copy(`以 @${currentAuthUser?.handle || '官方账号'} 确认并继续`, `Continue as @${currentAuthUser?.handle || 'account'}`)
+            }}
+          </span>
+        </UiButton>
+
+        <button
+          type="button"
+          class="auth-link-back"
+          data-testid="official-handoff-switch-btn"
+          @click="switchOfficialAccountForHandoff"
+        >
+          {{ copy('切换其他 Tinadec 官方账号', 'Switch Tinadec Official account') }}
+        </button>
+      </div>
+
       <!-- Dedicated Invite Landing Page (#/invite/:code or ?invite=) -->
       <div
         v-else-if="appGateState === 'invite_landing'"
@@ -689,6 +860,33 @@ onMounted(() => {
         >
           <AlertCircle :size="14" aria-hidden="true" />
           <span>{{ invitePreview.reason || copy('该邀请链接无效、已过期或已达上限。', 'This invite link is invalid or expired.') }}</span>
+        </div>
+
+        <div v-else-if="officialAuthRequired" class="auth-form" data-testid="invite-landing-official-form">
+          <div v-if="formError || bootError" class="auth-alert auth-alert--error" role="alert">
+            <AlertCircle :size="14" aria-hidden="true" />
+            <span>{{ formError || bootError }}</span>
+          </div>
+          <p class="auth-subtitle">
+            {{
+              copy(
+                '该自部署工作区已启用 Tinadec 官方统一账号体系。请使用你的 Tinadec 官方账号（或当场注册官方账号）接受邀请并加入。',
+                'This self-hosted workspace uses Tinadec Official unified identity. Sign in or register a Tinadec Official account to accept this invitation.',
+              )
+            }}
+          </p>
+          <UiButton
+            type="button"
+            variant="default"
+            size="sm"
+            class="auth-submit-btn auth-inline-btn"
+            data-testid="invite-landing-official-submit"
+            :disabled="busy"
+            @click="redirectToOfficialChannelLogin(inviteCodeInput || pendingInviteCode || '')"
+          >
+            <ShieldCheck :size="14" aria-hidden="true" />
+            <span>{{ copy('使用 Tinadec 官方账号接受邀请', 'Accept invite with Tinadec Official account') }}</span>
+          </UiButton>
         </div>
 
         <form v-else class="auth-form" data-testid="invite-landing-form" @submit.prevent="submitInviteRedeem">
@@ -820,7 +1018,96 @@ onMounted(() => {
         </button>
       </div>
 
-      <!-- Initial Setup Onboarding -->
+      <!-- Initial Setup Onboarding (Mandatory Official Account Binding) -->
+      <form
+        v-else-if="appGateState === 'setup' && officialAuthRequired"
+        class="auth-form"
+        data-testid="setup-official-bind-form"
+        @submit.prevent="redirectToOfficialSetupBind"
+      >
+        <div class="auth-head-block">
+          <span class="auth-invite-badge">
+            <ShieldCheck :size="12" aria-hidden="true" />
+            <span>{{ copy('官方统一身份 / 自部署激活', 'Unified Official Identity / Self-Host Activation') }}</span>
+          </span>
+          <h1 class="auth-title">{{ copy('绑定 Tinadec 官方账号并初始化工作区', 'Bind Tinadec Official Account') }}</h1>
+          <p class="auth-subtitle">
+            {{
+              copy(
+                '数据与消息 100% 留存在你的自部署服务器，身份认证与实例注册统一由 Tinadec 官方中心签发。',
+                'Your workspace data stays 100% on your self-hosted server; identity and instance registration are verified by Tinadec Official Hub.',
+              )
+            }}
+          </p>
+        </div>
+
+        <div class="auth-server-banner">
+          <Server :size="12" aria-hidden="true" />
+          <span class="auth-server-url">{{ copy('官方中心：', 'Official Hub: ') }}{{ officialHubUrl }}</span>
+        </div>
+
+        <div v-if="formError || bootError" class="auth-alert auth-alert--error" role="alert" data-testid="setup-official-error">
+          <AlertCircle :size="14" aria-hidden="true" />
+          <span>{{ formError || bootError }}</span>
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="setup-official-ws-name">{{ copy('工作区名称', 'Workspace name') }}</label>
+          <UiInput
+            id="setup-official-ws-name"
+            v-model="workspaceName"
+            data-testid="setup-official-workspace-name"
+            :placeholder="copy('例如：产品研发团队', 'e.g. Acme Engineering')"
+          />
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="setup-official-ws-desc">{{ copy('工作区简介（可选）', 'Description (optional)') }}</label>
+          <UiInput
+            id="setup-official-ws-desc"
+            v-model="workspaceDesc"
+            data-testid="setup-official-workspace-desc"
+            :placeholder="copy('团队协作与智能体交付空间', 'Team collaboration & agent workspace')"
+          />
+        </div>
+
+        <div class="auth-field">
+          <span class="auth-label">{{ copy('新成员加入策略（成员均需拥有 Tinadec 官方账号）', 'Member join policy (Official account required)') }}</span>
+          <div class="auth-policy-pills" role="radiogroup">
+            <button
+              v-for="pol in (['open', 'invite_only', 'approval_required'] as const)"
+              :key="pol"
+              type="button"
+              class="auth-policy-pill"
+              :class="{ 'is-active': setupRegPolicy === pol }"
+              :data-testid="`setup-official-policy-${pol}`"
+              @click="setupRegPolicy = pol"
+            >
+              {{
+                pol === 'open'
+                  ? copy('开放加入', 'Open')
+                  : pol === 'invite_only'
+                    ? copy('仅限邀请', 'Invite only')
+                    : copy('需审批', 'Approval')
+              }}
+            </button>
+          </div>
+        </div>
+
+        <UiButton
+          type="submit"
+          variant="default"
+          size="sm"
+          class="auth-submit-btn auth-inline-btn"
+          data-testid="setup-official-bind-btn"
+          :disabled="busy"
+        >
+          <ShieldCheck :size="14" aria-hidden="true" />
+          <span>{{ copy('登录 / 注册 Tinadec 官方账号并激活工作区', 'Sign in with Tinadec Official Account & Activate') }}</span>
+        </UiButton>
+      </form>
+
+      <!-- Initial Setup Onboarding (Enterprise / Dev Local Auth) -->
       <form
         v-else-if="appGateState === 'setup'"
         class="auth-form"
@@ -933,8 +1220,87 @@ onMounted(() => {
         </UiButton>
       </form>
 
-      <!-- Authenticated Gate: Sign In / Register / Invite Join -->
+      <!-- SelfHost Mandatory Official Account Login Gate -->
+      <div
+        v-else-if="officialAuthRequired"
+        class="auth-form"
+        data-testid="auth-official-only-panel"
+      >
+        <div class="auth-head-block">
+          <span class="auth-invite-badge">
+            <ShieldCheck :size="12" aria-hidden="true" />
+            <span>{{ copy('一人一号 / Tinadec 官方统一身份', 'One Account / Tinadec Official Identity') }}</span>
+          </span>
+          <h1 class="auth-title">
+            {{ copy(`登录到 ${setupStatus?.workspace_name || '工作区'}`, `Sign in to ${setupStatus?.workspace_name || 'Workspace'}`) }}
+          </h1>
+          <p class="auth-subtitle">
+            {{
+              copy(
+                '加入或访问任何自部署工作区均需使用 Tinadec 官方账号。还没有账号？点击下方按钮可直接前往官方中心注册并自动返回。',
+                'A Tinadec Official account is required to join or sign in to this self-hosted workspace. You can register on the official hub and return automatically.',
+              )
+            }}
+          </p>
+        </div>
+
+        <div class="auth-server-banner">
+          <Server :size="12" aria-hidden="true" />
+          <span class="auth-server-url">{{ copy('官方中心：', 'Official Hub: ') }}{{ officialHubUrl }}</span>
+        </div>
+
+        <div v-if="formError || bootError" class="auth-alert auth-alert--error" role="alert" data-testid="auth-official-error">
+          <AlertCircle :size="14" aria-hidden="true" />
+          <span>{{ formError || bootError }}</span>
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="auth-official-invite">
+            {{
+              setupStatus?.registration_policy === 'invite_only'
+                ? copy('成员邀请码（当前工作区仅限邀请加入）', 'Invite code (required for new members)')
+                : copy('成员邀请码（如受邀加入可填写，老成员留空）', 'Invite code (optional for existing members)')
+            }}
+          </label>
+          <UiInput
+            id="auth-official-invite"
+            v-model="officialInviteCode"
+            data-testid="auth-official-invite-input"
+            :placeholder="copy('例如：482910（已有成员可直接留空登录）', 'e.g. 482910 (leave empty if already a member)')"
+          />
+        </div>
+
+        <UiButton
+          type="button"
+          variant="default"
+          size="sm"
+          class="auth-submit-btn auth-inline-btn"
+          data-testid="auth-official-login-btn"
+          :disabled="busy"
+          @click="redirectToOfficialChannelLogin()"
+        >
+          <ShieldCheck :size="14" aria-hidden="true" />
+          <span>{{ copy('使用 Tinadec 官方账号登录 / 注册', 'Continue with Tinadec Official Account') }}</span>
+        </UiButton>
+      </div>
+
+      <!-- Authenticated Gate: Sign In / Register / Invite Join (Official Hub or Enterprise Local Auth) -->
       <div v-else class="auth-tabs-container" data-testid="auth-panel">
+        <div
+          v-if="isOfficialHub && pendingOfficialHandoff"
+          class="auth-alert auth-alert--ok"
+          role="status"
+          data-testid="official-handoff-auth-banner"
+        >
+          <ShieldCheck :size="14" aria-hidden="true" />
+          <span>
+            {{
+              pendingOfficialHandoff.intent === 'setup_bind'
+                ? copy(`请登录或注册 Tinadec 官方账号，以激活自部署实例 ${pendingOfficialHandoff.returnTo}`, `Sign in or register your Tinadec Official account to activate ${pendingOfficialHandoff.returnTo}`)
+                : copy(`请登录或注册 Tinadec 官方账号，以继续访问 ${pendingOfficialHandoff.returnTo}`, `Sign in or register your Tinadec Official account to continue to ${pendingOfficialHandoff.returnTo}`)
+            }}
+          </span>
+        </div>
         <div class="auth-tab-bar" role="tablist">
           <button
             type="button"

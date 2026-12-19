@@ -777,6 +777,27 @@ func (p *BuiltInAuthProvider) issueSSOSessionAndTokens(
 	return p.issueSessionAndTokensWithFamily(ctx, userRec, deviceID, deviceName, clientKind, channelID, "fam_sso_")
 }
 
+// IssueOfficialSSOSession mints a federated fam_sso_ session for a user verified via
+// Tinadec Official unified authentication (allowed even when AllowLocalAuth is false).
+func (p *BuiltInAuthProvider) IssueOfficialSSOSession(
+	ctx context.Context,
+	userRec store.UserRecord,
+	deviceID, deviceName string,
+	clientKind protocol.ClientKind,
+	channelID string,
+) (protocol.AuthResponse, error) {
+	if strings.TrimSpace(deviceID) == "" {
+		deviceID = "dev_web"
+	}
+	if strings.TrimSpace(deviceName) == "" {
+		deviceName = "Web Browser"
+	}
+	if !clientKind.Valid() {
+		clientKind = protocol.ClientKindPwaWasm
+	}
+	return p.issueSSOSessionAndTokens(ctx, userRec, deviceID, deviceName, clientKind, channelID)
+}
+
 func (p *BuiltInAuthProvider) issueSessionAndTokensWithFamily(
 	ctx context.Context,
 	userRec store.UserRecord,

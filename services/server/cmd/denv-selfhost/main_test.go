@@ -37,3 +37,18 @@ func TestLoadSelfhostConfigTLSRequiresBothFiles(t *testing.T) {
 		t.Fatalf("expected the paired-file error, got %v", err)
 	}
 }
+
+func TestLoadSelfhostConfigDefaultsToOfficialAccountEnforcement(t *testing.T) {
+	t.Setenv("DENV_OFFICIAL_URL", "")
+	t.Setenv("DENV_DEV_ALLOW_LOCAL_AUTH", "")
+	cfg, err := loadSelfhostConfigFromEnvAndFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OfficialURL != DefaultOfficialURL {
+		t.Fatalf("expected default official url %q, got %q", DefaultOfficialURL, cfg.OfficialURL)
+	}
+	if cfg.DevLocalAuth {
+		t.Fatalf("expected DevLocalAuth=false by default")
+	}
+}

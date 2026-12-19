@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"flag"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +22,9 @@ import (
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/store/sqlitestore"
 )
+
+// DefaultOfficialURL is the canonical Tinadec Official Identity & Registry Hub URL.
+const DefaultOfficialURL = "https://official.tinadec.dev"
 
 // SelfhostConfig configures the denv-selfhost binary.
 type SelfhostConfig struct {
@@ -31,37 +37,44 @@ type SelfhostConfig struct {
 	IssuerURL        string
 	TLSCertFile      string
 	TLSKeyFile       string
+	DevLocalAuth     bool
 	OriginPatterns   []string
 }
 
 func loadSelfhostConfigFromEnvAndFlags(args []string) (SelfhostConfig, error) {
+	devLocalAuth, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("DENV_DEV_ALLOW_LOCAL_AUTH")))
 	cfg := SelfhostConfig{
 		ListenAddr:       envOrDefault("DENV_LISTEN_ADDR", ":8090"),
 		DataDir:          envOrDefault("DENV_DATA_DIR", "./data"),
-		OfficialURL:      strings.TrimSpace(os.Getenv("DENV_OFFICIAL_URL")),
+		OfficialURL:      envOrDefault("DENV_OFFICIAL_URL", DefaultOfficialURL),
 		OfficialIssuer:   strings.TrimSpace(os.Getenv("DENV_OFFICIAL_ISSUER")),
 		LicensePubkeyHex: strings.TrimSpace(os.Getenv("DENV_LICENSE_PUBKEY_HEX")),
 		LicensePubkeyPEM: strings.TrimSpace(os.Getenv("DENV_LICENSE_PUBKEY_PEM")),
 		IssuerURL:        envOrDefault("DENV_PUBLIC_URL", "http://localhost:8090"),
 		TLSCertFile:      envOrDefault("DENV_TLS_CERT_FILE", ""),
 		TLSKeyFile:       envOrDefault("DENV_TLS_KEY_FILE", ""),
+		DevLocalAuth:     devLocalAuth,
 	}
 
 	fs := flag.NewFlagSet("denv-selfhost", flag.ContinueOnError)
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory for SQLite DB and attachment blobs")
-	fs.StringVar(&cfg.OfficialURL, "official-url", cfg.OfficialURL, "Official Hub base URL")
+	fs.StringVar(&cfg.OfficialURL, "official-url", cfg.OfficialURL, "Official Hub base URL (required for unified official accounts)")
 	fs.StringVar(&cfg.OfficialIssuer, "official-issuer", cfg.OfficialIssuer, "Optional Official JWT issuer claim")
 	fs.StringVar(&cfg.LicensePubkeyHex, "license-pubkey-hex", cfg.LicensePubkeyHex, "Override Official Ed25519 license pubkey hex")
 	fs.StringVar(&cfg.LicensePubkeyPEM, "license-pubkey-pem", cfg.LicensePubkeyPEM, "Override Official Ed25519 license pubkey PEM")
-	fs.StringVar(&cfg.IssuerURL, "public-url", cfg.IssuerURL, "Local Enterprise issuer URL")
+	fs.StringVar(&cfg.IssuerURL, "public-url", cfg.IssuerURL, "Public base URL of this selfhost server")
 	fs.StringVar(&cfg.TLSCertFile, "tls-cert-file", cfg.TLSCertFile, "TLS certificate PEM file; enables HTTPS when set together with -tls-key-file")
 	fs.StringVar(&cfg.TLSKeyFile, "tls-key-file", cfg.TLSKeyFile, "TLS private key PEM file")
+	fs.BoolVar(&cfg.DevLocalAuth, "dev-local-auth", cfg.DevLocalAuth, "Development escape hatch: allow standalone local password init without Official account")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
 		return cfg, errors.New("-tls-cert-file and -tls-key-file must be set together")
+	}
+	if strings.TrimSpace(cfg.OfficialURL) == "" && !cfg.DevLocalAuth {
+		cfg.OfficialURL = DefaultOfficialURL
 	}
 	return cfg, nil
 }
@@ -83,7 +96,15 @@ func NewSelfhostServer(ctx context.Context, cfg SelfhostConfig, exts shared.Exte
 	case strings.TrimSpace(cfg.LicensePubkeyHex) != "":
 		officialPub, err = license.ParseEd25519PublicKeyHexOrPEM(cfg.LicensePubkeyHex)
 	default:
-		officialPub, err = license.OfficialLicensePublicKeyFromEnv()
+		if trimmedOff := strings.TrimRight(strings.TrimSpace(cfg.OfficialURL), "/"); trimmedOff != "" && trimmedOff != DefaultOfficialURL {
+			if discPub, dErr := fetchOfficialDiscoveryPubkey(ctx, trimmedOff); dErr == nil && len(discPub) == ed25519.PublicKeySize {
+				officialPub = discPub
+				log.Printf("denv-selfhost discovered official license pubkey from %s", trimmedOff)
+			}
+		}
+		if len(officialPub) != ed25519.PublicKeySize {
+			officialPub, err = license.OfficialLicensePublicKeyFromEnv()
+		}
 	}
 	if err != nil {
 		return nil, nil, err
@@ -113,18 +134,19 @@ func NewSelfhostServer(ctx context.Context, cfg SelfhostConfig, exts shared.Exte
 	}
 
 	srv, err := shared.BuildServer(ctx, shared.ServerConfig{
-		ServiceName:    "denv-selfhost",
-		Mode:           protocol.HostModeSelfhost,
-		Store:          st,
-		Gate:           gate,
-		IssuerURL:      cfg.IssuerURL,
-		OfficialURL:    cfg.OfficialURL,
-		OfficialIssuer: cfg.OfficialIssuer,
-		DataDir:        cfg.DataDir,
-		ServeWebUI:     true,
-		ServeAdminUI:   true,
-		OriginPatterns: cfg.OriginPatterns,
-		Extensions:     exts,
+		ServiceName:         "denv-selfhost",
+		Mode:                protocol.HostModeSelfhost,
+		Store:               st,
+		Gate:                gate,
+		IssuerURL:           cfg.IssuerURL,
+		OfficialURL:         cfg.OfficialURL,
+		OfficialIssuer:      cfg.OfficialIssuer,
+		EnforceOfficialAuth: !cfg.DevLocalAuth,
+		DataDir:             cfg.DataDir,
+		ServeWebUI:          true,
+		ServeAdminUI:        true,
+		OriginPatterns:      cfg.OriginPatterns,
+		Extensions:          exts,
 	})
 	if err != nil {
 		_ = st.Close()
@@ -191,4 +213,35 @@ func envOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func fetchOfficialDiscoveryPubkey(ctx context.Context, officialURL string) (ed25519.PublicKey, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(officialURL, "/")+"/api/v1/official/discovery", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, errors.New("official discovery unavailable")
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		LicensePubkeyHex string `json:"license_pubkey_hex"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(doc.LicensePubkeyHex) == "" {
+		return nil, errors.New("discovery missing license_pubkey_hex")
+	}
+	return license.ParseEd25519PublicKeyHexOrPEM(doc.LicensePubkeyHex)
 }

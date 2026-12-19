@@ -40,19 +40,22 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			}
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{
-			"initialized":         resp.Initialized,
-			"host_mode":           resp.HostMode,
-			"channel_id":          resp.ChannelID,
-			"channel_name":        channelName,
-			"workspace_name":      channelName,
-			"description":         description,
-			"member_count":        memberCount,
-			"space_id":            spaceID,
-			"instance_pubkey_hex": resp.InstancePubkeyHex,
-			"policy":              resp.Policy,
-			"registration_policy": regPolicy,
-			"require_approval":    regPolicy == "approval_required",
-			"server_url":          requestServerURL(r, s.issuerURL),
+			"initialized":            resp.Initialized,
+			"host_mode":              resp.HostMode,
+			"channel_id":             resp.ChannelID,
+			"channel_name":           channelName,
+			"workspace_name":         channelName,
+			"description":            description,
+			"member_count":           memberCount,
+			"space_id":               spaceID,
+			"instance_pubkey_hex":    resp.InstancePubkeyHex,
+			"policy":                 resp.Policy,
+			"registration_policy":    regPolicy,
+			"require_approval":       regPolicy == "approval_required",
+			"server_url":             requestServerURL(r, s.issuerURL),
+			"official_url":           s.resolvedOfficialURL(ctx),
+			"official_auth_required": s.officialAuthRequired(ctx),
+			"allow_local_auth":       s.allowLocalAuth(ctx),
 		})
 	})
 

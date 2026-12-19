@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage production image for TinadecDenv Self-Hosted Server (denv-selfhost).
+# Enforces Tinadec Official unified identity by default (DENV_DEV_ALLOW_LOCAL_AUTH=false).
+
+FROM oven/bun:1.3.14-alpine AS ui-builder
+WORKDIR /src
+COPY package.json bun.lock tsconfig.base.json ./
+COPY packages ./packages
+COPY apps ./apps
+COPY scripts ./scripts
+RUN bun install --frozen-lockfile && \
+    bun run build:web && \
+    bun run build:admin && \
+    mkdir -p services/server/internal/webui/dist/_framework && \
+    if [ ! -f services/server/internal/webui/dist/_framework/blazor.boot.json ]; then \
+      printf '{"entryAssembly":"TinadecDenv.WasmWorker"}\n' > services/server/internal/webui/dist/_framework/blazor.boot.json; \
+    fi
+
+FROM golang:1.25-alpine AS go-builder
+WORKDIR /src/services/server
+COPY services/server/go.mod services/server/go.sum ./
+RUN go mod download
+COPY services/server ./
+COPY --from=ui-builder /src/services/server/internal/webui/dist ./internal/webui/dist
+COPY --from=ui-builder /src/services/server/internal/adminui/dist ./internal/adminui/dist
+ARG DENV_VERSION=0.1.0
+ARG DENV_OFFICIAL_LICENSE_PUBKEY_HEX=""
+RUN LDFLAGS="-s -w -X tinadec.dev/denv/server/cmd/shared.ServerVersion=${DENV_VERSION} -X tinadec.dev/denv/server/internal/license.ProductionBuild=true" && \
+    if [ -n "${DENV_OFFICIAL_LICENSE_PUBKEY_HEX}" ]; then \
+      LDFLAGS="${LDFLAGS} -X tinadec.dev/denv/server/internal/license.PinnedOfficialLicensePubkeyHex=${DENV_OFFICIAL_LICENSE_PUBKEY_HEX}"; \
+    fi && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/denv-selfhost ./cmd/denv-selfhost
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata && \
+    adduser -D -H -u 10001 denv && \
+    mkdir -p /data && chown denv:denv /data
+COPY --from=go-builder /out/denv-selfhost /usr/local/bin/denv-selfhost
+USER denv
+WORKDIR /data
+ENV DENV_LISTEN_ADDR=":8090" \
+    DENV_DATA_DIR="/data" \
+    DENV_OFFICIAL_URL="https://official.tinadec.dev"
+EXPOSE 8090
+VOLUME ["/data"]
+ENTRYPOINT ["/usr/local/bin/denv-selfhost"]

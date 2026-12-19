@@ -1,0 +1,31 @@
+services:
+  denv-selfhost:
+    build:
+      context: ..
+      dockerfile: Dockerfile.selfhost
+    image: ghcr.io/tinadec/denv-selfhost:latest
+    restart: unless-stopped
+    environment:
+      DENV_LISTEN_ADDR: ":8090"
+      DENV_DATA_DIR: /data
+      DENV_PUBLIC_URL: ${DENV_PUBLIC_URL:-http://localhost:8090}
+      # Mandatory Tinadec Official Identity & Registry Hub
+      DENV_OFFICIAL_URL: ${DENV_OFFICIAL_URL:-https://official.tinadec.dev}
+      DENV_LICENSE_PUBKEY_HEX: ${DENV_LICENSE_PUBKEY_HEX:-}
+    volumes:
+      - denv_selfhost_data:/data
+    ports:
+      - "${DENV_HOST_PORT:-8090}:8090"
+
+  # Optional built-in Cloudflare Tunnel profile:
+  #   docker compose -f deploy/docker-compose.selfhost.yml --profile cloudflare up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["cloudflare"]
+    restart: unless-stopped
+    depends_on:
+      - denv-selfhost
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN}
+
+volumes:
+  denv_selfhost_data:
