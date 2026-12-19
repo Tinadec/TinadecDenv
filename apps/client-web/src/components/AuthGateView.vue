@@ -86,7 +86,7 @@ const officialAuthRequired = computed(
   () => Boolean(setupStatus.value?.official_auth_required) && !setupStatus.value?.allow_local_auth,
 )
 const officialHubUrl = computed(() =>
-  (setupStatus.value?.official_url || 'https://official.tinadec.dev').replace(/\/+$/, ''),
+  (setupStatus.value?.official_url || 'https://denv.lincube.top').replace(/\/+$/, ''),
 )
 const officialInviteCode = ref(pendingInviteCode.value ?? '')
 

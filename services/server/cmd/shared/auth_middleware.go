@@ -399,15 +399,16 @@ func (a *authMiddlewareSet) resolveChannelAuth(r *http.Request, requireMembershi
 			if errors.Is(err, auth.ErrInvalidTicketAudience) {
 				return ChannelContext{}, NewHTTPError(http.StatusForbidden, "channel_access_denied", "channel ticket audience mismatch", nil, err)
 			}
-			if a.gate.AllowLocalAuth(ctx) {
-				pLocal, localErr := a.authProv.AuthenticateAccessToken(ctx, tok)
-				if localErr == nil {
-					if pLocal.ChannelID != "" && pLocal.ChannelID != boundCID {
-						return ChannelContext{}, NewHTTPError(http.StatusForbidden, "channel_access_denied", "token channel mismatch", nil, nil)
-					}
-					p = pLocal
-					err = nil
+			// Delegate local-vs-federated gate enforcement to AuthenticateAccessToken:
+			// local password sessions (fam_) remain blocked when AllowLocalAuth == false,
+			// while Tinadec Official / OIDC SSO sessions (fam_sso_) are authorized.
+			pLocal, localErr := a.authProv.AuthenticateAccessToken(ctx, tok)
+			if localErr == nil {
+				if pLocal.ChannelID != "" && pLocal.ChannelID != boundCID {
+					return ChannelContext{}, NewHTTPError(http.StatusForbidden, "channel_access_denied", "token channel mismatch", nil, nil)
 				}
+				p = pLocal
+				err = nil
 			}
 		}
 		if err != nil {

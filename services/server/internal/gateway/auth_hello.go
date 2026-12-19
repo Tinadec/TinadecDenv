@@ -68,14 +68,12 @@ func (h *Hub) handleCtrlHello(
 	if channelID != "" {
 		principal, authErr = h.cfg.AuthProvider.AuthenticateChannelTicket(ctx, req.Token, channelID)
 		if authErr != nil {
-			allowLocal := h.cfg.Store.Mode() == protocol.HostModeOfficialCloud ||
-				(h.cfg.LicenseGate != nil && h.cfg.LicenseGate.AllowLocalAuth(ctx))
-			if allowLocal {
-				if p, err := h.cfg.AuthProvider.AuthenticateAccessToken(ctx, req.Token); err == nil {
-					if p.ChannelID == "" || p.ChannelID == channelID {
-						principal = p
-						authErr = nil
-					}
+			// AuthenticateAccessToken enforces LocalAuthGate for local password sessions (fam_)
+			// while allowing federated Tinadec Official / OIDC SSO sessions (fam_sso_).
+			if p, err := h.cfg.AuthProvider.AuthenticateAccessToken(ctx, req.Token); err == nil {
+				if p.ChannelID == "" || p.ChannelID == channelID {
+					principal = p
+					authErr = nil
 				}
 			}
 		}

@@ -49,7 +49,7 @@ type OfficialConfig struct {
 func loadOfficialConfigFromEnvAndFlags(args []string) (OfficialConfig, error) {
 	cfg := OfficialConfig{
 		ListenAddr:           envOrDefault("DENV_LISTEN_ADDR", ":8091"),
-		PublicURL:            envOrDefault("DENV_PUBLIC_URL", "https://official.tinadec.dev"),
+		PublicURL:            envOrDefault("DENV_PUBLIC_URL", "https://denv.lincube.top"),
 		DataDir:              envOrDefault("DENV_DATA_DIR", "./official-data"),
 		PGDSN:                strings.TrimSpace(os.Getenv("DENV_PG_DSN")),
 		LicensePrivkeyHex:    strings.TrimSpace(os.Getenv("DENV_LICENSE_PRIVATE_KEY_HEX")),

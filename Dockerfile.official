@@ -35,7 +35,7 @@ USER denv
 WORKDIR /data
 ENV DENV_LISTEN_ADDR=":8091" \
     DENV_DATA_DIR="/data" \
-    DENV_PUBLIC_URL="https://official.tinadec.dev"
+    DENV_PUBLIC_URL="https://denv.lincube.top"
 EXPOSE 8091
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/denv-official"]

@@ -24,7 +24,7 @@ import (
 )
 
 // DefaultOfficialURL is the canonical Tinadec Official Identity & Registry Hub URL.
-const DefaultOfficialURL = "https://official.tinadec.dev"
+const DefaultOfficialURL = "https://denv.lincube.top"
 
 // SelfhostConfig configures the denv-selfhost binary.
 type SelfhostConfig struct {

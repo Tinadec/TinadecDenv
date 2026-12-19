@@ -283,10 +283,19 @@ func TestOfficialHubAndSelfhostMandatoryUnifiedIdentity(t *testing.T) {
 		t.Fatalf("expected Bob unified Official user ID %q, got %q", bobOffAuth.User.ID, bobSelfAuth.User.ID)
 	}
 
-	// Verify Bob's /api/v1/auth/me AND /api/v1/auth/refresh succeed even though AllowLocalAuth=false
+	// Verify Bob's /api/v1/auth/me, /api/v1/conversations, /api/v1/ws/ticket, AND /api/v1/auth/refresh
+	// all succeed on an official-bound selfhost even though AllowLocalAuth=false.
 	code, meBody := doTestJSON(t, http.MethodGet, selfhostTS.URL+"/api/v1/auth/me", bobSelfAuth.AccessToken, nil)
 	if code != http.StatusOK {
 		t.Fatalf("bob /auth/me failed: %d %s", code, string(meBody))
+	}
+	code, convBody := doTestJSON(t, http.MethodGet, selfhostTS.URL+"/api/v1/conversations", bobSelfAuth.AccessToken, nil)
+	if code != http.StatusOK || !strings.Contains(string(convBody), "General") {
+		t.Fatalf("bob /conversations failed on fam_sso_ session: %d %s", code, string(convBody))
+	}
+	code, wsBody := doTestJSON(t, http.MethodPost, selfhostTS.URL+"/api/v1/ws/ticket", bobSelfAuth.AccessToken, nil)
+	if code != http.StatusOK {
+		t.Fatalf("bob /ws/ticket failed on fam_sso_ session: %d %s", code, string(wsBody))
 	}
 	code, refBody := doTestJSON(t, http.MethodPost, selfhostTS.URL+"/api/v1/auth/refresh", "", map[string]any{
 		"refresh_token": bobSelfAuth.RefreshToken,

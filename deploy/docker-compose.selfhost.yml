@@ -10,7 +10,7 @@ services:
       DENV_DATA_DIR: /data
       DENV_PUBLIC_URL: ${DENV_PUBLIC_URL:-http://localhost:8090}
       # Mandatory Tinadec Official Identity & Registry Hub
-      DENV_OFFICIAL_URL: ${DENV_OFFICIAL_URL:-https://official.tinadec.dev}
+      DENV_OFFICIAL_URL: ${DENV_OFFICIAL_URL:-https://denv.lincube.top}
       DENV_LICENSE_PUBKEY_HEX: ${DENV_LICENSE_PUBKEY_HEX:-}
     volumes:
       - denv_selfhost_data:/data

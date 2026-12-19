@@ -1,4 +1,4 @@
-{$DENV_OFFICIAL_DOMAIN:official.tinadec.dev} {
+{$DENV_OFFICIAL_DOMAIN:denv.lincube.top} {
 	encode gzip zstd
 	reverse_proxy denv-official:8091
 }
