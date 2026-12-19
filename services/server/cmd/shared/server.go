@@ -41,6 +41,8 @@ type ServerConfig struct {
 	OfficialIssuer      string
 	OfficialJWKS        []auth.JWK
 	EnforceOfficialAuth bool
+	OfficialAuthMode    string
+	GitHubAuth          GitHubAuthConfig
 	DataDir             string
 	ServeWebUI           bool
 	ServeAdminUI         bool
@@ -80,6 +82,9 @@ type Server struct {
 	issuerURL           string
 	officialURL         string
 	enforceOfficialAuth bool
+	officialAuthMode    string
+	githubAuth          GitHubAuthConfig
+	githubStates        *githubOAuthStateStore
 	officialHandoff     *officialHandoffStore
 	licensePrivKey      ed25519.PrivateKey
 	licenseKeyID   string
@@ -299,6 +304,9 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		issuerURL:           cfg.IssuerURL,
 		officialURL:         strings.TrimRight(strings.TrimSpace(cfg.OfficialURL), "/"),
 		enforceOfficialAuth: cfg.EnforceOfficialAuth,
+		officialAuthMode:    strings.TrimSpace(cfg.OfficialAuthMode),
+		githubAuth:          cfg.GitHubAuth,
+		githubStates:        newGitHubOAuthStateStore(),
 		officialHandoff:     newOfficialHandoffStore(),
 		licensePrivKey:      cfg.LicensePrivateKey,
 		licenseKeyID:   licKid,
@@ -389,6 +397,7 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []Ro
 	mux := s.mux
 
 	registerAuthRoutes(mux, s)
+	registerGitHubAuthRoutes(mux, s)
 	registerOfficialSSORoutes(mux, s)
 	registerHubRoutes(mux, s)
 	registerChannelAndIMRoutes(mux, s)

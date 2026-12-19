@@ -76,6 +76,12 @@ const activeServerBaseUrl = computed(() =>
 const isOfficialHub = computed(
   () => setupStatus.value?.host_mode === 'official_cloud' || setupStatus.value?.host_mode === 'official',
 )
+const githubAuthEnabled = computed(
+  () => isOfficialHub.value && Boolean(setupStatus.value?.github_auth_enabled),
+)
+const isOfficialGitHubOnly = computed(
+  () => githubAuthEnabled.value && setupStatus.value?.official_auth_mode === 'github_only',
+)
 const officialAuthRequired = computed(
   () => Boolean(setupStatus.value?.official_auth_required) && !setupStatus.value?.allow_local_auth,
 )
@@ -83,6 +89,24 @@ const officialHubUrl = computed(() =>
   (setupStatus.value?.official_url || 'https://official.tinadec.dev').replace(/\/+$/, ''),
 )
 const officialInviteCode = ref(pendingInviteCode.value ?? '')
+
+function redirectToOfficialGitHubLogin(): void {
+  formError.value = ''
+  const base = (activeServerBaseUrl.value || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '')
+  const handoff = pendingOfficialHandoff.value
+  const params = new URLSearchParams()
+  if (handoff) {
+    params.set('intent', handoff.intent)
+    params.set('return_to', handoff.returnTo)
+    if (handoff.channelId) params.set('channel_id', handoff.channelId)
+    if (handoff.instancePubkeyHex) params.set('instance_pubkey', handoff.instancePubkeyHex)
+    if (handoff.inviteCode) params.set('invite', handoff.inviteCode)
+  } else {
+    params.set('intent', 'web_login')
+    params.set('return_to', typeof window !== 'undefined' ? window.location.origin : base)
+  }
+  window.location.assign(`${base}/api/v1/auth/github/start?${params.toString()}`)
+}
 
 function currentSelfhostReturnUrl(): string {
   if (activeServerBaseUrl.value) return activeServerBaseUrl.value
@@ -1284,8 +1308,83 @@ onMounted(() => {
         </UiButton>
       </div>
 
+      <!-- Official Hub GitHub-Only Unified Tinadec Account Gate -->
+      <div
+        v-else-if="isOfficialGitHubOnly"
+        class="auth-form"
+        data-testid="auth-github-only-panel"
+      >
+        <div class="auth-head-block">
+          <span class="auth-invite-badge">
+            <ShieldCheck :size="12" aria-hidden="true" />
+            <span>{{ copy('Tinadec 官方人工智能账号', 'Tinadec Official AI Account') }}</span>
+          </span>
+          <h1 class="auth-title">
+            {{
+              pendingOfficialHandoff
+                ? copy('使用 GitHub 登录并授权访问', 'Sign in with GitHub to Authorize')
+                : copy('登录或注册 Tinadec 官方账号', 'Sign in or Register with GitHub')
+            }}
+          </h1>
+          <p class="auth-subtitle">
+            {{
+              pendingOfficialHandoff
+                ? copy(
+                    `授权完成后将自动返回 ${pendingOfficialHandoff.returnTo}，密码与 GitHub 密钥不会离开官方中心。`,
+                    `You will return automatically to ${pendingOfficialHandoff.returnTo} once authorized.`,
+                  )
+                : copy(
+                    '一个 Tinadec 官方账号通行 TinadecOffice 桌面端、官方云与所有自部署工作区。首次授权将自动创建账号并同步你的 GitHub 头像。',
+                    'One Tinadec Official account works across TinadecOffice, Official Cloud, and all self-hosted workspaces. First sign-in automatically creates your account and syncs your GitHub avatar.',
+                  )
+            }}
+          </p>
+        </div>
+
+        <div v-if="pendingOfficialHandoff" class="auth-server-banner">
+          <Server :size="12" aria-hidden="true" />
+          <span class="auth-server-url">{{ pendingOfficialHandoff.returnTo }}</span>
+        </div>
+
+        <div v-if="formError || bootError" class="auth-alert auth-alert--error" role="alert" data-testid="auth-github-error">
+          <AlertCircle :size="14" aria-hidden="true" />
+          <span>{{ formError || bootError }}</span>
+        </div>
+
+        <UiButton
+          type="button"
+          variant="default"
+          size="sm"
+          class="auth-submit-btn auth-inline-btn"
+          data-testid="auth-github-login-btn"
+          :disabled="busy"
+          @click="redirectToOfficialGitHubLogin"
+        >
+          <ShieldCheck :size="14" aria-hidden="true" />
+          <span>{{ copy('使用 GitHub 登录 / 注册 Tinadec 账号', 'Continue with GitHub') }}</span>
+        </UiButton>
+      </div>
+
       <!-- Authenticated Gate: Sign In / Register / Invite Join (Official Hub or Enterprise Local Auth) -->
       <div v-else class="auth-tabs-container" data-testid="auth-panel">
+        <div
+          v-if="githubAuthEnabled && !isOfficialGitHubOnly"
+          class="auth-form"
+          data-testid="auth-github-hybrid-bar"
+        >
+          <UiButton
+            type="button"
+            variant="default"
+            size="sm"
+            class="auth-submit-btn auth-inline-btn"
+            data-testid="auth-github-hybrid-btn"
+            :disabled="busy"
+            @click="redirectToOfficialGitHubLogin"
+          >
+            <ShieldCheck :size="14" aria-hidden="true" />
+            <span>{{ copy('使用 GitHub 登录 / 注册 Tinadec 账号', 'Continue with GitHub') }}</span>
+          </UiButton>
+        </div>
         <div
           v-if="isOfficialHub && pendingOfficialHandoff"
           class="auth-alert auth-alert--ok"

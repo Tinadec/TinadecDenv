@@ -56,6 +56,9 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			"official_url":           s.resolvedOfficialURL(ctx),
 			"official_auth_required": s.officialAuthRequired(ctx),
 			"allow_local_auth":       s.allowLocalAuth(ctx),
+			"official_auth_mode":     s.resolvedOfficialAuthMode(),
+			"auth_methods":           s.officialAuthMethods(),
+			"github_auth_enabled":    s.githubAuth.Enabled(),
 		})
 	})
 

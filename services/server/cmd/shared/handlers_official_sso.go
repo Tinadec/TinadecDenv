@@ -22,11 +22,22 @@ import (
 )
 
 const (
-	officialHandoffTTL     = 2 * time.Minute
-	officialIntentSetup    = "setup_bind"
-	officialIntentLogin    = "channel_login"
-	kvKeyOfficialURLMirror = "selfhost_official_url"
+	officialHandoffTTL       = 2 * time.Minute
+	officialIntentSetup      = "setup_bind"
+	officialIntentLogin      = "channel_login"
+	officialIntentWebLogin   = "web_login"
+	officialIntentDesktop    = "desktop_login"
+	kvKeyOfficialURLMirror   = "selfhost_official_url"
 )
+
+func isValidOfficialHandoffIntent(intent string) bool {
+	switch strings.TrimSpace(intent) {
+	case officialIntentSetup, officialIntentLogin, officialIntentWebLogin, officialIntentDesktop:
+		return true
+	default:
+		return false
+	}
+}
 
 type officialHandoffRecord struct {
 	Code              string
@@ -124,20 +135,26 @@ func (s *Server) officialAuthRequired(ctx context.Context) bool {
 }
 
 type officialHandoffExchangeRequest struct {
-	Code              string `json:"code"`
-	Intent            string `json:"intent"`
-	ChannelID         string `json:"channel_id,omitempty"`
-	InstancePubkeyHex string `json:"instance_pubkey_hex,omitempty"`
-	WorkspaceName     string `json:"workspace_name,omitempty"`
-	Description       string `json:"description,omitempty"`
-	EndpointURL       string `json:"endpoint_url,omitempty"`
+	Code              string              `json:"code"`
+	Intent            string              `json:"intent"`
+	ChannelID         string              `json:"channel_id,omitempty"`
+	InstancePubkeyHex string              `json:"instance_pubkey_hex,omitempty"`
+	WorkspaceName     string              `json:"workspace_name,omitempty"`
+	Description       string              `json:"description,omitempty"`
+	EndpointURL       string              `json:"endpoint_url,omitempty"`
+	DeviceID          string              `json:"device_id,omitempty"`
+	DeviceName        string              `json:"device_name,omitempty"`
+	ClientKind        protocol.ClientKind `json:"client_kind,omitempty"`
 }
 
 type officialHandoffExchangeResponse struct {
 	User           protocol.UserDto                 `json:"user"`
 	OfficialIssuer string                           `json:"official_issuer"`
-	ChannelID      string                           `json:"channel_id"`
-	ChannelTicket  string                           `json:"channel_ticket"`
+	AccessToken    string                           `json:"access_token,omitempty"`
+	RefreshToken   string                           `json:"refresh_token,omitempty"`
+	ExpiresIn      int64                            `json:"expires_in,omitempty"`
+	ChannelID      string                           `json:"channel_id,omitempty"`
+	ChannelTicket  string                           `json:"channel_ticket,omitempty"`
 	Channel        *protocol.RegisteredChannelDto   `json:"channel,omitempty"`
 	ChannelSecret  string                           `json:"channel_secret,omitempty"`
 	QuotaTokenJWT  string                           `json:"quota_token_jwt,omitempty"`
@@ -171,13 +188,17 @@ func registerOfficialSSORoutes(mux *http.ServeMux, s *Server) {
 			}
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{
-			"service":            s.serviceName,
-			"mode":               s.mode,
-			"issuer_url":         s.issuerURL,
-			"public_url":         issuer,
-			"jwks_url":           issuer + "/.well-known/jwks.json",
-			"license_pubkey_hex": pubHex,
-			"license_key_id":     s.licenseKeyID,
+			"service":               s.serviceName,
+			"mode":                  s.mode,
+			"issuer_url":            s.issuerURL,
+			"public_url":            issuer,
+			"jwks_url":              issuer + "/.well-known/jwks.json",
+			"license_pubkey_hex":    pubHex,
+			"license_key_id":        s.licenseKeyID,
+			"official_auth_mode":    s.resolvedOfficialAuthMode(),
+			"auth_methods":          s.officialAuthMethods(),
+			"github_auth_enabled":   s.githubAuth.Enabled(),
+			"github_auth_start_url": issuer + "/api/v1/auth/github/start",
 		})
 	})
 
@@ -198,8 +219,8 @@ func registerOfficialSSORoutes(mux *http.ServeMux, s *Server) {
 			return
 		}
 		intent := strings.TrimSpace(req.Intent)
-		if intent != officialIntentSetup && intent != officialIntentLogin {
-			WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "intent must be setup_bind or channel_login", nil, nil))
+		if !isValidOfficialHandoffIntent(intent) {
+			WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "intent must be setup_bind, channel_login, web_login, or desktop_login", nil, nil))
 			return
 		}
 		returnURL, err := validateHandoffReturnURL(req.ReturnTo)
@@ -332,6 +353,37 @@ func registerOfficialSSORoutes(mux *http.ServeMux, s *Server) {
 				ChannelSecret:  regResp.ChannelSecret,
 				QuotaTokenJWT:  quotaJWT,
 				Policy:         pol,
+			})
+			return
+		}
+
+		if intent == officialIntentWebLogin || intent == officialIntentDesktop {
+			devID := strings.TrimSpace(req.DeviceID)
+			devName := strings.TrimSpace(req.DeviceName)
+			clientKind := req.ClientKind
+			if intent == officialIntentDesktop {
+				if devID == "" {
+					devID = "dev_office_desktop"
+				}
+				if devName == "" {
+					devName = "TinadecOffice Desktop"
+				}
+				if !clientKind.Valid() {
+					clientKind = protocol.ClientKindDesktopAot
+				}
+			}
+			authResp, aErr := s.builtInAuth.IssueOfficialSSOSession(r.Context(), userRec, devID, devName, clientKind, "")
+			if aErr != nil {
+				WriteProblemDetails(w, r, aErr)
+				return
+			}
+			s.recordSessionClientInfo(r, authResp.AccessToken)
+			WriteJSON(w, http.StatusOK, officialHandoffExchangeResponse{
+				User:           authResp.User,
+				OfficialIssuer: s.issuerURL,
+				AccessToken:    authResp.AccessToken,
+				RefreshToken:   authResp.RefreshToken,
+				ExpiresIn:      authResp.ExpiresIn,
 			})
 			return
 		}

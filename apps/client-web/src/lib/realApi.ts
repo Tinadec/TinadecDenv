@@ -35,6 +35,9 @@ export interface SetupStatusDto {
   official_url?: string
   official_auth_required?: boolean
   allow_local_auth?: boolean
+  official_auth_mode?: string
+  auth_methods?: string[]
+  github_auth_enabled?: boolean
 }
 
 export interface ChannelPreviewDto {
@@ -484,6 +487,24 @@ export function postAuthOfficialExchange(
       device_name: DEVICE_NAME,
       client_kind: 'pwa_wasm',
       ...payload,
+    },
+  })
+}
+
+export function postOfficialWebHandoffExchange(
+  code: string,
+  baseUrl?: string,
+): Promise<OfficialAuthExchangeResponse> {
+  return requestJson<OfficialAuthExchangeResponse>('/api/v1/official/handoff/exchange', {
+    method: 'POST',
+    auth: false,
+    baseUrl: baseUrl ?? '',
+    body: {
+      code,
+      intent: 'web_login',
+      device_id: deviceId(),
+      device_name: DEVICE_NAME,
+      client_kind: 'pwa_wasm',
     },
   })
 }

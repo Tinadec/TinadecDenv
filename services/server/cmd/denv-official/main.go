@@ -35,6 +35,8 @@ type OfficialConfig struct {
 	LicensePrivkeyPEM    string
 	LicensePrivkeyFile   string
 	LicenseKeyID         string
+	OfficialAuthMode     string
+	GitHubAuth           shared.GitHubAuthConfig
 	TLSCertFile          string
 	TLSKeyFile           string
 	OriginPatterns       []string
@@ -54,6 +56,12 @@ func loadOfficialConfigFromEnvAndFlags(args []string) (OfficialConfig, error) {
 		LicensePrivkeyPEM:    strings.TrimSpace(os.Getenv("DENV_LICENSE_PRIVATE_KEY_PEM")),
 		LicensePrivkeyFile:   strings.TrimSpace(os.Getenv("DENV_LICENSE_PRIVATE_KEY_FILE")),
 		LicenseKeyID:         envOrDefault("DENV_LICENSE_KEY_ID", "official_license_1"),
+		OfficialAuthMode:     strings.TrimSpace(os.Getenv("DENV_OFFICIAL_AUTH_MODE")),
+		GitHubAuth: shared.GitHubAuthConfig{
+			ClientID:     strings.TrimSpace(os.Getenv("DENV_GITHUB_CLIENT_ID")),
+			ClientSecret: strings.TrimSpace(os.Getenv("DENV_GITHUB_CLIENT_SECRET")),
+			CallbackURL:  strings.TrimSpace(os.Getenv("DENV_GITHUB_CALLBACK_URL")),
+		},
 		TLSCertFile:          strings.TrimSpace(os.Getenv("DENV_TLS_CERT_FILE")),
 		TLSKeyFile:           strings.TrimSpace(os.Getenv("DENV_TLS_KEY_FILE")),
 		OriginPatterns:       splitCSV(os.Getenv("DENV_CORS_ORIGINS")),
@@ -73,6 +81,10 @@ func loadOfficialConfigFromEnvAndFlags(args []string) (OfficialConfig, error) {
 	fs.StringVar(&cfg.LicensePrivkeyPEM, "license-privkey-pem", cfg.LicensePrivkeyPEM, "Official Ed25519 license signing private key (PEM)")
 	fs.StringVar(&cfg.LicensePrivkeyFile, "license-privkey-file", cfg.LicensePrivkeyFile, "Path to Official Ed25519 license signing private key file")
 	fs.StringVar(&cfg.LicenseKeyID, "license-key-id", cfg.LicenseKeyID, "Official Ed25519 license signing key id (kid)")
+	fs.StringVar(&cfg.OfficialAuthMode, "auth-mode", cfg.OfficialAuthMode, "Official auth mode: github_only (default when GitHub configured), hybrid, or password")
+	fs.StringVar(&cfg.GitHubAuth.ClientID, "github-client-id", cfg.GitHubAuth.ClientID, "GitHub App / OAuth App Client ID")
+	fs.StringVar(&cfg.GitHubAuth.ClientSecret, "github-client-secret", cfg.GitHubAuth.ClientSecret, "GitHub App / OAuth App Client Secret")
+	fs.StringVar(&cfg.GitHubAuth.CallbackURL, "github-callback-url", cfg.GitHubAuth.CallbackURL, "Optional explicit GitHub OAuth callback URL")
 	fs.StringVar(&cfg.TLSCertFile, "tls-cert-file", cfg.TLSCertFile, "TLS certificate PEM file")
 	fs.StringVar(&cfg.TLSKeyFile, "tls-key-file", cfg.TLSKeyFile, "TLS private key PEM file")
 	fs.StringVar(&corsCSV, "cors-origins", strings.Join(cfg.OriginPatterns, ","), "Comma-separated CORS origin patterns")
@@ -135,6 +147,8 @@ func NewOfficialServer(ctx context.Context, cfg OfficialConfig, exts shared.Exte
 		IssuerURL:            strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		LicensePrivateKey:    licPriv,
 		LicenseKeyID:         cfg.LicenseKeyID,
+		OfficialAuthMode:     cfg.OfficialAuthMode,
+		GitHubAuth:           cfg.GitHubAuth,
 		DataDir:              cfg.DataDir,
 		ServeWebUI:           true,
 		ServeAdminUI:         false,

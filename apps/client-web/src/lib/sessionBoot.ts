@@ -16,6 +16,7 @@ import {
   getSetupStatus,
   postAuthOfficialExchange,
   postAuthRefresh,
+  postOfficialWebHandoffExchange,
   postSetupOfficialBind,
   previewInvite,
   type AuthMeResponse,
@@ -111,7 +112,7 @@ export function readOfficialHandoffFromUrl(): PendingOfficialHandoff | null {
 
 export function readOfficialCallbackFromUrl(): {
   code: string
-  intent: 'setup_bind' | 'channel_login'
+  intent: 'setup_bind' | 'channel_login' | 'web_login' | 'desktop_login'
   inviteCode?: string
 } | null {
   if (typeof window === 'undefined') return null
@@ -119,8 +120,14 @@ export function readOfficialCallbackFromUrl(): {
   const code = params.get('official_code')?.trim() || ''
   if (!code) return null
   const rawIntent = params.get('official_intent')?.trim()
-  const intent: 'setup_bind' | 'channel_login' =
-    rawIntent === 'setup_bind' ? 'setup_bind' : 'channel_login'
+  const intent: 'setup_bind' | 'channel_login' | 'web_login' | 'desktop_login' =
+    rawIntent === 'setup_bind'
+      ? 'setup_bind'
+      : rawIntent === 'web_login'
+        ? 'web_login'
+        : rawIntent === 'desktop_login'
+          ? 'desktop_login'
+          : 'channel_login'
   return {
     code,
     intent,
@@ -360,11 +367,19 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
       }
     }
 
-    // Handle one-time Official Hub callback (`?official_code=ohc_...`) returning to SelfHost.
+    // Handle one-time Official Hub callback (`?official_code=ohc_...`) returning to SelfHost or Official Web.
     if (officialCallbackFromUrl) {
       clearOfficialQueryParams()
       try {
-        if (officialCallbackFromUrl.intent === 'setup_bind' && !status.initialized) {
+        if (officialCallbackFromUrl.intent === 'web_login') {
+          const webRes = await postOfficialWebHandoffExchange(
+            officialCallbackFromUrl.code,
+            targetBaseUrl,
+          )
+          if (webRes.access_token && webRes.refresh_token && webRes.user?.id) {
+            session.saveAuth(webRes.access_token, webRes.refresh_token, webRes.user.id)
+          }
+        } else if (officialCallbackFromUrl.intent === 'setup_bind' && !status.initialized) {
           const draft = consumePendingOfficialSetup()
           const bindRes = await postSetupOfficialBind(
             {

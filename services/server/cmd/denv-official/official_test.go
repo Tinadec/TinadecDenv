@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"tinadec.dev/denv/server/cmd/shared"
@@ -300,5 +302,179 @@ func TestOfficialHubAndSelfhostMandatoryUnifiedIdentity(t *testing.T) {
 	}
 	if pol.State != protocol.LicenseStateActive || pol.AllowLocalAuth {
 		t.Fatalf("unexpected post-heartbeat policy: %+v", pol)
+	}
+}
+
+func TestOfficialGitHubOnlyAuthAndDesktopLoopbackFlow(t *testing.T) {
+	t.Setenv("DENV_RTC_LOOPBACK_ONLY", "1")
+	ctx := context.Background()
+
+	// Mock GitHub OAuth + REST API server
+	currentLogin := "octocat"
+	currentAvatar := "https://avatars.githubusercontent.com/u/424242?v=1"
+	ghMux := http.NewServeMux()
+	ghMux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.FormValue("client_id") != "gh_client_test" || r.FormValue("client_secret") != "gh_secret_test" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		shared.WriteJSON(w, http.StatusOK, map[string]any{
+			"access_token": "ghu_mock_secret_token",
+			"token_type":   "bearer",
+		})
+	})
+	ghMux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ghu_mock_secret_token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		shared.WriteJSON(w, http.StatusOK, map[string]any{
+			"id":         424242,
+			"login":      currentLogin,
+			"name":       "Octo Cat",
+			"email":      "",
+			"avatar_url": currentAvatar,
+			"html_url":   "https://github.com/" + currentLogin,
+		})
+	})
+	ghMux.HandleFunc("GET /user/emails", func(w http.ResponseWriter, r *http.Request) {
+		shared.WriteJSON(w, http.StatusOK, []map[string]any{
+			{"email": "octo@tinadec.dev", "primary": true, "verified": true},
+		})
+	})
+	ghTS := httptest.NewServer(ghMux)
+	t.Cleanup(ghTS.Close)
+
+	offSrv, offStore, _, err := NewOfficialServer(ctx, OfficialConfig{
+		ListenAddr:       "127.0.0.1:0",
+		PublicURL:        "https://official.tinadec.test",
+		DataDir:          t.TempDir(),
+		OfficialAuthMode: "github_only",
+		GitHubAuth: shared.GitHubAuthConfig{
+			ClientID:     "gh_client_test",
+			ClientSecret: "gh_secret_test",
+			AuthorizeURL: ghTS.URL + "/login/oauth/authorize",
+			TokenURL:     ghTS.URL + "/login/oauth/access_token",
+			APIBaseURL:   ghTS.URL,
+		},
+	}, shared.NewM3Extensions(shared.WithM3Config(shared.M3Config{
+		DisableDefaultSTUN: true, IncludeLoopback: true, LoopbackOnly: true,
+	})))
+	if err != nil {
+		t.Fatalf("NewOfficialServer: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = offSrv.Close()
+		_ = offStore.Close()
+	})
+	offTS := httptest.NewServer(offSrv.Handler())
+	t.Cleanup(offTS.Close)
+
+	// 1. Password registration and login MUST be rejected in github_only mode
+	code, regReject := doTestJSON(t, http.MethodPost, offTS.URL+"/api/v1/auth/register", "", map[string]any{
+		"handle": "bypass", "email": "bypass@example.com", "password": "Password123!",
+	})
+	if code != http.StatusForbidden || !strings.Contains(string(regReject), "github_auth_required") {
+		t.Fatalf("expected 403 github_auth_required on register, got %d %s", code, string(regReject))
+	}
+	code, loginReject := doTestJSON(t, http.MethodPost, offTS.URL+"/api/v1/auth/login", "", map[string]any{
+		"identifier": "bypass", "password": "Password123!",
+	})
+	if code != http.StatusForbidden || !strings.Contains(string(loginReject), "github_auth_required") {
+		t.Fatalf("expected 403 github_auth_required on login, got %d %s", code, string(loginReject))
+	}
+
+	// 2. Setup status advertises github_only and auth_methods=["github"]
+	code, stBody := doTestJSON(t, http.MethodGet, offTS.URL+"/api/v1/setup/status", "", nil)
+	if code != http.StatusOK || !strings.Contains(string(stBody), `"github_auth_enabled":true`) || !strings.Contains(string(stBody), `"official_auth_mode":"github_only"`) {
+		t.Fatalf("unexpected setup/status: %d %s", code, string(stBody))
+	}
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	runGitHubDesktopLogin := func() (string, protocol.UserDto) {
+		startURL := offTS.URL + "/api/v1/auth/github/start?intent=desktop_login&return_to=" + url.QueryEscape("http://127.0.0.1:45678/auth/callback")
+		resp, err := noRedirect.Get(startURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("expected 302 from github/start, got %d", resp.StatusCode)
+		}
+		locU, err := url.Parse(resp.Header.Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := locU.Query().Get("state")
+		if state == "" {
+			t.Fatalf("missing state in redirect: %s", locU.String())
+		}
+
+		cbResp, err := noRedirect.Get(offTS.URL + "/api/v1/auth/github/callback?code=gh_code_1&state=" + url.QueryEscape(state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = cbResp.Body.Close()
+		if cbResp.StatusCode != http.StatusFound {
+			t.Fatalf("expected 302 from github/callback, got %d", cbResp.StatusCode)
+		}
+		retU, err := url.Parse(cbResp.Header.Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ohc := retU.Query().Get("official_code")
+		if !strings.HasPrefix(ohc, "ohc_") || retU.Query().Get("official_intent") != "desktop_login" {
+			t.Fatalf("unexpected loopback callback redirect: %s", retU.String())
+		}
+
+		exCode, exBody := doTestJSON(t, http.MethodPost, offTS.URL+"/api/v1/official/handoff/exchange", "", map[string]any{
+			"code":        ohc,
+			"intent":      "desktop_login",
+			"device_id":   "dev_office_1",
+			"device_name": "TinadecOffice Windows",
+		})
+		if exCode != http.StatusOK {
+			t.Fatalf("desktop_login handoff exchange failed: %d %s", exCode, string(exBody))
+		}
+		var exResp struct {
+			AccessToken  string           `json:"access_token"`
+			RefreshToken string           `json:"refresh_token"`
+			User         protocol.UserDto `json:"user"`
+		}
+		if err := json.Unmarshal(exBody, &exResp); err != nil {
+			t.Fatal(err)
+		}
+		if exResp.AccessToken == "" || exResp.RefreshToken == "" {
+			t.Fatalf("expected official access & refresh tokens: %s", string(exBody))
+		}
+		if strings.Contains(string(exBody), "ghu_mock_secret_token") {
+			t.Fatalf("GitHub access token MUST NEVER leak into official exchange response")
+		}
+		return exResp.AccessToken, exResp.User
+	}
+
+	// 3. First GitHub login creates Tinadec usr_* with raw GitHub avatar_url
+	tok1, user1 := runGitHubDesktopLogin()
+	if user1.AvatarURL != "https://avatars.githubusercontent.com/u/424242?v=1" || user1.Email != "octo@tinadec.dev" {
+		t.Fatalf("unexpected GitHub-synced user1: %+v", user1)
+	}
+	code, meBody := doTestJSON(t, http.MethodGet, offTS.URL+"/api/v1/auth/me", tok1, nil)
+	if code != http.StatusOK {
+		t.Fatalf("official /auth/me failed: %d %s", code, string(meBody))
+	}
+
+	// 4. Second GitHub login after renaming handle & changing avatar hits SAME usr_* and refreshes avatar_url
+	currentLogin = "octocat_renamed"
+	currentAvatar = "https://avatars.githubusercontent.com/u/424242?v=2"
+	_, user2 := runGitHubDesktopLogin()
+	if user2.ID != user1.ID {
+		t.Fatalf("permanent GitHub numeric ID must map to same usr_*: got %q want %q", user2.ID, user1.ID)
+	}
+	if user2.AvatarURL != currentAvatar {
+		t.Fatalf("expected synced raw GitHub avatar_url %q, got %q", currentAvatar, user2.AvatarURL)
 	}
 }
