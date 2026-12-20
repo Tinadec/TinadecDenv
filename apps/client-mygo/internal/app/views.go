@@ -2,167 +2,395 @@ package app
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 
 	tinadecui "github.com/Tinadec/TinadecUI/mygo"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"tinadec.dev/denv/go-sdk/protocol"
-	"tinadec.dev/denv/go-sdk/sdk"
 )
 
-var (
-	iconKanban   = tinadecui.ParseIcon(`<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 7v7"/><path d="M12 7v4"/><path d="M16 7v9"/>`)
-	iconContacts = tinadecui.ParseIcon(`<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>`)
-	iconBot      = tinadecui.ParseIcon(`<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>`)
-	iconPhone    = tinadecui.ParseIcon(`<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>`)
-)
-
-// Render mounts the entire reactive TinadecDenv Native UI inside a MyGo ui.View.
+// Render mounts the entire reactive TinadecDenv Native UI inside a MyGo ui.View,
+// wrapped in our custom frameless in-window titlebar & monochrome window controls.
 func (m *AppModel) Render() {
 	c := ui.Current()
 	ui.DynamicOn(m.Rev.Get, func(int) {
 		tokens := tinadecui.TokensFor(m.ThemeMode, tinadecui.AccentZinc)
 		tinadecui.ApplyTheme(c, tokens)
 
-		if !m.Authenticated {
-			m.renderAuthGate(c, tokens)
-			return
-		}
-		if m.MobileMode {
-			m.renderMobileShell(c, tokens)
-			return
-		}
-		m.renderDesktopShell(c, tokens)
+		ui.Column().Style(
+			style.Width(style.Fill),
+			style.Height(style.Fill),
+			style.Background(tokens.Canvas),
+		).Children(func() {
+			// Custom frameless in-window TitleBar on desktop (never OS native chrome)
+			if runtime.GOOS != "ios" && runtime.GOOS != "android" {
+				m.renderCustomWindowTitleBar(c, tokens)
+			}
+
+			ui.Column().Style(
+				style.Width(style.Fill),
+				style.Grow(1),
+				style.MinHeight(0),
+			).Children(func() {
+				if !m.Authenticated {
+					m.renderOfficialLanding(c, tokens)
+					return
+				}
+				if m.MobileMode {
+					m.renderMobileShell(c, tokens)
+					return
+				}
+				m.renderDesktopShell(c, tokens)
+			})
+		})
 	})
 }
 
-func (m *AppModel) renderAuthGate(c *ui.Context, t tinadecui.Tokens) {
-	ui.Column().Style(
-		style.Width(style.Fill),
-		style.Height(style.Fill),
-		style.Background(t.Canvas),
+// renderBrandMark draws the official Tinadec Glasses SVG + TinadecCalligraphy SVG + Denv pill.
+func renderBrandMark(c *ui.Context, t tinadecui.Tokens, height float32, showBadge bool) {
+	glassesW := height * (453.04 / 350.0)
+	wordmarkH := height * 0.88
+	wordmarkW := wordmarkH * (1383.75 / 300.0)
+
+	ui.Row().Style(
 		style.Align(style.Center),
-		style.Justify(style.Center),
-		style.Padding(tinadecui.Space(5)),
+		style.Gap(tinadecui.Space(2)),
+		style.Shrink(0),
 	).Children(func() {
-		ui.ScrollView().Style(
-			style.Width(460),
-			style.MaxWidth(style.Fill),
-		).Children(func() {
-			ui.Column().Style(
-				style.Width(style.Fill),
-				style.Padding(tinadecui.Space(6)),
-				style.Gap(tinadecui.Space(4)),
-				style.Radius(tinadecui.RadiusIsland),
-				style.Background(t.Panel),
+		ui.Icon(BrandGlassesSVG).Style(
+			style.Width(glassesW),
+			style.Height(height),
+			style.TextColor(t.TextPrimary),
+			style.Shrink(0),
+		)
+		ui.Icon(BrandCalligraphySVG).Style(
+			style.Width(wordmarkW),
+			style.Height(wordmarkH),
+			style.TextColor(t.TextPrimary),
+			style.Shrink(0),
+		)
+		if showBadge {
+			ui.Box().Style(
+				style.Padding(2, 7),
+				style.Radius(tinadecui.RadiusPill),
+				style.Background(t.Raised),
 				style.BorderWidth(1),
 				style.BorderColor(t.BorderCard),
 			).Children(func() {
-				// Header row
-				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(3))).Children(func() {
-					tinadecui.AvatarWith(c, tinadecui.AvatarProps{Name: "TD", Size: 38, Solid: true})
-					ui.Column().Style(style.Grow(1), style.Gap(2)).Children(func() {
-						ui.Text("TinadecDenv").Style(
-							style.FontSize(t.Type.PageTitle-4),
-							style.FontWeight(style.Bold),
-							style.TextColor(t.TextPrimary),
-						)
-						ui.Text("纯 Go MyGo 原生全平台客户端").Style(
-							style.FontSize(t.Type.Meta),
-							style.TextColor(t.TextMuted),
-						)
-					})
-					tinadecui.IconButton(c, tinadecui.IconMoon, "切换浅色/深色主题", m.ToggleTheme)
-					tinadecui.IconButton(c, iconPhone, "切换桌面/手机布局预览", m.ToggleMobilePreview)
-				})
+				ui.Text("Denv").Style(
+					style.FontSize(10.5),
+					style.FontWeight(style.Semibold),
+					style.TextColor(t.TextSecondary),
+				)
+			})
+		}
+	})
+}
 
-				// Preset server entries
-				ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
-					ui.Text("1. 选择预设服务器入口").Style(
-						style.FontSize(t.Type.Compact),
-						style.FontWeight(style.Semibold),
+// renderCustomWindowTitleBar renders an immersive in-window monochrome titlebar
+// with native drag region + brand identity + custom Minimize / Maximize / Close controls.
+func (m *AppModel) renderCustomWindowTitleBar(c *ui.Context, t tinadecui.Tokens) {
+	bar := ui.Row().Style(
+		style.Width(style.Fill),
+		style.Height(40),
+		style.Padding(0, tinadecui.Space(2), 0, tinadecui.Space(3)),
+		style.Align(style.Center),
+		style.Gap(tinadecui.Space(2)),
+		style.Background(t.Canvas),
+		style.Shrink(0),
+	)
+
+	bar.Children(func() {
+		// Left brand identity (draggable)
+		ui.Row().Style(
+			style.Align(style.Center),
+			style.Gap(tinadecui.Space(2)),
+			style.Height(style.Fill),
+		).DragWindow().Children(func() {
+			renderBrandMark(c, t, 17, true)
+			if m.Authenticated {
+				ui.Box().Style(
+					style.Padding(2, 8),
+					style.Radius(tinadecui.RadiusPill),
+					style.Background(t.Panel),
+					style.BorderWidth(1),
+					style.BorderColor(t.BorderCard),
+				).Children(func() {
+					ui.Text(m.ActiveChannelName()).Style(
+						style.FontSize(11),
+						style.FontWeight(style.Medium),
+						style.TextColor(t.TextSecondary),
+						style.MaxLines(1),
+					)
+				})
+			}
+		})
+
+		// Flexible drag area across center of window
+		ui.Box().Style(style.Grow(1), style.Height(style.Fill)).DragWindow()
+
+		// Subtle utility toggles
+		themeIcon := tinadecui.IconMoon
+		if m.ThemeMode.IsDark() {
+			themeIcon = tinadecui.IconSun
+		}
+		m.renderTitleBarBtn(c, t, themeIcon, "切换浅色/深色主题", false, m.ToggleTheme)
+		m.renderTitleBarBtn(c, t, iconPhone, "切换手机/桌面布局预览", false, m.ToggleMobilePreview)
+
+		// Custom in-window window controls (Minimize / Maximize-Restore / Close)
+		if m.windowControls != nil {
+			ui.Box().Style(
+				style.Width(1),
+				style.Height(14),
+				style.Background(t.BorderMuted),
+				style.Margin(0, 4),
+			)
+			m.renderTitleBarBtn(c, t, iconWinMinimize, "最小化", false, func() {
+				if m.windowControls.Minimize != nil {
+					m.windowControls.Minimize()
+				}
+			})
+			maxIcon := iconWinMaximize
+			maxTip := "最大化"
+			if m.windowControls.IsMaximized != nil && m.windowControls.IsMaximized() {
+				maxIcon = iconWinRestore
+				maxTip = "还原窗口"
+			}
+			m.renderTitleBarBtn(c, t, maxIcon, maxTip, false, func() {
+				if m.windowControls.ToggleMax != nil {
+					m.windowControls.ToggleMax()
+					m.bumpLocked()
+				}
+			})
+			m.renderTitleBarBtn(c, t, iconWinClose, "关闭", true, func() {
+				if m.windowControls.Close != nil {
+					m.windowControls.Close()
+				}
+			})
+		}
+	})
+}
+
+func (m *AppModel) renderTitleBarBtn(
+	c *ui.Context,
+	t tinadecui.Tokens,
+	icon *ui.SVG,
+	tip string,
+	danger bool,
+	onClick func(),
+) {
+	hoverBG := t.Hover
+	hoverFG := t.TextPrimary
+	if danger {
+		hoverBG = t.Danger
+		hoverFG = t.DangerText
+	}
+	ui.Box().
+		Style(
+			style.Width(30),
+			style.Height(28),
+			style.Radius(tinadecui.RadiusControl),
+			style.Align(style.Center),
+			style.Justify(style.Center),
+			style.Cursor(style.CursorPointer),
+			style.TextColor(t.TextSecondary),
+			style.Hover(style.Background(hoverBG), style.TextColor(hoverFG)),
+		).
+		Role(ui.RoleButton).
+		Label(tip).
+		Tooltip(tip).
+		Focusable().
+		OnClick(onClick).
+		Children(func() {
+			ui.Icon(icon).Style(style.Width(13), style.Height(13))
+		})
+}
+
+// renderOfficialLanding mirrors web OfficialLandingPage.vue:
+// Pure Tinadec brand identity + GitHub-only Official Hub sign-in.
+// Self-hosted servers are NEVER entered here; they are entered strictly after
+// Official GitHub login through the Official Hub unified identity handoff.
+func (m *AppModel) renderOfficialLanding(c *ui.Context, t tinadecui.Tokens) {
+	ui.ScrollView().Style(
+		style.Width(style.Fill),
+		style.Height(style.Fill),
+		style.Background(t.Canvas),
+	).Children(func() {
+		ui.Column().Style(
+			style.Width(style.Fill),
+			style.Align(style.Center),
+			style.Padding(tinadecui.Space(8), tinadecui.Space(5), tinadecui.Space(10)),
+			style.Gap(tinadecui.Space(6)),
+		).Children(func() {
+			// Hero block (mirrors OfficialLandingPage.vue)
+			ui.Column().Style(
+				style.Width(720),
+				style.MaxWidth(style.Fill),
+				style.Align(style.Center),
+				style.Gap(tinadecui.Space(4)),
+			).Children(func() {
+				// Ecosystem eyebrow badge
+				ui.Row().Style(
+					style.Align(style.Center),
+					style.Gap(tinadecui.Space(2)),
+					style.Padding(5, 14),
+					style.Radius(tinadecui.RadiusPill),
+					style.Background(t.Panel),
+					style.BorderWidth(1),
+					style.BorderColor(t.BorderCard),
+				).Children(func() {
+					tinadecui.StatusDot(c, tinadecui.ToneSuccess)
+					ui.Text("TinadecDenv / TinadecOffice / TinadecTerminal 一体化协作生态").Style(
+						style.FontSize(12),
+						style.FontWeight(style.Medium),
 						style.TextColor(t.TextSecondary),
 					)
-					ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
-						for _, p := range sdk.DefaultPresets() {
-							p := p
-							active := strings.TrimRight(m.ServerInput.Peek(), "/") == p.URL
-							variant := tinadecui.ButtonSecondary
-							if active {
-								variant = tinadecui.ButtonPrimary
-							}
-							icon := tinadecui.IconCloud
-							if p.ID == "local" {
-								icon = tinadecui.IconTerminal
-							}
-							tinadecui.ButtonWith(c, p.Label, tinadecui.ButtonOptions{
-								Variant: variant,
-								Size:    tinadecui.SizeSM,
-								Icon:    icon,
-								OnClick: func() { m.SelectPreset(p.URL) },
+				})
+
+				// Large official brand emblem
+				ui.Box().Style(style.Padding(tinadecui.Space(2), 0, 0)).Children(func() {
+					renderBrandMark(c, t, 34, true)
+				})
+
+				// Editorial Hero Title
+				titleSize := float32(34)
+				if m.MobileMode {
+					titleSize = 24
+				}
+				ui.Text("人机协同的新一代工作空间").Style(
+					style.FontSize(titleSize),
+					style.FontWeight(style.Bold),
+					style.TextColor(t.TextPrimary),
+					style.TextAlign(style.Center),
+				)
+
+				ui.Text("面向人类团队与 AI 伙伴的统一原生客户端。使用 GitHub 登录 Tinadec 官方账号即可进入云工作区，并通过官方通道安全授权接入你的所有自部署实例。").Style(
+					style.FontSize(14),
+					style.TextColor(t.TextSecondary),
+					style.TextAlign(style.Center),
+					style.MaxWidth(580),
+				)
+
+				// Primary GitHub Sign-In Action Area (Official GitHub Only)
+				ui.Column().Style(
+					style.Align(style.Center),
+					style.Gap(tinadecui.Space(3)),
+					style.Padding(tinadecui.Space(2), 0),
+				).Children(func() {
+					if m.AuthPending {
+						ui.Column().Style(
+							style.Width(420),
+							style.MaxWidth(style.Fill),
+							style.Padding(tinadecui.Space(4)),
+							style.Gap(tinadecui.Space(3)),
+							style.Align(style.Center),
+							style.Radius(tinadecui.RadiusIsland),
+							style.Background(t.Panel),
+							style.BorderWidth(1),
+							style.BorderColor(t.BorderCard),
+						).Children(func() {
+							tinadecui.Badge(c, "等待浏览器完成 GitHub 授权", tinadecui.ToneInfo)
+							ui.Text("请在刚刚打开的浏览器窗口中完成 GitHub 授权，客户端将自动接收官方凭证并进入工作区。").Style(
+								style.FontSize(12.5),
+								style.TextColor(t.TextSecondary),
+								style.TextAlign(style.Center),
+							)
+							ui.Row().Style(style.Gap(tinadecui.Space(2))).Children(func() {
+								tinadecui.ButtonWith(c, "重新打开浏览器", tinadecui.ButtonOptions{
+									Variant: tinadecui.ButtonPrimary,
+									Size:    tinadecui.SizeSM,
+									Icon:    tinadecui.IconExternalLink,
+									OnClick: func() { m.openExternalURL(c, m.AuthPendingURL) },
+								})
+								tinadecui.ButtonWith(c, "取消", tinadecui.ButtonOptions{
+									Variant: tinadecui.ButtonGhost,
+									Size:    tinadecui.SizeSM,
+									OnClick: m.CancelGitHubLogin,
+								})
 							})
-						}
-					})
-				})
-
-				// Server URL + Probe
-				ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
-					ui.Text("2. 服务端地址").Style(
-						style.FontSize(t.Type.Compact),
-						style.FontWeight(style.Semibold),
-						style.TextColor(t.TextSecondary),
-					)
-					ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2)), style.Align(style.Center)).Children(func() {
-						ui.TextInput(m.ServerInput).
-							Placeholder("https://denv.lincube.top 或 http://127.0.0.1:8090").
-							Style(style.Grow(1), style.Height(36))
-						tinadecui.ButtonWith(c, "检测连通性", tinadecui.ButtonOptions{
-							Variant: tinadecui.ButtonOutline,
-							Size:    tinadecui.SizeSM,
-							Icon:    tinadecui.IconActivity,
-							OnClick: func() { m.ProbeServerAsync(m.ServerInput.Peek()) },
 						})
-					})
-					if m.StatusMessage != "" {
+					} else {
+						tinadecui.ButtonWith(c, "使用 GitHub 登录 Tinadec", tinadecui.ButtonOptions{
+							Variant: tinadecui.ButtonPrimary,
+							Size:    tinadecui.SizeLG,
+							Icon:    GitHubMarkSVG,
+							OnClick: func() { m.StartOfficialGitHubLogin(c) },
+						})
+						ui.Text("官方统一认证通道：" + m.officialURL + " · 自部署实例请在登录后由官方通道一键接入").Style(
+							style.FontSize(11.5),
+							style.TextColor(t.TextMuted),
+							style.TextAlign(style.Center),
+						)
+					}
+
+					if m.StatusMessage != "" && !m.AuthPending {
 						tinadecui.Badge(c, m.StatusMessage, tinadecui.ToneSuccess)
 					}
 					if m.ErrorMessage != "" {
 						tinadecui.Badge(c, m.ErrorMessage, tinadecui.ToneDanger)
 					}
 				})
-
-				// Credentials
-				ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
-					ui.Text("3. 登录账号").Style(
-						style.FontSize(t.Type.Compact),
-						style.FontWeight(style.Semibold),
-						style.TextColor(t.TextSecondary),
-					)
-					ui.TextInput(m.IdentInput).
-						Placeholder("用户名或邮箱").
-						Style(style.Width(style.Fill), style.Height(36))
-					ui.TextInput(m.PasswordInput).
-						Password(true).
-						Placeholder("密码").
-						OnSubmit(m.SignInAsync).
-						Style(style.Width(style.Fill), style.Height(36))
-				})
-
-				// Submit CTA
-				label := "登录并进入协作空间"
-				if m.Busy {
-					label = "正在登录…"
-				}
-				tinadecui.ButtonWith(c, label, tinadecui.ButtonOptions{
-					Variant:   tinadecui.ButtonPrimary,
-					Size:      tinadecui.SizeLG,
-					FullWidth: true,
-					Disabled:  m.Busy,
-					OnClick:   m.SignInAsync,
-				})
 			})
+
+			// 3 Feature Pillars matching OfficialLandingPage.vue monochrome card language
+			if m.MobileMode {
+				ui.Column().Style(
+					style.Width(style.Fill),
+					style.MaxWidth(420),
+					style.Gap(tinadecui.Space(3)),
+				).Children(func() {
+					m.renderLandingCard(c, t, tinadecui.IconShield, "官方统一身份认证", "仅通过 GitHub 绑定 Tinadec 官方身份，接入任意自部署实例均签发一次性官方凭证，零密码泄露。")
+					m.renderLandingCard(c, t, iconKanban, "每频道 Agent 任务看板", "聊天流与 Agent 实时执行看板一键切换，审批门禁卡片直接拍板，进度全透明。")
+					m.renderLandingCard(c, t, iconPhone, "桌面浮岛与手机底部 Tab", "纯 Go GPU 原生直绘，零 Electron 冗余内存，桌面沉浸无边框、手机单手底部导航。")
+				})
+			} else {
+				ui.Row().Style(
+					style.Width(860),
+					style.MaxWidth(style.Fill),
+					style.Gap(tinadecui.Space(3)),
+				).Children(func() {
+					m.renderLandingCard(c, t, tinadecui.IconShield, "官方统一身份认证", "仅通过 GitHub 绑定 Tinadec 官方身份，接入任意自部署实例均签发一次性官方凭证，零密码泄露。")
+					m.renderLandingCard(c, t, iconKanban, "每频道 Agent 任务看板", "聊天流与 Agent 实时执行看板一键切换，审批门禁卡片直接拍板，进度全透明。")
+					m.renderLandingCard(c, t, iconPhone, "桌面浮岛与手机底部 Tab", "纯 Go GPU 原生直绘，零 Electron 冗余内存，桌面沉浸无边框、手机单手底部导航。")
+				})
+			}
 		})
+	})
+}
+
+func (m *AppModel) renderLandingCard(c *ui.Context, t tinadecui.Tokens, icon *ui.SVG, title, desc string) {
+	ui.Column().Style(
+		style.Grow(1),
+		style.Basis(0),
+		style.MinWidth(0),
+		style.Padding(tinadecui.Space(4)),
+		style.Gap(tinadecui.Space(2)),
+		style.Radius(tinadecui.RadiusIsland),
+		style.Background(t.Panel),
+		style.BorderWidth(1),
+		style.BorderColor(t.BorderCard),
+	).Children(func() {
+		ui.Box().Style(
+			style.Width(32),
+			style.Height(32),
+			style.Radius(tinadecui.RadiusControlMD),
+			style.Background(t.Raised),
+			style.Align(style.Center),
+			style.Justify(style.Center),
+		).Children(func() {
+			ui.Icon(icon).Style(style.Width(16), style.Height(16), style.TextColor(t.TextPrimary))
+		})
+		ui.Text(title).Style(
+			style.FontSize(14),
+			style.FontWeight(style.Semibold),
+			style.TextColor(t.TextPrimary),
+		)
+		ui.Text(desc).Style(
+			style.FontSize(12.5),
+			style.TextColor(t.TextSecondary),
+		)
 	})
 }
 
@@ -172,14 +400,14 @@ func (m *AppModel) renderDesktopShell(c *ui.Context, t tinadecui.Tokens) {
 		InspectorOpen:    m.ShellState.InspectorOpen,
 		Rail: func() {
 			tinadecui.NavRail(c, tinadecui.NavRailProps{
-				BrandText:    "TD",
-				BrandTooltip: "TinadecDenv",
+				BrandIcon:    BrandGlassesSVG,
+				BrandTooltip: "TinadecDenv 官方客户端",
 				ActiveID:     m.ShellState.ActiveSection,
 				Items: []tinadecui.NavRailItem{
 					{ID: "messages", Label: "消息", Icon: tinadecui.IconMessage, Shortcut: "Ctrl+1"},
 					{ID: "board", Label: "Agent 看板", Icon: iconKanban, Shortcut: "Ctrl+2"},
 					{ID: "contacts", Label: "通讯录与伙伴", Icon: iconContacts, Shortcut: "Ctrl+3"},
-					{ID: "settings", Label: "设置", Icon: tinadecui.IconSettings, Shortcut: "Ctrl+4"},
+					{ID: "channels", Label: "官方频道与自部署", Icon: tinadecui.IconCloud, Shortcut: "Ctrl+4"},
 				},
 				OnSelect: func(id string) {
 					m.ShellState.SelectSection(id)
@@ -233,8 +461,8 @@ func (m *AppModel) renderDesktopSidebar(c *ui.Context, t tinadecui.Tokens) {
 	}
 
 	tinadecui.SubSidebar(c, tinadecui.SubSidebarProps{
-		Title:     "TinadecDenv",
-		Subtitle:  m.client.BaseURL(),
+		Title:     m.ActiveChannelName(),
+		Subtitle:  m.ActiveChannelBadge(),
 		Collapsed: m.ShellState.SidebarCollapsed,
 		ActiveID:  m.ActiveConvID,
 		OnToggle: func() {
@@ -252,16 +480,20 @@ func (m *AppModel) renderDesktopSidebar(c *ui.Context, t tinadecui.Tokens) {
 				m.ShellState.SelectSection("board")
 				m.RefreshBoardAsync()
 				m.bumpLocked()
+			case "_nav_channels":
+				m.ShellState.SelectSection("channels")
+				m.bumpLocked()
 			default:
 				m.SelectConversation(id)
 			}
 		},
 		Groups: []tinadecui.SubSidebarGroup{
 			{
-				Title: "快捷入口",
+				Title: "工作台",
 				Items: []tinadecui.SubSidebarItem{
 					{ID: "_nav_contacts", Label: "通讯录与 AI 伙伴", Icon: iconContacts, Count: len(m.Members) + len(m.Agents)},
 					{ID: "_nav_board", Label: "频道 Agent 看板", Icon: iconKanban, Count: len(m.WorkItems)},
+					{ID: "_nav_channels", Label: "官方频道 / 自部署接入", Icon: tinadecui.IconCloud, Count: len(m.JoinedChannels)},
 				},
 			},
 			{
@@ -287,7 +519,6 @@ func (m *AppModel) renderMobileShell(c *ui.Context, t tinadecui.Tokens) {
 		style.Height(style.Fill),
 		style.Background(t.Canvas),
 	).Children(func() {
-		// Main content area fills viewport above bottom tab bar
 		ui.Column().Style(
 			style.Width(style.Fill),
 			style.Grow(1),
@@ -302,7 +533,7 @@ func (m *AppModel) renderMobileShell(c *ui.Context, t tinadecui.Tokens) {
 				case "contacts":
 					m.renderContactsView(c, t, true)
 				case "me":
-					m.renderSettingsView(c, t, true)
+					m.renderChannelsAndAccountView(c, t, true)
 				default:
 					m.renderMobileConversationList(c, t)
 				}
@@ -318,11 +549,13 @@ func (m *AppModel) renderMobileShell(c *ui.Context, t tinadecui.Tokens) {
 
 func (m *AppModel) renderMobileConversationList(c *ui.Context, t tinadecui.Tokens) {
 	tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
-		Title:    "消息",
-		Subtitle: m.client.BaseURL(),
+		Title:    m.ActiveChannelName(),
+		Subtitle: m.ActiveChannelBadge(),
 		Trailing: func() {
+			tinadecui.IconButton(c, tinadecui.IconCloud, "切换官方频道或接入自部署", func() {
+				m.SelectMobileTab("me")
+			})
 			tinadecui.IconButton(c, tinadecui.IconRefresh, "刷新", m.RefreshWorkspaceAsync)
-			tinadecui.IconButton(c, tinadecui.IconSidebar, "切回桌面三栏", m.ToggleMobilePreview)
 		},
 	})
 
@@ -346,7 +579,7 @@ func (m *AppModel) renderMobileConversationList(c *ui.Context, t tinadecui.Token
 				tinadecui.EmptyState(c, tinadecui.EmptyStateProps{
 					Icon:        tinadecui.IconMessage,
 					Title:       "暂无会话",
-					Description: "前往「通讯录」向成员或 AI 伙伴发起对话，或点击刷新同步服务端数据。",
+					Description: "前往「通讯录」向成员或 AI 伙伴发起对话，或在「我」页切换官方云 / 接入自部署频道。",
 					ActionLabel: "刷新会话",
 					OnAction:    m.RefreshWorkspaceAsync,
 				})
@@ -467,20 +700,20 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 		case "contacts":
 			m.renderContactsView(c, t, false)
 			return
-		case "settings":
-			m.renderSettingsView(c, t, false)
+		case "channels":
+			m.renderChannelsAndAccountView(c, t, false)
 			return
 		}
 	}
 
 	conv := m.ActiveConversation()
-	title := "TinadecDenv"
+	title := m.ActiveChannelName()
 	if conv != nil {
 		title = conv.Title
 	}
-	sub := "实时连接中"
+	sub := m.ActiveChannelBadge()
 	if m.WSConnected {
-		sub = "WebSocket 已连接"
+		sub = sub + " · 实时已连接"
 	}
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
@@ -613,7 +846,7 @@ func (m *AppModel) renderBoardView(c *ui.Context, t tinadecui.Tokens, isMobile b
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 		tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
 			Title:    "频道 Agent 任务看板",
-			Subtitle: fmt.Sprintf("共 %d 项任务 / %d 条活跃线程", len(m.WorkItems), len(m.WorkThreads)),
+			Subtitle: fmt.Sprintf("%s · 共 %d 项任务", m.ActiveChannelName(), len(m.WorkItems)),
 			Trailing: func() {
 				tinadecui.IconButton(c, tinadecui.IconRefresh, "刷新看板", m.RefreshBoardAsync)
 			},
@@ -623,7 +856,6 @@ func (m *AppModel) renderBoardView(c *ui.Context, t tinadecui.Tokens, isMobile b
 }
 
 func (m *AppModel) renderBoardBody(c *ui.Context, t tinadecui.Tokens, isMobile bool) {
-	// Quick task create bar
 	ui.Row().Style(
 		style.Width(style.Fill),
 		style.Padding(tinadecui.Space(2), tinadecui.Space(4)),
@@ -646,7 +878,6 @@ func (m *AppModel) renderBoardBody(c *ui.Context, t tinadecui.Tokens, isMobile b
 	queue, running, review, done := m.partitionBoardItems()
 
 	if isMobile {
-		// Mobile status pill bar + single vertical list
 		ui.Row().Style(
 			style.Width(style.Fill),
 			style.Padding(0, tinadecui.Space(3), tinadecui.Space(2)),
@@ -675,20 +906,19 @@ func (m *AppModel) renderBoardBody(c *ui.Context, t tinadecui.Tokens, isMobile b
 			ui.Column().Style(style.Width(style.Fill), style.Padding(tinadecui.Space(2), tinadecui.Space(3)), style.Gap(tinadecui.Space(2))).Children(func() {
 				switch m.BoardColMobile {
 				case "queue":
-					m.renderBoardColumnCards(c, t, queue, "in_progress", "开始执行")
+					m.renderBoardColumnCards(c, t, queue, protocol.WorkItemStatusInProgress, "开始执行")
 				case "review":
-					m.renderBoardColumnCards(c, t, review, "done", "确认完成")
+					m.renderBoardColumnCards(c, t, review, protocol.WorkItemStatusDone, "确认完成")
 				case "done":
 					m.renderBoardColumnCards(c, t, done, "", "")
 				default:
-					m.renderBoardColumnCards(c, t, running, "in_review", "送人工确认")
+					m.renderBoardColumnCards(c, t, running, protocol.WorkItemStatusInReview, "送人工确认")
 				}
 			})
 		})
 		return
 	}
 
-	// Desktop 4-column Agent Kanban board
 	ui.Row().Style(
 		style.Width(style.Fill),
 		style.Grow(1),
@@ -850,7 +1080,7 @@ func (m *AppModel) renderContactsView(c *ui.Context, t tinadecui.Tokens, isMobil
 					})
 				})
 
-				tinadecui.SectionCard(c, "AI 伙伴", "频道中已接入的智能体伙伴", nil, func() {
+				tinadecui.SectionCard(c, "AI 伙伴", "当前频道已接入的智能体伙伴", nil, func() {
 					if len(m.Agents) == 0 {
 						ui.Text("暂无在线 AI 伙伴").Style(style.FontSize(t.Type.Meta), style.TextColor(t.TextMuted))
 						return
@@ -880,8 +1110,10 @@ func (m *AppModel) renderContactsView(c *ui.Context, t tinadecui.Tokens, isMobil
 	})
 }
 
-func (m *AppModel) renderSettingsView(c *ui.Context, t tinadecui.Tokens, isMobile bool) {
-	name := "User"
+// renderChannelsAndAccountView is the post-login Official Hub & Self-Host Handoff center.
+// Self-hosted instances are authorized and entered STRICTLY from here via Official Hub.
+func (m *AppModel) renderChannelsAndAccountView(c *ui.Context, t tinadecui.Tokens, isMobile bool) {
+	name := "Tinadec User"
 	handle := ""
 	if m.SelfUser != nil {
 		if m.SelfUser.DisplayName != "" {
@@ -892,43 +1124,115 @@ func (m *AppModel) renderSettingsView(c *ui.Context, t tinadecui.Tokens, isMobil
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 		tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
-			Title:    "我与客户端设置",
-			Subtitle: m.client.BaseURL(),
+			Title:    "官方频道与自部署接入",
+			Subtitle: fmt.Sprintf("官方账号 %s", handle),
 		})
 		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
 			ui.Column().Style(
 				style.Width(style.Fill),
 				style.Padding(tinadecui.Space(3), tinadecui.Space(4)),
-				style.Gap(tinadecui.Space(3)),
+				style.Gap(tinadecui.Space(4)),
 			).Children(func() {
-				tinadecui.SectionCard(c, name, handle, nil, func() {
+				// Official GitHub Account card
+				tinadecui.SectionCard(c, name, "已通过 GitHub 绑定 Tinadec 官方统一身份 ("+m.officialURL+")", nil, func() {
 					ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
-						tinadecui.ButtonWith(c, "切换浅色/深色主题", tinadecui.ButtonOptions{
+						tinadecui.Badge(c, "GitHub 官方身份", tinadecui.ToneSuccess)
+						ui.Spacer()
+						tinadecui.ButtonWith(c, "浅色/深色", tinadecui.ButtonOptions{
 							Variant: tinadecui.ButtonSecondary,
 							Size:    tinadecui.SizeSM,
 							Icon:    tinadecui.IconMoon,
 							OnClick: m.ToggleTheme,
 						})
-						modeLabel := "切换手机布局预览"
-						if m.MobileMode {
-							modeLabel = "切回桌面三栏布局"
-						}
-						tinadecui.ButtonWith(c, modeLabel, tinadecui.ButtonOptions{
-							Variant: tinadecui.ButtonSecondary,
-							Size:    tinadecui.SizeSM,
-							Icon:    iconPhone,
-							OnClick: m.ToggleMobilePreview,
-						})
 					})
 				})
 
-				tinadecui.OverviewReceipt(c, []tinadecui.ReceiptItem{
-					{Label: "后端服务", Value: m.client.BaseURL(), Tone: tinadecui.ToneNeutral, Icon: tinadecui.IconServer},
-					{Label: "会话数", Value: fmt.Sprintf("%d", len(m.Conversations)), Tone: tinadecui.ToneNeutral, Icon: tinadecui.IconMessage},
-					{Label: "看板任务", Value: fmt.Sprintf("%d", len(m.WorkItems)), Tone: tinadecui.ToneInfo, Icon: iconKanban},
+				// Official Cloud + Official-Authorized Self-Host Channels
+				tinadecui.SectionCard(c, "我的官方云与自部署频道", "点击切换当前协作频道", nil, func() {
+					if len(m.JoinedChannels) == 0 {
+						ui.Text("暂无已绑定频道，点击右上角刷新或下方接入自部署频道。").Style(style.FontSize(t.Type.Meta), style.TextColor(t.TextMuted))
+						return
+					}
+					ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
+						for _, ch := range m.JoinedChannels {
+							ch := ch
+							active := ch.ID == m.ActiveEntryID
+							badgeText := "官方云"
+							badgeTone := tinadecui.ToneInfo
+							if ch.HostMode == "selfhost" {
+								badgeText = "官方授权自部署"
+								badgeTone = tinadecui.ToneSuccess
+							}
+							ui.Row().Style(
+								style.Width(style.Fill),
+								style.Align(style.Center),
+								style.Gap(tinadecui.Space(3)),
+								style.Padding(tinadecui.Space(2)),
+								style.Radius(tinadecui.RadiusControlMD),
+								style.Background(t.Canvas),
+								style.BorderWidth(1),
+								style.BorderColor(t.BorderCard),
+							).Children(func() {
+								tinadecui.Avatar(c, ch.Name, 32)
+								ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+									ui.Text(ch.Name).Style(style.FontSize(t.Type.Body), style.FontWeight(style.Semibold), style.TextColor(t.TextPrimary))
+									ui.Text(ch.ServerURL).Style(style.FontSize(t.Type.Meta), style.TextColor(t.TextMuted), style.MaxLines(1))
+								})
+								tinadecui.Badge(c, badgeText, badgeTone)
+								btnLabel := "进入"
+								variant := tinadecui.ButtonOutline
+								if active {
+									btnLabel = "当前"
+									variant = tinadecui.ButtonPrimary
+								}
+								tinadecui.ButtonWith(c, btnLabel, tinadecui.ButtonOptions{
+									Variant: variant,
+									Size:    tinadecui.SizeSM,
+									OnClick: func() { m.SwitchChannelEntry(ch) },
+								})
+							})
+						}
+					})
 				})
 
-				tinadecui.ButtonWith(c, "退出登录并切换服务器", tinadecui.ButtonOptions{
+				// Official-to-SelfHost Handoff Card (ONLY available post-login!)
+				tinadecui.SectionCard(
+					c,
+					"通过官方通道接入自部署实例",
+					"由 Tinadec 官方中心向目标自部署服务器签发一次性官方身份凭证，安全进入团队自部署频道",
+					nil,
+					func() {
+						ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
+							ui.TextInput(m.JoinSelfHostURL).
+								Placeholder("自部署实例地址（如 https://chat.your-team.com）").
+								Style(style.Width(style.Fill), style.Height(36))
+							ui.TextInput(m.JoinSelfHostInvite).
+								Placeholder("成员邀请码（可选，仅受邀频道需要）").
+								OnSubmit(m.JoinSelfHostViaOfficialAsync).
+								Style(style.Width(style.Fill), style.Height(36))
+							if m.StatusMessage != "" {
+								tinadecui.Badge(c, m.StatusMessage, tinadecui.ToneSuccess)
+							}
+							if m.ErrorMessage != "" {
+								tinadecui.Badge(c, m.ErrorMessage, tinadecui.ToneDanger)
+							}
+							cta := "通过官方身份授权接入"
+							if m.JoinBusy {
+								cta = "正在通过官方通道授权…"
+							}
+							tinadecui.ButtonWith(c, cta, tinadecui.ButtonOptions{
+								Variant:   tinadecui.ButtonPrimary,
+								Size:      tinadecui.SizeMD,
+								Icon:      tinadecui.IconShield,
+								Disabled:  m.JoinBusy,
+								FullWidth: isMobile,
+								OnClick:   m.JoinSelfHostViaOfficialAsync,
+							})
+						})
+					},
+				)
+
+				tinadecui.ButtonWith(c, "退出 Tinadec 官方账号", tinadecui.ButtonOptions{
 					Variant:   tinadecui.ButtonDanger,
 					Size:      tinadecui.SizeMD,
 					FullWidth: isMobile,
@@ -941,8 +1245,8 @@ func (m *AppModel) renderSettingsView(c *ui.Context, t tinadecui.Tokens, isMobil
 
 func (m *AppModel) renderInspector(c *ui.Context, t tinadecui.Tokens) {
 	tinadecui.InspectorPanel(c, tinadecui.InspectorPanelProps{
-		Title:    "频道概览",
-		Subtitle: m.client.BaseURL(),
+		Title:    m.ActiveChannelName(),
+		Subtitle: m.ActiveChannelBadge(),
 		Open:     m.ShellState.InspectorOpen,
 		OnClose: func() {
 			m.ShellState.CloseInspector()
@@ -950,7 +1254,7 @@ func (m *AppModel) renderInspector(c *ui.Context, t tinadecui.Tokens) {
 		},
 		Body: func() {
 			ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(3))).Children(func() {
-				tinadecui.SectionCard(c, "实时状态", "MyGo Native GPU 客户端", nil, func() {
+				tinadecui.SectionCard(c, "实时状态", "MyGo 原生客户端 · 官方统一认证", nil, func() {
 					tone := tinadecui.ToneWarning
 					label := "等待长连"
 					if m.WSConnected {
@@ -979,6 +1283,16 @@ func (m *AppModel) renderInspector(c *ui.Context, t tinadecui.Tokens) {
 							FullWidth: true,
 							OnClick: func() {
 								m.ShellState.SelectSection("contacts")
+								m.bumpLocked()
+							},
+						})
+						tinadecui.ButtonWith(c, "官方频道 / 接入自部署", tinadecui.ButtonOptions{
+							Variant:   tinadecui.ButtonSecondary,
+							Size:      tinadecui.SizeSM,
+							Icon:      tinadecui.IconCloud,
+							FullWidth: true,
+							OnClick: func() {
+								m.ShellState.SelectSection("channels")
 								m.bumpLocked()
 							},
 						})

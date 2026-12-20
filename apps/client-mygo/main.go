@@ -11,13 +11,13 @@ import (
 
 func main() {
 	mobilePreview := flag.Bool("mobile", false, "Launch in Mobile Bottom-Tab preview layout (420x820)")
-	serverURL := flag.String("server", "", "Override TinadecDenv backend server URL")
+	officialURL := flag.String("official-url", "", "Override Tinadec Official Hub URL (default https://denv.lincube.top)")
 	flag.Parse()
 
 	model := app.NewAppModel(app.Options{
-		ServerURL:  *serverURL,
-		MobileMode: *mobilePreview,
-		PostToUI:   mygo.RunOnMain,
+		OfficialURL: *officialURL,
+		MobileMode:  *mobilePreview,
+		PostToUI:    mygo.RunOnMain,
 	})
 	defer model.Close()
 
@@ -27,13 +27,29 @@ func main() {
 	}
 
 	mygo.App.WhenReady(func() {
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:     "TinadecDenv",
-			Width:     width,
-			Height:    height,
-			MinWidth:  360,
-			MinHeight: 560,
-			Content:   ui.View(model.Render),
+		var win *mygo.Window
+		win = mygo.NewWindow(mygo.WindowOptions{
+			Title:             "TinadecDenv",
+			Width:             width,
+			Height:            height,
+			MinWidth:          360,
+			MinHeight:         560,
+			TitleBarStyle:     mygo.TitleBarHidden,
+			HideWindowButtons: true,
+			Content:           ui.View(model.Render),
+		})
+		model.SetWindowControls(&app.WindowControls{
+			Minimize: func() { win.Minimize() },
+			ToggleMax: func() {
+				if win.IsMaximized() {
+					win.Unmaximize()
+				} else {
+					win.Maximize()
+				}
+			},
+			IsMaximized: func() bool { return win.IsMaximized() },
+			Close:       func() { win.Close() },
+			Focus:       func() { win.Focus() },
 		})
 		win.Show()
 		model.Bootstrap()

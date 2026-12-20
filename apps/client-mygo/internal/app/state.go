@@ -14,35 +14,56 @@ import (
 	"tinadec.dev/denv/go-sdk/sdk"
 )
 
-// Options configures a new AppModel instance.
-type Options struct {
-	ServerURL  string
-	StatePath  string
-	MobileMode bool
-	PostToUI   func(fn func())
+// WindowControls binds native OS window actions (Minimize / Maximize / Close / Focus)
+// into our custom frameless in-window titlebar.
+type WindowControls struct {
+	Minimize    func()
+	ToggleMax   func()
+	IsMaximized func() bool
+	Close       func()
+	Focus       func()
 }
 
-// AppModel owns all reactive UI signals and coordinates real HTTP/WebSocket
-// calls against TinadecDenv via packages/denv-go/sdk.
+// Options configures a new AppModel instance.
+type Options struct {
+	OfficialURL string
+	StatePath   string
+	MobileMode  bool
+	PostToUI    func(fn func())
+	OpenURL     func(rawURL string)
+	Window      *WindowControls
+}
+
+// AppModel owns all reactive UI signals and enforces the Tinadec Official-First
+// architecture:
+//   - Pre-login ALWAYS authenticates via Official GitHub OAuth (denv.lincube.top)
+//   - Self-hosted instances are NEVER connected directly pre-login; they are
+//     entered strictly post-login via Official Hub unified identity handoff.
 type AppModel struct {
-	mu        sync.RWMutex
-	client    *sdk.Client
-	wire      *sdk.WireClient
-	statePath string
-	postToUI  func(fn func())
-	bgCtx     context.Context
-	bgCancel  context.CancelFunc
+	mu             sync.RWMutex
+	officialURL    string
+	officialClient *sdk.Client
+	activeClient   *sdk.Client
+	wire           *sdk.WireClient
+	statePath      string
+	postToUI       func(fn func())
+	openURL        func(rawURL string)
+	windowControls *WindowControls
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
+
+	authCancel context.CancelFunc
+	authSess   *sdk.LoopbackAuthSession
 
 	// Revision signal bumped on every model mutation so ui.DynamicOn redraws cleanly.
 	Rev *ui.Signal[int]
 
 	// Input field signals (bound directly to ui.TextInput).
-	ServerInput    *ui.Signal[string]
-	IdentInput     *ui.Signal[string]
-	PasswordInput  *ui.Signal[string]
-	ComposerInput  *ui.Signal[string]
-	QuickTaskInput *ui.Signal[string]
-	SearchInput    *ui.Signal[string]
+	ComposerInput       *ui.Signal[string]
+	QuickTaskInput      *ui.Signal[string]
+	SearchInput         *ui.Signal[string]
+	JoinSelfHostURL     *ui.Signal[string]
+	JoinSelfHostInvite  *ui.Signal[string]
 
 	// Shell & appearance state
 	ShellState     tinadecui.ShellState
@@ -53,17 +74,21 @@ type AppModel struct {
 	StageMode      string // "chat" | "board"
 	BoardColMobile string // "running" | "review" | "queue" | "done"
 
-	// Connection & Auth state
-	Authenticated bool
-	Busy          bool
-	WSConnected   bool
-	StatusMessage string
-	ErrorMessage  string
-	Probe         *sdk.ProbeResult
-	SelfUser      *protocol.UserDto
-	BaseRole      string
+	// Official Auth & Channel state
+	Authenticated      bool
+	AuthPending        bool
+	AuthPendingURL     string
+	JoinBusy           bool
+	WSConnected        bool
+	StatusMessage      string
+	ErrorMessage       string
+	SelfUser           *protocol.UserDto
+	BaseRole           string
+	OfficialChannels   []sdk.OfficialChannelSummary
+	JoinedChannels     []sdk.SavedChannelEntry
+	ActiveEntryID      string
 
-	// Live workspace data
+	// Live active workspace data
 	Spaces        []sdk.SpaceSummary
 	Conversations []protocol.ConversationDto
 	ActiveConvID  string
@@ -74,15 +99,15 @@ type AppModel struct {
 	Agents        []protocol.AgentProfileDto
 }
 
-// NewAppModel constructs an AppModel initialized from persisted state and flags.
+// NewAppModel constructs an AppModel bound to Tinadec Official Hub.
 func NewAppModel(opts Options) *AppModel {
 	persisted := sdk.LoadState(opts.StatePath)
-	serverURL := strings.TrimSpace(opts.ServerURL)
-	if serverURL == "" {
-		serverURL = persisted.ServerURL
+	officialURL := strings.TrimSpace(opts.OfficialURL)
+	if officialURL == "" {
+		officialURL = persisted.OfficialURL
 	}
-	if serverURL == "" {
-		serverURL = sdk.DefaultOfficialHubURL
+	if officialURL == "" {
+		officialURL = sdk.DefaultOfficialHubURL
 	}
 
 	theme := tinadecui.ModeLight
@@ -97,31 +122,48 @@ func NewAppModel(opts Options) *AppModel {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	client := sdk.NewClient(serverURL)
+	officialClient := sdk.NewClient(officialURL)
+	if persisted.OfficialAccessToken != "" {
+		officialClient.SetAuth(persisted.OfficialAccessToken, persisted.OfficialRefreshToken, persisted.ChannelID)
+	} else if persisted.AccessToken != "" {
+		officialClient.SetAuth(persisted.AccessToken, persisted.RefreshToken, persisted.ChannelID)
+	}
+
+	activeClient := sdk.NewClient(officialURL)
+	if persisted.ServerURL != "" {
+		_ = activeClient.SetBaseURL(persisted.ServerURL)
+	}
 	if persisted.AccessToken != "" {
-		client.SetAuth(persisted.AccessToken, persisted.RefreshToken, persisted.ChannelID)
+		activeClient.SetAuth(persisted.AccessToken, persisted.RefreshToken, persisted.ChannelID)
+	} else if officialClient.AccessToken() != "" {
+		activeClient.SetAuth(officialClient.AccessToken(), officialClient.RefreshToken(), persisted.ChannelID)
 	}
 
 	m := &AppModel{
-		client:         client,
-		statePath:      opts.StatePath,
-		postToUI:       post,
-		bgCtx:          ctx,
-		bgCancel:       cancel,
-		Rev:            ui.NewSignal(0),
-		ServerInput:    ui.NewSignal(serverURL),
-		IdentInput:     ui.NewSignal(persisted.Handle),
-		PasswordInput:  ui.NewSignal(""),
-		ComposerInput:  ui.NewSignal(""),
-		QuickTaskInput: ui.NewSignal(""),
-		SearchInput:    ui.NewSignal(""),
-		ShellState:     tinadecui.NewShellState("messages"),
-		ThemeMode:      theme,
-		MobileMode:     isMobile,
-		MobileTab:      "messages",
-		StageMode:      "chat",
-		BoardColMobile: "running",
-		ActiveConvID:   persisted.LastConvID,
+		officialURL:        officialURL,
+		officialClient:     officialClient,
+		activeClient:       activeClient,
+		statePath:          opts.StatePath,
+		postToUI:           post,
+		openURL:            opts.OpenURL,
+		windowControls:     opts.Window,
+		bgCtx:              ctx,
+		bgCancel:           cancel,
+		Rev:                ui.NewSignal(0),
+		ComposerInput:      ui.NewSignal(""),
+		QuickTaskInput:     ui.NewSignal(""),
+		SearchInput:        ui.NewSignal(""),
+		JoinSelfHostURL:    ui.NewSignal(""),
+		JoinSelfHostInvite: ui.NewSignal(""),
+		ShellState:         tinadecui.NewShellState("messages"),
+		ThemeMode:          theme,
+		MobileMode:         isMobile,
+		MobileTab:          "messages",
+		StageMode:          "chat",
+		BoardColMobile:     "running",
+		ActiveEntryID:      persisted.ActiveEntryID,
+		ActiveConvID:       persisted.LastConvID,
+		JoinedChannels:     persisted.Channels,
 	}
 
 	if persisted.UserID != "" {
@@ -132,10 +174,17 @@ func NewAppModel(opts Options) *AppModel {
 		}
 	}
 
+	m.rebuildWireLocked()
+	return m
+}
+
+func (m *AppModel) rebuildWireLocked() {
+	if m.wire != nil {
+		m.wire.Stop()
+	}
 	m.wire = sdk.NewWireClient(
-		client,
+		m.activeClient,
 		func(ev sdk.WireEvent) {
-			// Refresh active conversation or board on incoming server wire events.
 			if strings.Contains(ev.Op, "message") || strings.Contains(ev.Channel, "chat") {
 				m.RefreshActiveMessagesAsync()
 			}
@@ -150,12 +199,17 @@ func NewAppModel(opts Options) *AppModel {
 			})
 		},
 	)
-
-	return m
 }
 
-// Close releases background WebSocket connections.
+// SetWindowControls attaches native window control callbacks once mygo.NewWindow returns.
+func (m *AppModel) SetWindowControls(wc *WindowControls) {
+	m.windowControls = wc
+	m.Bump()
+}
+
+// Close releases background WebSocket and pending OAuth listeners.
 func (m *AppModel) Close() {
+	m.CancelGitHubLogin()
 	if m.wire != nil {
 		m.wire.Stop()
 	}
@@ -188,12 +242,17 @@ func (m *AppModel) saveStateLocked() {
 		theme = "dark"
 	}
 	st := sdk.PersistentState{
-		ServerURL:    m.client.BaseURL(),
-		AccessToken:  m.client.AccessToken(),
-		RefreshToken: m.client.RefreshToken(),
-		ChannelID:    m.client.ChannelID(),
-		ThemeMode:    theme,
-		LastConvID:   m.ActiveConvID,
+		OfficialURL:          m.officialURL,
+		OfficialAccessToken:  m.officialClient.AccessToken(),
+		OfficialRefreshToken: m.officialClient.RefreshToken(),
+		ServerURL:            m.activeClient.BaseURL(),
+		AccessToken:          m.activeClient.AccessToken(),
+		RefreshToken:         m.activeClient.RefreshToken(),
+		ChannelID:            m.activeClient.ChannelID(),
+		ThemeMode:            theme,
+		ActiveEntryID:        m.ActiveEntryID,
+		LastConvID:           m.ActiveConvID,
+		Channels:             m.JoinedChannels,
 	}
 	if m.SelfUser != nil {
 		st.UserID = m.SelfUser.ID
@@ -203,26 +262,24 @@ func (m *AppModel) saveStateLocked() {
 	_ = sdk.SaveState(m.statePath, st)
 }
 
-// Bootstrap tries to resume an existing saved session in the background.
+// Bootstrap tries to resume an existing saved Official session in the background.
 func (m *AppModel) Bootstrap() {
-	if m.client.AccessToken() == "" {
-		m.ProbeServerAsync(m.ServerInput.Peek())
+	if m.officialClient.AccessToken() == "" {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
 		defer cancel()
-		me, err := m.client.GetMe(ctx)
+		me, err := m.officialClient.GetMe(ctx)
 		if err != nil {
-			// Try silent refresh once
-			if _, rErr := m.client.RefreshAuth(ctx); rErr == nil {
-				me, err = m.client.GetMe(ctx)
+			if _, rErr := m.officialClient.RefreshAuth(ctx); rErr == nil {
+				me, err = m.officialClient.GetMe(ctx)
 			}
 		}
 		if err != nil || me == nil {
 			m.post(func() {
 				m.Authenticated = false
-				m.StatusMessage = "会话已过期，请重新登录"
+				m.StatusMessage = "官方会话已过期，请重新使用 GitHub 登录"
 				m.bumpLocked()
 			})
 			return
@@ -233,6 +290,9 @@ func (m *AppModel) Bootstrap() {
 			m.BaseRole = me.BaseRole
 			m.Authenticated = true
 			m.ErrorMessage = ""
+			if m.activeClient.AccessToken() == "" {
+				m.activeClient.SetAuth(m.officialClient.AccessToken(), m.officialClient.RefreshToken(), me.ChannelID)
+			}
 			m.saveStateLocked()
 			m.bumpLocked()
 		})
@@ -241,99 +301,118 @@ func (m *AppModel) Bootstrap() {
 	}()
 }
 
-// SelectPreset fills the server URL input and probes it immediately.
-func (m *AppModel) SelectPreset(url string) {
-	m.ServerInput.Set(url)
-	m.ErrorMessage = ""
-	m.bumpLocked()
-	m.ProbeServerAsync(url)
-}
+// StartOfficialGitHubLogin begins the Official GitHub OAuth flow via local loopback
+// callback (`GET https://denv.lincube.top/api/v1/auth/github/start?intent=desktop_login&return_to=...`).
+func (m *AppModel) StartOfficialGitHubLogin(c *ui.Context) {
+	m.CancelGitHubLogin()
 
-// ProbeServerSync probes targetURL synchronously (useful for tests & actions).
-func (m *AppModel) ProbeServerSync(ctx context.Context, targetURL string) sdk.ProbeResult {
-	res := m.client.ProbeServer(ctx, targetURL)
-	m.post(func() {
-		copyRes := res
-		m.Probe = &copyRes
-		if res.OK {
-			_ = m.client.SetBaseURL(res.NormalizedURL)
-			m.ErrorMessage = ""
-			name := res.Status.WorkspaceName
-			if name == "" {
-				name = res.Status.ChannelName
-			}
-			if name == "" {
-				name = "TinadecDenv"
-			}
-			m.StatusMessage = fmt.Sprintf("已连通 %s (%dms)", name, max(1, res.Latency.Milliseconds()))
-		} else {
-			m.ErrorMessage = res.Error
-		}
+	sess, err := sdk.StartDesktopGitHubLogin(m.officialURL)
+	if err != nil {
+		m.ErrorMessage = err.Error()
 		m.bumpLocked()
-	})
-	return res
-}
+		return
+	}
 
-// ProbeServerAsync probes targetURL in the background.
-func (m *AppModel) ProbeServerAsync(targetURL string) {
+	ctx, cancel := context.WithTimeout(m.bgCtx, 5*time.Minute)
+	m.authSess = sess
+	m.authCancel = cancel
+	m.AuthPending = true
+	m.AuthPendingURL = sess.StartURL
+	m.ErrorMessage = ""
+	m.StatusMessage = "已在浏览器打开 GitHub 授权页，完成后将自动返回客户端…"
+	m.bumpLocked()
+
+	m.openExternalURL(c, sess.StartURL)
+
 	go func() {
-		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
 		defer cancel()
-		m.ProbeServerSync(ctx, targetURL)
+		code, waitErr := sess.WaitForCode(ctx)
+		if waitErr != nil {
+			if ctx.Err() == context.Canceled {
+				return
+			}
+			m.post(func() {
+				m.AuthPending = false
+				m.AuthPendingURL = ""
+				m.ErrorMessage = fmt.Sprintf("GitHub 登录未完成: %v", waitErr)
+				m.bumpLocked()
+			})
+			return
+		}
+		if err := m.CompleteOfficialGitHubCodeSync(m.bgCtx, code); err == nil {
+			m.wire.Start(m.bgCtx)
+			if m.windowControls != nil && m.windowControls.Focus != nil {
+				m.windowControls.Focus()
+			}
+		}
 	}()
 }
 
-// SignInSync authenticates synchronously and loads the workspace.
-func (m *AppModel) SignInSync(ctx context.Context) error {
-	rawURL := strings.TrimSpace(m.ServerInput.Peek())
-	if err := m.client.SetBaseURL(rawURL); err != nil {
-		m.post(func() {
-			m.ErrorMessage = err.Error()
-			m.bumpLocked()
-		})
-		return err
+// CancelGitHubLogin aborts any pending browser OAuth handshake.
+func (m *AppModel) CancelGitHubLogin() {
+	if m.authCancel != nil {
+		m.authCancel()
+		m.authCancel = nil
 	}
-	ident := strings.TrimSpace(m.IdentInput.Peek())
-	pass := m.PasswordInput.Peek()
-	if ident == "" || pass == "" {
-		err := fmt.Errorf("请输入账号与密码")
-		m.post(func() {
-			m.ErrorMessage = err.Error()
-			m.bumpLocked()
-		})
-		return err
+	if m.authSess != nil {
+		m.authSess.Close()
+		m.authSess = nil
 	}
-
-	m.post(func() {
-		m.Busy = true
-		m.ErrorMessage = ""
+	if m.AuthPending {
+		m.AuthPending = false
+		m.AuthPendingURL = ""
+		m.StatusMessage = ""
 		m.bumpLocked()
-	})
+	}
+}
 
-	auth, err := m.client.Login(ctx, ident, pass)
+func (m *AppModel) openExternalURL(c *ui.Context, rawURL string) {
+	if rawURL == "" {
+		return
+	}
+	if m.openURL != nil {
+		m.openURL(rawURL)
+		return
+	}
+	if c != nil {
+		c.OpenURL(rawURL)
+	}
+}
+
+// CompleteOfficialGitHubCodeSync exchanges the one-time `ohc_...` code for Official JWT
+// and hydrates the Official Cloud Hub + channels.
+func (m *AppModel) CompleteOfficialGitHubCodeSync(ctx context.Context, code string) error {
+	ex, err := m.officialClient.ExchangeDesktopLoginCode(ctx, code)
 	if err != nil {
 		m.post(func() {
-			m.Busy = false
+			m.AuthPending = false
 			m.ErrorMessage = err.Error()
 			m.bumpLocked()
 		})
 		return err
 	}
-
-	me, _ := m.client.GetMe(ctx)
+	me, _ := m.officialClient.GetMe(ctx)
 	m.post(func() {
-		m.Busy = false
+		m.AuthPending = false
+		m.AuthPendingURL = ""
 		m.Authenticated = true
 		m.ErrorMessage = ""
-		m.PasswordInput.Set("")
+		m.StatusMessage = "已通过 GitHub 官方身份登录"
 		if me != nil {
 			u := me.User
 			m.SelfUser = &u
 			m.BaseRole = me.BaseRole
-		} else {
-			u := auth.User
+		} else if ex.User != nil {
+			u := *ex.User
 			m.SelfUser = &u
 		}
+		_ = m.activeClient.SetBaseURL(m.officialURL)
+		cid := ""
+		if me != nil {
+			cid = me.ChannelID
+		}
+		m.activeClient.SetAuth(m.officialClient.AccessToken(), m.officialClient.RefreshToken(), cid)
+		m.rebuildWireLocked()
 		m.saveStateLocked()
 		m.bumpLocked()
 	})
@@ -342,27 +421,179 @@ func (m *AppModel) SignInSync(ctx context.Context) error {
 	return nil
 }
 
-// SignInAsync triggers SignInSync on a background goroutine and starts WS.
-func (m *AppModel) SignInAsync() {
+// JoinSelfHostViaOfficialSync joins a self-hosted instance strictly via the
+// Tinadec Official Hub unified identity handoff (requires signed-in Official account).
+func (m *AppModel) JoinSelfHostViaOfficialSync(ctx context.Context) error {
+	rawURL := strings.TrimSpace(m.JoinSelfHostURL.Peek())
+	invite := strings.TrimSpace(m.JoinSelfHostInvite.Peek())
+	if rawURL == "" {
+		err := fmt.Errorf("请输入自部署实例地址（例如 https://chat.your-domain.com）")
+		m.post(func() {
+			m.ErrorMessage = err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	m.post(func() {
+		m.JoinBusy = true
+		m.ErrorMessage = ""
+		m.StatusMessage = "正在通过 Tinadec 官方通道签发授权凭证…"
+		m.bumpLocked()
+	})
+
+	joined, err := m.officialClient.JoinSelfHostViaOfficial(ctx, m.officialClient, rawURL, invite)
+	if err != nil {
+		m.post(func() {
+			m.JoinBusy = false
+			m.ErrorMessage = err.Error()
+			m.StatusMessage = ""
+			m.bumpLocked()
+		})
+		return err
+	}
+
+	if joined.Pending {
+		m.post(func() {
+			m.JoinBusy = false
+			m.StatusMessage = fmt.Sprintf("已向「%s」提交入群申请，等待管理员批准", joined.ChannelName)
+			m.bumpLocked()
+		})
+		return nil
+	}
+
+	entry := sdk.SavedChannelEntry{
+		ID:           fmt.Sprintf("selfhost:%s:%s", joined.ServerURL, joined.ChannelID),
+		Name:         joined.ChannelName,
+		HostMode:     "selfhost",
+		ServerURL:    joined.ServerURL,
+		ChannelID:    joined.ChannelID,
+		SpaceID:      joined.SpaceID,
+		AccessToken:  joined.AccessToken,
+		RefreshToken: joined.RefreshToken,
+	}
+
+	m.post(func() {
+		m.JoinBusy = false
+		m.JoinSelfHostURL.Set("")
+		m.JoinSelfHostInvite.Set("")
+		m.ErrorMessage = ""
+		m.StatusMessage = fmt.Sprintf("已通过官方身份接入自部署频道「%s」", entry.Name)
+		m.upsertChannelEntryLocked(entry)
+		m.activateChannelEntryLocked(entry)
+		m.ShellState.SelectSection("messages")
+		m.MobileTab = "messages"
+		m.saveStateLocked()
+		m.bumpLocked()
+	})
+
+	m.RefreshWorkspaceSync(ctx)
+	return nil
+}
+
+// JoinSelfHostViaOfficialAsync runs Official-to-SelfHost handoff in background.
+func (m *AppModel) JoinSelfHostViaOfficialAsync() {
 	go func() {
-		ctx, cancel := context.WithTimeout(m.bgCtx, 15*time.Second)
+		ctx, cancel := context.WithTimeout(m.bgCtx, 20*time.Second)
 		defer cancel()
-		if err := m.SignInSync(ctx); err == nil {
+		if err := m.JoinSelfHostViaOfficialSync(ctx); err == nil {
 			m.wire.Start(m.bgCtx)
 		}
 	}()
 }
 
-// RefreshWorkspaceSync fetches spaces, conversations, contacts, agents, and board items.
+func (m *AppModel) upsertChannelEntryLocked(entry sdk.SavedChannelEntry) {
+	for i := range m.JoinedChannels {
+		if m.JoinedChannels[i].ID == entry.ID {
+			m.JoinedChannels[i] = entry
+			return
+		}
+	}
+	m.JoinedChannels = append(m.JoinedChannels, entry)
+}
+
+func (m *AppModel) activateChannelEntryLocked(entry sdk.SavedChannelEntry) {
+	m.ActiveEntryID = entry.ID
+	_ = m.activeClient.SetBaseURL(entry.ServerURL)
+	tok := entry.AccessToken
+	ref := entry.RefreshToken
+	if entry.HostMode == "official" && tok == "" {
+		tok = m.officialClient.AccessToken()
+		ref = m.officialClient.RefreshToken()
+	}
+	m.activeClient.SetAuth(tok, ref, entry.ChannelID)
+	m.ActiveConvID = ""
+	m.Messages = nil
+	m.rebuildWireLocked()
+}
+
+// SwitchChannelEntry switches the active workspace to an Official Cloud or
+// Official-authorized Self-Hosted channel.
+func (m *AppModel) SwitchChannelEntry(entry sdk.SavedChannelEntry) {
+	m.activateChannelEntryLocked(entry)
+	m.ShellState.SelectSection("messages")
+	m.MobileTab = "messages"
+	m.MobileInChat = false
+	m.saveStateLocked()
+	m.bumpLocked()
+	m.wire.Start(m.bgCtx)
+	m.RefreshWorkspaceAsync()
+}
+
+// ActiveChannelName returns the display name of the currently active workspace/channel.
+func (m *AppModel) ActiveChannelName() string {
+	for _, ch := range m.JoinedChannels {
+		if ch.ID == m.ActiveEntryID {
+			return ch.Name
+		}
+	}
+	return "Tinadec 官方云中心"
+}
+
+// ActiveChannelBadge returns a concise origin label ("官方云" or "官方授权自部署").
+func (m *AppModel) ActiveChannelBadge() string {
+	for _, ch := range m.JoinedChannels {
+		if ch.ID == m.ActiveEntryID && ch.HostMode == "selfhost" {
+			return "官方授权自部署"
+		}
+	}
+	return "官方云"
+}
+
+// RefreshWorkspaceSync fetches official channels + active channel conversations,
+// contacts, AI companions, and board items.
 func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
-	spaces, _ := m.client.ListSpaces(ctx)
-	convs, convErr := m.client.ListConversations(ctx)
-	members, _ := m.client.ListDirectoryMembers(ctx, "")
-	agents, _ := m.client.ListAgents(ctx)
-	workViews, _ := m.client.QueryWorkViews(ctx)
+	offChannels, _ := m.officialClient.ListOfficialMyChannels(ctx)
+	spaces, _ := m.activeClient.ListSpaces(ctx)
+	convs, convErr := m.activeClient.ListConversations(ctx)
+	members, _ := m.activeClient.ListDirectoryMembers(ctx, "")
+	agents, _ := m.activeClient.ListAgents(ctx)
+	workViews, _ := m.activeClient.QueryWorkViews(ctx)
 
 	var activeConvID string
 	m.post(func() {
+		if offChannels != nil {
+			m.OfficialChannels = offChannels
+			for _, oc := range offChannels {
+				srvURL := oc.ServerURL
+				if srvURL == "" {
+					srvURL = m.officialURL
+				}
+				m.upsertChannelEntryLocked(sdk.SavedChannelEntry{
+					ID:        "official:" + oc.ID,
+					Name:      oc.Name,
+					HostMode:  "official",
+					ServerURL: srvURL,
+					ChannelID: oc.ID,
+					SpaceID:   oc.SpaceID,
+				})
+			}
+			if m.ActiveEntryID == "" && len(m.JoinedChannels) > 0 {
+				m.ActiveEntryID = m.JoinedChannels[0].ID
+				if m.JoinedChannels[0].ChannelID != "" {
+					m.activeClient.SetChannelID(m.JoinedChannels[0].ChannelID)
+				}
+			}
+		}
 		if spaces != nil {
 			m.Spaces = spaces
 		}
@@ -405,8 +636,8 @@ func (m *AppModel) RefreshMessagesSync(ctx context.Context, convID string) {
 	if convID == "" {
 		return
 	}
-	msgs, err := m.client.ListMessages(ctx, convID, 60)
-	threads, _ := m.client.ListWorkThreads(ctx, convID)
+	msgs, err := m.activeClient.ListMessages(ctx, convID, 60)
+	threads, _ := m.activeClient.ListWorkThreads(ctx, convID)
 	m.post(func() {
 		if m.ActiveConvID != convID {
 			return
@@ -439,7 +670,7 @@ func (m *AppModel) RefreshBoardAsync() {
 	go func() {
 		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
 		defer cancel()
-		wv, err := m.client.QueryWorkViews(ctx)
+		wv, err := m.activeClient.QueryWorkViews(ctx)
 		if err != nil || wv == nil {
 			return
 		}
@@ -471,7 +702,7 @@ func (m *AppModel) SendMessageSync(ctx context.Context) error {
 	if convID == "" || text == "" {
 		return nil
 	}
-	msg, err := m.client.SendMessage(ctx, convID, text)
+	msg, err := m.activeClient.SendMessage(ctx, convID, text)
 	if err != nil {
 		m.post(func() {
 			m.ErrorMessage = err.Error()
@@ -505,7 +736,7 @@ func (m *AppModel) CreateQuickTaskSync(ctx context.Context) error {
 	if title == "" {
 		return nil
 	}
-	wi, err := m.client.CreateWorkItem(ctx, title, m.ActiveConvID)
+	wi, err := m.activeClient.CreateWorkItem(ctx, title, m.ActiveConvID)
 	if err != nil {
 		m.post(func() {
 			m.ErrorMessage = err.Error()
@@ -535,7 +766,7 @@ func (m *AppModel) CreateQuickTaskAsync() {
 
 // AdvanceWorkItemSync updates a work item's column status.
 func (m *AppModel) AdvanceWorkItemSync(ctx context.Context, itemID string, next protocol.WorkItemStatus) error {
-	updated, err := m.client.PatchWorkItemStatus(ctx, itemID, next)
+	updated, err := m.activeClient.PatchWorkItemStatus(ctx, itemID, next)
 	if err != nil {
 		m.post(func() {
 			m.ErrorMessage = err.Error()
@@ -570,7 +801,7 @@ func (m *AppModel) AdvanceWorkItemAsync(itemID string, next protocol.WorkItemSta
 
 // StartDirectDMSync creates/opens a DM with targetUserID.
 func (m *AppModel) StartDirectDMSync(ctx context.Context, targetUserID string) error {
-	conv, err := m.client.CreateDirectDM(ctx, targetUserID)
+	conv, err := m.activeClient.CreateDirectDM(ctx, targetUserID)
 	if err != nil {
 		m.post(func() {
 			m.ErrorMessage = err.Error()
@@ -631,18 +862,26 @@ func (m *AppModel) SelectMobileTab(tab string) {
 	case "contacts":
 		m.ShellState.SelectSection("contacts")
 	case "me":
-		m.ShellState.SelectSection("settings")
+		m.ShellState.SelectSection("channels")
 	}
 	m.bumpLocked()
 }
 
-// SignOut clears credentials, stops WebSocket, and returns to AuthGate.
+// SignOut clears Official & Self-Host credentials, stops WebSocket, and returns to Official Landing.
 func (m *AppModel) SignOut() {
-	m.wire.Stop()
-	m.client.SetAuth("", "", "")
+	m.CancelGitHubLogin()
+	if m.wire != nil {
+		m.wire.Stop()
+	}
+	m.officialClient.SetAuth("", "", "")
+	m.activeClient.SetAuth("", "", "")
+	_ = m.activeClient.SetBaseURL(m.officialURL)
 	m.Authenticated = false
 	m.WSConnected = false
 	m.SelfUser = nil
+	m.OfficialChannels = nil
+	m.JoinedChannels = nil
+	m.ActiveEntryID = ""
 	m.Conversations = nil
 	m.Messages = nil
 	m.WorkItems = nil
@@ -650,6 +889,8 @@ func (m *AppModel) SignOut() {
 	m.Agents = nil
 	m.ActiveConvID = ""
 	m.MobileInChat = false
+	m.StatusMessage = ""
+	m.ErrorMessage = ""
 	m.saveStateLocked()
 	m.bumpLocked()
 }

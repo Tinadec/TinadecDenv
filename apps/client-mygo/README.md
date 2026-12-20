@@ -1,10 +1,16 @@
 # TinadecDenv Native Client (`apps/client-mygo`)
 
-Unified pure-Go (`CGO_ENABLED=0`) native desktop (Windows / macOS / Linux) and mobile (iOS / Android) client built on:
+Unified pure-Go (`CGO_ENABLED=0`) native desktop (Windows / macOS / Linux) and mobile (iOS / Android) client powered by:
 
-- **Runtime**: [`github.com/egoist/mygo`](https://github.com/egoist/mygo) (GPU-rendered native UI, zero Electron)
-- **Design System**: [`github.com/Tinadec/TinadecUI/mygo`](https://github.com/Tinadec/TinadecUI) (Monochrome Zinc tokens, floating-island `Shell`, `NavRail`, `SubSidebar`, `RichMarkdown`, `SegmentedTabs`)
-- **Shared Engine**: `packages/denv-go` (`tinadec.dev/denv/go-sdk` with zero-drift generated protocol contracts)
+- **Runtime**: [`github.com/egoist/mygo`](https://github.com/egoist/mygo) (GPU-rendered native UI, zero Electron, frameless custom window chrome)
+- **Design System**: [`github.com/Tinadec/TinadecUI/mygo`](https://github.com/Tinadec/TinadecUI) + official Tinadec Glasses SVG & TinadecCalligraphy SVG wordmark
+- **Shared Engine**: `packages/denv-go` (`tinadec.dev/denv/go-sdk`)
+
+## Architecture Rules
+
+1. **Official GitHub-Only Entry**: Pre-login always presents the Tinadec Brand Landing screen and authenticates exclusively via Official Hub GitHub OAuth (`GET https://denv.lincube.top/api/v1/auth/github/start?intent=desktop_login`).
+2. **Self-Host Strictly via Official Handoff**: Self-hosted instances are never entered directly pre-login; once signed into your Tinadec Official account, self-hosted channels are authorized via `POST /api/v1/official/handoff/create` -> `POST <selfhost>/api/v1/auth/official/exchange`.
+3. **Frameless Custom Window Controls**: Uses `mygo.TitleBarHidden` + `HideWindowButtons: true` with an immersive in-window Tinadec titlebar (`.DragWindow()`) and custom monochrome Minimize / Maximize-Restore / Close controls.
 
 ## Quick Start (Local MyGo — No Emulator Needed)
 
@@ -12,21 +18,12 @@ Unified pure-Go (`CGO_ENABLED=0`) native desktop (Windows / macOS / Linux) and m
 cd apps/client-mygo
 $env:CGO_ENABLED = '0'
 
-# Run native Desktop client (3-column floating island Shell)
+# Native frameless Desktop client (1280x820)
 go run .
 
-# Preview Mobile Bottom-Tab layout directly on Desktop (420x820)
+# Preview Mobile Bottom-Tab layout on Desktop (420x820)
 go run . --mobile
 
-# Connect to a custom selfhost backend directly
-go run . --server http://127.0.0.1:8090
-
-# Run headless UI + SDK tests
+# Run headless UI + Official GitHub OAuth + SelfHost Handoff tests
 go test -v ./...
 ```
-
-## Architecture Highlights
-
-- **Preset Entries & Guided Connection**: Built-in one-click presets (`https://denv.lincube.top`, `http://127.0.0.1:8090`) + live `/api/v1/setup/status` latency probe.
-- **Desktop Form Factor**: `tinadecui.Shell` 3-column floating islands (`NavRail` with Messages / Board / Contacts / Settings + `SubSidebar` + `MainStage` with inline `对话 | 看板` toggle + `InspectorPanel`).
-- **Mobile Form Factor**: Native 4-tab bottom bar (`消息 / 看板 / 通讯录 / 我`), full-screen chat drill-down with `< 返回` (auto-hides bottom tabs), and segmented status-tabbed Agent Board.
