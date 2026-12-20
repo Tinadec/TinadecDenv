@@ -991,14 +991,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         mainView.value = 'home'
       } else {
         activeSpaceId.value = activeEntrySpaceId
-        mainView.value = 'chat'
+        mainView.value = 'members'
       }
 
       if (savedConv && conversations.value.some((c) => c.id === savedConv)) {
         activeConvId.value = savedConv
       } else {
-        const firstConv = conversations.value[0]
-        activeConvId.value = firstConv ? firstConv.id : ''
+        activeConvId.value = ''
       }
 
       // Parallel hydration of active conversation messages, directory, work items, and Office bridge
@@ -1061,7 +1060,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     setActiveChannelEntry(entry.id)
     activeSpaceId.value = entry.id
     safeStorageSet(ACTIVE_SPACE_STORAGE_KEY, entry.id)
-    mainView.value = 'chat'
+    mainView.value = 'members'
 
     // Swap active session credentials & restart real-time streams (SSE + WS worker) for this server
     const prevScope = currentScope()
@@ -1550,13 +1549,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       void switchChannelEntry(spaceId)
       return
     }
-    mainView.value = 'chat'
-    const first = conversations.value.find((c) => !c.archived && convBelongsToSpace(c, spaceId))
-    if (first) {
-      selectConversation(first.id)
-    } else {
-      activeConvId.value = ''
-    }
+    // Entering a channel lands on its Channel Home & Contacts view (like QQ/WeChat contacts
+    // or Discord Server Home) rather than forcing a blank chat composer with no target.
+    mainView.value = 'members'
+    activeConvId.value = ''
+    void Promise.all([
+      refreshDirectory(),
+      refreshWorkerAgents(),
+      loadOfficeBridgeState(activeBackendSpaceId.value),
+    ])
   }
 
   function selectConversation(convId: string): void {

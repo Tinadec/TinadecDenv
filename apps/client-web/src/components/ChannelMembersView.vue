@@ -4,12 +4,14 @@ import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
   ArrowUpRight,
+  Hash,
   MessageSquare,
   Plus,
   RefreshCw,
   Search,
   Star,
   UserPlus,
+  Users,
 } from '@lucide/vue'
 import { DenvAvatar } from '@denv/chat-kit'
 import { UiButton } from '@denv/tinadec-ui/ui'
@@ -28,6 +30,7 @@ import { useWorkspaceStore } from '../stores/workspace'
 
 const emit = defineEmits<{
   (event: 'open-invite'): void
+  (event: 'open-create-group'): void
   (event: 'open-new-companion'): void
 }>()
 
@@ -59,6 +62,28 @@ const activeChannelName = computed(
     workspace.channels[0]?.name ||
     copy('当前频道', 'Channel'),
 )
+
+const activeChannelDescription = computed(
+  () => activeChannelEntry.value?.description || workspace.channels[0]?.description || '',
+)
+
+const channelRoomRows = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  return workspace.visibleConversations.filter((conv) => {
+    if (conv.archived) return false
+    if (conv.kind !== 'group' && conv.kind !== 'announcement') return false
+    if (!q) return true
+    return (
+      (conv.title || '').toLowerCase().includes(q) ||
+      (conv.last_preview_text || '').toLowerCase().includes(q)
+    )
+  })
+})
+
+function openRoomConversation(convId: string): void {
+  workspace.markConversationRead(convId)
+  workspace.selectConversation(convId)
+}
 
 function normalizeRole(role?: string): string {
   return (role ?? 'member').trim().toLowerCase()
@@ -233,7 +258,12 @@ onMounted(() => {
             <!-- Header: one word, one primary action. Channel name already lives
            in the breadcrumb; member counts are visible in the list itself. -->
       <header class="cmv-header">
-        <h1 class="cmv-title">{{ copy('成员', 'Members') }}</h1>
+        <div class="cmv-header-title-wrap">
+          <h1 class="cmv-title">{{ activeChannelName }}</h1>
+          <p class="cmv-subtitle">
+            {{ activeChannelDescription || copy('频道主页与通讯录 — 选择群聊或成员发起对话', 'Channel Home & Directory — pick a group or contact to chat') }}
+          </p>
+        </div>
         <div class="cmv-header-actions">
           <a
             v-if="isAdmin"
@@ -258,6 +288,26 @@ onMounted(() => {
             <RefreshCw :size="14" :class="{ 'cmv-spin': refreshing || officeBridgeLoading }" aria-hidden="true" />
           </button>
           <UiButton
+            variant="outline"
+            size="sm"
+            class="cmv-inline-btn"
+            data-testid="cmv-create-group-btn"
+            @click="emit('open-create-group')"
+          >
+            <Users :size="13" aria-hidden="true" />
+            <span>{{ copy('新建群聊', 'New group') }}</span>
+          </UiButton>
+          <UiButton
+            variant="outline"
+            size="sm"
+            class="cmv-inline-btn"
+            data-testid="cmv-new-companion-btn"
+            @click="emit('open-new-companion')"
+          >
+            <Plus :size="13" aria-hidden="true" />
+            <span>{{ copy('新建伙伴', 'New companion') }}</span>
+          </UiButton>
+          <UiButton
             variant="default"
             size="sm"
             class="cmv-inline-btn"
@@ -279,7 +329,7 @@ onMounted(() => {
             type="text"
             class="cmv-search-input"
             data-testid="cmv-search-input"
-            :placeholder="copy('搜索成员', 'Search members')"
+            :placeholder="copy('搜索群聊、成员或 AI 伙伴', 'Search groups, members, or AI companions')"
           />
         </div>
       </div>
@@ -287,6 +337,42 @@ onMounted(() => {
       <div v-if="actionError" class="cmv-error" role="alert" data-testid="cmv-error-banner">
         <AlertCircle :size="14" aria-hidden="true" />
         <span>{{ actionError }}</span>
+      </div>
+
+      <!-- Channel Groups / Rooms quick launcher -->
+      <section class="cmv-rooms-block" data-testid="cmv-rooms-section">
+        <div class="cmv-block-heading">
+          <span>{{ copy('频道群聊与会话', 'Groups & Channels') }}</span>
+          <span class="cmv-block-count">{{ channelRoomRows.length }}</span>
+        </div>
+        <div v-if="channelRoomRows.length > 0" class="cmv-rooms-grid">
+          <button
+            v-for="room in channelRoomRows"
+            :key="room.id"
+            type="button"
+            class="cmv-room-card"
+            :data-testid="`cmv-room-${room.id}`"
+            @click="openRoomConversation(room.id)"
+          >
+            <span class="cmv-room-icon" aria-hidden="true">
+              <Hash :size="14" />
+            </span>
+            <span class="cmv-room-copy">
+              <strong class="cmv-room-title">{{ room.title }}</strong>
+              <span class="cmv-room-preview">
+                {{ room.last_preview_text || copy('点击进入群聊', 'Click to open conversation') }}
+              </span>
+            </span>
+          </button>
+        </div>
+        <div v-else class="cmv-rooms-empty">
+          <span>{{ copy('当前还没有群聊，点击右上角「新建群聊」或直接向下方成员发起私聊。', 'No group chats yet. Create a group above or message a contact below.') }}</span>
+        </div>
+      </section>
+
+      <div class="cmv-block-heading">
+        <span>{{ copy('成员与 AI 伙伴通讯录', 'Members & AI Companions') }}</span>
+        <span class="cmv-block-count">{{ memberRows.length }}</span>
       </div>
 
       <!-- One merged member stream: humans and AI companions share a single
@@ -865,6 +951,112 @@ onMounted(() => {
 .cmv-empty {
   margin: 0;
   padding: 16px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.cmv-header-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cmv-subtitle {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmv-rooms-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cmv-block-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 4px 2px 0;
+}
+
+.cmv-block-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.cmv-rooms-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.cmv-room-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.cmv-room-card:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+}
+
+.cmv-room-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.cmv-room-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.cmv-room-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmv-room-preview {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmv-rooms-empty {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-dashed, var(--border-default));
   font-size: 12px;
   color: var(--text-muted);
 }

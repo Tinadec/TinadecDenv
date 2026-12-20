@@ -976,9 +976,9 @@ function handleFocusTopicTitle(title: string): void {
       <!-- Base Main Stage (Chat / Home / Work Center) -->
       <div v-else key="base-stage" class="base-stage-shell">
         <Transition name="stage-view" mode="out-in">
-          <!-- Standard Main Conversation Stream -->
+          <!-- Standard Main Conversation Stream (ONLY when an actual conversation is selected) -->
           <div
-            v-if="workspace.mainView === 'chat'"
+            v-if="workspace.mainView === 'chat' && workspace.activeConversation"
             id="message-stream-view"
             key="chat"
             class="message-stream"
@@ -1515,6 +1515,56 @@ function handleFocusTopicTitle(title: string): void {
         </footer>
       </div>
 
+          <div
+            v-else-if="workspace.mainView === 'chat'"
+            key="chat-empty"
+            class="stage-empty-chat"
+            data-testid="chat-no-conversation-state"
+          >
+            <div class="stage-empty-chat-card">
+              <div class="stage-empty-chat-icon" aria-hidden="true">
+                <MessageSquare :size="26" />
+              </div>
+              <h2 class="stage-empty-chat-title">
+                {{ isZh ? '选择一个会话开始聊天' : 'Select a conversation to start chatting' }}
+              </h2>
+              <p class="stage-empty-chat-desc">
+                {{
+                  isZh
+                    ? '从左侧列表点选群聊或私聊，或回到频道主页通讯录向成员与 AI 伙伴发起对话。'
+                    : 'Choose a group or direct message from the sidebar, or open the Channel Home directory to message members and AI companions.'
+                }}
+              </p>
+              <div class="stage-empty-chat-actions">
+                <UiButton
+                  variant="default"
+                  size="sm"
+                  data-testid="empty-chat-open-directory-btn"
+                  @click="workspace.openChannelMembers"
+                >
+                  <span>{{ isZh ? '打开频道主页与通讯录' : 'Open Channel Home' }}</span>
+                </UiButton>
+                <UiButton
+                  variant="outline"
+                  size="sm"
+                  data-testid="empty-chat-create-group-btn"
+                  @click="emit('open-create-group')"
+                >
+                  <span>{{ isZh ? '新建群聊' : 'New group' }}</span>
+                </UiButton>
+                <UiButton
+                  variant="outline"
+                  size="sm"
+                  data-testid="empty-chat-invite-btn"
+                  @click="emit('open-invite')"
+                >
+                  <UserPlus :size="14" aria-hidden="true" />
+                  <span>{{ isZh ? '邀请成员' : 'Invite' }}</span>
+                </UiButton>
+              </div>
+            </div>
+          </div>
+
           <HomeView
             v-else-if="workspace.mainView === 'home'"
             key="home"
@@ -1528,6 +1578,7 @@ function handleFocusTopicTitle(title: string): void {
             v-else-if="workspace.mainView === 'members'"
             key="members"
             @open-invite="emit('open-invite')"
+            @open-create-group="emit('open-create-group')"
             @open-new-companion="emit('open-new-companion')"
           />
           <ActionInboxView
@@ -2363,5 +2414,63 @@ function handleFocusTopicTitle(title: string): void {
     opacity: 1;
     transform: translateY(-2px);
   }
+}
+
+.stage-empty-chat {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+  background: var(--bg-primary);
+}
+
+.stage-empty-chat-card {
+  width: 100%;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 28px 24px;
+  border-radius: 16px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-secondary);
+}
+
+.stage-empty-chat-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+
+.stage-empty-chat-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.stage-empty-chat-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.stage-empty-chat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
 }
 </style>

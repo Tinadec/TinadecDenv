@@ -648,7 +648,7 @@ onBeforeUnmount(() => {
         @click="workspace.openChannelMembers"
       >
         <Users class="ui-icon-sm conv-nav-icon" aria-hidden="true" />
-        <span class="conv-nav-label">{{ copy('成员', 'Members') }}</span>
+        <span class="conv-nav-label">{{ copy('频道主页与通讯录', 'Channel Home & Contacts') }}</span>
       </button>
 
       <div class="conv-groups-scroll">
