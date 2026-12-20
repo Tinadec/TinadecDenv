@@ -27,7 +27,10 @@ const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(naviga
 const modKeyLabel = isMac ? '⌘' : 'Ctrl'
 
 const connecting = computed(
-  () => adapterStatus.value === 'booting' || adapterStatus.value === 'ready',
+  () =>
+    adapterStatus.value === 'idle' ||
+    adapterStatus.value === 'booting' ||
+    adapterStatus.value === 'ready',
 )
 const offline = computed(
   () => adapterStatus.value !== 'ws_connected' && !connecting.value,

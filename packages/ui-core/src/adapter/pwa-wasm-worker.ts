@@ -124,11 +124,14 @@ export function createPwaWasmWorkerAdapter(options: PwaWasmWorkerOptions = {}): 
         }
       }
     } else if (event.type === 'worker.ready') {
-      setStatus('ready')
+      // Never downgrade an already-authenticated fast-path WS connection back to 'ready'.
+      if (currentStatus !== 'ws_connected') setStatus('ready')
     } else if (event.type === 'worker.error') {
       recordError(String(event.code ?? 'worker_error'), String(event.message ?? ''))
     } else if (event.type === 'ws.hello_ok') {
       setStatus('ws_connected')
+    } else if (event.type === 'ws.disconnected') {
+      if (currentStatus === 'ws_connected') setStatus('ready')
     } else if (event.type === 'ws.auth_error') {
       setStatus('auth_error')
     }

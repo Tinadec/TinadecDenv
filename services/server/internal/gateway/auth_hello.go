@@ -77,7 +77,11 @@ func (h *Hub) handleCtrlHello(
 			// AuthenticateAccessToken enforces LocalAuthGate for local password sessions (fam_)
 			// while allowing federated Tinadec Official / OIDC SSO sessions (fam_sso_).
 			if p, err := h.cfg.AuthProvider.AuthenticateAccessToken(ctx, req.Token); err == nil {
-				if p.ChannelID == "" || p.ChannelID == channelID {
+				// On Official Cloud, a valid Official Hub session token can connect to any Official
+				// Cloud channel the user belongs to (membership is strictly enforced below by
+				// GetChannelMember). On Self-Host, enforce strict channel scoping.
+				isOfficialCloud := h.cfg.Store != nil && h.cfg.Store.Mode() == protocol.HostModeOfficialCloud
+				if isOfficialCloud || p.ChannelID == "" || p.ChannelID == channelID {
 					principal = p
 					authErr = nil
 				}
@@ -95,7 +99,8 @@ func (h *Hub) handleCtrlHello(
 		c.closeWithStatus(CloseCodeUnauthorized, "unauthorized")
 		return
 	}
-	if channelID != "" && principal.ChannelID != "" && principal.ChannelID != channelID {
+	isOfficialCloud := h.cfg.Store != nil && h.cfg.Store.Mode() == protocol.HostModeOfficialCloud
+	if !isOfficialCloud && channelID != "" && principal.ChannelID != "" && principal.ChannelID != channelID {
 		c.sendErrorAck(protocol.WireChannelCtrl, frame.ReqID, ErrUnauthorized)
 		c.closeWithStatus(CloseCodeUnauthorized, "channel mismatch")
 		return

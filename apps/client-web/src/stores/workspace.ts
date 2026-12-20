@@ -101,6 +101,7 @@ import {
   patchConversation,
   patchMessage,
   pinMessage,
+  postAuthRefresh,
   postConversationMessage,
   postConversationReadAck,
   putConversationNotificationPref,
@@ -900,13 +901,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       activeConvId.value = ''
       mainView.value = 'home'
       hydrating.value = false
+      if (session.accessToken) {
+        void startAdapter({
+          baseUrl: '',
+          channelId: 'official_home',
+          token: session.accessToken,
+        })
+      }
       return
     }
     if (entry?.hostMode === 'official' && entry.channelId && session.channelId !== entry.channelId) {
       session.saveChannelTicket(entry.channelId, session.channelTicket ?? '', 0)
     }
     const targetBaseUrl = entry?.baseUrl ?? ''
-    const targetToken = entry?.accessToken || session.accessToken
+    // For Official Cloud workspaces, ALWAYS prefer the freshest Official Hub session.accessToken
+    // over a potentially stale cached entry.accessToken in localStorage.
+    const targetToken =
+      entry?.hostMode === 'official'
+        ? (session.accessToken || entry.accessToken)
+        : (entry?.accessToken || session.accessToken)
     try {
       const initialScope = getActiveCacheScope({
         serverOrigin: targetBaseUrl,
@@ -3190,10 +3203,60 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })().finally(() => { recovery = null })
   }
 
+  let wsAuthRefreshInFlight = false
+  let lastWsAuthRefreshAt = 0
+
+  async function attemptWsAuthRecovery(): Promise<void> {
+    if (wsAuthRefreshInFlight || Date.now() - lastWsAuthRefreshAt < 10_000) return
+    const entry = activeChannelEntry.value
+    const isOfficial = !entry || entry.hostMode === 'official'
+    const refreshTok = isOfficial ? session.refreshToken : (entry.refreshToken || session.refreshToken)
+    if (!refreshTok) return
+    wsAuthRefreshInFlight = true
+    lastWsAuthRefreshAt = Date.now()
+    try {
+      const targetBase = isOfficial ? '' : entry.baseUrl
+      const refreshed = await postAuthRefresh(refreshTok, targetBase)
+      if (refreshed?.access_token) {
+        if (isOfficial) {
+          session.saveAuth(refreshed.access_token, refreshed.refresh_token, refreshed.user?.id || session.userId || '')
+          for (const ch of joinedChannels.value) {
+            if (ch.hostMode === 'official') {
+              updateChannelEntryStatus(ch.id, {
+                accessToken: refreshed.access_token,
+                refreshToken: refreshed.refresh_token,
+              })
+            }
+          }
+        } else if (entry) {
+          updateChannelEntryStatus(entry.id, {
+            accessToken: refreshed.access_token,
+            refreshToken: refreshed.refresh_token,
+          })
+        }
+        await startAdapter({
+          baseUrl: targetBase,
+          channelId: activeChannelId.value || entry?.channelId || 'official_home',
+          token: refreshed.access_token,
+          forceRestart: true,
+        })
+      }
+    } catch {
+      // Leave auth_error state visible if refresh genuinely failed
+    } finally {
+      wsAuthRefreshInFlight = false
+    }
+  }
+
   const realtimeDisposers = [
     adapter.onStatus((status) => {
       if (status === 'ws_connected') recoverRealtimeSnapshot()
-      else typingUsersByConvId.value = {}
+      else {
+        typingUsersByConvId.value = {}
+        if (status === 'auth_error') {
+          void attemptWsAuthRecovery()
+        }
+      }
     }),
     onWireEvent(WireOp.CtrlHelloOk, recoverRealtimeSnapshot),
     onWireEvent(WireOp.ImEvent, (_op, data) => {

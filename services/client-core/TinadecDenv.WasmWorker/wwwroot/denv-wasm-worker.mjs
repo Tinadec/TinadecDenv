@@ -1,4 +1,4 @@
-import { dotnet } from './dotnet.js';
+// Lazy-loaded inside ensureBooted() so native binary WebSocket starts in <200ms.
 
 const IDB_DB_NAME = 'tinadec_denv_cache_v1';
 const IDB_DB_VERSION = 1;
@@ -24,6 +24,298 @@ const pendingMessages = [];
 const activeSockets = new Map();
 const reconnectTimers = new Map();
 const channelConfigs = new Map();
+
+// Fast-path native binary WebSocket engine: connects to /ws/v1 in ~150ms without
+// waiting 25s+ for 23MB of .NET WASM assemblies to download & compile first.
+const WIRE_MAGIC = 0x44;
+const WIRE_VERSION = 0x01;
+const WIRE_HEADER_SIZE = 16;
+const WIRE_MAX_PAYLOAD = 4 * 1024 * 1024;
+const WIRE_CH_CTRL = 0x00;
+const WIRE_FT_JSON = 0x01;
+const WIRE_FT_PING = 0x04;
+const WIRE_FT_PONG = 0x05;
+const WIRE_FLAG_EXPECT_ACK = 0x0001;
+const WIRE_FLAG_ZSTD = 0x0002;
+const WIRE_FLAG_ERROR = 0x0004;
+
+const fastTextEncoder = new TextEncoder();
+const fastTextDecoder = new TextDecoder();
+const fastSessions = new Map();
+let fastReqSeq = 1;
+
+function buildFastWsUrl(rawUrl, channelId) {
+  if (!rawUrl) return '';
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === 'https:') u.protocol = 'wss:';
+    else if (u.protocol === 'http:') u.protocol = 'ws:';
+    const trimmedPath = u.pathname.replace(/\/+$/, '');
+    if (!trimmedPath.toLowerCase().endsWith('/ws/v1')) {
+      u.pathname = `${trimmedPath}/ws/v1`;
+    }
+    const cid = (channelId || '').trim();
+    const low = cid.toLowerCase();
+    if (cid && low !== 'official_home' && low !== 'home' && low !== 'chn_default') {
+      u.searchParams.set('channel_id', cid);
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+function encodeFastBinaryJsonFrame(wireChannel, frameType, reqId, flags, op, data) {
+  const payload = fastTextEncoder.encode(JSON.stringify({ op, data }));
+  if (payload.byteLength > WIRE_MAX_PAYLOAD) {
+    throw new Error('Wire frame payload exceeds 4 MiB');
+  }
+  const buf = new ArrayBuffer(WIRE_HEADER_SIZE + payload.byteLength);
+  const out = new Uint8Array(buf);
+  const view = new DataView(buf);
+  out[0] = WIRE_MAGIC;
+  out[1] = WIRE_VERSION;
+  out[2] = wireChannel & 0xff;
+  out[3] = frameType & 0xff;
+  view.setUint16(4, flags & 0xffff, false);
+  view.setUint16(6, 0, false);
+  view.setUint32(8, reqId >>> 0, false);
+  view.setUint32(12, payload.byteLength >>> 0, false);
+  out.set(payload, WIRE_HEADER_SIZE);
+  return out;
+}
+
+function encodeFastControlFrame(frameType, reqId = 0) {
+  const buf = new ArrayBuffer(WIRE_HEADER_SIZE);
+  const out = new Uint8Array(buf);
+  const view = new DataView(buf);
+  out[0] = WIRE_MAGIC;
+  out[1] = WIRE_VERSION;
+  out[2] = WIRE_CH_CTRL;
+  out[3] = frameType & 0xff;
+  view.setUint16(4, 0, false);
+  view.setUint16(6, 0, false);
+  view.setUint32(8, reqId >>> 0, false);
+  view.setUint32(12, 0, false);
+  return out;
+}
+
+function stopFastSession(channelId) {
+  const st = fastSessions.get(channelId);
+  if (!st) return;
+  st.stopped = true;
+  if (st.reconnectTimer) {
+    clearTimeout(st.reconnectTimer);
+    st.reconnectTimer = null;
+  }
+  if (st.pingTimer) {
+    clearInterval(st.pingTimer);
+    st.pingTimer = null;
+  }
+  if (st.ws) {
+    try {
+      st.ws.close(1000, 'restarting');
+    } catch {
+      // Ignore close errors
+    }
+    st.ws = null;
+  }
+  fastSessions.delete(channelId);
+}
+
+function startFastSession(cfg) {
+  const channelId = (cfg.channel_id || 'chn_default').trim() || 'chn_default';
+  stopFastSession(channelId);
+  const wsUrl = buildFastWsUrl(cfg.ws_url || cfg.endpoint_url, channelId);
+  if (!wsUrl || !cfg.token) return false;
+
+  const st = {
+    channelId,
+    wsUrl,
+    token: cfg.token,
+    deviceId: cfg.device_id || `dev_${Date.now()}`,
+    ws: null,
+    pingTimer: null,
+    reconnectTimer: null,
+    backoffMs: 1000,
+    stopped: false,
+    authFailed: false,
+  };
+  fastSessions.set(channelId, st);
+
+  const connect = () => {
+    if (st.stopped || st.authFailed) return;
+    if (st.reconnectTimer) {
+      clearTimeout(st.reconnectTimer);
+      st.reconnectTimer = null;
+    }
+    let ws;
+    try {
+      ws = new WebSocket(st.wsUrl);
+      ws.binaryType = 'arraybuffer';
+    } catch (err) {
+      self.postMessage({ type: 'worker.error', channel_id: channelId, code: 'ws_dial_failed', message: String(err) });
+      return;
+    }
+    st.ws = ws;
+
+    ws.onopen = () => {
+      if (st.ws !== ws || st.stopped) return;
+      try {
+        const hello = encodeFastBinaryJsonFrame(
+          WIRE_CH_CTRL,
+          WIRE_FT_JSON,
+          ++fastReqSeq,
+          WIRE_FLAG_EXPECT_ACK,
+          'ctrl.hello',
+          {
+            token: st.token,
+            client_kind: 'pwa_wasm',
+            device_id: st.deviceId,
+            device_role: 'viewer',
+            subscriptions: [],
+            exec_cursor: 0,
+          },
+        );
+        ws.send(hello);
+      } catch (err) {
+        self.postMessage({ type: 'worker.error', channel_id: channelId, code: 'ws_hello_failed', message: String(err) });
+      }
+    };
+
+    ws.onmessage = async (ev) => {
+      if (st.ws !== ws || st.stopped) return;
+      let bytes;
+      if (ev.data instanceof ArrayBuffer) {
+        bytes = new Uint8Array(ev.data);
+      } else if (ev.data instanceof Blob) {
+        bytes = new Uint8Array(await ev.data.arrayBuffer());
+      } else {
+        return;
+      }
+      if (bytes.byteLength < WIRE_HEADER_SIZE) return;
+      if (bytes[0] !== WIRE_MAGIC || bytes[1] !== WIRE_VERSION) return;
+
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const frameType = bytes[3];
+      const flags = view.getUint16(4, false);
+      const reqId = view.getUint32(8, false);
+      const payloadLen = view.getUint32(12, false);
+      if (payloadLen > WIRE_MAX_PAYLOAD || WIRE_HEADER_SIZE + payloadLen !== bytes.byteLength) return;
+
+      if (frameType === WIRE_FT_PING) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(encodeFastControlFrame(WIRE_FT_PONG, reqId));
+        }
+        return;
+      }
+      if (frameType === WIRE_FT_PONG || payloadLen === 0) return;
+
+      let env = null;
+      if ((flags & WIRE_FLAG_ZSTD) !== 0) {
+        try {
+          const api = await ensureBooted();
+          const decoded = JSON.parse(api.DecodeFrame(bytes));
+          if (decoded && decoded.ok && decoded.envelope) {
+            env = decoded.envelope;
+          }
+        } catch {
+          return;
+        }
+      } else {
+        try {
+          const text = fastTextDecoder.decode(bytes.subarray(WIRE_HEADER_SIZE, WIRE_HEADER_SIZE + payloadLen));
+          env = JSON.parse(text);
+        } catch {
+          return;
+        }
+      }
+      if (!env || typeof env.op !== 'string') return;
+
+      const op = env.op;
+      const data = env.data ?? null;
+
+      if (op === 'ctrl.hello_ok') {
+        st.backoffMs = 1000;
+        if (!st.pingTimer) {
+          st.pingTimer = setInterval(() => {
+            if (st.ws && st.ws.readyState === WebSocket.OPEN) {
+              try {
+                st.ws.send(encodeFastControlFrame(WIRE_FT_PING, ++fastReqSeq));
+              } catch {
+                // onclose handles reconnect
+              }
+            }
+          }, 20000);
+        }
+        self.postMessage({
+          type: 'ws.hello_ok',
+          channel_id: channelId,
+          occurred_at: Date.now(),
+          payload: data,
+        });
+        self.postMessage({
+          type: 'channel.wire_event',
+          channel_id: channelId,
+          payload: { op, data },
+        });
+        return;
+      }
+
+      if (op === 'ctrl.error' && (flags & WIRE_FLAG_ERROR) !== 0) {
+        const status = data && typeof data === 'object' ? Number(data.status || 0) : 0;
+        const code = data && typeof data === 'object' ? String(data.code || '') : '';
+        if (status === 401 || status === 403 || code === 'unauthorized' || code === 'forbidden') {
+          st.authFailed = true;
+          self.postMessage({
+            type: 'ws.auth_error',
+            channel_id: channelId,
+            occurred_at: Date.now(),
+            code: code || 'unauthorized',
+            message: (data && data.message) || 'authentication required',
+            payload: data,
+          });
+          return;
+        }
+      }
+
+      self.postMessage({
+        type: 'channel.wire_event',
+        channel_id: channelId,
+        payload: { op, data },
+      });
+    };
+
+    ws.onclose = (ev) => {
+      if (st.pingTimer) {
+        clearInterval(st.pingTimer);
+        st.pingTimer = null;
+      }
+      if (st.ws === ws) {
+        st.ws = null;
+      }
+      if (st.stopped) return;
+      self.postMessage({
+        type: 'ws.disconnected',
+        channel_id: channelId,
+        occurred_at: Date.now(),
+        message: ev.reason || `ws closed (${ev.code || 1000})`,
+      });
+      if (!st.authFailed) {
+        const delay = st.backoffMs;
+        st.backoffMs = Math.min(15000, st.backoffMs * 2);
+        st.reconnectTimer = setTimeout(connect, delay);
+      }
+    };
+
+    ws.onerror = () => {
+      // onclose handles reconnect cleanly
+    };
+  };
+
+  connect();
+  return true;
+}
 
 let dbPromise = null;
 
@@ -603,6 +895,7 @@ async function ensureBooted() {
   if (exportsApi) return exportsApi;
   if (!bootPromise) {
     bootPromise = (async () => {
+      const { dotnet } = await import('./dotnet.js');
       const runtime = await dotnet
         .withDiagnosticTracing(false)
         .create();
@@ -661,6 +954,73 @@ async function ensureBooted() {
 }
 
 async function handleIncomingMessage(msg) {
+  // Fast-path init: connect native binary WebSocket immediately (~150ms) without blocking
+  // on 23MB .NET WASM download & JIT compilation.
+  if (msg && msg.type === 'init') {
+    const config = {
+      user_id: msg.user_id ?? msg.userId ?? '',
+      device_id: msg.device_id ?? msg.deviceId ?? '',
+      client_kind: 'pwa_wasm',
+      device_role: 'viewer',
+      channel_id: msg.channel_id ?? msg.channelId ?? 'chn_default',
+      endpoint_url: msg.endpoint_url ?? msg.endpointUrl ?? msg.wsUrl ?? '',
+      ws_url: msg.wsUrl ?? msg.ws_url ?? '',
+      token: msg.token ?? '',
+      auto_connect: Boolean(msg.wsUrl || msg.ws_url || msg.endpoint_url || msg.endpointUrl),
+    };
+    if (config.auto_connect && config.token) {
+      startFastSession(config);
+    }
+    self.postMessage({
+      type: 'worker.ready',
+      occurred_at: Date.now(),
+      payload: {
+        ok: true,
+        user_id: config.user_id,
+        device_id: config.device_id,
+        client_kind: config.client_kind,
+        device_role: config.device_role,
+        mode: 'native_fast_ws',
+      },
+    });
+    return;
+  }
+
+  // Fast-path outbound wire frames (typing indicators, signals, etc.) over the native WS.
+  if (msg && msg.op === 'channel.send_wire_frame' && msg.data) {
+    const requestId = msg.request_id ?? msg.requestId;
+    const chId = msg.channel_id || msg.data.channel_id || 'chn_default';
+    const st = fastSessions.get(chId) || Array.from(fastSessions.values())[0];
+    if (st && st.ws && st.ws.readyState === WebSocket.OPEN) {
+      try {
+        const raw = encodeFastBinaryJsonFrame(
+          msg.data.wire_channel ?? WIRE_CH_CTRL,
+          msg.data.frame_type ?? WIRE_FT_JSON,
+          msg.data.request_or_stream_id ?? ++fastReqSeq,
+          msg.data.flags ?? 0,
+          msg.data.op ?? '',
+          msg.data.data ?? null,
+        );
+        st.ws.send(raw);
+        if (requestId) {
+          self.postMessage({ type: 'worker.command_response', ok: true, op: msg.op, request_id: requestId, data: { sent: true } });
+        }
+        return;
+      } catch (err) {
+        if (requestId) {
+          self.postMessage({
+            type: 'worker.command_response',
+            ok: false,
+            op: msg.op,
+            request_id: requestId,
+            error: { code: 'ws_send_failed', message: String(err) },
+          });
+        }
+        return;
+      }
+    }
+  }
+
   const api = await ensureBooted();
 
   // Direct structured command envelope: { op, request_id?, channel_id?, data }
@@ -799,11 +1159,5 @@ self.onmessage = (ev) => {
   drainQueue();
 };
 
-// Pre-warm .NET WebAssembly runtime immediately on Worker load.
-ensureBooted().catch((err) => {
-  self.postMessage({
-    type: 'worker.error',
-    code: 'wasm_boot_failed',
-    message: String(err),
-  });
-});
+// .NET WebAssembly runtime boots lazily on demand (Zstd frames / heavy local commands),
+// keeping WebSocket realtime startup sub-second instead of blocking on 23MB WASM download.
