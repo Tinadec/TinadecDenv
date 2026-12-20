@@ -173,6 +173,9 @@ describe('#331 Reserved Client + Server Update Reminder UI Slots (zero network c
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         )
       }
+      if (url.endsWith('/api/companions/denv-bridge/pair')) {
+        return Response.json({ node_id: 'node_1', space_id: 'spc_1' })
+      }
       return new Response(JSON.stringify({ ok: true, items: [] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },

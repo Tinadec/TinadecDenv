@@ -363,8 +363,12 @@ watch(
 watch(
   () => props.draftKey,
   (nextKey, prevKey) => {
-    if (prevKey && prevKey !== nextKey && !suppressDraftSave) {
-      saveChatDraft(prevKey, props.modelValue)
+    if (prevKey && prevKey !== nextKey) {
+      if (!suppressDraftSave) saveChatDraft(prevKey, props.modelValue)
+      clearStagedAttachments(true)
+      voiceRecordingOpen.value = false
+      dragDepth.value = 0
+      closeAllPopovers()
     }
     if (!nextKey) return
     const restored = loadChatDraft(nextKey)

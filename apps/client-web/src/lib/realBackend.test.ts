@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -19,6 +20,7 @@ import {
   workSessionBackflows,
 } from './officeBridge'
 import { listConversations, redeemInvite } from './realApi'
+import { feeds, loadToday, todayItems } from './home'
 import {
   activeChannelEntryId,
   buildRegistryEntryId,
@@ -587,6 +589,69 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
     })
   })
 
+  it('rotates an expired official session once across the feed and directory without changing the active self-host', async () => {
+    session.saveAuth('private', 'private-refresh', 'usr_private', 'https://team.example')
+    for (const channelId of ['chn_a', 'chn_b']) {
+      upsertJoinedChannel({ name: channelId, description: '', hostMode: 'official', baseUrl: '', channelId,
+        userId: 'usr_hub', displayName: 'Lee', handle: 'lee', accessToken: 'expired', refreshToken: 'rotate',
+        online: true, unreadCount: 0, lastError: null })
+    }
+    let exchanges = 0
+    const retried = new Set<string>()
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      const headers = new Headers(init?.headers)
+      if (path === '/api/v1/auth/refresh') {
+        exchanges++
+        expect(headers.has('authorization')).toBe(false)
+        expect(JSON.parse(String(init?.body)).refresh_token).toBe('rotate')
+        return jsonResponse({ user: { id: 'usr_hub' }, access_token: 'current', refresh_token: 'next' })
+      }
+      if (headers.get('authorization') === 'Bearer expired') return jsonResponse({ message: 'JWT expired' }, 401)
+      expect(headers.get('authorization')).toBe('Bearer current')
+      const id = headers.get('X-Channel-Id')!
+      retried.add(id)
+      if (path.endsWith('/conversations')) return jsonResponse({ items: [{ id, title: id, last_seq: 2, read_seq: 1, updated_at: id === 'chn_a' ? 2 : 4 }] })
+      return jsonResponse({ items: [], unread_count: 0 })
+    }) as typeof fetch
+    await Promise.all([loadToday(), refreshGlobalDirectory()])
+    expect(exchanges).toBe(1)
+    expect(retried).toEqual(new Set(['chn_a', 'chn_b']))
+    expect(todayItems.value.map((row) => row.title)).toEqual(['chn_b', 'chn_a'])
+    expect(Object.values(feeds.value).some((feed) => feed.error)).toBe(false)
+    expect(globalDirectoryErrors.value).toEqual({})
+    expect(joinedChannels.value.map((ch) => ch.refreshToken)).toEqual(['next', 'next'])
+    expect(session.accessToken).toBe('private')
+  })
+
+  it('keeps the selected conversation loading when a previous request fails and reuses in-flight history', async () => {
+    session.saveAuth('active', 'refresh', 'usr_me')
+    const store = useWorkspaceStore()
+    const requests = new Map<string, (value: Response) => void>()
+    let calls = 0
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      const id = String(url).split('/')[4]!
+      if (!String(url).includes('/messages')) return jsonResponse({ id, members: [] })
+      calls++
+      const { promise, resolve } = Promise.withResolvers<Response>()
+      requests.set(id, resolve)
+      return promise
+    }) as typeof fetch
+    store.selectConversation('cnv_first')
+    const first = store.loadMessagesForConversation('cnv_first')
+    store.selectConversation('cnv_other')
+    const second = store.loadMessagesForConversation('cnv_other')
+    expect(calls).toBe(2)
+    requests.get('cnv_first')!(jsonResponse({ message: 'offline' }, 503))
+    await first
+    expect(store.messagesLoading).toBe(true)
+    expect(store.messagesFailed).toBe(false)
+    requests.get('cnv_other')!(jsonResponse({ items: [{ id: 'msg_1', conversation_id: 'cnv_other', seq: 1, body_text: 'Visible' }] }))
+    await second
+    expect(store.messagesLoading).toBe(false)
+    expect(store.activeMessages.map((m) => m.body_text)).toEqual(['Visible'])
+  })
+
   it('persists multi-server channel entries and swaps activeBaseUrl when switching channels', () => {
     const chA = upsertJoinedChannel({
       id: buildRegistryEntryId('selfhost', '', 'chn_a'),
@@ -1052,6 +1117,15 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
         wsUrl: 'ws://127.0.0.1:59002/ws/v1',
         token: 'jwt_b',
       })
+
+      const { promise: probe, resolve: finishProbe } = Promise.withResolvers<Response>()
+      vi.mocked(globalThis.fetch).mockReturnValueOnce(probe)
+      const late = pwa.start({ userId: 'usr_a', deviceId: 'dev_1', channelId: 'chn_a', token: 'jwt_a', wsUrl: '' })
+      await pwa.stop()
+      finishProbe(new Response('ok'))
+      await late
+      expect(pwa.status).toBe('idle')
+      expect(createdWorkers).toHaveLength(2)
 
       // 3. Also confirm client.ts startAdapter/stopAdapter restart cleanly across servers
       await stopAdapter()

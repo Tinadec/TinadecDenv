@@ -1,9 +1,9 @@
 [build]
-  command = "bun install --frozen-lockfile && bun run build:web"
+  command = "bun install --frozen-lockfile && bun run build:web:standalone"
   publish = "services/server/internal/webui/dist"
 
 [build.environment]
-  BUN_VERSION = "1.2.15"
+  BUN_VERSION = "1.3.14"
 
 [[redirects]]
   from = "/*"

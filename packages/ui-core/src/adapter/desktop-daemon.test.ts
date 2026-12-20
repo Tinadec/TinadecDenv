@@ -185,6 +185,21 @@ describe('desktop daemon recovery and credential isolation', () => {
     expect(FakeWebSocket.instances).toHaveLength(2)
   })
 
+  it('stops notifying later status subscribers once an earlier subscriber stops the adapter', async () => {
+    const first: string[] = []
+    const second: string[] = []
+    adapter.onStatus((status) => {
+      first.push(status)
+      if (status === 'ready') void adapter.stop()
+    })
+    adapter.onStatus((status) => { second.push(status) })
+    await adapter.start(config)
+    latestSocket().open()
+    expect(adapter.status).toBe('idle')
+    expect(first[first.length - 1]).toBe('idle')
+    expect(second[second.length - 1]).toBe('idle')
+  })
+
   it('isolates old socket callbacks after a user/channel switch and retries only the new token', async () => {
     const events = vi.fn()
     adapter.onEvent(events)

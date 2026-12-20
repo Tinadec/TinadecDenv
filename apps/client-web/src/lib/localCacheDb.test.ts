@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { reactive } from 'vue'
 import type { MessageDto } from '@denv/ui-core/generated/contracts.gen'
 import {
   clearAllLocalCacheForTest, getScopedMessages, getScopedSyncCursor,
@@ -19,6 +20,13 @@ function message(seq: number, overrides: Partial<MessageDto> = {}): MessageDto {
 describe('scoped incremental message cache', () => {
   beforeEach(clearAllLocalCacheForTest)
   afterEach(clearAllLocalCacheForTest)
+
+  it('stores cloneable messages when a plain DTO contains a reactive payload', async () => {
+    const payload = reactive({ attachments: [{ id: 'att_1' }] })
+    await putScopedMessages(scope, [message(1, { payload_json: { ...payload } })])
+    const cached = structuredClone(await getScopedMessages(scope))
+    expect(cached[0]?.payload_json).toEqual({ attachments: [{ id: 'att_1' }] })
+  })
 
   it('preserves concurrent batches, replaces optimistic duplicates and orders late arrivals', async () => {
     await putScopedMessages(scope, [message(3, { id: 'local_pending', client_msg_id: 'pending' })])

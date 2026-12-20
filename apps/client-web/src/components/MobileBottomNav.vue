@@ -10,7 +10,9 @@ import {
   Plus,
   UserRound,
   X,
+  House,
 } from '@lucide/vue'
+import { activeChannelEntry } from '../lib/channelRegistry'
 import { DenvAvatar } from '@denv/chat-kit'
 import { useShellLayout, type MobileShellTab } from '../composables/useShellLayout'
 import { formatBadgeCount, spaceUnreadSummary } from '../lib/chrome'
@@ -46,28 +48,24 @@ function spaceBadge(spaceId: string) {
   return spaceUnreadSummary(workspace.conversations, spaceId)
 }
 
-function handleTabClick(tab: MobileShellTab): void {
-  shell.selectMobileTab(tab)
-  if (tab === 'messages') {
-    workspace.openChatView()
-  } else if (tab === 'board') {
-    workspace.openChannelBoard()
-  } else if (tab === 'contacts') {
-    workspace.openContactsHub()
+async function handleTabClick(tab: MobileShellTab): Promise<void> {
+  if (tab === 'messages' || tab === 'board') {
+    const id = activeChannelEntry.value?.id ?? channelSpaces.value[0]?.id
+    if (!id) return emit('open-join-channel')
+    if (!await workspace.enterWorkspace(id)) return
   }
+  shell.selectMobileTab(tab)
+  if (tab === 'home') workspace.selectSpace('home')
+  else if (tab === 'messages') workspace.openChatView()
+  else if (tab === 'board') workspace.openChannelBoard()
+  else if (tab === 'contacts') workspace.openContactsHub()
 }
 
-function pickChannel(spaceId: string): void {
-  workspace.selectSpace(spaceId)
+async function pickChannel(spaceId: string): Promise<void> {
   shell.closeMobileChannelSheet()
-  if (shell.mobileTab.value === 'board') {
-    workspace.openChannelBoard()
-  } else if (shell.mobileTab.value === 'contacts') {
-    workspace.openContactsHub()
-  } else {
-    shell.selectMobileTab('messages')
-    workspace.openChatView()
-  }
+  if (!await workspace.enterWorkspace(spaceId)) return
+  const tab = shell.mobileTab.value
+  await handleTabClick(tab === 'board' || tab === 'contacts' ? tab : 'messages')
 }
 
 function openInboxFromSheet(): void {
@@ -90,6 +88,12 @@ function openJoinFromSheet(): void {
     data-testid="mobile-bottom-nav"
     :aria-label="copy('移动端底部导航', 'Mobile bottom navigation')"
   >
+    <button type="button" class="mobile-tab-btn" :class="{ 'is-active': shell.mobileTab.value === 'home' }"
+      data-testid="mobile-tab-home" :aria-current="shell.mobileTab.value === 'home' ? 'page' : undefined"
+      @click="handleTabClick('home')">
+      <House :size="20" aria-hidden="true" />
+      <span class="mobile-tab-label">{{ copy('首页', 'Home') }}</span>
+    </button>
     <button
       type="button"
       class="mobile-tab-btn"
@@ -253,7 +257,7 @@ function openJoinFromSheet(): void {
     bottom: 0;
     z-index: 50;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     align-items: stretch;
     padding: 4px 6px calc(6px + env(safe-area-inset-bottom));
     border-top: 1px solid var(--border-card);

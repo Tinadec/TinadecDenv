@@ -1,166 +1,188 @@
-import { computed, ref } from 'vue'
-import { createRestClient } from '@denv/ui-core/adapter'
-import type {
-  DmListResponse,
-  DmMessagesPageResponse,
-  FriendsListResponse,
-  PublicDirectoryResponse,
-  TodayInboxResponse,
-} from '@denv/ui-core/generated/contracts.gen'
-import { adapter, officialBaseUrl, session } from './client'
-import { recordError } from './probe'
-import { setupStatus } from './sessionBoot'
+import { computed, ref, shallowRef, watch } from 'vue'
+import type { DmListResponse, FriendsListResponse, PublicDirectoryResponse } from '@denv/ui-core/generated/contracts.gen'
+import { joinedChannels, type JoinedChannelEntry } from './channelRegistry'
+import { officialAccount } from './client'
+import {
+  ApiRequestError,
+  getActionInboxApi,
+  listConversations,
+  markInboxReadApi,
+  requestJson,
+  type ActionInboxItemDto,
+  type ConversationDetailDto,
+} from './realApi'
 
-/**
- * Friends and cross-server Global DMs are hosted by Official Hub (denv-official),
- * with same-origin fallback when running an isolated local dev selfhost.
- */
-const officialBase = officialBaseUrl()
-export const officialAvailable = true
+export interface HomeActivity {
+  key: string
+  entryId: string
+  timestamp: number
+  title: string
+  preview: string
+  unread: number
+  conversationId?: string
+  item?: ActionInboxItemDto
+}
 
-function resolveOfficialHubBaseUrl(): string {
-  const mode = setupStatus.value?.host_mode
-  if (mode === 'official_cloud' || mode === 'official') {
-    return ''
+interface WorkspaceFeed {
+  activities: HomeActivity[]
+  unread: number
+  error?: 'login' | 'unavailable'
+}
+
+export const feeds = shallowRef<Record<string, WorkspaceFeed>>({})
+export const feedLoading = ref(false)
+export const todayItems = computed(() => Object.values(feeds.value).flatMap((feed) => feed.activities)
+  .sort((a, b) => b.timestamp - a.timestamp || a.key.localeCompare(b.key)))
+export const homeBadgeCount = computed(() => Object.values(feeds.value).reduce((count, feed) => count + feed.unread, 0))
+
+function target(entry: JoinedChannelEntry) {
+  return { baseUrl: entry.baseUrl, token: entry.accessToken, channelId: entry.channelId }
+}
+
+function conversationActivity(entryId: string, conv: ConversationDetailDto): HomeActivity {
+  return {
+    key: `${entryId}:conversation:${conv.id}`,
+    entryId,
+    title: conv.title,
+    preview: conv.last_preview_text ?? '',
+    timestamp: conv.last_message_at ?? conv.updated_at,
+    unread: conv.muted ? 0 : Math.max(0, conv.last_seq - conv.read_seq),
+    conversationId: conv.id,
   }
-  const configured = (setupStatus.value?.official_url || officialBaseUrl() || '').trim()
-  if (configured && typeof window !== 'undefined') {
-    try {
-      const origin = window.location.origin.replace(/\/+$/, '')
-      if (configured.replace(/\/+$/, '').toLowerCase() === origin.toLowerCase()) {
-        return ''
+}
+
+let feedGeneration = 0
+let pendingFeed: Promise<void> | undefined
+function feedScope() {
+  return JSON.stringify(joinedChannels.value.map((entry) => [entry.id, entry.userId]))
+}
+
+watch(feedScope, () => {
+  feedGeneration++
+  pendingFeed = undefined
+  feedLoading.value = false
+  feeds.value = {}
+}, { flush: 'sync' })
+
+/** Read each workspace directly. Never forward a self-hosted preview to the hub. */
+export function loadToday(): Promise<void> {
+  if (pendingFeed) return pendingFeed
+  const gen = ++feedGeneration
+  feedLoading.value = true
+  const requests = joinedChannels.value.map(async (entry) => {
+    const opts = { ...target(entry), signal: AbortSignal.timeout(12_000) }
+    const [inbox, recent] = await Promise.allSettled([
+      getActionInboxApi({ limit: 40 }, opts),
+      listConversations(opts),
+    ])
+    if (gen !== feedGeneration) return
+    const activities: HomeActivity[] = []
+    const covered = new Set<string>()
+    if (inbox.status === 'fulfilled') {
+      for (const item of inbox.value.items ?? []) {
+        if (item.conversation_id && item.message_seq) covered.add(`${item.conversation_id}:${item.message_seq}`)
+        activities.push({
+          key: `${entry.id}:inbox:${item.item_id}`,
+          entryId: entry.id,
+          title: item.title,
+          preview: item.preview,
+          timestamp: item.created_at,
+          unread: item.read ? 0 : 1,
+          conversationId: item.conversation_id,
+          item,
+        })
       }
-    } catch {
-      // ignore
     }
-  }
-  return configured.replace(/\/+$/, '')
-}
-
-function getOfficialHubClient() {
-  const target = resolveOfficialHubBaseUrl()
-  if (target === officialBase) return official
-  return createRestClient({
-    baseUrl: target,
-    getAccessToken: () => session.accessToken,
+    if (recent.status === 'fulfilled') {
+      for (const conv of recent.value.items ?? []) {
+        if (conv.archived || !conv.last_seq || covered.has(`${conv.id}:${conv.last_seq}`)) continue
+        activities.push(conversationActivity(entry.id, conv))
+      }
+    }
+    const failure = [inbox, recent].find((res) => res.status === 'rejected')
+    const error = failure && (failure.reason instanceof ApiRequestError && failure.reason.status === 401 ? 'login' : 'unavailable')
+    feeds.value = { ...feeds.value, [entry.id]: {
+      activities, error, unread: inbox.status === 'fulfilled' ? inbox.value.unread_count ?? 0 : 0,
+    } }
   })
+  pendingFeed = Promise.all(requests).then(() => {}).finally(() => {
+    if (gen !== feedGeneration) return
+    feedLoading.value = false
+    pendingFeed = undefined
+  })
+  return pendingFeed
 }
 
-export const official = createRestClient({
-  baseUrl: officialBase,
-  getAccessToken: () => session.accessToken,
-})
-
-const EMPTY_TODAY: TodayInboxResponse = {
-  mentions: [],
-  pending_approvals: [],
-  due_today_tasks: [],
-  updated_at: 0,
+export async function markActivityRead(activity: HomeActivity): Promise<void> {
+  const entry = joinedChannels.value.find((ch) => ch.id === activity.entryId)
+  if (!entry || !activity.item || !activity.unread) return
+  const result = await markInboxReadApi({ item_ids: [activity.item.item_id] }, target(entry))
+  const current = feeds.value[entry.id]
+  if (!current || !current.activities.includes(activity)) return
+  feeds.value = { ...feeds.value, [entry.id]: {
+    ...current, unread: result.unread_count,
+    activities: current.activities.map((row) => row === activity ? { ...row, unread: 0 } : row),
+  } }
 }
 
-export const today = ref<TodayInboxResponse>(EMPTY_TODAY)
 export const friends = ref<FriendsListResponse | null>(null)
 export const dms = ref<DmListResponse | null>(null)
-export const dmMessages = ref<DmMessagesPageResponse | null>(null)
 export const directory = ref<PublicDirectoryResponse | null>(null)
 export const officialError = ref<string | null>(null)
+export const hubLoading = ref(false)
+let hubGeneration = 0
 
-export const todayItems = computed(() => [
-  ...today.value.mentions,
-  ...today.value.pending_approvals,
-  ...today.value.due_today_tasks,
-])
+watch(() => [officialAccount.value?.user.id, officialAccount.value?.baseUrl] as const, (next, prev) => {
+  if (next[0] === prev[0] && next[1] === prev[1]) return
+  hubGeneration++
+  friends.value = null
+  dms.value = null
+  directory.value = null
+  officialError.value = null
+  hubLoading.value = false
+}, { flush: 'sync' })
 
-export const homeBadgeCount = computed(() => todayItems.value.length)
-
-function isTodayInbox(value: unknown): value is TodayInboxResponse {
-  if (typeof value !== 'object' || value === null) return false
-  const candidate = value as Record<string, unknown>
-  return Array.isArray(candidate.mentions) && Array.isArray(candidate.pending_approvals)
+export function hubTarget() {
+  const hub = officialAccount.value
+  if (!hub) throw new Error('Sign in to Tinadec Official')
+  return { baseUrl: hub.baseUrl, token: hub.accessToken, channelId: '' }
 }
 
-function describe(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
-export async function loadToday(): Promise<void> {
-  if (!session.accessToken) {
-    today.value = EMPTY_TODAY
-    return
-  }
+export async function loadHub(query?: string): Promise<void> {
+  const gen = ++hubGeneration
+  officialError.value = null
+  if (!officialAccount.value && query === undefined) return
+  hubLoading.value = true
   try {
-    const data = await adapter.command({ op: 'cache.get_today_inbox', channel_id: '', data: {} })
-    if (isTodayInbox(data)) today.value = data
-  } catch {
-    // Worker cache is optional in browser-only sessions.
-  }
-}
-
-export async function loadFriends(): Promise<void> {
-  if (!session.accessToken) {
-    friends.value = null
-    return
-  }
-  try {
-    friends.value = await getOfficialHubClient().call<FriendsListResponse>('FriendsList')
-    officialError.value = null
-  } catch (err: unknown) {
-    friends.value = null
-    officialError.value = describe(err)
-  }
-}
-
-export async function loadDms(): Promise<void> {
-  if (!session.accessToken) {
-    dms.value = null
-    return
-  }
-  try {
-    dms.value = await getOfficialHubClient().call<DmListResponse>('DmsList')
-    officialError.value = null
-  } catch (err: unknown) {
-    dms.value = null
-    officialError.value = describe(err)
-  }
-}
-
-export async function loadDmMessages(dmId: string): Promise<void> {
-  if (!session.accessToken) {
-    dmMessages.value = null
-    return
-  }
-  try {
-    dmMessages.value = await getOfficialHubClient().call<DmMessagesPageResponse>('DmMessagesList', {
-      path: { id: dmId },
-    })
-    officialError.value = null
-  } catch (err: unknown) {
-    dmMessages.value = null
-    officialError.value = describe(err)
+    if (query !== undefined) {
+      const account = officialAccount.value
+      const options = account ? hubTarget() : { auth: false, baseUrl: '', channelId: '' }
+      const data = await requestJson<PublicDirectoryResponse>(`/api/v1/directory/public?q=${encodeURIComponent(query.trim())}`, options)
+      if (gen === hubGeneration) directory.value = data
+    } else {
+      const opts = hubTarget()
+      const [people, chats] = await Promise.all([
+        requestJson<FriendsListResponse>('/api/v1/friends', opts),
+        requestJson<DmListResponse>('/api/v1/dms', opts),
+      ])
+      if (gen !== hubGeneration) return
+      friends.value = people
+      dms.value = chats
+    }
+  } catch (err) {
+    if (gen === hubGeneration) officialError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (gen === hubGeneration) hubLoading.value = false
   }
 }
 
 export async function acceptFriendRequest(requestId: string): Promise<void> {
-  if (!session.accessToken) return
-  await getOfficialHubClient().call('FriendsRequestUpdate', {
-    path: { id: requestId },
-    body: { action: 'accept' },
-  })
-  await loadFriends()
-}
-
-export async function loadDirectory(query?: string): Promise<void> {
-  if (!session.accessToken) {
-    directory.value = null
-    return
-  }
   try {
-    directory.value = await getOfficialHubClient().call<PublicDirectoryResponse>('DirectoryPublic', {
-      query: query === undefined || query === '' ? undefined : { q: query },
+    await requestJson(`/api/v1/friends/requests/${encodeURIComponent(requestId)}`, {
+      ...hubTarget(), method: 'PUT', body: { action: 'accept' },
     })
-    officialError.value = null
-  } catch (err: unknown) {
-    directory.value = null
-    recordError('directory_public_failed', describe(err))
+    await loadHub()
+  } catch (err) {
+    officialError.value = err instanceof Error ? err.message : String(err)
   }
 }

@@ -38,8 +38,8 @@ e2e-tests/              # 合规扫描、协议测试与 Playwright E2E 测试�
 ### 环境要求
 
 - [Bun](https://bun.sh/) `>= 1.2`
-- [Go](https://go.dev/) `>= 1.24`
-- [.NET SDK](https://dotnet.microsoft.com/) `11.0+`（如需构建 `denv-clientd` 守护进程）
+- [Go](https://go.dev/) `>= 1.27.4`
+- Node.js 22.12+ 和 Python 3，用于构建 WebAssembly。`build:web:standalone` 会在用户目录安装 .NET 11 和 `wasm-tools`。
 
 ### 安装与构建
 
@@ -50,8 +50,8 @@ bun install
 # 2. 校验前后端共享契约
 bun scripts/gen-contracts.mjs --check
 
-# 3. 构建 Web PWA 与自托管管理台
-bun run build:web
+# 3. 构建实时通信 Worker、Web PWA 与自托管管理台
+bun run build:web:standalone
 bun run build:admin
 
 # 4. 构建自部署服务端二进制

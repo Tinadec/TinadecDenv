@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type {
   CreateWorkItemRequest,
   PatchWorkItemRequest,
@@ -10,6 +10,7 @@ import type {
   WorkViewsQueryResponse,
 } from '@denv/ui-core/generated/contracts.gen'
 import { adapter, channelBearer } from './client'
+import { activeChannelEntryId, getActiveBaseUrl } from './channelRegistry'
 import { recordError } from './probe'
 
 export const workItems = ref<WorkItemDto[]>([])
@@ -17,6 +18,19 @@ export const workMilestones = ref<WorkMilestoneDto[]>([])
 export const workDependencies = ref<WorkItemDependencyDto[]>([])
 export const workScmLinks = ref<ScmWorkLinkDto[]>([])
 export const workError = ref<string | null>(null)
+
+let workLoadGeneration = 0
+
+function resetWorkWorkspaceState(): void {
+  workLoadGeneration += 1
+  workItems.value = []
+  workMilestones.value = []
+  workDependencies.value = []
+  workScmLinks.value = []
+  workError.value = null
+}
+
+watch([activeChannelEntryId, () => getActiveBaseUrl()], resetWorkWorkspaceState, { flush: 'sync' })
 
 /** Items with no dates still need a bar, so the Gantt anchors them on created_at. */
 export function itemRange(item: WorkItemDto): { start: number; end: number } {
@@ -42,6 +56,7 @@ function describe(err: unknown): string {
 }
 
 export async function loadWorkViews(): Promise<void> {
+  const generation = ++workLoadGeneration
   if (!channelBearer.value) {
     workItems.value = []
     workMilestones.value = []
@@ -52,12 +67,14 @@ export async function loadWorkViews(): Promise<void> {
   }
   try {
     const data = await adapter.rest.call<WorkViewsQueryResponse>('WorkViewsQuery')
+    if (generation !== workLoadGeneration) return
     workItems.value = data.items ?? []
     workMilestones.value = data.milestones ?? []
     workDependencies.value = data.dependencies ?? []
     workScmLinks.value = data.scm_links ?? []
     workError.value = null
   } catch (err: unknown) {
+    if (generation !== workLoadGeneration) return
     workItems.value = []
     workMilestones.value = []
     workDependencies.value = []
@@ -86,15 +103,20 @@ export async function patchWorkItem(id: string, patch: PatchWorkItemRequest): Pr
     workError.value = null
     return
   }
+  const generation = workLoadGeneration
   try {
     const updated = await adapter.rest.call<WorkItemDto, PatchWorkItemRequest>('WorkItemsPatch', {
       path: { id },
       body: patch,
     })
-    workItems.value[index] = updated
+    if (generation !== workLoadGeneration) return
+    const currentIndex = workItems.value.findIndex((item) => item.id === id)
+    if (currentIndex >= 0) workItems.value[currentIndex] = updated
     workError.value = null
   } catch (err: unknown) {
-    workItems.value[index] = previous
+    if (generation !== workLoadGeneration) return
+    const currentIndex = workItems.value.findIndex((item) => item.id === id)
+    if (currentIndex >= 0) workItems.value[currentIndex] = previous
     workError.value = describe(err)
     recordError('work_patch_failed', workError.value)
   }
@@ -105,16 +127,21 @@ export async function createWorkItem(req: CreateWorkItemRequest): Promise<WorkIt
     workError.value = null
     return null
   }
+  const generation = workLoadGeneration
   try {
     const created = await adapter.rest.call<WorkItemDto, CreateWorkItemRequest>('WorkItemsCreate', {
       body: req,
     })
-    workItems.value = [created, ...workItems.value.filter((i) => i.id !== created.id)]
-    workError.value = null
+    if (generation === workLoadGeneration) {
+      workItems.value = [created, ...workItems.value.filter((i) => i.id !== created.id)]
+      workError.value = null
+    }
     return created
   } catch (err: unknown) {
-    workError.value = describe(err)
-    recordError('work_create_failed', workError.value)
+    if (generation === workLoadGeneration) {
+      workError.value = describe(err)
+      recordError('work_create_failed', workError.value)
+    }
     return null
   }
 }

@@ -196,7 +196,7 @@ const rightWidth = ref<number>(initialLayout.rightWidth)
 const isResizing = ref<boolean>(false)
 const viewportWidth = ref<number>(readViewportWidth())
 
-export type MobileShellTab = 'messages' | 'board' | 'contacts' | 'me'
+export type MobileShellTab = 'home' | 'messages' | 'board' | 'contacts' | 'me'
 export type ChannelStageMode = 'chat' | 'board'
 
 const quickSwitcherOpen = ref<boolean>(false)

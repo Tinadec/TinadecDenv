@@ -1,3 +1,4 @@
+import { toRaw } from 'vue'
 import type { ConversationDto, MessageDto } from '@denv/ui-core/generated/contracts.gen'
 import { getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
 import { activeChannelId, session } from './client'
@@ -298,6 +299,21 @@ function idbTxDone(tx: IDBTransaction): Promise<void> {
   })
 }
 
+// Structured clone rejects Vue proxies, including nested members or attachment
+// arrays retained by a shallow spread. Only copy branches that contain a proxy.
+function cacheValue<T>(value: T): T {
+  if (!value || typeof value !== 'object') return value
+  const raw = toRaw(value)
+  let result = raw
+  for (const key in raw) {
+    const child = cacheValue(raw[key])
+    if (child === raw[key]) continue
+    if (result === raw) result = (Array.isArray(raw) ? raw.slice() : { ...raw }) as typeof raw
+    result[key] = child
+  }
+  return result
+}
+
 // ---- Conversations Cache ----
 
 export async function putScopedConversations(
@@ -315,7 +331,7 @@ export async function putScopedConversations(
     userId: scope.userId.trim(),
     channelId: scope.channelId.trim(),
     conversationId: c.id,
-    data: { ...c },
+    data: { ...cacheValue(c) },
     updatedAt: now,
   }))
 
@@ -398,7 +414,7 @@ export async function putScopedMessages(
       clientMsgId: m.client_msg_id || '',
       seq: m.seq,
       createdAt: m.created_at,
-      data: m,
+      data: cacheValue(m),
     }
     if (store) store.put(record)
     else memBacking.messages.set(record.key, record)
@@ -497,6 +513,7 @@ export async function getScopedSyncCursor(
 
 export async function putScopedOutboxRecord(record: ScopedOutboxRecord): Promise<void> {
   if (!record.userId.trim() || !record.channelId.trim() || !record.conversationId.trim()) return
+  record = cacheValue(record)
   const db = await openDb()
   if (!db) {
     memBacking.drafts_and_outbox.set(record.key, { ...record })

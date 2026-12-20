@@ -243,7 +243,6 @@ function selectItem(item: QuickSwitcherItem): void {
     if (item.spaceId && workspace.activeSpaceId !== item.spaceId) {
       workspace.activeSpaceId = item.spaceId
     }
-    workspace.markConversationRead(item.convId)
     workspace.selectConversation(item.convId)
     return
   }

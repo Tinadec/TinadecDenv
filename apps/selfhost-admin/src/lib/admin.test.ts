@@ -3,7 +3,7 @@ import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createSelfhostAdminApi, DenvApiError, formatApiError } from './api'
-import { settlePanelLoads, shouldShowEmptyState } from './panelLoad'
+import { createLatestRequestGate, settlePanelLoads, shouldShowEmptyState } from './panelLoad'
 import { buildQrSvgPath, encodeQrMatrix } from './qr'
 import { ADMIN_MODULE_KEYS, parseAdminPath } from '../stores/adminSession'
 import {
@@ -25,6 +25,19 @@ function jsonResp(body: unknown, status = 200): Response {
     headers: { 'Content-Type': 'application/json' },
   })
 }
+
+describe('selfhost-admin latest request gate', () => {
+  it('rejects out-of-order responses once a newer request token is issued', () => {
+    const gate = createLatestRequestGate()
+    const first = gate.begin()
+    const second = gate.begin()
+    expect(gate.isLatest(first)).toBe(false)
+    expect(gate.isLatest(second)).toBe(true)
+    const third = gate.begin()
+    expect(gate.isLatest(second)).toBe(false)
+    expect(gate.isLatest(third)).toBe(true)
+  })
+})
 
 describe('selfhost-admin path routing', () => {
   it('exposes all 15 Feishu-style, governance, infrastructure & enterprise admin modules', () => {

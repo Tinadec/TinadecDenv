@@ -64,6 +64,18 @@ var projectDoc07Columns = []struct {
 }
 
 var projectSchemaTables = []string{
+	`CREATE TABLE IF NOT EXISTS work_item_comments (
+		id TEXT PRIMARY KEY,
+		channel_id TEXT NOT NULL,
+		work_item_id TEXT NOT NULL,
+		author_id TEXT NOT NULL,
+		author_name TEXT NOT NULL,
+		client_msg_id TEXT NOT NULL,
+		body TEXT NOT NULL,
+		created_at BIGINT NOT NULL,
+		UNIQUE(channel_id, work_item_id, author_id, client_msg_id)
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_work_comments_item ON work_item_comments(channel_id, work_item_id, created_at, id);`,
 	`CREATE TABLE IF NOT EXISTS projects (
 		id TEXT PRIMARY KEY,
 		channel_id TEXT NOT NULL,

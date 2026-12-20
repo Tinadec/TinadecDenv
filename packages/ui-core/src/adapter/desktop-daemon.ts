@@ -119,7 +119,11 @@ export function createDesktopDaemonAdapter(options: DesktopDaemonOptions): IDenv
   function setStatus(next: AdapterStatus): void {
     if (next === currentStatus) return
     currentStatus = next
-    for (const handler of statusHandlers) handler(next)
+    for (const handler of statusHandlers) {
+      // A handler can stop or switch synchronously; never deliver a superseded status.
+      if (currentStatus !== next) return
+      handler(next)
+    }
   }
 
   function emit(event: AdapterEvent): void {

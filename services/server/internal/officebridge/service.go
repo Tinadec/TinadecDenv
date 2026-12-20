@@ -444,6 +444,7 @@ func (s *Service) Close() error {
 		s.connsMu.Unlock()
 		for _, c := range all {
 			c.close(websocket.StatusGoingAway, "server shutting down")
+			s.failWorkSessionsForConn(c)
 		}
 		s.bgWG.Wait()
 		err = s.cfg.Store.Close()
@@ -504,6 +505,7 @@ func (s *Service) disconnectNodeConn(ctx context.Context, c *nodeConn, code webs
 	s.connsMu.Unlock()
 
 	c.close(code, reason)
+	s.failWorkSessionsForConn(c)
 	if removed {
 		nowMs := s.cfg.Clock()
 		_ = s.cfg.Store.SetNodeCompanionsOffline(ctx, c.nodeID, nowMs)
@@ -2288,6 +2290,7 @@ func (s *Service) disconnectActiveNodeWithFrame(ctx context.Context, nodeID, fra
 				}
 			}
 		}
+		s.failWorkSessionsForConn(nc)
 		nc.close(closeCode, closeReason)
 	}
 	_ = s.cfg.Store.SetNodeCompanionsOffline(ctx, nodeID, s.cfg.Clock())

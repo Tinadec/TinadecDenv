@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   NodeBusFrame,
   type ArchiveWorkThreadResponse,
@@ -21,8 +21,8 @@ import {
   type WorkThreadDto,
   type WorkThreadsListResponse,
 } from '@denv/ui-core/generated/contracts.gen'
-import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
-import { session } from './client'
+import { activeChannelEntry, activeChannelEntryId, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
+import { fetchWithSession, session } from './client'
 import type { CompanionToolTraceStepDto } from './officeBridge'
 
 export interface WorkThreadSubTaskNode {
@@ -42,6 +42,7 @@ export interface WorkThreadRuntimeState {
   toolSteps: CompanionToolTraceStepDto[]
   artifacts: SessionArtifactPayload[]
   lastError?: string | null
+  cancelled?: boolean
   updatedAt: number
 }
 
@@ -60,6 +61,37 @@ export const interactionGates = ref<InteractionGateDto[]>([])
 export const threadRuntimeById = ref<Record<string, WorkThreadRuntimeState>>({})
 export const workThreadsLoading = ref(false)
 export const workThreadsError = ref<string | null>(null)
+
+let workspaceGeneration = 0
+let catalogLoadGeneration = 0
+let catalogRequestedSpaceId = ''
+let nextThreadLoadId = 0
+const threadLoadGenerationByConvId = new Map<string, number>()
+const pendingThreadLoads = new Set<number>()
+
+function resetWorkspaceThreadState(): void {
+  workspaceGeneration++
+  catalogLoadGeneration += 1
+  catalogRequestedSpaceId = ''
+  threadLoadGenerationByConvId.clear()
+  pendingThreadLoads.clear()
+  spaceCatalog.value = {
+    space_id: '',
+    nodes: [],
+    companions: [],
+    workspaces: [],
+    modes: [],
+    external_agents: [],
+  }
+  workThreadsByConvId.value = {}
+  activeWorkThreadId.value = null
+  interactionGates.value = []
+  threadRuntimeById.value = {}
+  workThreadsLoading.value = false
+  workThreadsError.value = null
+}
+
+watch([activeChannelEntryId, () => getActiveBaseUrl(), () => session.userId], resetWorkspaceThreadState, { flush: 'sync' })
 
 export const catalogNodes = computed<NodeCatalogNodeDto[]>(() => spaceCatalog.value.nodes)
 export const catalogWorkspaces = computed<NodeWorkspaceDto[]>(() => spaceCatalog.value.workspaces)
@@ -118,15 +150,16 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
     ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     ...(init.headers as Record<string, string> | undefined),
   }
-  if (session.accessToken) {
-    headers.Authorization = `Bearer ${session.accessToken}`
-  }
+  const baseUrl = getActiveBaseUrl()
+  const token = session.baseUrl === baseUrl ? session.accessToken : null
+  if (token) headers.Authorization = `Bearer ${token}`
   const officialChannelId =
     activeChannelEntry.value?.hostMode === 'official' ? activeChannelEntry.value.channelId : ''
   if (officialChannelId && !headers['X-Channel-Id']) {
     headers['X-Channel-Id'] = officialChannelId
   }
-  const resp = await fetch(resolveApiUrl(path), { ...init, headers })
+  const generation = workspaceGeneration
+  const resp = await fetchWithSession(resolveApiUrl(path, baseUrl), { ...init, headers }, baseUrl, token)
   const text = await resp.text()
   let parsed: unknown = null
   try {
@@ -138,6 +171,7 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
     const errObj = parsed as { message?: string; error?: string; detail?: string } | null
     throw new Error(errObj?.message || errObj?.detail || errObj?.error || `HTTP ${resp.status}`)
   }
+  if (generation !== workspaceGeneration) throw new DOMException('Workspace changed', 'AbortError')
   return parsed as T
 }
 
@@ -167,10 +201,23 @@ export async function loadSpaceCatalog(spaceId: string): Promise<SpaceCatalogRes
   if (!spaceId || spaceId === 'home' || spaceId.includes('::') || !session.accessToken) {
     return spaceCatalog.value
   }
+  const generation = ++catalogLoadGeneration
+  if (catalogRequestedSpaceId && catalogRequestedSpaceId !== spaceId) {
+    spaceCatalog.value = {
+      space_id: '',
+      nodes: [],
+      companions: [],
+      workspaces: [],
+      modes: [],
+      external_agents: [],
+    }
+  }
+  catalogRequestedSpaceId = spaceId
   try {
     const res = await requestJson<SpaceCatalogResponse>(
       `/api/v1/office-bridge/spaces/${encodeURIComponent(spaceId)}/catalog`,
     )
+    if (generation !== catalogLoadGeneration) return spaceCatalog.value
     spaceCatalog.value = {
       space_id: res.space_id || spaceId,
       nodes: res.nodes ?? [],
@@ -179,8 +226,10 @@ export async function loadSpaceCatalog(spaceId: string): Promise<SpaceCatalogRes
       modes: res.modes ?? [],
       external_agents: res.external_agents ?? [],
     }
+    workThreadsError.value = null
     return spaceCatalog.value
   } catch (err: unknown) {
+    if (generation !== catalogLoadGeneration) return spaceCatalog.value
     workThreadsError.value = err instanceof Error ? err.message : String(err)
     return spaceCatalog.value
   }
@@ -190,6 +239,10 @@ export async function loadConversationWorkThreads(convId: string): Promise<WorkT
   if (!convId || convId.startsWith('dmc_') || !session.accessToken) {
     return workThreadsByConvId.value[convId] ?? []
   }
+  const generation = (threadLoadGenerationByConvId.get(convId) ?? 0) + 1
+  threadLoadGenerationByConvId.set(convId, generation)
+  const requestId = ++nextThreadLoadId
+  pendingThreadLoads.add(requestId)
   workThreadsLoading.value = true
   try {
     const [activeRes, archivedRes] = await Promise.all([
@@ -200,6 +253,9 @@ export async function loadConversationWorkThreads(convId: string): Promise<WorkT
         `/api/v1/conversations/${encodeURIComponent(convId)}/work-threads?archived=true`,
       ),
     ])
+    if (threadLoadGenerationByConvId.get(convId) !== generation) {
+      return workThreadsByConvId.value[convId] ?? []
+    }
     const mergedMap = new Map<string, WorkThreadDto>()
     for (const item of [...(activeRes.items ?? []), ...(archivedRes.items ?? [])]) {
       mergedMap.set(item.thread_id, item)
@@ -212,10 +268,14 @@ export async function loadConversationWorkThreads(convId: string): Promise<WorkT
     workThreadsError.value = null
     return merged
   } catch (err: unknown) {
+    if (threadLoadGenerationByConvId.get(convId) !== generation) {
+      return workThreadsByConvId.value[convId] ?? []
+    }
     workThreadsError.value = err instanceof Error ? err.message : String(err)
     return workThreadsByConvId.value[convId] ?? []
   } finally {
-    workThreadsLoading.value = false
+    pendingThreadLoads.delete(requestId)
+    workThreadsLoading.value = pendingThreadLoads.size > 0
   }
 }
 
@@ -404,6 +464,22 @@ export function handleNodeBusRealtimeEvent(eventName: string, raw: unknown): voi
   if (!raw || typeof raw !== 'object') return
   const data = raw as Record<string, unknown>
 
+  if (eventName === 'office.manifest_sync') {
+    // SSE carries counts, not the manifest arrays sent over the node socket.
+    const spaceId = String(data.space_id ?? '')
+    if (spaceId && spaceId === catalogRequestedSpaceId) void loadSpaceCatalog(spaceId)
+    return
+  }
+  if (eventName === 'office.work_thread_created' || eventName === 'office.work_thread_started' || eventName === 'office.work_thread_archived') {
+    const thread = data.thread as WorkThreadDto | undefined
+    if (!thread?.thread_id || !thread.parent_conversation_id) return
+    const runtime = threadRuntimeById.value[thread.thread_id]
+    if (eventName === 'office.work_thread_started' && runtime && runtime.dispatchId !== data.dispatch_id) {
+      delete threadRuntimeById.value[thread.thread_id]
+    }
+    upsertWorkThread(thread)
+    return
+  }
   if (eventName === NodeBusFrame.NodeManifestSync || eventName === 'office.node_manifest_sync') {
     const nodeId = String(data.node_id ?? '')
     if (!nodeId) return
@@ -523,9 +599,19 @@ export function handleNodeBusRealtimeEvent(eventName: string, raw: unknown): voi
     return
   }
 
-  if (eventName === NodeBusFrame.SessionComplete || eventName === 'office.session_complete') {
+  if (eventName === NodeBusFrame.SessionComplete || eventName === 'office.session_complete' || eventName === 'office.session_cancelled') {
     const threadId = String(data.thread_id ?? '')
     if (!threadId) return
+    const prev = threadRuntimeById.value[threadId]
+    const cancelled = eventName === 'office.session_cancelled'
+    const summary = typeof data.summary === 'string' ? data.summary.trim() : ''
+    threadRuntimeById.value[threadId] = {
+      threadId, dispatchId: String(data.dispatch_id ?? prev?.dispatchId ?? ''), cancelled,
+      streamText: summary || prev?.streamText || '',
+      subTasks: prev?.subTasks ?? [], toolSteps: prev?.toolSteps ?? [],
+      artifacts: Array.isArray(data.artifacts) && data.artifacts.length ? data.artifacts : prev?.artifacts ?? [],
+      updatedAt: Date.now(),
+    }
     for (const [convId, list] of Object.entries(workThreadsByConvId.value)) {
       if (list.some((t) => t.thread_id === threadId)) {
         workThreadsByConvId.value = {
@@ -648,17 +734,5 @@ export function formatExecutorBadge(thread: Pick<WorkThreadDto, 'executor_kind' 
 }
 
 export function resetWorkThreadsStateForTest(): void {
-  spaceCatalog.value = {
-    space_id: '',
-    nodes: [],
-    companions: [],
-    workspaces: [],
-    modes: [],
-    external_agents: [],
-  }
-  workThreadsByConvId.value = {}
-  activeWorkThreadId.value = null
-  interactionGates.value = []
-  threadRuntimeById.value = {}
-  workThreadsError.value = null
+  resetWorkspaceThreadState()
 }

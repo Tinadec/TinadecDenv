@@ -473,7 +473,7 @@ async function submitSetup(): Promise<void> {
       },
       activeServerBaseUrl.value,
     )
-    session.saveAuth(res.access_token, res.refresh_token, res.user.id)
+    session.saveAuth(res.access_token, res.refresh_token, res.user.id, activeServerBaseUrl.value)
     if (res.channel?.id) {
       session.saveChannelTicket(res.channel.id, '', 0)
     }
@@ -499,7 +499,7 @@ async function submitLogin(): Promise<void> {
       loginPassword.value,
       activeServerBaseUrl.value,
     )
-    session.saveAuth(res.access_token, res.refresh_token, res.user.id)
+    session.saveAuth(res.access_token, res.refresh_token, res.user.id, activeServerBaseUrl.value)
     if (isOfficialHub.value && pendingOfficialHandoff.value) {
       busy.value = false
       await approveOfficialHandoff()
@@ -540,7 +540,7 @@ async function submitRegister(): Promise<void> {
       return
     }
     if (res.access_token && res.refresh_token && res.user?.id) {
-      session.saveAuth(res.access_token, res.refresh_token, res.user.id)
+      session.saveAuth(res.access_token, res.refresh_token, res.user.id, activeServerBaseUrl.value)
       if (isOfficialHub.value && pendingOfficialHandoff.value) {
         busy.value = false
         await approveOfficialHandoff()
@@ -673,7 +673,7 @@ async function submitInviteRedeem(): Promise<void> {
       spaceId = redeemRes.space_id || spaceId
     }
 
-    session.saveAuth(accessToken, refreshToken, userId)
+    session.saveAuth(accessToken, refreshToken, userId, targetBaseUrl)
     if (channelId) {
       session.saveChannelTicket(channelId, '', 0)
     }

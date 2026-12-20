@@ -13,7 +13,7 @@ import type {
   UserDto,
 } from '@denv/ui-core/generated/contracts.gen'
 import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
-import { deviceId, session } from './client'
+import { deviceId, fetchWithSession, session } from './client'
 
 export type RegistrationPolicy = 'open' | 'invite_only' | 'approval_required'
 export type CompanionPolicy = 'all' | 'allowlist' | 'none'
@@ -280,21 +280,7 @@ function resolveApiUrl(path: string, baseUrl?: string): string {
   return `${base.replace(/\/+$/, '')}${path}`
 }
 
-function isDifferentServerOrigin(explicitBaseUrl: string | undefined): boolean {
-  if (explicitBaseUrl === undefined) return false
-  const target = normalizeServerBaseUrl(explicitBaseUrl)
-  const active = getActiveBaseUrl()
-  if (target === active) return false
-  if (typeof window !== 'undefined' && window.location?.origin) {
-    const origin = normalizeServerBaseUrl(window.location.origin)
-    const resolvedTarget = target || origin
-    const resolvedActive = active || origin
-    return resolvedTarget !== resolvedActive
-  }
-  return true
-}
-
-async function requestJson<T>(
+export async function requestJson<T>(
   path: string,
   options: {
     method?: string
@@ -311,7 +297,8 @@ async function requestJson<T>(
   const useAuth = options.auth !== false
   // Cross-origin credential guard (IA-2): NEVER implicitly attach active server's
   // session.accessToken to a request targeting a different server origin.
-  const crossOriginImplicit = options.token === undefined && isDifferentServerOrigin(options.baseUrl)
+  const baseUrl = options.baseUrl === undefined ? getActiveBaseUrl() : normalizeServerBaseUrl(options.baseUrl)
+  const crossOriginImplicit = baseUrl !== session.baseUrl
   const bearer =
     options.token !== undefined
       ? options.token
@@ -324,7 +311,7 @@ async function requestJson<T>(
   const activeEntry = activeChannelEntry.value
   const resolvedCid =
     options.channelId ??
-    (!crossOriginImplicit && activeEntry?.hostMode === 'official' && activeEntry.channelId
+    (useAuth && activeEntry?.baseUrl === baseUrl && activeEntry.hostMode === 'official' && activeEntry.channelId
       ? activeEntry.channelId
       : '')
   if (resolvedCid && !path.startsWith('/api/v1/channels/chn_')) {
@@ -337,13 +324,14 @@ async function requestJson<T>(
   const url = resolveApiUrl(path, options.baseUrl)
   let response: Response
   try {
-    response = await fetch(url, {
+    response = await fetchWithSession(url, {
       method,
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       signal: options.signal,
-    })
+    }, baseUrl, path === '/api/v1/auth/logout' ? null : bearer)
   } catch (err: unknown) {
+    if (err instanceof ApiRequestError) throw err
     const msg = err instanceof Error ? err.message : 'Network error'
     throw new ApiRequestError(msg, 0, 'network_error', true)
   }
@@ -438,9 +426,11 @@ export interface OfficialHandoffCreateResponse {
 export function postOfficialHandoffCreate(
   payload: OfficialHandoffCreateRequest,
   baseUrl?: string,
+  token?: string,
 ): Promise<OfficialHandoffCreateResponse> {
   return requestJson<OfficialHandoffCreateResponse>('/api/v1/official/handoff/create', {
     method: 'POST',
+    token,
     baseUrl: baseUrl ?? '',
     body: payload,
   })
@@ -645,7 +635,7 @@ export function updateDirectoryMemberPrefs(
 ): Promise<DirectoryMemberDto> {
   return requestJson<DirectoryMemberDto>(
     `/api/v1/directory/members/${encodeURIComponent(userId)}/prefs`,
-    { method: 'PUT', body: patch, baseUrl: opts.baseUrl, token: opts.token },
+    { ...opts, method: 'PUT', body: patch },
   )
 }
 
@@ -658,10 +648,7 @@ export function createDirectDm(
   opts: RequestTargetOpts = {},
 ): Promise<ConversationDetailDto> {
   return requestJson<ConversationDetailDto>('/api/v1/dms', {
-    method: 'POST',
-    body: payload,
-    baseUrl: opts.baseUrl,
-    token: opts.token,
+    ...opts, method: 'POST', body: payload, channelId: '',
   })
 }
 
@@ -714,7 +701,8 @@ export function redeemInvite(
   opts: RequestTargetOpts = {},
 ): Promise<RedeemInviteResponse> {
   const isNewAccountRegistration = Boolean(payload.handle || payload.email || payload.password)
-  const crossOriginImplicit = opts.token === undefined && isDifferentServerOrigin(opts.baseUrl)
+  const baseUrl = opts.baseUrl === undefined ? getActiveBaseUrl() : normalizeServerBaseUrl(opts.baseUrl)
+  const crossOriginImplicit = baseUrl !== session.baseUrl
   const token =
     opts.token !== undefined
       ? opts.token
@@ -768,10 +756,7 @@ export function createSpace(
 }
 
 export function listConversations(opts: RequestTargetOpts = {}): Promise<{ items: ConversationDetailDto[] }> {
-  return requestJson<{ items: ConversationDetailDto[] }>('/api/v1/conversations', {
-    baseUrl: opts.baseUrl,
-    token: opts.token,
-  })
+  return requestJson<{ items: ConversationDetailDto[] }>('/api/v1/conversations', opts)
 }
 
 export function createConversation(
@@ -988,7 +973,7 @@ export async function listConversationMessages(
   if (isGlobalDmConversationId(conversationId)) {
     const raw = await requestJson<{ items?: RawDmMessageDto[]; has_more?: boolean }>(
       `/api/v1/dms/${encodeURIComponent(conversationId)}/messages${suffix}`,
-      { baseUrl: opts.baseUrl, token: opts.token, signal: opts.signal },
+      { ...opts, channelId: '' },
     )
     return {
       items: (raw.items ?? []).map((m) => normalizeDmMessageToMessageDto(m, conversationId)),
@@ -1035,8 +1020,8 @@ export async function postConversationMessage(
           body_text: payload.body_text,
           body_json: { ...(payload.payload_json ?? {}), text: payload.body_text },
         },
-        baseUrl: opts.baseUrl,
-        token: opts.token,
+        ...opts,
+        channelId: '',
       },
     )
     return normalizeDmMessageToMessageDto(raw, conversationId)
@@ -1058,8 +1043,8 @@ export async function postConversationReadAck(
       {
         method: 'POST',
         body: { read_seq: readSeq },
-        baseUrl: opts.baseUrl,
-        token: opts.token,
+        ...opts,
+        channelId: '',
       },
     )
     return { conversation_id: conversationId, read_seq: readSeq }
@@ -1120,7 +1105,9 @@ export type ActionInboxCategory = 'mentions' | 'replies' | 'approvals' | 'tasks'
 
 export interface ActionInboxItemDto {
   item_id: string
-  source_type: 'mention' | 'reply' | 'approval' | 'diff_approval' | 'admission' | 'task'
+  source_type: 'mention' | 'reply' | 'approval' | 'diff_approval' | 'admission' | 'task' | 'interaction_gate'
+  thread_id?: string
+  gate_kind?: string
   source_id: string
   category: ActionInboxCategory
   channel_id: string
@@ -1162,11 +1149,7 @@ export function getActionInboxApi(
   if (params.cursor) qs.set('cursor', params.cursor)
   if (params.limit !== undefined) qs.set('limit', String(params.limit))
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
-  return requestJson<ActionInboxResponseDto>(`/api/v1/inbox${suffix}`, {
-    baseUrl: opts.baseUrl,
-    token: opts.token,
-    signal: opts.signal,
-  })
+  return requestJson<ActionInboxResponseDto>(`/api/v1/inbox${suffix}`, opts)
 }
 
 export function markInboxReadApi(
@@ -1177,12 +1160,7 @@ export function markInboxReadApi(
   },
   opts: RequestTargetOpts = {},
 ): Promise<{ marked_count: number; unread_count: number }> {
-  return requestJson('/api/v1/inbox/read', {
-    method: 'POST',
-    body: payload,
-    baseUrl: opts.baseUrl,
-    token: opts.token,
-  })
+  return requestJson('/api/v1/inbox/read', { ...opts, method: 'POST', body: payload })
 }
 
 export interface AuthSessionDto {
@@ -1388,7 +1366,8 @@ async function requestMultipartJson<T>(
   opts: RequestTargetOpts = {},
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
-  const crossOriginImplicit = opts.token === undefined && isDifferentServerOrigin(opts.baseUrl)
+  const baseUrl = opts.baseUrl === undefined ? getActiveBaseUrl() : normalizeServerBaseUrl(opts.baseUrl)
+  const crossOriginImplicit = baseUrl !== session.baseUrl
   const bearer =
     opts.token !== undefined
       ? opts.token
@@ -1399,16 +1378,20 @@ async function requestMultipartJson<T>(
     headers.Authorization = `Bearer ${bearer}`
   }
 
+  const active = activeChannelEntry.value
+  const cid = opts.channelId ?? (active?.baseUrl === baseUrl && active.hostMode === 'official' ? active.channelId : '')
+  if (cid) headers['X-Channel-Id'] = cid
   const url = resolveApiUrl(path, opts.baseUrl)
   let response: Response
   try {
-    response = await fetch(url, {
+    response = await fetchWithSession(url, {
       method: 'POST',
       headers,
       body: form,
       signal: opts.signal,
-    })
+    }, baseUrl, bearer)
   } catch (err: unknown) {
+    if (err instanceof ApiRequestError) throw err
     const msg = err instanceof Error ? err.message : 'Network error'
     throw new ApiRequestError(msg, 0, 'network_error', true)
   }

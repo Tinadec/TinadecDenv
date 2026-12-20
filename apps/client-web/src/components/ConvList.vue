@@ -176,7 +176,6 @@ const channelBoardLiveCount = computed(() => {
 })
 
 function selectConv(conv: ConversationDto): void {
-  workspace.markConversationRead(conv.id)
   workspace.selectConversation(conv.id)
   shell.setChannelStageMode('chat')
   if (shell.isMobileViewport.value) {
@@ -809,7 +808,7 @@ onBeforeUnmount(() => {
                           {{ copy('已复制链接', 'Link copied') }}
                         </span>
                         <template v-else>
-                          {{ row.preview || copy('暂无消息', 'No messages yet') }}
+                          {{ row.preview || (row.conv.last_seq ? copy('查看历史消息', 'View history') : copy('暂无消息', 'No messages yet')) }}
                         </template>
                       </span>
                       <span

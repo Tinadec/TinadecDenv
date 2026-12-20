@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, toRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
@@ -8,7 +8,6 @@ import {
   Compass,
   ContactRound,
   FileArchive,
-  Inbox,
   MessageSquare,
   RefreshCw,
   Search,
@@ -16,16 +15,12 @@ import {
   UserCheck,
   Users,
 } from '@lucide/vue'
-import type {
-  DmMessageDto,
-  MessageDto,
-  MessageKind,
-  TodayInboxItemDto,
-} from '@denv/ui-core/generated/contracts.gen'
+import type { MessageDto, UserSummaryDto } from '@denv/ui-core/generated/contracts.gen'
 import { UiBadge, UiButton, UiInput, UiSelectField } from '@denv/tinadec-ui/ui'
 import { openBusinessCard } from '../lib/businessCard'
 import { joinedChannels } from '../lib/channelRegistry'
-import { session } from '../lib/client'
+import { officialAccount } from '../lib/client'
+import HomeActivity from './HomeActivity.vue'
 import {
   globalCompanions,
   globalDirectoryErrorList,
@@ -36,45 +31,32 @@ import {
   type AggregatedHumanMember,
 } from '../lib/globalDirectory'
 import {
-  acceptFriendRequest,
-  directory,
-  dmMessages,
-  dms,
-  friends,
-  loadDirectory,
-  loadDmMessages,
-  loadDms,
-  loadFriends,
-  loadToday,
-  officialAvailable,
-  officialError,
-  todayItems,
+  acceptFriendRequest, directory, dms, friends, hubLoading, hubTarget, loadHub, officialError,
+  type HomeActivity as Activity,
 } from '../lib/home'
 import { usePrefs } from '../lib/prefs'
-import { updateDirectoryMemberPrefs } from '../lib/realApi'
+import { createDirectDm, listConversationMessages, postConversationMessage, postConversationReadAck, updateDirectoryMemberPrefs } from '../lib/realApi'
 import { useWorkspaceStore } from '../stores/workspace'
 import {
   DenvAvatar,
   DenvComposer,
   DenvMessageStream,
-  toggleReactionList,
   type ChatAuthorProfile,
-  type ChatMessageReaction,
   type ChatQuotedMessage,
   type DenvComposerSubmitPayload,
 } from '@denv/chat-kit'
 
 const emit = defineEmits<{
   (event: 'open-join-channel'): void
-  (event: 'open-new-companion'): void
+  (event: 'open-new-companion', entryId?: string): void
+  (event: 'open-activity', row: Activity): void
 }>()
 
 const { t, locale } = useI18n()
 const workspace = useWorkspaceStore()
 const { prefs } = usePrefs()
 
-type HomeTab = 'directory' | 'friends' | 'today' | 'discovery'
-const tab = ref<HomeTab>('directory')
+const tab = toRef(workspace, 'homeTab')
 
 const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
 const copy = (zh: string, en: string) => (isZh.value ? zh : en)
@@ -171,7 +153,6 @@ const dirScopeOptions = computed(() => [
 const showScopeSelect = computed(() => joinedChannels.value.length > 1)
 
 function isSelfGlobalMember(member: AggregatedHumanMember): boolean {
-  if (selfUserId.value && member.user_id === selfUserId.value) return true
   const ch = joinedChannels.value.find((c) => c.id === member.channelEntryId)
   return Boolean(ch?.userId && member.user_id === ch.userId)
 }
@@ -238,7 +219,7 @@ async function handleToggleGlobalStar(member: AggregatedHumanMember): Promise<vo
     const updated = await updateDirectoryMemberPrefs(
       member.user_id,
       { starred: !member.starred },
-      { baseUrl: ch.baseUrl, token: ch.accessToken },
+      { baseUrl: ch.baseUrl, token: ch.accessToken, channelId: ch.channelId },
     )
     globalHumanMembers.value = globalHumanMembers.value.map((m) =>
       m.user_id === member.user_id && m.channelEntryId === member.channelEntryId
@@ -255,218 +236,137 @@ const searchQuery = ref('')
 const activeDmId = ref<string | null>(null)
 const dmDraft = ref('')
 const dmQuotedMessage = ref<ChatQuotedMessage | null>(null)
-const dmEditingMessageId = ref<string | null>(null)
-const dmReactions = ref<Record<string, ChatMessageReaction[]>>({})
-const dmLocalEdits = ref<Record<string, { body?: string; edited?: boolean; deleted?: boolean }>>({})
-const localDmMessages = ref<Record<string, MessageDto[]>>({})
+const dmLogs = ref<Record<string, MessageDto[]>>({})
+const dmLoading = ref(false)
+const dmLoadingOlder = ref(false)
+const dmHasMore = ref(false)
+const dmError = ref('')
+const sending = ref<Record<string, boolean>>({})
+const failed = ref<Record<string, { body: string; client_msg_id: string; quote?: ChatQuotedMessage | null }>>({})
+let dmRequest = 0
 const dmStreamRef = ref<InstanceType<typeof DenvMessageStream> | null>(null)
 const dmComposerRef = ref<InstanceType<typeof DenvComposer> | null>(null)
 
-const selfUserId = computed(() => workspace.selfUserId || session.userId || '')
 
 const incomingRequests = computed(() => friends.value?.incoming_requests ?? [])
-const friendRows = computed(() => friends.value?.friends ?? [])
-
-const activeFriend = computed(() =>
-  friendRows.value.find((f) => f.dm_conversation_id === activeDmId.value) ?? null,
-)
-
+const dmUserId = computed(() => officialAccount.value?.user.id ?? '')
+watch([dmUserId, () => officialAccount.value?.baseUrl], () => {
+  dmRequest++
+  activeDmId.value = null
+  dmLogs.value = {}
+  failed.value = {}
+  sending.value = {}
+  dmDraft.value = ''
+  dmQuotedMessage.value = null
+  dmLoading.value = dmLoadingOlder.value = dmHasMore.value = false
+  dmError.value = ''
+}, { flush: 'sync' })
+const friendRows = computed(() => {
+  const rows = (friends.value?.friends ?? []).map((friend) => ({ user: friend.user, dm_conversation_id: friend.dm_conversation_id }))
+  const known = new Set(rows.map((row) => row.dm_conversation_id))
+  for (const chat of dms.value?.items ?? []) {
+    if (known.has(chat.id)) continue
+    const peer = chat.members?.find((member) => member.user_id !== dmUserId.value)?.user
+    if (peer) rows.push({ user: peer, dm_conversation_id: chat.id })
+  }
+  return rows
+})
+const activeFriend = computed(() => friendRows.value.find((f) => f.dm_conversation_id === activeDmId.value) ?? null)
 const discoveryChannels = computed(() => directory.value?.channels ?? [])
 const discoveryAgents = computed(() => directory.value?.agents ?? [])
+const discoveryEmpty = computed(() => !hubLoading.value && !discoveryChannels.value.length && !discoveryAgents.value.length)
+const unifiedDmMessages = computed(() => activeDmId.value ? dmLogs.value[activeDmId.value] ?? [] : [])
 
-const discoveryEmpty = computed(
-  () =>
-    discoveryChannels.value.length === 0
-    && discoveryAgents.value.length === 0
-    && (!officialAvailable || directory.value !== null || officialError.value !== null),
-)
-
-function todayItemTestId(item: TodayInboxItemDto): string {
-  return `today-item-${item.id}`
-}
-
-function jumpTo(item: TodayInboxItemDto): void {
-  if (item.conversation_id === undefined) return
-  workspace.selectSpace(item.channel_id)
-  workspace.selectConversation(item.conversation_id)
-}
-
-async function openDm(dmId: string): Promise<void> {
-  activeDmId.value = dmId
+async function openDm(friend: { user: UserSummaryDto; dm_conversation_id?: string }): Promise<void> {
+  const generation = ++dmRequest
+  dmError.value = ''
+  dmLoading.value = true
+  dmLoadingOlder.value = dmHasMore.value = false
+  activeDmId.value = friend.dm_conversation_id ?? null
   dmQuotedMessage.value = null
-  dmEditingMessageId.value = null
-  await loadDmMessages(dmId)
-  void nextTick(() => dmStreamRef.value?.scrollToBottom())
+  try {
+    let id = friend.dm_conversation_id
+    if (!id) {
+      const created = await createDirectDm({ kind: 'direct', member_user_ids: [friend.user.id] }, hubTarget())
+      if (generation !== dmRequest) return
+      id = created.id
+      const saved = friends.value?.friends.find((row) => row.user.id === friend.user.id)
+      if (saved) saved.dm_conversation_id = id
+      activeDmId.value = id
+    }
+    const page = await listConversationMessages(id, { limit: 100 }, hubTarget())
+    if (generation !== dmRequest) return
+    // Keep a send that was confirmed while reopening this DM.
+    const latest = page.items.at(-1)?.seq ?? 0
+    const newer = dmLogs.value[id]?.filter((m) => m.seq > latest) ?? []
+    dmLogs.value[id] = newer.length ? [...page.items, ...newer] : page.items
+    dmHasMore.value = Boolean(page.has_more_before)
+    const last = page.items.at(-1)
+    if (last) await postConversationReadAck(id, last.seq, hubTarget())
+  } catch (err) {
+    if (generation === dmRequest) dmError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (generation === dmRequest) dmLoading.value = false
+  }
 }
 
-function dmBody(message: DmMessageDto): string {
-  const text = message.body_json.text
-  return typeof text === 'string' ? text : JSON.stringify(message.body_json)
+async function loadOlderDms(): Promise<void> {
+  const id = activeDmId.value
+  const before = unifiedDmMessages.value[0]?.seq
+  if (!id || !before || dmLoadingOlder.value || !dmHasMore.value) return
+  const generation = dmRequest
+  dmLoadingOlder.value = true
+  dmError.value = ''
+  try {
+    const page = await listConversationMessages(id, { before_seq: before, limit: 60 }, hubTarget())
+    if (generation !== dmRequest) return
+    dmLogs.value[id] = [...page.items, ...unifiedDmMessages.value]
+    dmHasMore.value = Boolean(page.has_more_before)
+  } catch (err) {
+    if (generation === dmRequest) dmError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (generation === dmRequest) dmLoadingOlder.value = false
+  }
 }
-
-const unifiedDmMessages = computed<MessageDto[]>(() => {
-  const dmId = activeDmId.value
-  if (!dmId) return []
-  const remote = (dmMessages.value?.items ?? []).map<MessageDto>((msg) => ({
-    id: msg.id,
-    channel_id: workspace.activeChannelId,
-    conversation_id: dmId,
-    seq: msg.seq,
-    sender_kind: 'user',
-    sender_id: msg.sender_id,
-    client_msg_id: msg.client_msg_id,
-    kind: (msg.kind === 'text' ? 'text' : msg.kind) as MessageKind,
-    body_text: dmBody(msg),
-    payload_json: { ...msg.body_json, dm_kind: msg.kind },
-    created_at: msg.created_at,
-  }))
-  const local = localDmMessages.value[dmId] ?? []
-  const seen = new Set(remote.map((m) => m.client_msg_id))
-  return [...remote, ...local.filter((m) => !seen.has(m.client_msg_id))]
-    .sort((a, b) => a.seq - b.seq || a.created_at - b.created_at)
-    .map((msg) => {
-      const override = dmLocalEdits.value[msg.id]
-      if (!override) return msg
-      return {
-        ...msg,
-        body_text: override.deleted ? '' : (override.body ?? msg.body_text),
-        payload_json: {
-          ...(msg.payload_json ?? {}),
-          ...(override.edited ? { edited: true } : {}),
-          ...(override.deleted ? { recalled: true, deleted: true } : {}),
-        },
-      }
-    })
-})
 
 function resolveDmAuthor(message: MessageDto): ChatAuthorProfile {
-  if (message.sender_id === selfUserId.value) {
-    return {
-      id: selfUserId.value,
-      name: workspace.principalName(selfUserId.value),
-      avatar: workspace.principalAvatar(selfUserId.value),
-      kind: 'user',
-    }
-  }
-  const friend = friendRows.value.find((f) => f.user.id === message.sender_id)?.user
-  return {
-    id: message.sender_id,
-    name: friend?.display_name ?? workspace.principalName(message.sender_id),
-    avatar: friend?.avatar_url ?? workspace.principalAvatar(message.sender_id),
-    kind: 'user',
-  }
+  const user = message.sender_id === dmUserId.value ? officialAccount.value?.user
+    : friendRows.value.find((f) => f.user.id === message.sender_id)?.user
+  return { id: message.sender_id, name: user?.display_name || user?.handle || message.sender_id, avatar: user?.avatar_url, kind: 'user' }
 }
 
-function onDmQuote(payload: { message: MessageDto; authorName: string; quoted: ChatQuotedMessage }): void {
+function onDmQuote(payload: { quoted: ChatQuotedMessage }): void {
   dmQuotedMessage.value = payload.quoted
   dmComposerRef.value?.focus()
 }
 
-function onDmReact(payload: { message: MessageDto; emoji: string }): void {
-  const current = dmReactions.value[payload.message.id] ?? []
-  dmReactions.value = {
-    ...dmReactions.value,
-    [payload.message.id]: toggleReactionList(current, payload.emoji, selfUserId.value),
-  }
-}
-
-function onDmEditStart(message: MessageDto): void {
-  if (message.sender_id !== selfUserId.value) return
-  dmEditingMessageId.value = message.id
-}
-
-function onDmEditSave(payload: { message: MessageDto; body: string }): void {
-  const trimmed = payload.body.trim()
-  if (!trimmed) return
-  dmLocalEdits.value = {
-    ...dmLocalEdits.value,
-    [payload.message.id]: { body: trimmed, edited: true },
-  }
-  dmEditingMessageId.value = null
-}
-
-function onDmDelete(message: MessageDto): void {
-  if (message.sender_id !== selfUserId.value) return
-  dmLocalEdits.value = {
-    ...dmLocalEdits.value,
-    [message.id]: { deleted: true },
-  }
-  if (dmEditingMessageId.value === message.id) dmEditingMessageId.value = null
-}
-
-function onDmEditLastOwn(): void {
-  for (let i = unifiedDmMessages.value.length - 1; i >= 0; i -= 1) {
-    const msg = unifiedDmMessages.value[i]!
-    if (msg.sender_id === selfUserId.value && !msg.payload_json?.recalled) {
-      dmEditingMessageId.value = msg.id
-      return
-    }
-  }
-}
-
-async function handleSendDm(payload: DenvComposerSubmitPayload): Promise<void> {
-  const text = payload.body.trim()
-  const attachments = payload.attachments ?? []
-  const dmId = activeDmId.value
-  if ((text === '' && attachments.length === 0) || dmId === null) return
-  dmDraft.value = ''
-  const quote = payload.quotedMessage ?? dmQuotedMessage.value
-  dmQuotedMessage.value = null
-
-  const clientMsgId = `dm_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
-  const existing = unifiedDmMessages.value
-  const nextSeq = existing.reduce((max, m) => Math.max(max, m.seq), 0) + 1
-  const payloadJson: Record<string, unknown> = { dm_kind: 'text' }
-  if (quote) payloadJson.quoted_message = quote
-  if (attachments.length > 0) {
-    payloadJson.attachments = attachments.map((att) => ({
-      id: att.id,
-      name: att.name,
-      mimeType: att.mimeType,
-      size: att.size,
-      url: att.url ?? att.previewUrl ?? null,
-      previewUrl: att.previewUrl ?? att.url ?? null,
-      isImage: att.isImage,
-    }))
-  }
-
-  const optimistic: MessageDto = {
-    id: `local_${clientMsgId}`,
-    channel_id: workspace.activeChannelId,
-    conversation_id: dmId,
-    seq: nextSeq,
-    sender_kind: 'user',
-    sender_id: selfUserId.value,
-    client_msg_id: clientMsgId,
-    reply_to_id: quote?.messageId,
-    kind: 'text',
-    body_text: text,
-    payload_json: payloadJson,
-    created_at: Date.now(),
-  }
-
-  localDmMessages.value = {
-    ...localDmMessages.value,
-    [dmId]: [...(localDmMessages.value[dmId] ?? []), optimistic],
-  }
-  void nextTick(() => dmStreamRef.value?.scrollToBottom())
-
+async function sendDm(id: string, send: { body: string; client_msg_id: string; quote?: ChatQuotedMessage | null }): Promise<void> {
+  if (sending.value[id]) return
+  const owner = sending.value
+  owner[id] = true
   try {
-    await fetch(`/api/v1/dms/${encodeURIComponent(dmId)}/messages`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(session.accessToken ? { Authorization: `Bearer ${session.accessToken}` } : {}),
-      },
-      body: JSON.stringify({
-        client_msg_id: clientMsgId,
-        kind: 'text',
-        body: text || `[${attachments.length} attachment(s)]`,
-      }),
-    })
+    const saved = await postConversationMessage(id, {
+      client_msg_id: send.client_msg_id, body_text: send.body,
+      payload_json: send.quote ? { quoted_message: send.quote } : undefined,
+    }, hubTarget())
+    if (owner !== sending.value) return
+    const rows = dmLogs.value[id] ?? []
+    if (!rows.some((row) => row.id === saved.id)) dmLogs.value[id] = [...rows, saved]
+    delete failed.value[id]
+    if (activeDmId.value === id) await nextTick(() => dmStreamRef.value?.scrollToBottom())
   } catch {
-    // Keep optimistic row visible on transient error.
+    if (owner === sending.value) failed.value[id] = send
+  } finally {
+    owner[id] = false
   }
+}
+
+function handleSendDm(payload: DenvComposerSubmitPayload): void {
+  const id = activeDmId.value
+  if (!id || !payload.body.trim() || sending.value[id] || failed.value[id]) return
+  void sendDm(id, { client_msg_id: `dm_${crypto.randomUUID()}`, body: payload.body.trim(), quote: payload.quotedMessage ?? dmQuotedMessage.value })
+  dmDraft.value = ''
+  dmQuotedMessage.value = null
 }
 
 function dmCardKind(message: MessageDto): string {
@@ -475,26 +375,27 @@ function dmCardKind(message: MessageDto): string {
 }
 
 async function runSearch(): Promise<void> {
-  await loadDirectory(searchQuery.value)
+  await loadHub(searchQuery.value)
 }
 
-watch(tab, async (next) => {
-  if (next === 'directory') await refreshGlobalDirectory()
-  else if (next === 'today') await loadToday()
-  else if (next === 'friends') {
-    await loadFriends()
-    await loadDms()
-  } else await loadDirectory()
-})
-
-onMounted(async () => {
-  await Promise.all([refreshGlobalDirectory(), loadToday()])
-})
+watch(tab, (next) => {
+  if (next === 'directory') void refreshGlobalDirectory()
+  else if (next === 'friends') void loadHub()
+  else if (next === 'discovery') void runSearch()
+}, { immediate: true })
 </script>
 
 <template>
   <section class="home-view" data-testid="home-content">
-    <nav class="home-tabs" role="tablist">
+    <nav class="home-tabs" :aria-label="copy('主页导航', 'Home navigation')">
+      <UiButton
+        :variant="tab === 'today' ? 'default' : 'outline'"
+        size="sm" class="home-tab-btn" data-testid="home-tab-today"
+        :aria-pressed="tab === 'today'" @click="tab = 'today'"
+      >
+        <CalendarCheck :size="14" aria-hidden="true" />
+        <span>{{ copy('动态', 'Activity') }}</span>
+      </UiButton>
       <UiButton
         :variant="tab === 'directory' ? 'default' : 'outline'"
         size="sm"
@@ -504,7 +405,7 @@ onMounted(async () => {
         @click="tab = 'directory'"
       >
         <ContactRound :size="14" aria-hidden="true" />
-        <span>{{ copy('全体通讯录', 'Global Directory') }}</span>
+        <span>{{ copy('通讯录', 'Directory') }}</span>
       </UiButton>
       <UiButton
         :variant="tab === 'friends' ? 'default' : 'outline'"
@@ -515,18 +416,7 @@ onMounted(async () => {
         @click="tab = 'friends'"
       >
         <Users :size="14" aria-hidden="true" />
-        <span>{{ copy('私聊消息', 'Direct Messages') }}</span>
-      </UiButton>
-      <UiButton
-        :variant="tab === 'today' ? 'default' : 'outline'"
-        size="sm"
-        class="home-tab-btn"
-        data-testid="home-tab-today"
-        :aria-pressed="tab === 'today'"
-        @click="tab = 'today'"
-      >
-        <CalendarCheck :size="14" aria-hidden="true" />
-        <span>{{ t('home.tabToday') }}</span>
+        <span>{{ copy('私信', 'DMs') }}</span>
       </UiButton>
       <UiButton
         :variant="tab === 'discovery' ? 'default' : 'outline'"
@@ -541,7 +431,8 @@ onMounted(async () => {
       </UiButton>
     </nav>
 
-    <Transition name="home-tab-fade" mode="out-in">
+    <p v-if="(tab === 'friends' || tab === 'discovery') && officialError" class="gdir-error-banner" role="alert">{{ officialError }}</p>
+    <Transition name="home-tab-fade">
       <!-- Tab 1: Global Directory. One toolbar, one roster stream — the tab
            already says what this page is, so there is no title block. -->
       <div v-if="tab === 'directory'" key="directory" class="home-panel home-global-dir" data-testid="home-global-directory">
@@ -631,7 +522,7 @@ onMounted(async () => {
         >
           <AlertCircle :size="14" aria-hidden="true" />
           <span class="gdir-error-text">
-            <strong>{{ chErr.channelName }}</strong>: {{ chErr.message }}
+            <strong>{{ chErr.channelName }}</strong>: {{ chErr.requiresLogin ? copy('登录已过期，请重新登录此工作区', 'Sign in to this workspace again') : chErr.message }}
           </span>
           <UiButton variant="outline" size="xs" class="home-inline-btn" @click="refreshGlobalDirectory()">
             <RefreshCw :size="12" aria-hidden="true" />
@@ -765,13 +656,16 @@ onMounted(async () => {
             </div>
           </template>
 
-          <p v-if="dirRows.length === 0" class="home-empty" data-testid="directory-humans-empty">
+          <p v-if="!dirRows.length && globalDirectoryLoading" class="home-empty" role="status">
+            {{ copy('正在更新通讯录…', 'Updating directory…') }}
+          </p>
+          <p v-else-if="!dirRows.length && (dirSearch || dirFilter !== 'all')" class="home-empty" data-testid="directory-humans-empty">
             {{ copy('没有匹配的成员。', 'No matching members.') }}
           </p>
 
           <!-- The only AI empty state: a ghost row that is itself the action. -->
           <button
-            v-if="globalCompanions.length === 0 && dirFilter !== 'friends'"
+            v-if="!globalDirectoryLoading && !dirSearch && globalCompanions.length === 0 && dirFilter !== 'friends'"
             type="button"
             class="gdir-ghost-row"
             data-testid="directory-companion-ghost"
@@ -784,33 +678,17 @@ onMounted(async () => {
         </section>
       </div>
 
-      <!-- Tab 2: Today Inbox -->
-      <div v-else-if="tab === 'today'" key="today" class="home-panel">
-        <p v-if="todayItems.length === 0" class="home-empty" data-testid="today-empty">
-          <Inbox class="ui-icon" />
-          {{ t('home.todayEmpty') }}
-        </p>
-        <ul v-else class="home-list">
-          <li
-            v-for="item in todayItems"
-            :key="item.id"
-            class="home-card"
-            :data-testid="todayItemTestId(item)"
-            @click="jumpTo(item)"
-          >
-            <span class="home-card-kind">[{{ item.kind }}]</span>
-            <span class="home-card-channel">{{ item.channel_id }}</span>
-            <strong class="home-card-title">{{ item.title }}</strong>
-            <span class="home-card-preview">{{ item.preview_text }}</span>
-          </li>
-        </ul>
-      </div>
+      <HomeActivity v-else-if="tab === 'today'" key="today" @join="emit('open-join-channel')"
+        @connect="emit('open-new-companion', $event)" @open="emit('open-activity', $event)" />
 
       <!-- Tab 3: Friends & Direct Messages -->
       <div v-else-if="tab === 'friends'" key="friends" class="home-panel home-friends-layout">
         <div class="home-friends-sidebar">
+          <p v-if="dmError" class="gdir-error-banner" role="alert">{{ dmError }}</p>
+          <p v-if="!officialAccount" class="home-empty">{{ copy('跨服私信使用官方账号，请先登录官方云。', 'Sign in to Tinadec Official to use cross-server DMs.') }}</p>
+          <p v-else-if="hubLoading && !friendRows.length" role="status" class="home-empty">{{ copy('加载中…', 'Loading…') }}</p>
           <p
-            v-if="incomingRequests.length === 0 && friendRows.length === 0"
+            v-else-if="!officialError && incomingRequests.length === 0 && friendRows.length === 0"
             class="home-empty"
             data-testid="friends-empty"
           >
@@ -849,11 +727,11 @@ onMounted(async () => {
             <ul v-if="friendRows.length > 0" class="home-list">
               <li
                 v-for="friend in friendRows"
-                :key="friend.user.id"
+                :key="friend.dm_conversation_id || friend.user.id"
                 class="home-card home-friend-card"
                 :class="{ 'is-active': friend.dm_conversation_id === activeDmId }"
                 :data-testid="`friend-row-${friend.user.id}`"
-                @click="friend.dm_conversation_id && openDm(friend.dm_conversation_id)"
+                role="button" tabindex="0" @click="openDm(friend)" @keydown.enter="openDm(friend)" @keydown.space.prevent="openDm(friend)"
               >
                 <DenvAvatar
                   :id="friend.user.id"
@@ -872,6 +750,7 @@ onMounted(async () => {
           </template>
         </div>
 
+        <p v-if="dmError && !activeDmId" class="home-empty" role="alert">{{ copy('无法打开私信，请重新选择联系人。', 'Could not open this chat. Select the contact to retry.') }}</p>
         <div v-if="activeDmId !== null" class="dm-panel" data-testid="dm-panel">
           <header v-if="activeFriend" class="dm-panel-header">
             <DenvAvatar
@@ -889,14 +768,18 @@ onMounted(async () => {
             <UiBadge variant="secondary">{{ copy('私聊', 'DM') }}</UiBadge>
           </header>
 
+          <p v-if="!unifiedDmMessages.length && (dmLoading || dmError)" class="home-empty" role="status">
+            {{ dmLoading ? copy('正在加载消息…', 'Loading messages…') : copy('消息加载失败，点选联系人重试', 'Could not load messages. Select the contact to retry.') }}
+          </p>
           <DenvMessageStream
+            v-else :key="activeDmId" :conversation-id="activeDmId"
             ref="dmStreamRef"
             :messages="unifiedDmMessages"
+            :has-more-before="dmHasMore" :loading-older="dmLoadingOlder" @load-older="loadOlderDms"
             layout="bubble"
-            :self-sender-id="selfUserId"
+            :self-sender-id="dmUserId"
             :resolve-author="resolveDmAuthor"
-            :reactions-by-msg-id="dmReactions"
-            :editing-message-id="dmEditingMessageId"
+            :can-edit="false" :can-delete="false" :can-react="false" :can-create-task="false"
             :allow-topics="false"
             :can-pin="false"
             :empty-text="t('shell.emptyConversation')"
@@ -905,11 +788,6 @@ onMounted(async () => {
             list-test-id="dm-message-list"
             row-test-id="dm-msg-text"
             @quote="onDmQuote"
-            @react="onDmReact"
-            @edit-start="onDmEditStart"
-            @edit-save="onDmEditSave"
-            @edit-cancel="dmEditingMessageId = null"
-            @delete="onDmDelete"
           >
             <template #card="{ message }">
               <div class="dm-receipt-card" :data-testid="`dm-msg-${dmCardKind(message)}`">
@@ -923,6 +801,15 @@ onMounted(async () => {
           </DenvMessageStream>
 
           <div class="dm-composer-wrap">
+            <div v-if="dmError && unifiedDmMessages.length" class="gdir-error-banner" role="alert">
+              <span>{{ copy('私信同步失败', 'DM sync failed') }}</span>
+              <UiButton v-if="dmHasMore" size="xs" @click="loadOlderDms">{{ copy('加载更早消息', 'Load older messages') }}</UiButton>
+            </div>
+            <div v-if="failed[activeDmId]" class="gdir-error-banner" role="alert">
+              <span class="gdir-error-text">{{ copy('发送失败', 'Send failed') }}: {{ failed[activeDmId]?.body }}</span>
+              <UiButton size="xs" :disabled="sending[activeDmId]" @click="sendDm(activeDmId, failed[activeDmId]!)">{{ copy('重试', 'Retry') }}</UiButton>
+              <UiButton size="xs" variant="ghost" :disabled="sending[activeDmId]" @click="delete failed[activeDmId]">{{ copy('丢弃', 'Discard') }}</UiButton>
+            </div>
             <DenvComposer
               ref="dmComposerRef"
               v-model="dmDraft"
@@ -930,7 +817,9 @@ onMounted(async () => {
               :send-on-enter="prefs.sendOnEnter"
               :locale="locale"
               :quoted-message="dmQuotedMessage"
-              :draft-key="activeDmId ? `dm:${activeDmId}` : null"
+              :draft-key="`dm:${dmUserId}:${activeDmId}`"
+              :busy="dmLoading || sending[activeDmId] || Boolean(failed[activeDmId])"
+              :attachments-enabled="false"
               :slash-commands-enabled="false"
               :submit-label="t('shell.send')"
               :max-rows-height="140"
@@ -938,7 +827,6 @@ onMounted(async () => {
               send-test-id="dm-send-btn"
               @submit="handleSendDm"
               @clear-quote="dmQuotedMessage = null"
-              @edit-last-own="onDmEditLastOwn"
             />
           </div>
         </div>
@@ -1020,8 +908,10 @@ onMounted(async () => {
   gap: 12px;
   flex: 1 1 auto;
   min-height: 0;
+  min-width: 0;
   padding: 12px 16px;
   overflow-y: auto;
+  container-type: inline-size;
 }
 
 .home-tabs {
@@ -1059,7 +949,7 @@ onMounted(async () => {
 .gdir-toolbar {
   display: flex;
   flex-direction: row;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding-bottom: 4px;
@@ -1077,7 +967,7 @@ onMounted(async () => {
 
 .gdir-search-box {
   flex: 1 1 240px;
-  min-width: 180px;
+  min-width: min(180px, 100%);
   height: 34px;
   padding: 0 10px;
   border-radius: 9px;
@@ -1203,6 +1093,7 @@ onMounted(async () => {
 }
 
 .gdir-error-text {
+  overflow-wrap: anywhere;
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -1213,8 +1104,8 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  overflow-y: auto;
-  min-height: 0;
+  min-width: 0;
+  flex: none;
 }
 
 .gdir-row {
@@ -1224,7 +1115,7 @@ onMounted(async () => {
   align-items: center;
   gap: 10px;
   padding: 7px 8px;
-  margin: 0 -8px;
+  min-width: 0;
   border-radius: 9px;
 }
 
@@ -1293,8 +1184,10 @@ onMounted(async () => {
   flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
-  width: calc(100% + 16px);
-  margin: 6px -8px 0;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin-top: 6px;
   padding: 9px 8px;
   border-radius: 9px;
   border: 1px dashed var(--border-card);
@@ -1322,11 +1215,10 @@ onMounted(async () => {
 }
 
 .gdir-ghost-sub {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .gdir-join-link {
@@ -1574,6 +1466,7 @@ onMounted(async () => {
 }
 
 .dm-panel {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -1645,6 +1538,18 @@ onMounted(async () => {
   font-size: 12.5px;
   color: var(--text-primary);
   overflow-wrap: anywhere;
+}
+
+.home-tab-fade-leave-active { display: none; }
+@container (max-width: 630px) {
+  .home-tabs { gap: 4px; }
+  .home-tab-btn { padding-inline: 7px; }
+  .gdir-search-box { flex-basis: 100%; }
+  .gdir-row-actions { gap: 2px; }
+  .gdir-dm-btn span { display: none; }
+  .gdir-row { gap: 6px; padding-inline: 2px; }
+  .home-friends-layout { flex-direction: column; }
+  .home-friends-sidebar { max-height: 28%; overflow-y: auto; }
 }
 
 .dm-composer-wrap {

@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type {
   AgentInvokeScope,
   ApplyAgentConfigRequest,
@@ -55,6 +55,7 @@ import type {
   WorkItemWakeupsListResponse,
 } from '@denv/ui-core/generated/contracts.gen'
 import { adapter, channelBearer, session } from './client'
+import { activeChannelEntryId, getActiveBaseUrl } from './channelRegistry'
 import { workItems } from './work'
 
 export interface ProjectSquadMember {
@@ -72,17 +73,6 @@ export interface ProjectSquad {
   members: ProjectSquadMember[]
 }
 
-export interface WorkItemComment {
-  id: string
-  work_item_id: string
-  author_id: string
-  author_name: string
-  author_kind: 'human' | 'ai'
-  body: string
-  dispatched_target?: string
-  created_at: number
-}
-
 export const projects = ref<ProjectDto[]>([])
 export const activeProjectId = ref<string>('all')
 export const scmBindingsByProjectId = ref<Record<string, ProjectScmBindingDto[]>>({})
@@ -98,9 +88,38 @@ export const issueTrackerConnectors = ref<IssueTrackerConnectorInfoDto[]>([])
 export const companionPolicies = ref<CompanionProfilePolicyDto[]>([])
 export const assistantConfigByProjectId = ref<Record<string, ProjectAssistantConfigDto>>({})
 export const lastCompiledConfigPlan = ref<CompileAgentConfigResponse | null>(null)
-export const commentsByWorkItemId = ref<Record<string, WorkItemComment[]>>({})
 export const projectsLoading = ref(false)
 export const projectsError = ref<string | null>(null)
+
+let projectsLoadGeneration = 0
+let projectsScopeBaseUrl = getActiveBaseUrl()
+let projectsScopeSpaceId: string | undefined
+let projectsScopeChannelEntryId = activeChannelEntryId.value
+
+function resetProjectWorkspaceState(): void {
+  projectsLoadGeneration += 1
+  projectsScopeBaseUrl = getActiveBaseUrl()
+  projectsScopeChannelEntryId = activeChannelEntryId.value
+  projectsScopeSpaceId = undefined
+  projects.value = []
+  activeProjectId.value = 'all'
+  scmBindingsByProjectId.value = {}
+  autopilotRulesByProjectId.value = {}
+  projectSquadsByProjectId.value = {}
+  persistedSquadsByProjectId.value = {}
+  knowledgeCardsByProjectId.value = {}
+  assetsByProjectId.value = {}
+  assistantDigestByProjectId.value = {}
+  wakeupsByWorkItemId.value = {}
+  contextPackByWorkItemId.value = {}
+  assistantConfigByProjectId.value = {}
+  projectsError.value = null
+  projectsLoading.value = false
+}
+
+watch([activeChannelEntryId, () => getActiveBaseUrl(), () => session.userId], resetProjectWorkspaceState, {
+  flush: 'sync',
+})
 
 export const activeProject = computed<ProjectDto | null>(() => {
   if (activeProjectId.value === 'all') return null
@@ -142,22 +161,42 @@ export function defaultBaseUrlForScmProvider(provider: ScmProvider): string {
 }
 
 export async function loadProjects(spaceId?: string): Promise<ProjectDto[]> {
+  const baseUrl = getActiveBaseUrl()
+  const channelEntryId = activeChannelEntryId.value
+  if (
+    baseUrl !== projectsScopeBaseUrl ||
+    channelEntryId !== projectsScopeChannelEntryId ||
+    (spaceId !== undefined && projectsScopeSpaceId !== undefined && spaceId !== projectsScopeSpaceId)
+  ) {
+    resetProjectWorkspaceState()
+    projectsScopeBaseUrl = baseUrl
+    projectsScopeChannelEntryId = channelEntryId
+    projectsScopeSpaceId = spaceId
+  } else if (spaceId !== undefined) {
+    projectsScopeSpaceId = spaceId
+  }
   if (!channelBearer.value && !session.accessToken) {
     return projects.value
   }
+  const generation = ++projectsLoadGeneration
   projectsLoading.value = true
   try {
     const res = await adapter.rest.call<ProjectsListResponse>('ProjectsList', {
       query: spaceId ? { space_id: spaceId } : undefined,
     })
+    if (generation !== projectsLoadGeneration) return projects.value
     projects.value = res.items ?? []
+    if (activeProjectId.value !== 'all' && !projects.value.some((p) => p.id === activeProjectId.value)) {
+      activeProjectId.value = 'all'
+    }
     projectsError.value = null
     return projects.value
   } catch (err: unknown) {
+    if (generation !== projectsLoadGeneration) return projects.value
     projectsError.value = err instanceof Error ? err.message : String(err)
     return projects.value
   } finally {
-    projectsLoading.value = false
+    if (generation === projectsLoadGeneration) projectsLoading.value = false
   }
 }
 
@@ -381,34 +420,6 @@ export function createProjectSquad(
     [projectId]: [squad, ...prev],
   }
   return squad
-}
-
-export function addWorkItemComment(
-  workItemId: string,
-  input: {
-    authorId: string
-    authorName: string
-    authorKind: 'human' | 'ai'
-    body: string
-    dispatchedTarget?: string
-  },
-): WorkItemComment {
-  const comment: WorkItemComment = {
-    id: `cmt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-    work_item_id: workItemId,
-    author_id: input.authorId,
-    author_name: input.authorName,
-    author_kind: input.authorKind,
-    body: input.body.trim(),
-    dispatched_target: input.dispatchedTarget,
-    created_at: Date.now(),
-  }
-  const prev = commentsByWorkItemId.value[workItemId] ?? []
-  commentsByWorkItemId.value = {
-    ...commentsByWorkItemId.value,
-    [workItemId]: [...prev, comment],
-  }
-  return comment
 }
 
 export function triggerKindLabel(kind: AutopilotTriggerKind, isZh: boolean): string {
@@ -1202,21 +1213,8 @@ export function companionPresetLabel(preset: CompanionPresetKind, isZh: boolean)
 }
 
 export function resetProjectsStateForTest(): void {
-  projects.value = []
-  activeProjectId.value = 'all'
-  scmBindingsByProjectId.value = {}
-  autopilotRulesByProjectId.value = {}
-  projectSquadsByProjectId.value = {}
-  persistedSquadsByProjectId.value = {}
-  knowledgeCardsByProjectId.value = {}
-  assetsByProjectId.value = {}
-  assistantDigestByProjectId.value = {}
-  wakeupsByWorkItemId.value = {}
-  contextPackByWorkItemId.value = {}
+  resetProjectWorkspaceState()
   issueTrackerConnectors.value = []
   companionPolicies.value = []
-  assistantConfigByProjectId.value = {}
   lastCompiledConfigPlan.value = null
-  commentsByWorkItemId.value = {}
-  projectsError.value = null
 }

@@ -76,6 +76,19 @@ export function createPwaWasmWorkerAdapter(options: PwaWasmWorkerOptions = {}): 
   let currentStatus: AdapterStatus = 'idle'
   let requestCounter = 0
   let activeConfigKey: string | null = null
+  let generation = 0
+
+  function teardown(reason: string): void {
+    if (worker) {
+      worker.onmessage = null
+      worker.onerror = null
+      worker.terminate()
+      worker = null
+    }
+    activeConfigKey = null
+    for (const waiter of pending.values()) waiter.reject(new Error(reason))
+    pending.clear()
+  }
 
   function resolveWsUrl(config: AdapterStartConfig): string {
     if (config.wsUrl) return config.wsUrl
@@ -149,8 +162,8 @@ export function createPwaWasmWorkerAdapter(options: PwaWasmWorkerOptions = {}): 
       data: command.data,
     }
     return new Promise<unknown>((resolve, reject) => {
-      pending.set(requestId, { resolve, reject })
       worker!.postMessage(envelope)
+      pending.set(requestId, { resolve, reject })
     })
   }
 
@@ -166,30 +179,35 @@ export function createPwaWasmWorkerAdapter(options: PwaWasmWorkerOptions = {}): 
 
     async start(config: AdapterStartConfig): Promise<void> {
       const resolvedWsUrl = resolveWsUrl(config)
-      const nextKey = `${config.baseUrl ?? ''}|${resolvedWsUrl}|${config.channelId}|${config.token}`
-      if (worker) {
-        if (activeConfigKey === nextKey) return
-        // Multi-server switch (P1-1): tear down stale worker cleanly before reconnecting
-        worker.terminate()
-        worker = null
-        activeConfigKey = null
-        for (const waiter of pending.values()) waiter.reject(new Error('Worker restarted'))
-        pending.clear()
-      }
+      const nextKey = JSON.stringify([config.baseUrl, resolvedWsUrl, config.channelId, config.userId, config.deviceId, config.token])
+      if (worker && activeConfigKey === nextKey) return
+      const current = ++generation
+      teardown('Worker restarted')
       setStatus('booting')
 
-      // A 404 here is the only signal that the _framework bundle was never
-      // published; without it the Worker constructor fails opaquely.
-      const probe = await fetch(FRAMEWORK_PROBE_URL)
-      if (!probe.ok) {
-        recordError('missing_framework', `${FRAMEWORK_PROBE_URL} returned ${probe.status}`)
+      // Even after stop(), a probe can resolve while another workspace is already connected.
+      try {
+        const probe = await fetch(FRAMEWORK_PROBE_URL, { method: 'HEAD' })
+        if (current !== generation) return
+        if (!probe.ok || probe.headers.get('content-type')?.includes('text/html')) {
+          recordError('missing_framework', `${FRAMEWORK_PROBE_URL} returned ${probe.status}`)
+          return
+        }
+        worker = new Worker(workerUrl, { type: 'module' })
+      } catch (err) {
+        if (current !== generation) return
+        recordError('worker_start_failed', String(err))
+        setStatus('error')
         return
       }
-
-      worker = new Worker(workerUrl, { type: 'module' })
       activeConfigKey = nextKey
-      worker.onmessage = (message: MessageEvent) => handleMessage(message.data as AdapterEvent)
+      worker.onmessage = (message: MessageEvent) => {
+        if (current === generation) handleMessage(message.data as AdapterEvent)
+      }
       worker.onerror = (event: ErrorEvent) => {
+        if (current !== generation) return
+        generation++
+        teardown('Worker crashed')
         recordError('worker_crash', event.message)
         setStatus('error')
       }
@@ -206,11 +224,8 @@ export function createPwaWasmWorkerAdapter(options: PwaWasmWorkerOptions = {}): 
     },
 
     async stop(): Promise<void> {
-      worker?.terminate()
-      worker = null
-      activeConfigKey = null
-      for (const waiter of pending.values()) waiter.reject(new Error('Worker stopped'))
-      pending.clear()
+      generation++
+      teardown('Worker stopped')
       setStatus('idle')
     },
 

@@ -18,6 +18,7 @@ import type {
   WorkMilestoneDto,
 } from '@denv/ui-core/generated/contracts.gen'
 import { formatApiError, type AdminMemberItem } from '@/lib/api'
+import { createLatestRequestGate } from '@/lib/panelLoad'
 import { useAdminSessionStore } from '@/stores/adminSession'
 
 const store = useAdminSessionStore()
@@ -25,6 +26,8 @@ const store = useAdminSessionStore()
 const loading = ref(false)
 const loadingGuest = ref(false)
 const saving = ref(false)
+const policyLoadFailed = ref(false)
+const policyGate = createLatestRequestGate()
 const feedbackError = ref<string | null>(null)
 const feedbackOk = ref<string | null>(null)
 
@@ -119,18 +122,29 @@ async function loadCatalog(): Promise<void> {
 }
 
 async function loadGuestPolicy(userId: string): Promise<void> {
+  const token = policyGate.begin()
   loadingGuest.value = true
+  policyLoadFailed.value = false
   feedbackError.value = null
   feedbackOk.value = null
+  // Never leave the previous guest's whitelist on screen/saveable for the new guest.
+  selectedConvIds.value = []
+  selectedWorkIds.value = []
+  selectedMilestoneIds.value = []
   try {
     const dto = await store.api.getGuestVisibility(userId)
+    if (!policyGate.isLatest(token) || selectedGuestId.value !== userId) return
     selectedConvIds.value = [...(dto.conversation_ids ?? [])]
     selectedWorkIds.value = [...(dto.work_item_ids ?? [])]
     selectedMilestoneIds.value = [...(dto.milestone_ids ?? [])]
   } catch (err) {
+    if (!policyGate.isLatest(token) || selectedGuestId.value !== userId) return
+    policyLoadFailed.value = true
     feedbackError.value = formatApiError(err)
   } finally {
-    loadingGuest.value = false
+    if (policyGate.isLatest(token) && selectedGuestId.value === userId) {
+      loadingGuest.value = false
+    }
   }
 }
 
@@ -138,6 +152,9 @@ watch(selectedGuestId, (nextId) => {
   if (nextId) {
     void loadGuestPolicy(nextId)
   } else {
+    policyGate.begin()
+    loadingGuest.value = false
+    policyLoadFailed.value = false
     selectedConvIds.value = []
     selectedWorkIds.value = []
     selectedMilestoneIds.value = []
@@ -145,22 +162,25 @@ watch(selectedGuestId, (nextId) => {
 })
 
 async function handleSaveVisibility(): Promise<void> {
-  if (!selectedGuestId.value) return
+  if (!selectedGuestId.value || policyLoadFailed.value) return
+  const targetGuestId = selectedGuestId.value
   saving.value = true
   feedbackError.value = null
   feedbackOk.value = null
   try {
-    const saved = await store.api.putGuestVisibility(selectedGuestId.value, {
-      user_id: selectedGuestId.value,
+    const saved = await store.api.putGuestVisibility(targetGuestId, {
+      user_id: targetGuestId,
       conversation_ids: selectedConvIds.value,
       work_item_ids: selectedWorkIds.value,
       milestone_ids: selectedMilestoneIds.value,
     })
+    if (selectedGuestId.value !== targetGuestId) return
     selectedConvIds.value = [...(saved.conversation_ids ?? [])]
     selectedWorkIds.value = [...(saved.work_item_ids ?? [])]
     selectedMilestoneIds.value = [...(saved.milestone_ids ?? [])]
-    feedbackOk.value = `已保存访客 ${selectedGuest.value?.display_name || selectedGuestId.value} 的可见性白名单策略。`
+    feedbackOk.value = `已保存访客 ${selectedGuest.value?.display_name || targetGuestId} 的可见性白名单策略。`
   } catch (err) {
+    if (selectedGuestId.value !== targetGuestId) return
     feedbackError.value = formatApiError(err)
   } finally {
     saving.value = false
@@ -341,7 +361,7 @@ onMounted(() => {
             >
               <UiCheckbox
                 :model-value="selectedConvIds.includes(conv.id)"
-                :disabled="loadingGuest || saving"
+                :disabled="loadingGuest || saving || policyLoadFailed"
                 :aria-label="`允许查看会话 ${conv.title}`"
                 @update:model-value="(val) => (selectedConvIds = toggleSelection(selectedConvIds, conv.id, val))"
               />
@@ -380,7 +400,7 @@ onMounted(() => {
             >
               <UiCheckbox
                 :model-value="selectedWorkIds.includes(item.id)"
-                :disabled="loadingGuest || saving"
+                :disabled="loadingGuest || saving || policyLoadFailed"
                 :aria-label="`允许查看工作项 ${item.title}`"
                 @update:model-value="(val) => (selectedWorkIds = toggleSelection(selectedWorkIds, item.id, val))"
               />
@@ -419,7 +439,7 @@ onMounted(() => {
             >
               <UiCheckbox
                 :model-value="selectedMilestoneIds.includes(ms.id)"
-                :disabled="loadingGuest || saving"
+                :disabled="loadingGuest || saving || policyLoadFailed"
                 :aria-label="`允许查看里程碑 ${ms.title}`"
                 @update:model-value="(val) => (selectedMilestoneIds = toggleSelection(selectedMilestoneIds, ms.id, val))"
               />
@@ -441,7 +461,7 @@ onMounted(() => {
         </span>
         <UiButton
           size="sm"
-          :disabled="loadingGuest || saving"
+          :disabled="loadingGuest || saving || policyLoadFailed"
           data-testid="save-guest-visibility-btn"
           @click="handleSaveVisibility"
         >

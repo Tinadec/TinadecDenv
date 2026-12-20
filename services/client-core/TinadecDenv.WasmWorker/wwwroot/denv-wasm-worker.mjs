@@ -1142,11 +1142,11 @@ async function drainQueue() {
       try {
         await handleIncomingMessage(next);
       } catch (err) {
-        self.postMessage({
-          type: 'worker.error',
-          code: 'worker_command_failed',
-          message: String(err),
-        });
+        const requestId = next?.request_id ?? next?.requestId;
+        const error = { code: 'worker_command_failed', message: String(err) };
+        self.postMessage(requestId
+          ? { type: 'worker.command_response', ok: false, op: next.op, request_id: requestId, error }
+          : { type: 'worker.error', ...error });
       }
     }
   } finally {
