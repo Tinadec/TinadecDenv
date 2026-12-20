@@ -30,13 +30,20 @@ type dispatchTarget struct {
 }
 
 // OnMessageCreated implements im.DomainHooks.
+// Enforces per-user conversation notification_pref:
+// - "muted": skip both WebPush and delayed email
+// - "mentions": notify only mentioned users (WebPush + delayed email)
+// - "all": mentioned users get WebPush + delayed email; other readable members get WebPush only
 func (s *Service) OnMessageCreated(ctx context.Context, msg protocol.MessageDto) {
 	if msg.RecalledAt != nil {
 		return
 	}
-	targets := s.extractMentionedUsers(ctx, msg)
-	if len(targets) == 0 {
-		return
+	mentioned := s.extractMentionedUsers(ctx, msg)
+	mentionedSet := make(map[string]struct{}, len(mentioned))
+	for _, uid := range mentioned {
+		if uid != "" {
+			mentionedSet[uid] = struct{}{}
+		}
 	}
 	conv, err := s.store.GetConversation(ctx, msg.ChannelID, msg.ConversationID, msg.SenderID)
 	if err != nil {
@@ -48,26 +55,76 @@ func (s *Service) OnMessageCreated(ctx context.Context, msg protocol.MessageDto)
 	}
 	preview := truncatePreview(msg.BodyText, 160)
 
-	for _, uid := range targets {
+	notified := make(map[string]struct{}, len(mentioned))
+	dispatchForUser := func(uid, kind, title string, skipEmail bool) {
 		if uid == "" || uid == msg.SenderID {
-			continue
+			return
 		}
-		canRead, err := s.eval.CanReadConversation(ctx, msg.ChannelID, uid, conv)
-		if err != nil || !canRead {
-			continue
+		if _, dup := notified[uid]; dup {
+			return
 		}
-		s.dispatchThreeTier(ctx, dispatchTarget{
-			Kind:           "mention",
+		pref, pErr := s.store.GetConversationNotificationPref(ctx, msg.ConversationID, protocol.PrincipalKindUser, uid)
+		if pErr == nil {
+			if pref == "muted" {
+				return
+			}
+			if kind == "message" && pref != "all" {
+				return
+			}
+		}
+		canRead, rErr := s.eval.CanReadConversation(ctx, msg.ChannelID, uid, conv)
+		if rErr != nil || !canRead {
+			return
+		}
+		notified[uid] = struct{}{}
+		target := dispatchTarget{
+			Kind:           kind,
 			ChannelID:      msg.ChannelID,
 			UserID:         uid,
 			ConversationID: msg.ConversationID,
 			MessageID:      msg.ID,
 			MessageSeq:     msg.Seq,
 			ThreadRootID:   rootID,
-			Title:          "You were mentioned in " + conv.Title,
+			Title:          title,
 			BodyPreview:    preview,
 			Delay:          s.cfg.MentionEmailDelay,
-		})
+		}
+		if skipEmail {
+			// Tier 1 + Tier 2 only (do not flood email inboxes for non-mention "all" messages).
+			if target.ConversationID != "" && s.isFocused(target.ChannelID, target.UserID, target.ConversationID) {
+				return
+			}
+			pushCtx := ctx
+			if pushCtx == nil {
+				pushCtx = context.Background()
+			}
+			s.dispatchWebPush(pushCtx, target.ChannelID, target.UserID, webPushPayload{
+				Type:           target.Kind,
+				ChannelID:      target.ChannelID,
+				ConversationID: target.ConversationID,
+				MessageID:      target.MessageID,
+				Title:          target.Title,
+				Body:           target.BodyPreview,
+				CreatedAt:      s.clock(),
+			})
+			return
+		}
+		s.dispatchThreeTier(ctx, target)
+	}
+
+	for _, uid := range mentioned {
+		dispatchForUser(uid, "mention", "You were mentioned in "+conv.Title, false)
+	}
+
+	members, mErr := s.store.ListChannelMembers(ctx, msg.ChannelID)
+	if mErr != nil {
+		return
+	}
+	for _, m := range members {
+		if _, already := mentionedSet[m.UserID]; already {
+			continue
+		}
+		dispatchForUser(m.UserID, "message", "New message in "+conv.Title, true)
 	}
 }
 
@@ -365,10 +422,15 @@ func (s *Service) executeDelayedEmail(ctx context.Context, target dispatchTarget
 	// Re-check DB state before sending delayed email.
 	switch target.Kind {
 	case "mention":
-		if target.ConversationID != "" && target.MessageSeq > 0 {
-			conv, err := s.store.GetConversation(ctx, target.ChannelID, target.ConversationID, target.UserID)
-			if err == nil && conv.ReadSeq >= target.MessageSeq {
+		if target.ConversationID != "" {
+			if pref, pErr := s.store.GetConversationNotificationPref(ctx, target.ConversationID, protocol.PrincipalKindUser, target.UserID); pErr == nil && pref == "muted" {
 				return
+			}
+			if target.MessageSeq > 0 {
+				conv, err := s.store.GetConversation(ctx, target.ChannelID, target.ConversationID, target.UserID)
+				if err == nil && conv.ReadSeq >= target.MessageSeq {
+					return
+				}
 			}
 		}
 	case "approval":

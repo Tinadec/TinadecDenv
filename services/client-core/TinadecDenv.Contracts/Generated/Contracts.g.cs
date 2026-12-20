@@ -260,6 +260,7 @@ public static class ApiRoute
     public const string RetryMessageDispatch = "/api/v1/messages/{id}/dispatches/{dispatchId}/retry";
     public const string ConversationReadAck = "/api/v1/conversations/{id}/read-ack";
     public const string ConversationNotificationPrefPut = "/api/v1/conversations/{id}/notification-pref";
+    public const string ConversationPinPut = "/api/v1/conversations/{id}/pin";
     public const string ConversationThreadGet = "/api/v1/conversations/{id}/threads/{rootMsgId}";
     public const string InboxList = "/api/v1/inbox";
     public const string InboxMarkRead = "/api/v1/inbox/read";
@@ -400,6 +401,7 @@ public static class ApiRoute
     public const string CanvasBoardApplyOps = "/api/v1/canvas/boards/{boardId}/ops";
     public const string RtcRoomsCreate = "/api/v1/rtc/rooms";
     public const string RtcTurnCredentials = "/api/v1/rtc/turn-credentials";
+    public const string WebPushPublicKeyGet = "/api/v1/notify/webpush/public-key";
     public const string WebPushSubscribe = "/api/v1/notify/webpush/subscribe";
     public const string SettingsEmailPut = "/api/v1/settings/email";
     public const string ConnectorsList = "/api/v1/connectors";

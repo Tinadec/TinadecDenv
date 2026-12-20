@@ -423,6 +423,19 @@ func (s *Service) UpsertEmailSettings(ctx context.Context, channelID, actorID st
 	}, nil
 }
 
+// ServeGetWebPushPublicKey handles GET /api/v1/notify/webpush/public-key after AuthenticateChannel.
+func (s *Service) ServeGetWebPushPublicKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeNotifyError(w, r, newError(http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed", nil))
+		return
+	}
+	pub := strings.TrimSpace(s.VAPIDPublicKey())
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"enabled":    pub != "",
+		"public_key": pub,
+	})
+}
+
 // ServeSubscribeWebPush handles POST /api/v1/notify/webpush/subscribe after AuthenticateChannel.
 func (s *Service) ServeSubscribeWebPush(w http.ResponseWriter, r *http.Request, channelID, userID string) {
 	if r.Method != http.MethodPost {

@@ -381,4 +381,41 @@ func TestPhase2ReadAckMonotonicAndSyncWS(t *testing.T) {
 	if len(convAfter.Items) == 0 || convAfter.Items[0].ReadSeq != lastSeq {
 		t.Fatalf("expected monotonic read_seq=%d, got %+v", lastSeq, convAfter.Items)
 	}
+
+	// Conversation Pin persistence: PUT /api/v1/conversations/{id}/pin
+	st, pinRaw, _ := doJSONReq(t, http.MethodPut, ts.URL+"/api/v1/conversations/"+convID+"/pin", ownerTok1, nil, map[string]any{
+		"pinned": true,
+	})
+	if st != http.StatusOK || !strings.Contains(string(pinRaw), `"pinned":true`) {
+		t.Fatalf("PUT pin=true failed: %d %s", st, string(pinRaw))
+	}
+	st, listPinnedRaw, _ := doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/conversations", ownerTok1, nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET conversations after pin=true: %d", st)
+	}
+	var listPinned struct {
+		Items []protocol.ConversationDto `json:"items"`
+	}
+	_ = json.Unmarshal(listPinnedRaw, &listPinned)
+	if len(listPinned.Items) == 0 || !listPinned.Items[0].Pinned {
+		t.Fatalf("expected pinned=true persisted, got %+v", listPinned.Items)
+	}
+
+	st, unpinRaw, _ := doJSONReq(t, http.MethodPut, ts.URL+"/api/v1/conversations/"+convID+"/pin", ownerTok1, nil, map[string]any{
+		"pinned": false,
+	})
+	if st != http.StatusOK || !strings.Contains(string(unpinRaw), `"pinned":false`) {
+		t.Fatalf("PUT pin=false failed: %d %s", st, string(unpinRaw))
+	}
+	st, listUnpinnedRaw, _ := doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/conversations", ownerTok1, nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET conversations after pin=false: %d", st)
+	}
+	var listUnpinned struct {
+		Items []protocol.ConversationDto `json:"items"`
+	}
+	_ = json.Unmarshal(listUnpinnedRaw, &listUnpinned)
+	if len(listUnpinned.Items) == 0 || listUnpinned.Items[0].Pinned {
+		t.Fatalf("expected pinned=false persisted, got %+v", listUnpinned.Items)
+	}
 }

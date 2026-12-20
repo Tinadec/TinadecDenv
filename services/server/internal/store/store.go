@@ -102,6 +102,7 @@ type IMStore interface {
 	UpdateReadAck(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID string, readSeq int64) error
 	SetConversationNotificationPref(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID, pref string, now int64) error
 	GetConversationNotificationPref(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID string) (string, error)
+	SetConversationPinned(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID string, pinned bool, now int64) error
 	MarkInboxItemsRead(ctx context.Context, channelID, userID string, itemIDs []string, readAt int64) (int, error)
 	ListReadInboxItemIDs(ctx context.Context, channelID, userID string) (map[string]int64, error)
 	GetThread(ctx context.Context, channelID, convID, rootMsgID string, afterSeq *int64, limit int) (protocol.ThreadResponse, error)

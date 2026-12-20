@@ -81,6 +81,27 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return out
 }
 
+export async function fetchWebPushPublicKey(): Promise<string> {
+  if (!session.accessToken) return ''
+  try {
+    const base = normalizeServerBaseUrl(getActiveBaseUrl())
+    const endpoint = base ? `${base}/api/v1/notify/webpush/public-key` : '/api/v1/notify/webpush/public-key'
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${session.accessToken}`,
+      },
+    })
+    if (!res.ok) return ''
+    const data = (await res.json()) as { enabled?: boolean; public_key?: string }
+    if (!data.enabled || !data.public_key?.trim()) return ''
+    return data.public_key.trim()
+  } catch {
+    return ''
+  }
+}
+
 export async function subscribeWebPushNotifications(vapidPublicKey: string): Promise<boolean> {
   if (!shouldRegisterServiceWorker() || !session.accessToken || !vapidPublicKey.trim()) {
     return false
@@ -113,6 +134,24 @@ export async function subscribeWebPushNotifications(vapidPublicKey: string): Pro
   } catch {
     return false
   }
+}
+
+export async function ensureWebPushSubscribed(): Promise<boolean> {
+  if (!shouldRegisterServiceWorker() || !session.accessToken) return false
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false
+  const publicKey = await fetchWebPushPublicKey()
+  if (!publicKey) return false
+  return subscribeWebPushNotifications(publicKey)
+}
+
+export async function requestAndSubscribeWebPush(): Promise<boolean> {
+  if (!shouldRegisterServiceWorker() || !session.accessToken) return false
+  if (typeof Notification === 'undefined') return false
+  const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission()
+  if (perm !== 'granted') return false
+  const publicKey = await fetchWebPushPublicKey()
+  if (!publicKey) return false
+  return subscribeWebPushNotifications(publicKey)
 }
 
 export function bindMobileViewportAdapters(): () => void {

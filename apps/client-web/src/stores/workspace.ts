@@ -106,6 +106,7 @@ import {
   postConversationMessage,
   postConversationReadAck,
   putConversationNotificationPref,
+  putConversationPinned,
   recallMessage,
   removeConversationMember,
   resolveMediaAssetUrl,
@@ -1670,9 +1671,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function togglePinConversation(convId: string): boolean {
     const conv = conversations.value.find((c) => c.id === convId)
     if (!conv) return false
-    conv.pinned = !conv.pinned
+    const prevPinned = Boolean(conv.pinned)
+    const prevUpdatedAt = conv.updated_at
+    const nextPinned = !prevPinned
+    conv.pinned = nextPinned
     conv.updated_at = Date.now()
-    return conv.pinned
+    if (session.accessToken) {
+      void putConversationPinned(convId, nextPinned)
+        .then((res) => {
+          conv.pinned = Boolean(res.pinned)
+        })
+        .catch((err: unknown) => {
+          conv.pinned = prevPinned
+          conv.updated_at = prevUpdatedAt
+          recordError('conversation_pin_failed', err instanceof Error ? err.message : String(err))
+        })
+    }
+    return nextPinned
   }
 
   function toggleMuteConversation(convId: string): boolean {

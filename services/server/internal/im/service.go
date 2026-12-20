@@ -1285,8 +1285,9 @@ func (s *Service) SendMessage(
 		})
 	}
 	if hooks := s.getHooks(); hooks != nil {
-		hookMsg := s.filterMutedMentionsForNotify(ctx, cid, convID, dto)
-		hooks.OnMessageCreated(ctx, hookMsg)
+		// Pass the unmodified message so outbound connectors preserve @mentions.
+		// Per-user mute / notification_pref filtering is enforced inside notify.Service.
+		hooks.OnMessageCreated(ctx, dto)
 	}
 
 	if len(dispatches) != 0 {
@@ -1645,6 +1646,32 @@ func (s *Service) SetNotificationPref(ctx context.Context, channelID, actorID, c
 		return "", err
 	}
 	return norm, nil
+}
+
+// SetConversationPinned persists per-user conversation pin state in conversation_members.
+func (s *Service) SetConversationPinned(ctx context.Context, channelID, actorID, convID string, pinned bool) (bool, error) {
+	cid, err := s.resolveChannelID(ctx, channelID)
+	if err != nil {
+		return false, err
+	}
+	conv, err := s.store.GetConversation(ctx, cid, convID, actorID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, ErrConversationNotFound
+		}
+		return false, err
+	}
+	canRead, err := s.eval.CanReadConversation(ctx, cid, actorID, conv)
+	if err != nil {
+		return false, err
+	}
+	if !canRead {
+		return false, ErrForbidden
+	}
+	if err := s.store.SetConversationPinned(ctx, convID, protocol.PrincipalKindUser, actorID, pinned, s.clock()); err != nil {
+		return false, err
+	}
+	return pinned, nil
 }
 
 func (s *Service) GetThread(ctx context.Context, channelID, actorID, convID, rootMsgID string, afterSeq *int64, limit int) (protocol.ThreadResponse, error) {
@@ -2579,55 +2606,4 @@ func messageSendDigestMatches(
 		}
 	}
 	return true
-}
-
-// filterMutedMentionsForNotify strips muted recipients from the message copy passed to DomainHooks
-// so server-side muted conversations never trigger WebPush or Email notifications.
-func (s *Service) filterMutedMentionsForNotify(ctx context.Context, cid, convID string, msg protocol.MessageDto) protocol.MessageDto {
-	// Check if any channel member has muted this conversation.
-	members, err := s.store.ListChannelMembers(ctx, cid)
-	if err != nil || len(members) == 0 {
-		return msg
-	}
-	mutedUserIDs := make(map[string]bool)
-	mutedHandles := make(map[string]bool)
-	for _, m := range members {
-		pref, pErr := s.store.GetConversationNotificationPref(ctx, convID, protocol.PrincipalKindUser, m.UserID)
-		if pErr == nil && pref == "muted" {
-			mutedUserIDs[m.UserID] = true
-			if m.Handle != "" {
-				mutedHandles[strings.ToLower(m.Handle)] = true
-			}
-		}
-	}
-	if len(mutedUserIDs) == 0 {
-		return msg
-	}
-	out := msg
-	out.PayloadJSON = cloneRawMap(msg.PayloadJSON)
-	if raw, ok := out.PayloadJSON["mentions"]; ok && len(raw) > 0 {
-		var mentions []protocol.MessageMentionDto
-		if json.Unmarshal(raw, &mentions) == nil {
-			kept := make([]protocol.MessageMentionDto, 0, len(mentions))
-			for _, mn := range mentions {
-				if mn.Kind == protocol.PrincipalKindUser && mutedUserIDs[mn.ID] {
-					continue
-				}
-				kept = append(kept, mn)
-			}
-			if b, mErr := json.Marshal(kept); mErr == nil {
-				out.PayloadJSON["mentions"] = b
-			}
-		}
-	}
-	if len(mutedHandles) > 0 && strings.Contains(out.BodyText, "@") {
-		out.BodyText = mentionHandleRegex.ReplaceAllStringFunc(out.BodyText, func(match string) string {
-			h := strings.ToLower(strings.TrimPrefix(match, "@"))
-			if mutedHandles[h] {
-				return strings.TrimPrefix(match, "@")
-			}
-			return match
-		})
-	}
-	return out
 }

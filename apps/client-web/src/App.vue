@@ -25,7 +25,7 @@ import {
   bindDesktopBridgeListeners,
   syncDesktopUnreadBadge,
 } from './lib/desktopBridge'
-import { bindMobileViewportAdapters, initPwaRuntime } from './lib/pwa'
+import { bindMobileViewportAdapters, ensureWebPushSubscribed, initPwaRuntime } from './lib/pwa'
 import {
   appGateState,
   bootstrapSession,
@@ -546,6 +546,16 @@ watch(
   () => workspace.globalUnreadSummary,
   (summary) => {
     void syncDesktopUnreadBadge(summary.count, summary.hasMention, summary.hasMention)
+  },
+  { immediate: true },
+)
+
+watch(
+  appGateState,
+  (state) => {
+    if (state === 'ready') {
+      void ensureWebPushSubscribed()
+    }
   },
   { immediate: true },
 )

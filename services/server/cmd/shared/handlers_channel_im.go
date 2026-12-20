@@ -659,6 +659,25 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 		})
 	}))
 
+	mux.HandleFunc("PUT /api/v1/conversations/{id}/pin", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		var req struct {
+			Pinned bool `json:"pinned"`
+		}
+		if err := decodeJSONBody(r, &req, 64<<10); err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		saved, err := s.imSvc.SetConversationPinned(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"), req.Pinned)
+		if err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]any{
+			"conversation_id": r.PathValue("id"),
+			"pinned":          saved,
+		})
+	}))
+
 	mux.HandleFunc("GET /api/v1/inbox", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		q := r.URL.Query()
 		unreadOnly := q.Get("unread_only") == "1" || strings.EqualFold(q.Get("unread_only"), "true")

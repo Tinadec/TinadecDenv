@@ -729,6 +729,23 @@ func (s *PGStore) GetConversationNotificationPref(ctx context.Context, convID st
 	return "all", nil
 }
 
+func (s *PGStore) SetConversationPinned(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID string, pinned bool, now int64) error {
+	pinnedInt := 0
+	if pinned {
+		pinnedInt = 1
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO conversation_members (
+			conversation_id, member_kind, member_id,
+			read_seq, mention_unread, pinned, muted, notification_pref, joined_at
+		) VALUES ($1, $2, $3, 0, 0, $4, 0, 'all', $5)
+		ON CONFLICT (conversation_id, member_kind, member_id) DO UPDATE SET
+			pinned = EXCLUDED.pinned`,
+		convID, string(memberKind), memberID, pinnedInt, now,
+	)
+	return mapPGErr(err)
+}
+
 func (s *PGStore) MarkInboxItemsRead(ctx context.Context, channelID, userID string, itemIDs []string, readAt int64) (int, error) {
 	clean := store.NormalizeStringsSet(itemIDs)
 	if len(clean) == 0 {

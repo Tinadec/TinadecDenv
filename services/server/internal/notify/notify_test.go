@@ -1021,4 +1021,94 @@ func TestInboundEmailApprovalGateBlocked(t *testing.T) {
 	}
 }
 
+func TestNotificationPrefsAndWebPushPublicKey(t *testing.T) {
+	ctx := context.Background()
+	var pushCount atomic.Int32
+	pushSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pushCount.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer pushSrv.Close()
+
+	env := setupNotifyTestEnv(t, 80*time.Millisecond, 60*time.Millisecond, pushSrv.Client())
+
+	// Public key endpoint returns enabled=true and non-empty public_key.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/notify/webpush/public-key", nil)
+	env.notify.ServeGetWebPushPublicKey(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET webpush public-key failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	var pkResp struct {
+		Enabled   bool   `json:"enabled"`
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &pkResp); err != nil {
+		t.Fatalf("decode public-key response: %v", err)
+	}
+	if !pkResp.Enabled || pkResp.PublicKey == "" || pkResp.PublicKey != env.notify.VAPIDPublicKey() {
+		t.Fatalf("unexpected public-key payload: %+v", pkResp)
+	}
+
+	// Subscribe Bob to Web Push.
+	if _, err := env.notify.SubscribeWebPush(ctx, env.chID, "usr_bob", protocol.WebPushSubscribeRequest{
+		Endpoint: pushSrv.URL + "/push/bob-prefs",
+		Keys: protocol.WebPushKeysDto{
+			P256DH: "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM=",
+			Auth:   "tBHItJI5svbpez7KI4CCXg==",
+		},
+	}); err != nil {
+		t.Fatalf("SubscribeWebPush: %v", err)
+	}
+
+	// 1. Default pref="all": non-mention message fires WebPush.
+	if _, _, err := env.imSvc.SendMessage(ctx, env.chID, "cnv_general", "usr_alice", protocol.MessageSenderKindUser, im.SendMessageInput{
+		BodyText: "plain message under all",
+	}); err != nil {
+		t.Fatalf("send plain under all: %v", err)
+	}
+	if pushCount.Load() != 1 {
+		t.Fatalf("expected 1 web push under pref=all for non-mention, got %d", pushCount.Load())
+	}
+
+	// 2. pref="mentions": non-mention message does NOT fire WebPush, mention DOES.
+	if _, err := env.imSvc.SetNotificationPref(ctx, env.chID, "usr_bob", "cnv_general", "mentions"); err != nil {
+		t.Fatalf("set pref=mentions: %v", err)
+	}
+	if _, _, err := env.imSvc.SendMessage(ctx, env.chID, "cnv_general", "usr_alice", protocol.MessageSenderKindUser, im.SendMessageInput{
+		BodyText: "plain message under mentions",
+	}); err != nil {
+		t.Fatalf("send plain under mentions: %v", err)
+	}
+	if pushCount.Load() != 1 {
+		t.Fatalf("expected 0 extra web push under pref=mentions for non-mention, got %d", pushCount.Load())
+	}
+	if _, _, err := env.imSvc.SendMessage(ctx, env.chID, "cnv_general", "usr_alice", protocol.MessageSenderKindUser, im.SendMessageInput{
+		BodyText: "hey @bob mention under mentions",
+	}); err != nil {
+		t.Fatalf("send mention under mentions: %v", err)
+	}
+	if pushCount.Load() != 2 {
+		t.Fatalf("expected web push for mention under pref=mentions, got %d", pushCount.Load())
+	}
+
+	// 3. pref="muted": even mention does NOT fire WebPush.
+	if _, err := env.imSvc.SetNotificationPref(ctx, env.chID, "usr_bob", "cnv_general", "muted"); err != nil {
+		t.Fatalf("set pref=muted: %v", err)
+	}
+	sent, _, err := env.imSvc.SendMessage(ctx, env.chID, "cnv_general", "usr_alice", protocol.MessageSenderKindUser, im.SendMessageInput{
+		BodyText: "hey @bob mention while muted",
+	})
+	if err != nil {
+		t.Fatalf("send mention while muted: %v", err)
+	}
+	if pushCount.Load() != 2 {
+		t.Fatalf("expected 0 extra web push under pref=muted, got %d", pushCount.Load())
+	}
+	// Message itself retains original @bob text (not stripped for connectors).
+	if !strings.Contains(sent.BodyText, "@bob") {
+		t.Fatalf("expected @bob preserved on message, got %q", sent.BodyText)
+	}
+}
+
 func ptr[T any](v T) *T { return &v }

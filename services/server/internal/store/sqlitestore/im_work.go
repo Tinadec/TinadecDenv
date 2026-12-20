@@ -728,6 +728,23 @@ func (s *SQLiteStore) GetConversationNotificationPref(ctx context.Context, convI
 	return "all", nil
 }
 
+func (s *SQLiteStore) SetConversationPinned(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID string, pinned bool, now int64) error {
+	pinnedInt := 0
+	if pinned {
+		pinnedInt = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO conversation_members (
+			conversation_id, member_kind, member_id,
+			read_seq, mention_unread, pinned, muted, notification_pref, joined_at
+		) VALUES (?, ?, ?, 0, 0, ?, 0, 'all', ?)
+		ON CONFLICT (conversation_id, member_kind, member_id) DO UPDATE SET
+			pinned = excluded.pinned`,
+		convID, string(memberKind), memberID, pinnedInt, now,
+	)
+	return mapSQLiteErr(err)
+}
+
 func (s *SQLiteStore) MarkInboxItemsRead(ctx context.Context, channelID, userID string, itemIDs []string, readAt int64) (int, error) {
 	clean := store.NormalizeStringsSet(itemIDs)
 	if len(clean) == 0 {

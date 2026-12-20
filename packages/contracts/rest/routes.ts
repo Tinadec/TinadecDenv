@@ -78,6 +78,7 @@ export const API_ROUTES: readonly RouteDef[] = [
   { name: "RetryMessageDispatch", method: "POST", path: "/api/v1/messages/{id}/dispatches/{dispatchId}/retry", scope: "channel", response: "AgentDispatchList" },
   { name: "ConversationReadAck", method: "POST", path: "/api/v1/conversations/{id}/read-ack", scope: "channel" },
   { name: "ConversationNotificationPrefPut", method: "PUT", path: "/api/v1/conversations/{id}/notification-pref", scope: "channel" },
+  { name: "ConversationPinPut", method: "PUT", path: "/api/v1/conversations/{id}/pin", scope: "channel" },
   { name: "ConversationThreadGet", method: "GET", path: "/api/v1/conversations/{id}/threads/{rootMsgId}", scope: "channel", response: "ThreadResponse" },
   { name: "InboxList", method: "GET", path: "/api/v1/inbox", scope: "channel" },
   { name: "InboxMarkRead", method: "POST", path: "/api/v1/inbox/read", scope: "channel" },
@@ -238,6 +239,7 @@ export const API_ROUTES: readonly RouteDef[] = [
   // RTC, WebPush, Email & Omni-Channel Connectors
   { name: "RtcRoomsCreate", method: "POST", path: "/api/v1/rtc/rooms", scope: "channel", request: "CreateRtcRoomRequest", response: "RtcRoomResponse" },
   { name: "RtcTurnCredentials", method: "GET", path: "/api/v1/rtc/turn-credentials", scope: "channel", response: "TurnCredentialsResponse" },
+  { name: "WebPushPublicKeyGet", method: "GET", path: "/api/v1/notify/webpush/public-key", scope: "channel" },
   { name: "WebPushSubscribe", method: "POST", path: "/api/v1/notify/webpush/subscribe", scope: "channel", request: "WebPushSubscribeRequest", response: "WebPushSubscribeResponse" },
   { name: "SettingsEmailPut", method: "PUT", path: "/api/v1/settings/email", scope: "channel", request: "EmailSettingsRequest", response: "EmailSettingsResponse" },
   { name: "ConnectorsList", method: "GET", path: "/api/v1/connectors", scope: "channel", response: "ConnectorsListResponse" },

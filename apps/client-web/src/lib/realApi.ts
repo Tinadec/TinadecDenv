@@ -1076,6 +1076,22 @@ export function putConversationNotificationPref(
   )
 }
 
+export function putConversationPinned(
+  conversationId: string,
+  pinned: boolean,
+  opts: RequestTargetOpts = {},
+): Promise<{ conversation_id: string; pinned: boolean }> {
+  return requestJson(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/pin`,
+    {
+      method: 'PUT',
+      body: { pinned },
+      baseUrl: opts.baseUrl,
+      token: opts.token,
+    },
+  )
+}
+
 // ---- Phase 2: Link Unfurl, Action Inbox & Auth Sessions ----
 
 export interface LinkUnfurlDto {

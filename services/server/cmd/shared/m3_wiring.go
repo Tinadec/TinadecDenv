@@ -302,6 +302,9 @@ func NewM3Extensions(opts ...M3Option) Extensions {
 		}))
 
 		// Notify routes
+		mount.Handle("GET /api/v1/notify/webpush/public-key", mount.Helpers.AuthenticateChannel(func(w http.ResponseWriter, r *http.Request, _ ChannelContext) {
+			notifySvc.ServeGetWebPushPublicKey(w, r)
+		}))
 		mount.Handle("POST /api/v1/notify/webpush/subscribe", mount.Helpers.AuthenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 			notifySvc.ServeSubscribeWebPush(w, r, cctx.ChannelID, cctx.Principal.UserID)
 		}))
