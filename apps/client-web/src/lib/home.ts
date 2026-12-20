@@ -9,12 +9,42 @@ import type {
 } from '@denv/ui-core/generated/contracts.gen'
 import { adapter, officialBaseUrl, session } from './client'
 import { recordError } from './probe'
+import { setupStatus } from './sessionBoot'
 
 /**
- * Friends and DMs are enabled on BOTH denv-selfhost (same origin) and Official.
+ * Friends and cross-server Global DMs are hosted by Official Hub (denv-official),
+ * with same-origin fallback when running an isolated local dev selfhost.
  */
 const officialBase = officialBaseUrl()
 export const officialAvailable = true
+
+function resolveOfficialHubBaseUrl(): string {
+  const mode = setupStatus.value?.host_mode
+  if (mode === 'official_cloud' || mode === 'official') {
+    return ''
+  }
+  const configured = (setupStatus.value?.official_url || officialBaseUrl() || '').trim()
+  if (configured && typeof window !== 'undefined') {
+    try {
+      const origin = window.location.origin.replace(/\/+$/, '')
+      if (configured.replace(/\/+$/, '').toLowerCase() === origin.toLowerCase()) {
+        return ''
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return configured.replace(/\/+$/, '')
+}
+
+function getOfficialHubClient() {
+  const target = resolveOfficialHubBaseUrl()
+  if (target === officialBase) return official
+  return createRestClient({
+    baseUrl: target,
+    getAccessToken: () => session.accessToken,
+  })
+}
 
 export const official = createRestClient({
   baseUrl: officialBase,
@@ -72,7 +102,7 @@ export async function loadFriends(): Promise<void> {
     return
   }
   try {
-    friends.value = await official.call<FriendsListResponse>('FriendsList')
+    friends.value = await getOfficialHubClient().call<FriendsListResponse>('FriendsList')
     officialError.value = null
   } catch (err: unknown) {
     friends.value = null
@@ -86,7 +116,7 @@ export async function loadDms(): Promise<void> {
     return
   }
   try {
-    dms.value = await official.call<DmListResponse>('DmsList')
+    dms.value = await getOfficialHubClient().call<DmListResponse>('DmsList')
     officialError.value = null
   } catch (err: unknown) {
     dms.value = null
@@ -100,7 +130,7 @@ export async function loadDmMessages(dmId: string): Promise<void> {
     return
   }
   try {
-    dmMessages.value = await official.call<DmMessagesPageResponse>('DmMessagesList', {
+    dmMessages.value = await getOfficialHubClient().call<DmMessagesPageResponse>('DmMessagesList', {
       path: { id: dmId },
     })
     officialError.value = null
@@ -112,7 +142,7 @@ export async function loadDmMessages(dmId: string): Promise<void> {
 
 export async function acceptFriendRequest(requestId: string): Promise<void> {
   if (!session.accessToken) return
-  await official.call('FriendsRequestUpdate', {
+  await getOfficialHubClient().call('FriendsRequestUpdate', {
     path: { id: requestId },
     body: { action: 'accept' },
   })
@@ -125,7 +155,7 @@ export async function loadDirectory(query?: string): Promise<void> {
     return
   }
   try {
-    directory.value = await official.call<PublicDirectoryResponse>('DirectoryPublic', {
+    directory.value = await getOfficialHubClient().call<PublicDirectoryResponse>('DirectoryPublic', {
       query: query === undefined || query === '' ? undefined : { q: query },
     })
     officialError.value = null

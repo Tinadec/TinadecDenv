@@ -5,6 +5,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  ExternalLink,
   Globe,
   KeyRound,
   Link2,
@@ -26,17 +27,22 @@ import {
   upsertJoinedChannel,
   type ChannelHostMode,
 } from '../lib/channelRegistry'
+import { session } from '../lib/client'
 import {
   createOfficialChannel,
   getAuthMe,
   getChannelPreview,
   postAuthLogin,
+  postAuthOfficialExchange,
   postAuthRegister,
+  postOfficialCloudWorkspace,
+  postOfficialHandoffCreate,
   previewInvite,
   redeemInvite,
   type ChannelPreviewDto,
   type InvitePreviewDto,
 } from '../lib/realApi'
+import { currentAuthUser, setupStatus } from '../lib/sessionBoot'
 import { useWorkspaceStore } from '../stores/workspace'
 
 const props = defineProps<{
@@ -86,7 +92,22 @@ const submitting = ref(false)
 const submitError = ref('')
 const pendingApprovalMessage = ref('')
 
-const isOfficialActive = computed(() => activeChannelEntry.value?.hostMode === 'official')
+const isOfficialHubHost = computed(
+  () =>
+    setupStatus.value?.host_mode === 'official_cloud' ||
+    setupStatus.value?.host_mode === 'official',
+)
+const isOfficialActive = computed(
+  () => isOfficialHubHost.value || activeChannelEntry.value?.hostMode === 'official',
+)
+const mixedContentLanUrl = ref('')
+const canUseOfficialOneClickJoin = computed(
+  () =>
+    isOfficialHubHost.value &&
+    Boolean(session.accessToken) &&
+    previewHostMode.value === 'selfhost' &&
+    Boolean(resolvedServerUrl.value),
+)
 
 const styleOptions = computed(() => [
   { value: 'compact', label: copy('紧凑模式', 'Compact') },
@@ -168,6 +189,7 @@ function resetState(): void {
 async function handlePreview(): Promise<void> {
   const parsed = parseJoinInput(rawInput.value)
   previewError.value = ''
+  mixedContentLanUrl.value = ''
   submitError.value = ''
   pendingApprovalMessage.value = ''
   invitePreview.value = null
@@ -178,8 +200,22 @@ async function handlePreview(): Promise<void> {
 
   if (parsed.kind === 'empty') {
     previewError.value = copy(
-      '请输入邀请链接、6 位邀请码或自部署服务端地址（如 http://127.0.0.1:48900）',
+      '请输入邀请链接、6 位邀请码或自部署服务端地址（如 https://team.example.com）',
       'Enter an invite URL, 6-digit invite code, or self-hosted server URL',
+    )
+    return
+  }
+
+  // Detect browser Mixed Content (HTTPS official web -> plain HTTP LAN selfhost)
+  if (
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'https:' &&
+    parsed.serverUrl.toLowerCase().startsWith('http://')
+  ) {
+    mixedContentLanUrl.value = parsed.serverUrl
+    previewError.value = copy(
+      '浏览器安全策略禁止从 HTTPS 官方站直连局域网明文 HTTP 服务器。你可以直接新开标签页打开该内网地址，或为该自部署实例配置 Cloudflare Tunnel / Tailscale HTTPS 域名后即可在官网左侧栏无缝直连。',
+      'Browsers block HTTPS pages from connecting directly to plain HTTP LAN servers. Open the LAN server directly, or expose it via Cloudflare Tunnel / Tailscale HTTPS to connect inline.',
     )
     return
   }
@@ -427,6 +463,62 @@ async function handleJoinSubmit(): Promise<void> {
   }
 }
 
+async function handleOfficialSsoJoin(): Promise<void> {
+  if (submitting.value || !canUseOfficialOneClickJoin.value) return
+  const targetBaseUrl = resolvedServerUrl.value
+  const officialTok = session.accessToken
+  if (!targetBaseUrl || !officialTok) return
+
+  submitting.value = true
+  submitError.value = ''
+  pendingApprovalMessage.value = ''
+  try {
+    const handoff = await postOfficialHandoffCreate(
+      {
+        intent: 'channel_login',
+        return_to: targetBaseUrl,
+        channel_id: invitePreview.value?.channel_id || serverPreview.value?.channel_id || undefined,
+        invite_code: resolvedInviteCode.value || undefined,
+      },
+      '',
+    )
+    const ex = await postAuthOfficialExchange(
+      {
+        code: handoff.code,
+        invite_code: resolvedInviteCode.value || undefined,
+      },
+      targetBaseUrl,
+    )
+    if (ex.status === 'pending_approval') {
+      pendingApprovalMessage.value = copy(
+        '加入申请已提交，待该自部署频道管理员审批通过后即可进入。',
+        'Join request submitted. You can enter once an admin approves it.',
+      )
+      return
+    }
+    if (!ex.access_token || !ex.user?.id) {
+      throw new Error(copy('目标自部署服务器未返回会话凭证', 'Target self-hosted server did not return a session token'))
+    }
+    await finalizeJoinedServer({
+      baseUrl: targetBaseUrl,
+      accessToken: ex.access_token,
+      refreshToken: ex.refresh_token ?? '',
+      userId: ex.user.id,
+      handle: ex.user.handle || currentAuthUser.value?.handle || '',
+      displayName: ex.user.display_name || currentAuthUser.value?.display_name || '',
+      channelId: ex.channel?.id || invitePreview.value?.channel_id || serverPreview.value?.channel_id,
+      channelName: ex.channel?.name || previewTitle.value,
+      description: ex.channel?.description || previewDesc.value,
+      spaceId: serverPreview.value?.space_id || invitePreview.value?.space_id,
+      hostMode: 'selfhost',
+    })
+  } catch (err: unknown) {
+    submitError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    submitting.value = false
+  }
+}
+
 async function handleCreateOfficialChannel(): Promise<void> {
   if (submitting.value || !isOfficialActive.value) return
   const name = createName.value.trim()
@@ -434,12 +526,46 @@ async function handleCreateOfficialChannel(): Promise<void> {
     submitError.value = copy('请输入频道名称', 'Enter a channel name')
     return
   }
-  const active = activeChannelEntry.value
-  if (!active) return
 
   submitting.value = true
   submitError.value = ''
   try {
+    if (isOfficialHubHost.value && session.accessToken) {
+      const res = await postOfficialCloudWorkspace(
+        {
+          name,
+          description: createDesc.value.trim() || undefined,
+          default_chat_style: createStyle.value,
+        },
+        { baseUrl: '', token: session.accessToken },
+      )
+      const ch = res.channel
+      const user = currentAuthUser.value
+      const entry = upsertJoinedChannel({
+        id: buildRegistryEntryId('official', '', ch.id),
+        name: ch.name,
+        description: ch.description ?? '',
+        hostMode: 'official',
+        baseUrl: '',
+        channelId: ch.id,
+        spaceId: ch.id,
+        accessToken: session.accessToken,
+        refreshToken: session.refreshToken ?? '',
+        userId: user?.id || session.userId || '',
+        handle: user?.handle || '',
+        displayName: user?.display_name || user?.handle || '',
+        online: true,
+        lastError: null,
+        unreadCount: 0,
+      })
+      await workspace.switchChannelEntry(entry.id)
+      emit('joined', entry.id)
+      emit('close')
+      return
+    }
+
+    const active = activeChannelEntry.value
+    if (!active) return
     const res = await createOfficialChannel(
       {
         name,
@@ -600,6 +726,19 @@ watch(
                 <span>{{ previewError }}</span>
               </div>
 
+              <div v-if="mixedContentLanUrl" class="jcm-footer" style="justify-content: flex-start; padding-top: 0">
+                <a
+                  :href="mixedContentLanUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="jcm-inline-btn"
+                  data-testid="join-lan-direct-open-link"
+                >
+                  <ExternalLink :size="13" aria-hidden="true" />
+                  <span>{{ copy(`直接打开 ${mixedContentLanUrl}`, `Open ${mixedContentLanUrl}`) }}</span>
+                </a>
+              </div>
+
               <!-- Live Preview Card -->
               <section
                 v-if="hasValidPreview"
@@ -642,9 +781,52 @@ watch(
                 </div>
               </section>
 
-              <!-- 1-Step Register or Login inside the Modal -->
+              <!-- 1-Click Unified Official Account SSO Join when signed into Official Hub -->
+              <div
+                v-if="hasValidPreview && canUseOfficialOneClickJoin"
+                class="jcm-auth-form"
+                data-testid="join-channel-official-sso-panel"
+              >
+                <div v-if="submitError" class="jcm-alert jcm-alert--error" role="alert" data-testid="join-channel-submit-error">
+                  <AlertCircle :size="14" aria-hidden="true" />
+                  <span>{{ submitError }}</span>
+                </div>
+                <p class="jcm-lead" style="margin: 0">
+                  {{
+                    copy(
+                      `将使用当前已登录的 Tinadec 官方账号（@${currentAuthUser?.handle || 'me'}）无缝连接该自部署服务器，数据直连该服务器，无需重新注册或输入密码。`,
+                      `Connect directly to this self-hosted server using your signed-in Tinadec Official account (@${currentAuthUser?.handle || 'me'}).`,
+                    )
+                  }}
+                </p>
+                <div class="jcm-footer">
+                  <UiButton type="button" variant="ghost" size="sm" @click="emit('close')">
+                    {{ copy('取消', 'Cancel') }}
+                  </UiButton>
+                  <UiButton
+                    type="button"
+                    variant="default"
+                    size="sm"
+                    class="jcm-inline-btn"
+                    data-testid="join-official-sso-btn"
+                    :disabled="submitting"
+                    @click="handleOfficialSsoJoin"
+                  >
+                    <ShieldCheck :size="13" aria-hidden="true" />
+                    <span>
+                      {{
+                        submitting
+                          ? copy('正在连接自部署服务器…', 'Connecting…')
+                          : copy('使用当前官方账号一键加入', 'Join with Tinadec Account')
+                      }}
+                    </span>
+                  </UiButton>
+                </div>
+              </div>
+
+              <!-- 1-Step Register or Login inside the Modal (selfhost local-auth fallback) -->
               <form
-                v-if="hasValidPreview"
+                v-else-if="hasValidPreview"
                 class="jcm-auth-form"
                 data-testid="join-channel-auth-form"
                 @submit.prevent="handleJoinSubmit"
@@ -806,6 +988,18 @@ watch(
               </div>
 
               <div class="jcm-footer">
+                <a
+                  v-if="isOfficialHubHost"
+                  href="/console/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="jcm-inline-btn"
+                  style="margin-right: auto; font-size: 12px; color: var(--text-secondary)"
+                  data-testid="create-modal-open-console-link"
+                >
+                  <ExternalLink :size="12" aria-hidden="true" />
+                  <span>{{ copy('前往开发者与部署控制台', 'Open Developer Console') }}</span>
+                </a>
                 <UiButton type="button" variant="ghost" size="sm" @click="emit('close')">
                   {{ copy('取消', 'Cancel') }}
                 </UiButton>

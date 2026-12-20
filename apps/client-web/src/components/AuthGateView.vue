@@ -107,7 +107,9 @@ function redirectToOfficialGitHubLogin(): void {
       typeof window !== 'undefined'
         ? window.location.pathname.startsWith('/ops')
           ? `${window.location.origin}/ops/`
-          : window.location.origin
+          : window.location.pathname.startsWith('/console')
+            ? `${window.location.origin}/console/`
+            : window.location.origin
         : base
     params.set('return_to', returnTarget)
   }

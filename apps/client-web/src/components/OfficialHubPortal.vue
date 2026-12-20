@@ -397,12 +397,21 @@ async function handleSignOut(): Promise<void> {
 
             <a
               v-if="isOpsRoute"
-              href="/"
+              href="/console/"
               class="hub-nav-item"
               data-testid="official-back-to-portal-link"
             >
+              <Cloud :size="14" aria-hidden="true" />
+              <span>{{ copy('开发者与部署控制台', 'Developer Console') }}</span>
+            </a>
+
+            <a
+              href="/"
+              class="hub-nav-item"
+              data-testid="official-back-to-app-link"
+            >
               <ArrowLeft :size="14" aria-hidden="true" />
-              <span>{{ copy('返回开发者门户', 'Back to Developer Portal') }}</span>
+              <span>{{ copy('返回主应用', 'Back to Tinadec App') }}</span>
             </a>
 
             <button

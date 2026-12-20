@@ -12,7 +12,7 @@ import type {
   ThreadResponse,
   UserDto,
 } from '@denv/ui-core/generated/contracts.gen'
-import { getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
+import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
 import { deviceId, session } from './client'
 
 export type RegistrationPolicy = 'open' | 'invite_only' | 'approval_required'
@@ -301,6 +301,7 @@ async function requestJson<T>(
     auth?: boolean
     token?: string | null
     baseUrl?: string
+    channelId?: string
     signal?: AbortSignal
   } = {},
 ): Promise<T> {
@@ -318,6 +319,15 @@ async function requestJson<T>(
         : null
   if (bearer) {
     headers.Authorization = `Bearer ${bearer}`
+  }
+  const activeEntry = activeChannelEntry.value
+  const resolvedCid =
+    options.channelId ??
+    (!crossOriginImplicit && activeEntry?.hostMode === 'official' && activeEntry.channelId
+      ? activeEntry.channelId
+      : '')
+  if (resolvedCid && !path.startsWith('/api/v1/channels/chn_')) {
+    headers['X-Channel-Id'] = resolvedCid
   }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json'

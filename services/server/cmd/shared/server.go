@@ -516,6 +516,15 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, serveOpsUI bool
 		webHandler = webui.Handler()
 	}
 
+	consoleUIEnabled := webHandler != nil && s.mode == protocol.HostModeOfficialCloud
+	if consoleUIEnabled {
+		consoleHandler := http.StripPrefix("/console", webHandler)
+		mux.HandleFunc("GET /console", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/console/", http.StatusFound)
+		})
+		mux.Handle("/console/", consoleHandler)
+	}
+
 	opsUIEnabled := serveOpsUI && webHandler != nil && s.mode == protocol.HostModeOfficialCloud
 	if opsUIEnabled {
 		opsHandler := http.StripPrefix("/ops", webHandler)
@@ -535,6 +544,7 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, serveOpsUI bool
 			strings.HasPrefix(p, "/ws/") || p == "/ws" ||
 			strings.HasPrefix(p, "/.well-known/") || p == "/.well-known" ||
 			strings.HasPrefix(p, "/admin/") || p == "/admin" ||
+			(!consoleUIEnabled && (strings.HasPrefix(p, "/console/") || p == "/console")) ||
 			(!opsUIEnabled && (strings.HasPrefix(p, "/ops/") || p == "/ops")) {
 			WriteProblem(w, http.StatusNotFound, "not_found", "endpoint not found", GetRequestID(r.Context()), nil)
 			return

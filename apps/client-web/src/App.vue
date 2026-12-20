@@ -8,7 +8,13 @@ import { bindShellResponsiveCollapse, useShellLayout } from './composables/useSh
 import { useShortcuts } from './composables/useShortcuts'
 import { useTheme } from './composables/useTheme'
 import { closeBusinessCard } from './lib/businessCard'
-import { setActiveChannelEntry, upsertJoinedChannel } from './lib/channelRegistry'
+import {
+  buildRegistryEntryId,
+  joinedChannels,
+  setActiveChannelEntry,
+  upsertJoinedChannel,
+} from './lib/channelRegistry'
+import { getOfficialMyChannels } from './lib/realApi'
 import { getDesktopBridge, session as authClientSession, type DesktopDeepLinkPayload } from './lib/client'
 import {
   bindDesktopBridgeListeners,
@@ -281,9 +287,52 @@ const isOfficialHubHost = computed(
     setupStatus.value?.host_mode === 'official',
 )
 
-const showOfficialHubPortal = computed(
-  () => isOfficialHubHost.value && !activeOfficialWorkspaceId.value,
+const isOfficialConsoleRoute = computed(
+  () => typeof window !== 'undefined' && window.location.pathname.startsWith('/console'),
 )
+
+const isOfficialOpsRoute = computed(
+  () => typeof window !== 'undefined' && window.location.pathname.startsWith('/ops'),
+)
+
+// Plan A architecture:
+// - `/` on denv.lincube.top renders the Unified Tinadec Web App (Home + Cloud Workspaces + Self-Host Servers).
+// - `/console/` renders the Developer & Self-Host Fleet Console.
+// - `/ops/` renders the isolated Super Admin Console.
+const showOfficialHubPortal = computed(
+  () => isOfficialHubHost.value && (isOfficialConsoleRoute.value || isOfficialOpsRoute.value),
+)
+
+async function syncOfficialCloudWorkspacesToSidebar(): Promise<void> {
+  if (!isOfficialHubHost.value || !authClientSession.accessToken) return
+  try {
+    const res = await getOfficialMyChannels({ baseUrl: '', token: authClientSession.accessToken })
+    const user = currentAuthUser.value
+    for (const ch of res.channels ?? []) {
+      if (ch.host_mode !== 'official_cloud' && ch.host_mode !== 'official') continue
+      if (ch.status === 'paused' || ch.status === 'suspended') continue
+      upsertJoinedChannel({
+        id: buildRegistryEntryId('official', '', ch.id),
+        name: ch.name || ch.id,
+        description: ch.description || '',
+        hostMode: 'official',
+        baseUrl: '',
+        channelId: ch.id,
+        spaceId: ch.id,
+        accessToken: authClientSession.accessToken || '',
+        refreshToken: authClientSession.refreshToken || '',
+        userId: user?.id || authClientSession.userId || '',
+        handle: user?.handle || '',
+        displayName: user?.display_name || user?.handle || '',
+        online: true,
+        lastError: null,
+        unreadCount: 0,
+      })
+    }
+  } catch {
+    // Non-fatal: Home and already-joined selfhost channels remain available.
+  }
+}
 
 async function enterOfficialCloudWorkspace(payload: {
   id: string
@@ -293,6 +342,7 @@ async function enterOfficialCloudWorkspace(payload: {
   if (!payload?.id) return
   const user = currentAuthUser.value
   const entry = upsertJoinedChannel({
+    id: buildRegistryEntryId('official', '', payload.id),
     name: payload.name || payload.id,
     description: payload.description || '',
     hostMode: 'official',
@@ -308,21 +358,42 @@ async function enterOfficialCloudWorkspace(payload: {
     lastError: null,
     unreadCount: 0,
   })
+  if (typeof window !== 'undefined' && (isOfficialConsoleRoute.value || isOfficialOpsRoute.value)) {
+    window.location.assign(`/#/workspace/${encodeURIComponent(payload.id)}`)
+    return
+  }
   setActiveChannelEntry(entry.id)
   activeOfficialWorkspaceId.value = payload.id
   window.location.hash = `${WORKSPACE_HASH_PREFIX}${encodeURIComponent(payload.id)}`
-  await workspace.hydrateWorkspace()
+  await workspace.switchChannelEntry(entry.id)
   void fetchStorageTransferPolicy(true)
 }
 
 function returnToOfficialPortal(): void {
-  activeOfficialWorkspaceId.value = ''
-  window.location.hash = ''
+  if (typeof window !== 'undefined') {
+    window.location.assign('/console/')
+  }
 }
 
 async function runBoot(): Promise<void> {
   await bootstrapSession(async () => {
-    if (isOfficialHubHost.value && !activeOfficialWorkspaceId.value) {
+    if (showOfficialHubPortal.value) {
+      return
+    }
+    if (isOfficialHubHost.value) {
+      await syncOfficialCloudWorkspacesToSidebar()
+      const requestedWsId = activeOfficialWorkspaceId.value
+      if (requestedWsId) {
+        const matched = joinedChannels.value.find((c) => c.channelId === requestedWsId)
+        if (matched) {
+          await workspace.switchChannelEntry(matched.id)
+          void fetchStorageTransferPolicy(true)
+          return
+        }
+      }
+      // On Official Unified App root (`/`), default cleanly to Global Home (🏠) with all
+      // Official Cloud Workspaces & joined Self-Host Servers ready in the left SpaceRail!
+      workspace.selectSpace('home')
       return
     }
     await workspace.hydrateWorkspace()

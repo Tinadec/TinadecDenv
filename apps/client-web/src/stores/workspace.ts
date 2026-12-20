@@ -117,7 +117,12 @@ import {
   type ConversationNotificationPref,
   type DirectoryMemberDto,
 } from '../lib/realApi'
-import { currentAuthUser, currentBaseRole, currentRoleTagIds } from '../lib/sessionBoot'
+import {
+  currentAuthUser,
+  currentBaseRole,
+  currentRoleTagIds,
+  setupStatus,
+} from '../lib/sessionBoot'
 import { useUserProfile } from '../lib/userProfile'
 import {
   onWireEvent,
@@ -880,6 +885,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     hydrating.value = true
     workspaceError.value = null
     const entry = activeChannelEntry.value
+    const isOfficialHost =
+      setupStatus.value?.host_mode === 'official_cloud' ||
+      setupStatus.value?.host_mode === 'official'
+    if (!entry && isOfficialHost) {
+      spaces.value = [{ id: 'home', name: 'Home', kind: 'home' }]
+      channels.value = []
+      conversations.value = []
+      activeSpaceId.value = 'home'
+      activeConvId.value = ''
+      mainView.value = 'home'
+      hydrating.value = false
+      return
+    }
+    if (entry?.hostMode === 'official' && entry.channelId && session.channelId !== entry.channelId) {
+      session.saveChannelTicket(entry.channelId, session.channelTicket ?? '', 0)
+    }
     const targetBaseUrl = entry?.baseUrl ?? ''
     const targetToken = entry?.accessToken || session.accessToken
     try {
@@ -1538,6 +1559,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     quotedMessage.value = null
     editingMessageId.value = null
     if (spaceId === 'home') {
+      if (joinedChannels.value.length > 0) {
+        syncSpacesFromRegistry()
+      }
       mainView.value = 'home'
       if (joinedChannels.value.length > 0) {
         void refreshGlobalDirectory()

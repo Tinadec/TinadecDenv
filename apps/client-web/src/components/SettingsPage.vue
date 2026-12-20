@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   Bell,
   CheckCircle2,
+  Cloud,
   ExternalLink,
   Info,
   Menu,
@@ -300,34 +301,48 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Admin Console external entry (visible only when current user has admin permissions) -->
-        <div v-if="isAdmin" class="settings-nav-footer">
+        <!-- Official Developer Console & Admin Console external entries -->
+        <div v-if="isOfficialHubHost || isAdmin" class="settings-nav-footer">
           <a
-            v-if="adminConsoleHref === '/admin/'"
-            href="/admin/"
+            v-if="isOfficialHubHost"
+            href="/console/"
             target="_blank"
             rel="noopener noreferrer"
             class="settings-admin-link"
-            :title="t('settings.adminConsoleHint')"
-            data-testid="settings-admin-link"
+            data-testid="settings-developer-console-link"
           >
-            <ShieldCheck :size="15" aria-hidden="true" />
-            <span class="settings-admin-link-text">{{ t('settings.adminConsole') }}</span>
+            <Cloud :size="15" aria-hidden="true" />
+            <span class="settings-admin-link-text">{{ t('settings.developerConsole') === 'settings.developerConsole' ? '开发者与部署控制台' : t('settings.developerConsole') }}</span>
             <ExternalLink :size="12" class="settings-admin-link-ext" aria-hidden="true" />
           </a>
-          <a
-            v-else
-            :href="adminConsoleHref"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="settings-admin-link"
-            :title="t('settings.adminConsoleHint')"
-            data-testid="settings-admin-link"
-          >
-            <ShieldCheck :size="15" aria-hidden="true" />
-            <span class="settings-admin-link-text">{{ t('settings.adminConsole') }}</span>
-            <ExternalLink :size="12" class="settings-admin-link-ext" aria-hidden="true" />
-          </a>
+          <template v-if="isAdmin">
+            <a
+              v-if="adminConsoleHref === '/admin/'"
+              href="/admin/"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="settings-admin-link"
+              :title="t('settings.adminConsoleHint')"
+              data-testid="settings-admin-link"
+            >
+              <ShieldCheck :size="15" aria-hidden="true" />
+              <span class="settings-admin-link-text">{{ t('settings.adminConsole') }}</span>
+              <ExternalLink :size="12" class="settings-admin-link-ext" aria-hidden="true" />
+            </a>
+            <a
+              v-else
+              :href="adminConsoleHref"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="settings-admin-link"
+              :title="t('settings.adminConsoleHint')"
+              data-testid="settings-admin-link"
+            >
+              <ShieldCheck :size="15" aria-hidden="true" />
+              <span class="settings-admin-link-text">{{ t('settings.adminConsole') }}</span>
+              <ExternalLink :size="12" class="settings-admin-link-ext" aria-hidden="true" />
+            </a>
+          </template>
         </div>
       </nav>
 
