@@ -2,7 +2,7 @@
 
 Unified pure-Go (`CGO_ENABLED=0`) native desktop (Windows / macOS / Linux) and mobile (iOS / Android) client powered by:
 
-- **Runtime**: [`github.com/egoist/mygo`](https://github.com/egoist/mygo) (GPU-rendered native UI, zero Electron, frameless custom window chrome)
+- **Runtime**: [`github.com/egoist/mygo`](https://github.com/egoist/mygo) (GPU-rendered native UI, frameless custom window chrome)
 - **Design System**: [`github.com/Tinadec/TinadecUI/mygo`](https://github.com/Tinadec/TinadecUI) + official Tinadec Glasses SVG & TinadecCalligraphy SVG wordmark
 - **Shared Engine**: `packages/denv-go` (`tinadec.dev/denv/go-sdk`)
 

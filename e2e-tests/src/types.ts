@@ -25,7 +25,6 @@ export interface E2EConfig {
   daemonToken?: string;
   coreUrl: string;
   coreBin: string;
-  electronBin?: string;
   pwaUrl?: string;
   pgDsn?: string;
   pgWslDistro: string;

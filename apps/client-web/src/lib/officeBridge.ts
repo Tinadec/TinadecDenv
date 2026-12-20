@@ -172,8 +172,8 @@ export interface TinadecOfficeHostPairingResult {
 }
 
 /**
- * Frozen host bridge exposed by TinadecOffice Electron's sandboxed `denvPreload.cjs`
- * onto `window.__TINADEC_OFFICE_HOST__` when Denv runs inside Office's shared Electron.
+ * Frozen host bridge exposed by TinadecOffice onto `window.__TINADEC_OFFICE_HOST__`
+ * when Denv runs embedded inside TinadecOffice.
  */
 export interface TinadecOfficeHostBridge {
   readonly isOfficeHost: true

@@ -17,7 +17,7 @@
 ```text
 apps/
   client-web/           # Vue 3 + Vite Web PWA client
-  client-desktop/       # Electron desktop client shell
+  client-mygo/          # Pure-Go MyGo native desktop & mobile client
   selfhost-admin/       # Self-hosted instance administration console
 packages/
   contracts/            # Shared Protocol Buffers, REST routes, and TypeScript schemas

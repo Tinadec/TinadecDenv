@@ -182,7 +182,7 @@ describe('Phase 2 v2 Elevation — Positive & Negative Security/Isolation Suite 
     expect(classifyJumpResult(msgs, 'msg_999', 999, true).state).toBe('server_gap')
   })
 
-  it('Pillar 4 (Negative): forbids Service Worker registration in Electron desktop and ensures sw.js never caches Authorization or /api/*', () => {
+  it('Pillar 4 (Negative): forbids Service Worker registration in native desktop host mode and ensures sw.js never caches Authorization or /api/*', () => {
     expect(shouldRegisterServiceWorker('desktop_wasm', 'http:', '127.0.0.1')).toBe(false)
     expect(shouldRegisterServiceWorker('desktop_daemon', 'http:', '127.0.0.1')).toBe(false)
     expect(shouldRegisterServiceWorker('web_hosted', 'https:', 'chat.tinadec.dev')).toBe(true)

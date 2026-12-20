@@ -233,13 +233,6 @@ export function registerTests(registry: TestRegistry): void {
         // 4. Unauthenticated /api/v1/admin/session is rejected with 401
         const unauthAdmin = await selfhost.client.request('GET', '/api/v1/admin/session');
         assertEqual(unauthAdmin.status, 401, 'Unauthenticated GET /api/v1/admin/session must return 401');
-
-        // 5. Verify apps/client-desktop never bundles selfhost-admin
-        const desktopMainPath = path.join(ctx.config.repoRoot, 'apps', 'client-desktop', 'main.mjs');
-        if (fs.existsSync(desktopMainPath)) {
-          const desktopMain = fs.readFileSync(desktopMainPath, 'utf8');
-          assert(!desktopMain.includes('internal/adminui'), 'client-desktop must never bundle adminui');
-        }
       },
     }),
   );

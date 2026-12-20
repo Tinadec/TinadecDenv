@@ -27,8 +27,8 @@ export interface LayoutAdapter {
   save(blob: LayoutStorageBlob): Promise<boolean>
 }
 
-/** Electron adapter — persists via the main process (userData). */
-export function createElectronLayoutAdapter(): LayoutAdapter {
+/** Optional host adapter — persists via a native host bridge when present. */
+export function createHostLayoutAdapter(): LayoutAdapter {
   return {
     async load() {
       const tinadec = (window as unknown as { tinadec?: { layout?: { load?: () => Promise<unknown> } } }).tinadec

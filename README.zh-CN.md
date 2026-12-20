@@ -17,7 +17,7 @@
 ```text
 apps/
   client-web/           # Vue 3 + Vite Web PWA 客户端
-  client-desktop/       # Electron 桌面客户端壳
+  client-mygo/          # 纯 Go MyGo 原生桌面与移动客户端
   selfhost-admin/       # 自部署实例管理控制台
 packages/
   contracts/            # 共享 Protocol Buffers、REST 路由与 TypeScript 契约

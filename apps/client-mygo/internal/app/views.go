@@ -415,7 +415,7 @@ func (m *AppModel) renderOfficialLanding(c *ui.Context, t tinadecui.Tokens) {
 				).Children(func() {
 					m.renderLandingCard(c, t, tinadecui.IconShield, "官方统一身份认证", "仅通过 GitHub 绑定 Tinadec 官方身份，接入任意自部署实例均签发一次性官方凭证，零密码泄露。")
 					m.renderLandingCard(c, t, iconKanban, "每频道 Agent 任务看板", "聊天流与 Agent 实时执行看板一键切换，审批门禁卡片直接拍板，进度全透明。")
-					m.renderLandingCard(c, t, iconPhone, "桌面浮岛与手机底部 Tab", "纯 Go GPU 原生直绘，零 Electron 冗余内存，桌面沉浸无边框、手机单手底部导航。")
+					m.renderLandingCard(c, t, iconPhone, "桌面浮岛与手机底部 Tab", "纯 Go GPU 原生直绘，轻量低内存，桌面沉浸无边框、手机单手底部导航。")
 				})
 			} else {
 				ui.Row().Style(
@@ -425,7 +425,7 @@ func (m *AppModel) renderOfficialLanding(c *ui.Context, t tinadecui.Tokens) {
 				).Children(func() {
 					m.renderLandingCard(c, t, tinadecui.IconShield, "官方统一身份认证", "仅通过 GitHub 绑定 Tinadec 官方身份，接入任意自部署实例均签发一次性官方凭证，零密码泄露。")
 					m.renderLandingCard(c, t, iconKanban, "每频道 Agent 任务看板", "聊天流与 Agent 实时执行看板一键切换，审批门禁卡片直接拍板，进度全透明。")
-					m.renderLandingCard(c, t, iconPhone, "桌面浮岛与手机底部 Tab", "纯 Go GPU 原生直绘，零 Electron 冗余内存，桌面沉浸无边框、手机单手底部导航。")
+					m.renderLandingCard(c, t, iconPhone, "桌面浮岛与手机底部 Tab", "纯 Go GPU 原生直绘，轻量低内存，桌面沉浸无边框、手机单手底部导航。")
 				})
 			}
 		})

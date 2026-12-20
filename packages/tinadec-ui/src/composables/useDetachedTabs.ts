@@ -6,7 +6,7 @@ import { getSessionContext } from './sessionContext'
 //
 // The feature panel (right column stack) supports browser-style tab tearing:
 // a tab can be dragged out of the main window into a floating BrowserWindow.
-// The floating window is created by Electron (panelWindow.cjs) and renders via
+// Optional floating window host bridge renders via
 // DetachedPanelPage.vue by `?type=<UIE descriptor id>`. This composable is the
 // renderer-side module singleton that:
 //   - calls the `tinadec.detachPanel` IPC to spawn the window with the card
@@ -64,7 +64,7 @@ const detachedTabs = ref<DetachedTabInfo[]>([])
 
 export function useDetachedTabs() {
   /**
-   * Detach a card into a floating BrowserWindow via Electron IPC.
+   * Detach a card into a floating window via the host bridge.
    * The caller is responsible for removing the tab from its stack (closeCard);
    * this only spawns the window and records the indicator. Returns true when
    * the window was created.

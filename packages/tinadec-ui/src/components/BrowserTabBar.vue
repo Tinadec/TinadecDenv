@@ -7,7 +7,7 @@
 //   - a `+` add tab that opens a dropdown menu listing every openable page
 //     (like a browser's new-tab menu) instead of jumping straight Home,
 //   - a collapse button,
-//   - Chrome-style drag-to-detach (tab tearing) with Electron cursor polling.
+//   - Chrome-style drag-to-detach (tab tearing) with host cursor polling.
 //
 // Shared styles come from apps/desktop/src/styles.css (.browser-tab-*).
 import { Transition, computed, nextTick, onMounted, onUnmounted, ref, watch, type FunctionalComponent, type TransitionProps } from 'vue'
@@ -283,7 +283,7 @@ onMounted(() => {
 
 // ---- Drag-to-split / drag-to-detach (shared dock drag state) ----
 // The shared useDockDrag owns the 30px threshold, in-window drop target
-// computation, and the Electron cursor polling that detaches a floating window
+// computation, and the host cursor polling that detaches a floating window
 // when the cursor leaves the main window. The tab bar only seeds the drag and
 // forwards the outcome (detach → floating window; dock drop → split/merge).
 function onTabMouseDown(event: MouseEvent, instance: PersistedCardInstance) {

@@ -21,7 +21,6 @@ import {
   requireMock,
   resolveCoreTarget,
   resolveDaemonTarget,
-  resolveElectronTarget,
   resolvePwaUiTarget,
   runPlaywrightScript,
 } from './_mock_harness.ts';
@@ -349,32 +348,31 @@ export function registerTests(registry: TestRegistry): void {
     }),
   );
 
-  // Scenario 19: Electron 4-Region Shell & Dual Chat Style Switcher + Agent NL Perm Diff (Playwright)
+  // Scenario 19: 4-Region Shell & Dual Chat Style Switcher + Agent NL Perm Diff (Playwright)
   registry.register(
     defineE2ETest({
       id: 'E2E-M4-T4-004',
       featureId: 32,
       tier: 4,
-      name: 'Scenario: Electron 4-Region Shell, data-panel-effect, Dual Chat Style Switcher, Kanban/Gantt & NL Perm Diff',
-      tags: ['scenario', 'electron', 'ui', 'chat-style', 'playwright'],
+      name: 'Scenario: 4-Region Shell, data-panel-effect, Dual Chat Style Switcher, Kanban/Gantt & NL Perm Diff',
+      tags: ['scenario', 'ui', 'chat-style', 'playwright'],
       requires: ['daemon', 'playwright'],
       timeoutMs: 90_000,
       async run(ctx) {
         const daemon = await resolveDaemonTarget(ctx);
 
         if (ctx.mode === 'live') {
-          const { electronBin } = await resolveElectronTarget(ctx);
+          const pwaLive = await resolvePwaUiTarget(ctx, { daemon: daemon.mock });
           const title = await runPlaywrightScript<string>(ctx, {
-            mode: 'electron',
-            electronBin,
-            env: { DENV_LOCAL_API_URL: daemon.url, DENV_LOCAL_API_TOKEN: daemon.bearerToken },
+            mode: 'browser',
+            url: pwaLive.url,
             timeoutMs: 60_000,
             script: `
               await page.waitForSelector('[data-testid="shell-root"]', { timeout: 20000 });
               return await page.title();
             `,
           });
-          assert(title.includes('TinadecDenv'), `Expected TinadecDenv Electron window, got '${title}'`);
+          assert(title.includes('TinadecDenv'), `Expected TinadecDenv window, got '${title}'`);
           return;
         }
 

@@ -18,7 +18,7 @@ import type {
 } from './types'
 
 export interface DesktopDaemonOptions {
-  /** Loopback denv-clientd; the renderer reaches it through the Electron shell. */
+  /** Loopback denv-clientd; the renderer reaches it through the native host bridge. */
   daemonUrl?: string
   /** Official Hub base URL for official/shared scoped routes. */
   officialUrl: string

@@ -4,7 +4,7 @@
   "private": true,
   "license": "LicenseRef-TinadecDenv-OpenSource-1.0",
   "type": "module",
-  "description": "TinadecDenv browser client. Same Vue code as the Electron renderer, minus the window chrome.",
+  "description": "TinadecDenv browser and PWA client.",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit -p tsconfig.json && vite build",

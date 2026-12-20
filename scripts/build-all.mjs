@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 7-step full repository build pipeline for TinadecDenv (Open-Source Self-Host & Clients).
+// 6-step full repository build pipeline for TinadecDenv (Open-Source Self-Host & Clients).
 //
 // Steps:
 //   1. gen-contracts   : bun scripts/gen-contracts.mjs
@@ -8,7 +8,6 @@
 //   4. selfhost-admin  : bun run --cwd apps/selfhost-admin build
 //   5. build-server    : bun scripts/build-server.mjs
 //   6. build-daemon    : bun scripts/build-daemon.mjs
-//   7. client-desktop  : bun run --cwd apps/client-desktop build
 //
 // Usage:
 //   bun scripts/build-all.mjs [--dry-run] [--step <list>] [--from <step>] [--target <serverTarget>] [--rid <daemonRid>] [--version <ver>]
@@ -97,16 +96,6 @@ export function resolvePipelineSteps(options = {}) {
       cwd: rootDir,
       requiredPaths: ["services/client-core/TinadecDenv.Daemon/TinadecDenv.Daemon.csproj"],
       expectedMilestone: "M4",
-    },
-    {
-      index: 7,
-      id: "client-desktop",
-      title: "Build Electron desktop app (client-web + denv-clientd)",
-      cmd: "bun",
-      args: ["run", "--cwd", "apps/client-desktop", "build"],
-      cwd: rootDir,
-      requiredPaths: ["apps/client-desktop/package.json"],
-      expectedMilestone: "M5",
     },
   ];
 

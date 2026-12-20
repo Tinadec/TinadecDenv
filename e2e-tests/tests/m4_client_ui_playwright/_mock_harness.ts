@@ -3711,7 +3711,7 @@ function initWasmWorker() {
           return jsonResp(200, {
             items: [
               { id: 'wrk_1', title: 'Wire NativeAOT LocalApi', status: 'in_progress', scm_badge: 'PR #42 CI:pass' },
-              { id: 'wrk_2', title: 'Build Electron Shell', status: 'todo' },
+              { id: 'wrk_2', title: 'Build MyGo Native Shell', status: 'todo' },
               { id: 'wrk_3', title: 'Generate Contracts', status: 'done' },
             ],
           });
@@ -3941,10 +3941,8 @@ function initWasmWorker() {
 export async function runPlaywrightScript<T = unknown>(
   ctx: TestContext,
   opts: {
-    mode: 'browser' | 'electron';
+    mode: 'browser';
     url?: string;
-    electronBin?: string;
-    electronArgs?: string[];
     env?: Record<string, string>;
     viewport?: { width: number; height: number };
     payload?: Record<string, unknown>;
@@ -3962,8 +3960,6 @@ export async function runPlaywrightScript<T = unknown>(
     JSON.stringify({
       mode: opts.mode,
       url: opts.url,
-      electronBin: opts.electronBin,
-      electronArgs: opts.electronArgs,
       env: opts.env,
       viewport: opts.viewport,
       payload: opts.payload,
@@ -4536,14 +4532,4 @@ export async function resolveWasmWorkerTarget(
     url: `http://127.0.0.1:${server.port}`,
     wsUrl: `ws://127.0.0.1:${server.port}/ws/v1`,
   };
-}
-
-export async function resolveElectronTarget(ctx: TestContext): Promise<{ electronBin: string }> {
-  if (ctx.config.electronBin && fs.existsSync(ctx.config.electronBin)) {
-    return { electronBin: ctx.config.electronBin };
-  }
-  throw new MissingLiveCapabilityError(
-    'playwright',
-    `Electron binary not built (expected ${ctx.config.electronBin ?? 'apps/client-desktop/dist/win-unpacked/TinadecDenv.exe'})`,
-  );
 }

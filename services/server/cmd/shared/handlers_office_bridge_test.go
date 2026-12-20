@@ -299,8 +299,8 @@ func TestOfficeBridgeHandlers_OriginPatterns_And_AdminRevokeDisconnect(t *testin
 		t.Fatalf("expected 403 for disallowed browser Origin, got resp=%v err=%v", badResp, badErr)
 	}
 
-	// 2. Configured Electron/loopback Origin ("http://127.0.0.1:*") -> allowed!
-	electronConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+	// 2. Configured loopback Origin ("http://127.0.0.1:*") -> allowed!
+	loopbackConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{
 			"Authorization": []string{"Bearer " + paired.NodeToken},
 			"Origin":        []string{"http://127.0.0.1:54321"},
@@ -309,7 +309,7 @@ func TestOfficeBridgeHandlers_OriginPatterns_And_AdminRevokeDisconnect(t *testin
 	if err != nil {
 		t.Fatalf("expected configured OriginPattern http://127.0.0.1:* to connect, got %v", err)
 	}
-	_ = electronConn.Close(websocket.StatusNormalClosure, "done")
+	_ = loopbackConn.Close(websocket.StatusNormalClosure, "done")
 
 	// 3. Native Office Core (empty Origin) -> allowed!
 	nativeConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{

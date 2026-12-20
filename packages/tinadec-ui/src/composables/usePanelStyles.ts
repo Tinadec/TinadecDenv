@@ -325,7 +325,7 @@ export function computePanelStyle(
       const saturation = clamp(rawSat, 100, 200)
       const filterValue = `blur(${blur}px) saturate(${saturation}%)`
 
-      // Use both standard and -webkit prefixed for Chromium/Electron compatibility
+      // Use both standard and -webkit prefixed for Chromium compatibility
       style.backdropFilter = filterValue
       style.WebkitBackdropFilter = filterValue
       style.backgroundColor = `rgba(var(--bg-primary-rgb, 9, 9, 11), ${alpha})`

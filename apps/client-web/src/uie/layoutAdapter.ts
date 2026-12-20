@@ -1,7 +1,7 @@
 import type { LayoutAdapter, LayoutStorageBlob } from '@denv/tinadec-ui'
 
-// The Denv preload does not expose `window.tinadec.layout`, so the engine's
-// Electron adapter would always read null. The PWA keeps the layout blob in
+// The Denv runtime does not expose `window.tinadec.layout`, so the engine's
+// native host adapter would always read null. The PWA keeps the layout blob in
 // localStorage instead; the engine still owns the scope layering and debounce.
 
 const STORAGE_KEY = 'denv.uie.layout.v1'

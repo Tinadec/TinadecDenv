@@ -1,4 +1,4 @@
-// The subset of the Electron `window.tinadec` bridge the ported composables
+// The subset of the optional `window.tinadec` host bridge the ported composables
 // call. A host that ships its own preload augments `TinadecUiWindowBridge`
 // instead of redeclaring `Window.tinadec`, so the two declarations merge.
 

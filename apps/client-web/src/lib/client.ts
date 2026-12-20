@@ -278,7 +278,7 @@ export interface DesktopNavigateTargetPayload {
   messageId?: string
 }
 
-/** Injected by apps/client-desktop/preload.cjs; absent in a plain browser. */
+/** Optional native host bridge; absent in a plain browser. */
 export interface DesktopBridge {
   isDesktopClient?: boolean
   daemonAvailable?: boolean
@@ -336,8 +336,8 @@ function desktopBridge(): DesktopBridge | null {
 
 /**
  * Explicit 3-state runtime classification (B1):
- * - `'desktop_daemon'`: running inside Electron desktop AND `denv-clientd` passed health probe (`daemonAvailable === true`).
- * - `'desktop_wasm'`: running inside Electron desktop with NO healthy local daemon -> explicitly uses PWA/WASM adapter.
+ * - `'desktop_daemon'`: running inside a native desktop host AND `denv-clientd` passed health probe (`daemonAvailable === true`).
+ * - `'desktop_wasm'`: running inside a native desktop host with NO healthy local daemon -> explicitly uses PWA/WASM adapter.
  * - `'web_hosted'`: plain browser served from a `denv-selfhost` / `denv-official` web host.
  */
 export function resolveRuntimeMode(b: DesktopBridge | null = desktopBridge()): DenvRuntimeMode {

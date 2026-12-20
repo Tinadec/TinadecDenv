@@ -48,15 +48,7 @@ export function loadConfig(overrides: Partial<E2EConfig> = {}): E2EConfig {
     overrides.daemonBin ??
     process.env.DENV_DAEMON_BIN ??
     firstExisting([
-      path.join(repoRoot, 'apps', 'client-desktop', 'resources', 'daemon', `denv-clientd${ext}`),
       path.join(repoRoot, 'artifacts', 'daemon', `denv-clientd${ext}`),
-    ]);
-
-  const electronBin =
-    overrides.electronBin ??
-    process.env.DENV_ELECTRON_BIN ??
-    firstExisting([
-      path.join(repoRoot, 'apps', 'client-desktop', 'dist', 'win-unpacked', 'TinadecDenv.exe'),
     ]);
 
   const portParsed = Number.parseInt(process.env.DENV_PG_WSL_PORT || '55432', 10);
@@ -79,7 +71,6 @@ export function loadConfig(overrides: Partial<E2EConfig> = {}): E2EConfig {
       overrides.coreBin ??
       (process.env.DENV_CORE_BIN ||
         'C:\\Program Files\\TinadecOffice\\resources\\runtime\\core\\TinadecCore.Api.exe'),
-    electronBin,
     pwaUrl: overrides.pwaUrl ?? (process.env.DENV_PWA_URL || undefined),
     pgDsn: overrides.pgDsn ?? (process.env.DENV_PG_DSN || undefined),
     pgWslDistro: overrides.pgWslDistro ?? (process.env.DENV_PG_WSL_DISTRO || 'FedoraLinux-44'),

@@ -8,7 +8,7 @@ import {
 import { applyDesktopUpdaterStatus } from './updateReminder'
 
 /**
- * Typed Renderer Bridge to Hardened Electron Desktop Shell (`apps/client-web` Pillar 2).
+ * Typed Renderer Bridge to optional native Desktop Host (`apps/client-web` Pillar 2).
  *
  * Gracefully no-ops in plain browser (`web_hosted`) mode so every caller can invoke
  * badge updates, native OS notifications, tray preferences, global shortcuts, and

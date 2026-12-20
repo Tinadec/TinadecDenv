@@ -569,15 +569,6 @@ describe('selfhost-admin architectural & TinadecUI invariants', () => {
     expect(consoleCss).toContain('color-mix(in srgb, var(--bg-overlay, #ffffff) 96%, transparent)')
   })
 
-  it('never gets bundled into apps/client-desktop', () => {
-    const desktopMain = readFileSync(
-      path.resolve(appRoot, '../client-desktop/main.mjs'),
-      'utf8',
-    )
-    expect(desktopMain).toContain('services/server/internal/webui/dist')
-    expect(desktopMain).not.toContain('internal/adminui')
-  })
-
   it('wires canonical denv-theme motion tokens and smooth console transitions', () => {
     const tokensCss = readFileSync(
       path.resolve(appRoot, '../../packages/denv-theme/src/tokens.css'),

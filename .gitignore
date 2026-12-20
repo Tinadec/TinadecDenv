@@ -56,15 +56,15 @@ nunit-*.xml
 # ---------------------------------------------------------------
 # TinadecDenv: generated build outputs (produced by scripts/build-*.mjs)
 # ---------------------------------------------------------------
-# NativeAOT daemon staged into the Electron desktop app
-apps/client-desktop/resources/daemon/
+# NativeAOT daemon build output
+artifacts/daemon/
 # .NET WASM AOT runtime synced into client-web
 apps/client-web/public/_framework/
 # client-web, selfhost-admin & official-ops bundles embedded into the Go server via embed.FS
 services/server/internal/webui/dist/
 services/server/internal/adminui/dist/
 services/server/internal/opsui/dist/
-# Go / Electron / Vite build outputs (covers artifacts/server/ and artifacts/bundle/)
+# Go / MyGo / Vite build outputs (covers artifacts/server/ and artifacts/bundle/)
 artifacts/
 release-artifacts/
 .cs-verify-*/

@@ -928,13 +928,12 @@ describe("Build Pipeline & Dotnet Wrapper Scripts", () => {
       windowsHide: true,
     });
     expect(all.status).toBe(0);
-    expect(all.stdout).toContain("[1/7 gen-contracts]");
-    expect(all.stdout).toContain("[2/7 wasm-worker]");
-    expect(all.stdout).toContain("[3/7 client-web]");
-    expect(all.stdout).toContain("[4/7 selfhost-admin]");
-    expect(all.stdout).toContain("[5/7 build-server]");
-    expect(all.stdout).toContain("[6/7 build-daemon]");
-    expect(all.stdout).toContain("[7/7 client-desktop]");
+    expect(all.stdout).toContain("[1/6 gen-contracts]");
+    expect(all.stdout).toContain("[2/6 wasm-worker]");
+    expect(all.stdout).toContain("[3/6 client-web]");
+    expect(all.stdout).toContain("[4/6 selfhost-admin]");
+    expect(all.stdout).toContain("[5/6 build-server]");
+    expect(all.stdout).toContain("[6/6 build-daemon]");
   });
 
   test("build-server.mjs, build-daemon.mjs, and build-all.mjs report clear precondition errors when sources are missing", () => {

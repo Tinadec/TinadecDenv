@@ -43,7 +43,7 @@ export function resolveDaemonPlan(options = {}) {
   );
   const outputDir = resolve(
     rootDir,
-    options.outDir ?? "apps/client-desktop/resources/daemon",
+    options.outDir ?? "artifacts/daemon",
   );
 
   const missingPreconditions = [];

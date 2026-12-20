@@ -501,7 +501,7 @@ export function registerTests(registry: TestRegistry): void {
             'artifacts/server/denv-selfhost-linux-arm64',
             'artifacts/server/denv-selfhost-darwin-amd64',
             'artifacts/server/denv-selfhost-darwin-arm64',
-            'apps/client-desktop/resources/daemon/denv-clientd.exe',
+            'artifacts/daemon/denv-clientd.exe',
             'apps/client-web/public/_framework/dotnet.js',
             'apps/client-web/public/_framework/denv-wasm-worker.mjs',
           ];

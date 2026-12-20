@@ -586,7 +586,7 @@ export function featureIconFor(descriptorId: string, fallback: LucideIcon): Luci
   return iconsByDescriptor.get(descriptorId) ?? fallback
 }
 `,
-  'types/windowBridge.d.ts': `// The subset of the Electron \`window.tinadec\` bridge the ported composables
+  'types/windowBridge.d.ts': `// The subset of the optional \`window.tinadec\` host bridge the ported composables
 // call. A host that ships its own preload augments \`TinadecUiWindowBridge\`
 // instead of redeclaring \`Window.tinadec\`, so the two declarations merge.
 

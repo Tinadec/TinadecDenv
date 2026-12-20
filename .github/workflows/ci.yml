@@ -310,13 +310,12 @@ jobs:
           bun run typecheck:web
           bun run typecheck:admin
 
-      - name: Run Vitest & desktop unit tests
+      - name: Run Vitest unit tests
         shell: bash
         run: |
           set -euo pipefail
           bun run test
           bun run test:web
-          bun run --cwd apps/client-desktop test
 
       - name: Build production Vite bundles
         shell: bash
