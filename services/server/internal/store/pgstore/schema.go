@@ -2,6 +2,7 @@ package pgstore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -17,6 +18,7 @@ import (
 // PGStore implements store.Store on top of PostgreSQL via pgx/v5/pgxpool.
 type PGStore struct {
 	pool       *pgxpool.Pool
+	sqlDB      *sql.DB
 	dispatches *store.DispatchQueue
 }
 
@@ -47,7 +49,12 @@ func Open(ctx context.Context, dsn string) (*PGStore, error) {
 
 // NewFromPool wraps an existing pgxpool.Pool.
 func NewFromPool(pool *pgxpool.Pool) *PGStore {
-	return &PGStore{pool: pool, dispatches: store.NewDispatchQueue(stdlib.OpenDBFromPool(pool))}
+	stdDB := stdlib.OpenDBFromPool(pool)
+	return &PGStore{
+		pool:       pool,
+		sqlDB:      stdDB,
+		dispatches: store.NewDispatchQueue(stdlib.OpenDBFromPool(pool)),
+	}
 }
 
 func (s *PGStore) Dispatches() *store.DispatchQueue { return s.dispatches }
@@ -56,9 +63,17 @@ func (s *PGStore) Pool() *pgxpool.Pool {
 	return s.pool
 }
 
+// SocialSQLDB exposes a database/sql handle backed by the same pgxpool for shared social/invite/space SQL handlers.
+func (s *PGStore) SocialSQLDB() *sql.DB {
+	return s.sqlDB
+}
+
 func (s *PGStore) Close() error {
 	if s.dispatches != nil {
 		_ = s.dispatches.Close()
+	}
+	if s.sqlDB != nil {
+		_ = s.sqlDB.Close()
 	}
 	if s.pool != nil {
 		s.pool.Close()
@@ -77,7 +92,10 @@ type pgMigration struct {
 	Apply   func(ctx context.Context, tx pgx.Tx) error
 }
 
-var pgVersionedMigrations = []pgMigration{{Version: 1, Apply: migratePGV1}}
+var pgVersionedMigrations = []pgMigration{
+	{Version: 1, Apply: migratePGV1},
+	{Version: 2, Apply: migratePGV2},
+}
 
 // pgMigrateLockID identifies the transaction-scoped advisory lock that lets only one instance
 // migrate at a time, so replicas starting together cannot both record the same version.
@@ -889,4 +907,104 @@ var pgMigrations = []string{
 	`CREATE INDEX IF NOT EXISTS idx_selfhost_audit_logs_created ON selfhost_audit_logs (created_at DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_selfhost_audit_logs_action ON selfhost_audit_logs (action, created_at DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_selfhost_audit_logs_actor ON selfhost_audit_logs (actor_user_id, created_at DESC)`,
+}
+
+func migratePGV2(ctx context.Context, tx pgx.Tx) error {
+	for i, stmt := range pgSchemaV2Statements {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("pgstore: migrate v2 statement %d failed: %w", i, err)
+		}
+	}
+	return nil
+}
+
+var pgSchemaV2Statements = []string{
+	// Org Member Directory preferences (starred / friend group / note)
+	`CREATE TABLE IF NOT EXISTS directory_member_prefs (
+		owner_user_id TEXT NOT NULL,
+		target_user_id TEXT NOT NULL,
+		starred INTEGER NOT NULL DEFAULT 0,
+		friend_group TEXT NOT NULL DEFAULT '',
+		note TEXT NOT NULL DEFAULT '',
+		updated_at BIGINT NOT NULL,
+		PRIMARY KEY (owner_user_id, target_user_id)
+	)`,
+
+	// Multi-Space table (linked to channel_id; default space uses id = channel_id)
+	`CREATE TABLE IF NOT EXISTS spaces (
+		id TEXT PRIMARY KEY,
+		channel_id TEXT NOT NULL,
+		name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		icon TEXT NOT NULL DEFAULT '',
+		owner_user_id TEXT NOT NULL DEFAULT '',
+		archived INTEGER NOT NULL DEFAULT 0,
+		archived_at BIGINT,
+		created_at BIGINT NOT NULL,
+		updated_at BIGINT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_spaces_channel ON spaces (channel_id, created_at)`,
+
+	// Social Invites (Link tokens + 6-digit codes + approval toggle)
+	`CREATE TABLE IF NOT EXISTS invites (
+		id TEXT PRIMARY KEY,
+		channel_id TEXT NOT NULL,
+		space_id TEXT NOT NULL DEFAULT '',
+		token TEXT NOT NULL UNIQUE,
+		code TEXT NOT NULL UNIQUE,
+		default_role TEXT NOT NULL DEFAULT 'member',
+		max_uses INTEGER,
+		uses_count INTEGER NOT NULL DEFAULT 0,
+		expires_at BIGINT,
+		require_approval INTEGER NOT NULL DEFAULT 0,
+		revoked_at BIGINT,
+		label TEXT NOT NULL DEFAULT '',
+		created_by TEXT NOT NULL,
+		created_at BIGINT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_invites_channel ON invites (channel_id, created_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_invites_space ON invites (space_id)`,
+
+	// Invite redemption logs
+	`CREATE TABLE IF NOT EXISTS invite_redemptions (
+		id TEXT PRIMARY KEY,
+		invite_id TEXT NOT NULL REFERENCES invites(id) ON DELETE CASCADE,
+		channel_id TEXT NOT NULL,
+		user_id TEXT NOT NULL,
+		user_handle TEXT NOT NULL DEFAULT '',
+		user_display_name TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'joined',
+		admission_id TEXT,
+		redeemed_at BIGINT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_invite_redemptions_invite ON invite_redemptions (invite_id, redeemed_at DESC)`,
+
+	// Inbound member admission approval queue
+	`CREATE TABLE IF NOT EXISTS member_admissions (
+		id TEXT PRIMARY KEY,
+		channel_id TEXT NOT NULL,
+		space_id TEXT NOT NULL DEFAULT '',
+		user_id TEXT NOT NULL,
+		handle TEXT NOT NULL,
+		email TEXT NOT NULL,
+		display_name TEXT NOT NULL,
+		invite_id TEXT,
+		invite_code TEXT,
+		requested_role TEXT NOT NULL DEFAULT 'member',
+		note TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'pending',
+		decided_by TEXT,
+		decision_reason TEXT,
+		decided_at BIGINT,
+		created_at BIGINT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_member_admissions_channel ON member_admissions (channel_id, status, created_at DESC)`,
+
+	// Conversation social metadata columns (parity with SQLite)
+	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS space_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS topic TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS allowed_companion_ids_json TEXT NOT NULL DEFAULT '[]'`,
+	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS companion_policy TEXT NOT NULL DEFAULT 'all'`,
+	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS archived INTEGER NOT NULL DEFAULT 0`,
 }

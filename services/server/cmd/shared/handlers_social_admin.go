@@ -247,7 +247,7 @@ func validateSpaceOwnershipConn(ctx context.Context, q interface {
 }
 
 func (s *Server) validateSpaceOwnership(ctx context.Context, channelID, spaceID string) error {
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
 		return nil
 	}
@@ -299,7 +299,7 @@ func randomSixDigitCode() (string, error) {
 }
 
 func (s *Server) ensureDefaultSpace(ctx context.Context, channelID string) (SpaceDTO, error) {
-	db := s.sqlDB()
+	db := s.socialDB()
 	ch, err := s.store.GetChannel(ctx, channelID)
 	if err != nil {
 		return SpaceDTO{}, err
@@ -627,9 +627,9 @@ func (s *Server) createPendingRegistration(
 	if inviteID != "" {
 		invIDPtr = &inviteID
 	}
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
-		WriteProblem(w, http.StatusNotImplemented, "not_implemented", "admissions require SQLite store", GetRequestID(ctx), nil)
+		WriteProblem(w, http.StatusNotImplemented, "not_implemented", "admissions require SQL store", GetRequestID(ctx), nil)
 		return
 	}
 	if _, err := db.ExecContext(ctx, `
@@ -718,9 +718,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "directory prefs require SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "directory prefs require SQL store", GetRequestID(ctx), nil)
 			return
 		}
 
@@ -821,9 +821,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			}
 		}
 
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "invites require SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "invites require SQL store", GetRequestID(ctx), nil)
 			return
 		}
 
@@ -850,7 +850,7 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			reqApprInt = 1
 		}
 
-		err = s.withSQLiteImmediateTx(ctx, func(tx *sql.Conn) error {
+		err = s.withSocialTx(ctx, func(tx socialQuerier) error {
 			if err := validateSpaceOwnershipConn(ctx, tx, cctx.ChannelID, spaceID); err != nil {
 				return err
 			}
@@ -909,9 +909,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 	mux.HandleFunc("DELETE /api/v1/invites/{id}", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		ctx := r.Context()
 		invID := r.PathValue("id")
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "invites require SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "invites require SQL store", GetRequestID(ctx), nil)
 			return
 		}
 		var createdBy string
@@ -1084,9 +1084,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "space name is required", nil, nil))
 			return
 		}
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "spaces require SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "spaces require SQL store", GetRequestID(ctx), nil)
 			return
 		}
 		_, _ = s.ensureDefaultSpace(ctx, cctx.ChannelID)
@@ -1131,9 +1131,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 	mux.HandleFunc("PATCH /api/v1/spaces/{id}", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		ctx := r.Context()
 		spID := r.PathValue("id")
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "spaces require SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "spaces require SQL store", GetRequestID(ctx), nil)
 			return
 		}
 		cur, err := s.getSpaceDTO(ctx, cctx.ChannelID, spID)
@@ -1212,9 +1212,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "conversation patch requires SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "conversation patch requires SQL store", GetRequestID(ctx), nil)
 			return
 		}
 		cur, err := s.getConversationDetail(ctx, cctx.ChannelID, convID, cctx.Principal.UserID)
@@ -1285,7 +1285,7 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			return
 		}
 		nowMs := s.clock()
-		err = s.withSQLiteImmediateTx(ctx, func(tx *sql.Conn) error {
+		err = s.withSocialTx(ctx, func(tx socialQuerier) error {
 			if validateSpace {
 				if err := validateSpaceOwnershipConn(ctx, tx, cctx.ChannelID, spaceID); err != nil {
 					return err
@@ -1548,9 +1548,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblem(w, http.StatusForbidden, "forbidden", "guests cannot remove other members", GetRequestID(ctx), nil)
 			return
 		}
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "member removal requires SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "member removal requires SQL store", GetRequestID(ctx), nil)
 			return
 		}
 		kindFilter := strings.TrimSpace(r.URL.Query().Get("kind"))
@@ -1933,8 +1933,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if s.sqlDB() == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "member update requires SQLite store", GetRequestID(ctx), nil)
+		sdb := s.socialDB()
+		if sdb == nil {
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "member update requires SQL store", GetRequestID(ctx), nil)
 			return
 		}
 
@@ -1965,8 +1966,10 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		nowMs := s.clock()
 		shouldKick := false
 
-		err = s.withSQLiteImmediateTx(ctx, func(tx *sql.Conn) error {
-			// Re-read authoritative base_role inside immediate transaction to avoid concurrent last-owner race.
+		usersTable := sdb.UsersTable()
+		sessionsTable := sdb.SessionsTable()
+		err = s.withSocialTx(ctx, func(tx socialQuerier) error {
+			// Re-read authoritative base_role inside transaction to avoid concurrent last-owner race.
 			var curRoleStr string
 			if err := tx.QueryRowContext(ctx, `SELECT base_role FROM channel_members WHERE channel_id = ? AND user_id = ?`, cctx.ChannelID, targetID).Scan(&curRoleStr); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
@@ -1983,7 +1986,7 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 				if err := tx.QueryRowContext(ctx, `
 					SELECT COUNT(*)
 					FROM channel_members cm
-					LEFT JOIN local_users u ON u.id = cm.user_id
+					LEFT JOIN `+usersTable+` u ON u.id = cm.user_id
 					WHERE cm.channel_id = ?
 					  AND cm.base_role = 'owner'
 					  AND cm.user_id != ?
@@ -2015,17 +2018,17 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 				if _, err := tx.ExecContext(ctx, `UPDATE channel_members SET display_name = ?, updated_at = ? WHERE channel_id = ? AND user_id = ?`, dn, nowMs, cctx.ChannelID, targetID); err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE local_users SET display_name = ?, updated_at = ? WHERE id = ?`, dn, nowMs, targetID); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE `+usersTable+` SET display_name = ?, updated_at = ? WHERE id = ?`, dn, nowMs, targetID); err != nil {
 					return err
 				}
 			}
 			if desiredState != "" {
-				if _, err := tx.ExecContext(ctx, `UPDATE local_users SET state = ?, updated_at = ? WHERE id = ?`, desiredState, nowMs, targetID); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE `+usersTable+` SET state = ?, updated_at = ? WHERE id = ?`, desiredState, nowMs, targetID); err != nil {
 					return err
 				}
 				if desiredState == "suspended" {
 					if _, err := tx.ExecContext(ctx, `
-						UPDATE local_auth_sessions
+						UPDATE `+sessionsTable+`
 						SET revoked_at = COALESCE(revoked_at, ?)
 						WHERE user_id = ? AND revoked_at IS NULL`, nowMs, targetID); err != nil {
 						return err
@@ -2175,9 +2178,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 					archived = *body.Archived
 				}
 			}
-			db := s.sqlDB()
+			db := s.socialDB()
 			if db == nil {
-				WriteProblem(w, http.StatusNotImplemented, "not_implemented", "space archive requires SQLite store", GetRequestID(ctx), nil)
+				WriteProblem(w, http.StatusNotImplemented, "not_implemented", "space archive requires SQL store", GetRequestID(ctx), nil)
 				return
 			}
 			_, _ = s.ensureDefaultSpace(ctx, cctx.ChannelID)
@@ -2229,9 +2232,9 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "space transfer requires SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "space transfer requires SQL store", GetRequestID(ctx), nil)
 			return
 		}
 		_, _ = s.ensureDefaultSpace(ctx, cctx.ChannelID)
@@ -2498,7 +2501,7 @@ func (s *Server) buildDirectoryMembers(ctx context.Context, channelID, viewerUse
 	}
 	prefs := make(map[string]prefRow)
 	groupSet := make(map[string]struct{})
-	if db := s.sqlDB(); db != nil {
+	if db := s.socialDB(); db != nil {
 		rows, err := db.QueryContext(ctx, `
 			SELECT target_user_id, starred, friend_group, note
 			FROM directory_member_prefs WHERE owner_user_id = ?`, viewerUserID)
@@ -2666,7 +2669,7 @@ func (s *Server) scanSocialInviteRow(ctx context.Context, row interface{ Scan(..
 
 func (s *Server) listInviteRedemptions(ctx context.Context, inviteID string) []InviteRedemptionDTO {
 	out := []InviteRedemptionDTO{}
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
 		return out
 	}
@@ -2692,7 +2695,7 @@ func (s *Server) listInviteRedemptions(ctx context.Context, inviteID string) []I
 }
 
 func (s *Server) getSocialInviteDTO(ctx context.Context, inviteID string) (SocialInviteDTO, error) {
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
 		return SocialInviteDTO{}, store.ErrNotFound
 	}
@@ -2704,7 +2707,7 @@ func (s *Server) getSocialInviteDTO(ctx context.Context, inviteID string) (Socia
 }
 
 func (s *Server) lookupInviteByCodeOrToken(ctx context.Context, codeOrToken string) (SocialInviteDTO, error) {
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
 		return SocialInviteDTO{}, store.ErrNotFound
 	}
@@ -2716,7 +2719,7 @@ func (s *Server) lookupInviteByCodeOrToken(ctx context.Context, codeOrToken stri
 }
 
 func (s *Server) listSocialInvites(ctx context.Context, channelID, spaceFilter string) ([]SocialInviteDTO, error) {
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
 		return []SocialInviteDTO{}, nil
 	}
@@ -2777,7 +2780,7 @@ func (s *Server) handleInviteRedeemForAuthedUser(w http.ResponseWriter, r *http.
 		WriteProblem(w, http.StatusGone, "invite_"+inv.Status, "invite is "+inv.Status, GetRequestID(ctx), nil)
 		return
 	}
-	db := s.sqlDB()
+	db := s.socialDB()
 	nowMs := s.clock()
 
 	// Check if already a member
@@ -2972,7 +2975,7 @@ func (s *Server) handleInviteRedeemForNewUser(
 		return
 	}
 
-	if db := s.sqlDB(); db != nil {
+	if db := s.socialDB(); db != nil {
 		_, _ = db.ExecContext(ctx, `
 			INSERT INTO invite_redemptions (
 				id, invite_id, channel_id, user_id, user_handle, user_display_name, status, redeemed_at
@@ -3003,7 +3006,7 @@ func (s *Server) handleInviteRedeemForNewUser(
 
 func (s *Server) listSpaces(ctx context.Context, channelID string, includeArchived bool) ([]SpaceDTO, error) {
 	_, _ = s.ensureDefaultSpace(ctx, channelID)
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
 		return []SpaceDTO{}, nil
 	}
@@ -3061,7 +3064,7 @@ func (s *Server) listSpaces(ctx context.Context, channelID string, includeArchiv
 
 func (s *Server) getSpaceDTO(ctx context.Context, channelID, spaceID string) (SpaceDTO, error) {
 	_, _ = s.ensureDefaultSpace(ctx, channelID)
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
 		return SpaceDTO{}, store.ErrNotFound
 	}
@@ -3325,7 +3328,7 @@ func (s *Server) listConversationMembers(ctx context.Context, channelID, convID 
 
 func (s *Server) listAdminConversations(ctx context.Context, channelID string) ([]AdminConversationDTO, error) {
 	out := []AdminConversationDTO{}
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
 		return out, nil
 	}
@@ -3425,9 +3428,9 @@ func (s *Server) enrichAdminMember(ctx context.Context, m store.ChannelMemberRec
 		status = string(u.State)
 	}
 	activeSess := 0
-	if db := s.sqlDB(); db != nil {
+	if db := s.socialDB(); db != nil {
 		_ = db.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM local_auth_sessions
+			SELECT COUNT(*) FROM `+db.SessionsTable()+`
 			WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?`, m.UserID, s.clock()).Scan(&activeSess)
 	}
 	return AdminMemberDTO{
@@ -3449,7 +3452,7 @@ func (s *Server) enrichAdminMember(ctx context.Context, m store.ChannelMemberRec
 
 func (s *Server) listAdmissions(ctx context.Context, channelID, statusFilter string) ([]AdmissionDTO, error) {
 	out := []AdmissionDTO{}
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
 		return out, nil
 	}
@@ -3517,9 +3520,9 @@ func scanAdmissionRow(row interface{ Scan(...any) error }) (AdmissionDTO, error)
 }
 
 func (s *Server) decideAdmission(ctx context.Context, channelID, admID, actorUserID string, approve bool, overrideRole, reason string) (AdmissionDTO, error) {
-	db := s.sqlDB()
+	db := s.socialDB()
 	if db == nil {
-		return AdmissionDTO{}, NewHTTPError(http.StatusNotImplemented, "not_implemented", "admissions require SQLite store", nil, nil)
+		return AdmissionDTO{}, NewHTTPError(http.StatusNotImplemented, "not_implemented", "admissions require SQL store", nil, nil)
 	}
 	row := db.QueryRowContext(ctx, `
 		SELECT id, channel_id, space_id, user_id, handle, email, display_name,
@@ -3544,7 +3547,7 @@ func (s *Server) decideAdmission(ctx context.Context, channelID, admID, actorUse
 		if role == "" {
 			role = "member"
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE local_users SET state = 'active', updated_at = ? WHERE id = ?`, nowMs, adm.UserID); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE `+db.UsersTable()+` SET state = 'active', updated_at = ? WHERE id = ?`, nowMs, adm.UserID); err != nil {
 			return AdmissionDTO{}, err
 		}
 		pol, _ := s.effectivePolicy(ctx, channelID)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -782,25 +783,25 @@ func (s *Server) handleSelfhostOfficialExchange(w http.ResponseWriter, r *http.R
 	requireApproval := false
 
 	if inviteCode != "" {
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "invites require SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "invites require SQL store", GetRequestID(ctx), nil)
 			return
 		}
 		var (
 			invID          string
 			invRole        string
-			invMaxUses     int
+			invMaxUses     sql.NullInt64
 			invUsesCount   int
 			invExpiresAt   *int64
 			invRevokedAt   *int64
 			invReqApproval int
 		)
 		rowErr := db.QueryRowContext(ctx, `
-			SELECT id, role, max_uses, uses_count, expires_at, revoked_at, require_approval
+			SELECT id, default_role, max_uses, uses_count, expires_at, revoked_at, require_approval
 			FROM invites
-			WHERE channel_id = ? AND code = ?`,
-			ch.ID, inviteCode,
+			WHERE channel_id = ? AND (code = ? OR token = ?)`,
+			ch.ID, inviteCode, inviteCode,
 		).Scan(&invID, &invRole, &invMaxUses, &invUsesCount, &invExpiresAt, &invRevokedAt, &invReqApproval)
 		if rowErr != nil {
 			WriteProblem(w, http.StatusNotFound, "invite_not_found", "invite code is invalid", GetRequestID(ctx), nil)
@@ -814,7 +815,7 @@ func (s *Server) handleSelfhostOfficialExchange(w http.ResponseWriter, r *http.R
 			WriteProblem(w, http.StatusGone, "invite_expired", "invite code has expired", GetRequestID(ctx), nil)
 			return
 		}
-		if invMaxUses > 0 && invUsesCount >= invMaxUses {
+		if invMaxUses.Valid && invMaxUses.Int64 > 0 && int64(invUsesCount) >= invMaxUses.Int64 {
 			WriteProblem(w, http.StatusGone, "invite_exhausted", "invite code has reached its usage limit", GetRequestID(ctx), nil)
 			return
 		}
@@ -842,9 +843,9 @@ func (s *Server) handleSelfhostOfficialExchange(w http.ResponseWriter, r *http.R
 			WriteProblemDetails(w, r, uErr)
 			return
 		}
-		db := s.sqlDB()
+		db := s.socialDB()
 		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "admissions require SQLite store", GetRequestID(ctx), nil)
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "admissions require SQL store", GetRequestID(ctx), nil)
 			return
 		}
 		admID := protocol.NewID("adm_")

@@ -73,13 +73,14 @@ func TestMigrateRecordsVersionOnce(t *testing.T) {
 	ctx := context.Background()
 	st := openTestPGStore(t)
 
-	if versions := appliedPGVersions(t, ctx, st); len(versions) != 1 || versions[0] != 1 {
-		t.Fatalf("expected exactly version 1 to be recorded, got %v", versions)
+	wantVersions := []int{1, 2}
+	if versions := appliedPGVersions(t, ctx, st); len(versions) != len(wantVersions) || versions[0] != 1 || versions[1] != 2 {
+		t.Fatalf("expected versions %v to be recorded, got %v", wantVersions, versions)
 	}
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatalf("second Migrate failed: %v", err)
 	}
-	if versions := appliedPGVersions(t, ctx, st); len(versions) != 1 || versions[0] != 1 {
+	if versions := appliedPGVersions(t, ctx, st); len(versions) != len(wantVersions) || versions[0] != 1 || versions[1] != 2 {
 		t.Fatalf("second Migrate changed the recorded versions: %v", versions)
 	}
 }
@@ -113,8 +114,8 @@ func TestMigrateUpgradesUnversionedDatabaseInPlace(t *testing.T) {
 	if tablesAfter := pgTableCount(t, ctx, st); tablesAfter != tablesBefore {
 		t.Fatalf("table count changed: %d before, %d after re-migrating", tablesBefore, tablesAfter)
 	}
-	if versions := appliedPGVersions(t, ctx, st); len(versions) != 1 || versions[0] != 1 {
-		t.Fatalf("expected version 1 to be recorded for the upgraded database, got %v", versions)
+	if versions := appliedPGVersions(t, ctx, st); len(versions) != 2 || versions[0] != 1 || versions[1] != 2 {
+		t.Fatalf("expected versions [1 2] to be recorded for the upgraded database, got %v", versions)
 	}
 }
 
