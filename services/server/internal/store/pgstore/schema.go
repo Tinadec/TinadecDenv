@@ -95,6 +95,7 @@ type pgMigration struct {
 var pgVersionedMigrations = []pgMigration{
 	{Version: 1, Apply: migratePGV1},
 	{Version: 2, Apply: migratePGV2},
+	{Version: 3, Apply: migratePGV3},
 }
 
 // pgMigrateLockID identifies the transaction-scoped advisory lock that lets only one instance
@@ -157,6 +158,14 @@ func migratePGV1(ctx context.Context, tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("pgstore: migrate stmt failed: %w\nSQL: %s", err, stmt)
 		}
+	}
+	return nil
+}
+
+func migratePGV3(ctx context.Context, tx pgx.Tx) error {
+	const stmt = `ALTER TABLE channels ADD COLUMN IF NOT EXISTS avatar_url TEXT NOT NULL DEFAULT ''`
+	if _, err := tx.Exec(ctx, stmt); err != nil {
+		return fmt.Errorf("pgstore: migrate v3 failed: %w\nSQL: %s", err, stmt)
 	}
 	return nil
 }
