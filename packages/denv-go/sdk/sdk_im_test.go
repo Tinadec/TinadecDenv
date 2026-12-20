@@ -93,20 +93,63 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dms/dm_1/messages":
 			hitDMPost.Store(true)
-			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
-				ID:             "msg_dm_1",
-				ConversationID: "dm_1",
-				Seq:            2,
-				SenderID:       "usr_1",
-				BodyText:       "hello dm",
+			// Real server returns DmMessageDto (dm_id + body_json.text)!
+			_ = json.NewEncoder(w).Encode(protocol.DmMessageDto{
+				ID:       "msg_dm_1",
+				DMID:     "dm_1",
+				Seq:      2,
+				SenderID: "usr_1",
+				Kind:     protocol.DmMessageKindText,
+				BodyJSON: map[string]json.RawMessage{"text": json.RawMessage(`"hello dm"`)},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dms/dm_1/messages":
 			hitDMList.Store(true)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"items": []protocol.MessageDto{
-					{ID: "msg_dm_1", ConversationID: "dm_1", Seq: 2, BodyText: "hello dm"},
+				"items": []protocol.DmMessageDto{
+					{
+						ID:       "msg_dm_1",
+						DMID:     "dm_1",
+						Seq:      2,
+						SenderID: "usr_1",
+						Kind:     protocol.DmMessageKindText,
+						BodyJSON: map[string]json.RawMessage{"text": json.RawMessage(`"hello dm"`)},
+					},
 				},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dms":
+			_ = json.NewEncoder(w).Encode(protocol.DmListResponse{
+				Items: []protocol.DmConversationDto{
+					{
+						ID:      "dm_1",
+						Kind:    protocol.DmKindDirect,
+						LastSeq: 2,
+						Members: []protocol.DmMemberDto{
+							{UserID: "usr_1", ReadSeq: 1},
+							{UserID: "usr_2", User: &protocol.UserSummaryDto{ID: "usr_2", Handle: "bob", DisplayName: "Bob Dev"}},
+						},
+						LastMessage: &protocol.DmMessageDto{
+							ID:       "msg_dm_1",
+							DMID:     "dm_1",
+							BodyJSON: map[string]json.RawMessage{"text": json.RawMessage(`"hello dm"`)},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/conversations/cnv_1":
+			_ = json.NewEncoder(w).Encode(protocol.ConversationDto{
+				ID:    "cnv_1",
+				Title: "Renamed Group",
+				Kind:  protocol.ConversationKindGroup,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/inbox":
+			_ = json.NewEncoder(w).Encode(InboxResponse{
+				UnreadCount: 1,
+				Items: []InboxItem{
+					{ItemID: "inb_1", Category: "mentions", ConversationID: "cnv_1", Title: "@你", Preview: "请看 PR"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/inbox/read":
+			_ = json.NewEncoder(w).Encode(map[string]any{"marked_count": 1, "unread_count": 0})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dms/dm_1/read-ack":
 			hitDMReadAck.Store(true)
 			_ = json.NewEncoder(w).Encode(map[string]any{"dm_id": "dm_1", "read_seq": 2})
@@ -165,16 +208,31 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 		t.Fatalf("SendMessage cnv_1 failed: msg=%+v err=%v", msg, err)
 	}
 
-	// Global DM routing (dm_*)
+	// Global DM routing (dm_*) + real DmMessageDto & DmConversationDto decoding
 	dmMsg, err := c.SendMessage(ctx, "dm_1", "hello dm")
-	if err != nil || dmMsg.ID != "msg_dm_1" || !hitDMPost.Load() {
+	if err != nil || dmMsg.ID != "msg_dm_1" || dmMsg.BodyText != "hello dm" || dmMsg.ConversationID != "dm_1" || !hitDMPost.Load() {
 		t.Fatalf("SendMessage dm_1 failed: msg=%+v err=%v hit=%v", dmMsg, err, hitDMPost.Load())
 	}
-	if _, err := c.ListMessages(ctx, "dm_1", 20); err != nil || !hitDMList.Load() {
-		t.Fatalf("ListMessages dm_1 failed: err=%v hit=%v", err, hitDMList.Load())
+	dmMsgs, err := c.ListMessages(ctx, "dm_1", 20)
+	if err != nil || len(dmMsgs) != 1 || dmMsgs[0].BodyText != "hello dm" || !hitDMList.Load() {
+		t.Fatalf("ListMessages dm_1 failed: msgs=%+v err=%v hit=%v", dmMsgs, err, hitDMList.Load())
+	}
+	dms, err := c.ListGlobalDMs(ctx, "usr_1")
+	if err != nil || len(dms) != 1 || dms[0].Title != "Bob Dev" || dms[0].ReadSeq != 1 || dms[0].LastPreviewText == nil || *dms[0].LastPreviewText != "hello dm" {
+		t.Fatalf("ListGlobalDMs failed: dms=%+v err=%v", dms, err)
 	}
 	if err := c.MarkReadAck(ctx, "dm_1", 2); err != nil || !hitDMReadAck.Load() {
 		t.Fatalf("MarkReadAck dm_1 failed: err=%v hit=%v", err, hitDMReadAck.Load())
+	}
+	newTitle := "Renamed Group"
+	if patched, err := c.PatchConversation(ctx, "cnv_1", ConversationPatch{Title: &newTitle}); err != nil || patched.Title != "Renamed Group" {
+		t.Fatalf("PatchConversation failed: %+v %v", patched, err)
+	}
+	if inbox, err := c.ListInbox(ctx, "all", false, 20); err != nil || inbox.UnreadCount != 1 || len(inbox.Items) != 1 {
+		t.Fatalf("ListInbox failed: %+v %v", inbox, err)
+	}
+	if err := c.MarkInboxRead(ctx, nil, true); err != nil {
+		t.Fatalf("MarkInboxRead failed: %v", err)
 	}
 
 	// Edit, Reaction, Pin, Recall, Search, Channel Avatar

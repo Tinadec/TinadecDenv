@@ -68,6 +68,9 @@ type AppModel struct {
 	SearchInput         *ui.Signal[string]
 	MsgSearchInput      *ui.Signal[string]
 	NewGroupTitleInput  *ui.Signal[string]
+	GroupTitleInput     *ui.Signal[string]
+	GroupTopicInput     *ui.Signal[string]
+	ThreadReplyInput    *ui.Signal[string]
 	ChannelNameInput    *ui.Signal[string]
 	ChannelAvatarInput  *ui.Signal[string]
 	JoinSelfHostURL     *ui.Signal[string]
@@ -101,17 +104,22 @@ type AppModel struct {
 	ActiveEntryID      string
 
 	// Live active workspace data
-	Spaces          []sdk.SpaceSummary
-	Conversations   []protocol.ConversationDto
-	ActiveConvID    string
-	Messages        []protocol.MessageDto
-	SearchResults   []protocol.MessageDto
-	ReplyToMessage  *protocol.MessageDto
-	EditingMessage  *protocol.MessageDto
-	WorkThreads     []protocol.WorkThreadDto
-	WorkItems       []protocol.WorkItemDto
-	Members         []sdk.DirectoryMember
-	Agents          []protocol.AgentProfileDto
+	Spaces           []sdk.SpaceSummary
+	Conversations    []protocol.ConversationDto
+	ActiveConvID     string
+	Messages         []protocol.MessageDto
+	SearchResults    []protocol.MessageDto
+	ReplyToMessage   *protocol.MessageDto
+	EditingMessage   *protocol.MessageDto
+	ActiveThreadRoot *protocol.MessageDto
+	ThreadReplies    []protocol.MessageDto
+	InboxItems       []sdk.InboxItem
+	InboxUnreadCount int
+	TypingByConv     map[string]map[string]time.Time
+	WorkThreads      []protocol.WorkThreadDto
+	WorkItems        []protocol.WorkItemDto
+	Members          []sdk.DirectoryMember
+	Agents           []protocol.AgentProfileDto
 }
 
 // NewAppModel constructs an AppModel bound to Tinadec Official Hub.
@@ -170,10 +178,14 @@ func NewAppModel(opts Options) *AppModel {
 		SearchInput:        ui.NewSignal(""),
 		MsgSearchInput:     ui.NewSignal(""),
 		NewGroupTitleInput: ui.NewSignal(""),
+		GroupTitleInput:    ui.NewSignal(""),
+		GroupTopicInput:    ui.NewSignal(""),
+		ThreadReplyInput:   ui.NewSignal(""),
 		ChannelNameInput:   ui.NewSignal(""),
 		ChannelAvatarInput: ui.NewSignal(""),
 		JoinSelfHostURL:    ui.NewSignal(""),
 		JoinSelfHostInvite: ui.NewSignal(""),
+		TypingByConv:       make(map[string]map[string]time.Time),
 		ShellState:         tinadecui.NewShellState("messages"),
 		ThemeMode:          theme,
 		MobileMode:         isMobile,
@@ -279,6 +291,83 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			m.saveStateLocked()
 			m.bumpLocked()
 		})
+	case "conversation.updated", "conversation.created":
+		var wrapped struct {
+			Conversation *protocol.ConversationDto `json:"conversation"`
+		}
+		var conv protocol.ConversationDto
+		if json.Unmarshal(ev.Data, &wrapped) == nil && wrapped.Conversation != nil && wrapped.Conversation.ID != "" {
+			conv = *wrapped.Conversation
+		} else if json.Unmarshal(ev.Data, &conv) != nil || conv.ID == "" {
+			return
+		}
+		m.post(func() {
+			found := false
+			for i := range m.Conversations {
+				if m.Conversations[i].ID == conv.ID {
+					m.Conversations[i].Title = conv.Title
+					if conv.LastSeq > m.Conversations[i].LastSeq {
+						m.Conversations[i].LastSeq = conv.LastSeq
+					}
+					if conv.LastPreviewText != nil {
+						m.Conversations[i].LastPreviewText = conv.LastPreviewText
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				m.Conversations = append([]protocol.ConversationDto{conv}, m.Conversations...)
+			}
+			m.bumpLocked()
+		})
+	case protocol.WireOpSignalTyping, protocol.WireOpTypingUpdate:
+		var tp struct {
+			ConversationID string `json:"conversation_id"`
+			UserID         string `json:"user_id"`
+			Typing         *bool  `json:"typing,omitempty"`
+		}
+		if json.Unmarshal(ev.Data, &tp) == nil && tp.ConversationID != "" && tp.UserID != "" {
+			if m.SelfUser != nil && tp.UserID == m.SelfUser.ID {
+				return
+			}
+			isTyping := tp.Typing == nil || *tp.Typing
+			m.post(func() {
+				if m.TypingByConv == nil {
+					m.TypingByConv = make(map[string]map[string]time.Time)
+				}
+				if m.TypingByConv[tp.ConversationID] == nil {
+					m.TypingByConv[tp.ConversationID] = make(map[string]time.Time)
+				}
+				if isTyping {
+					m.TypingByConv[tp.ConversationID][tp.UserID] = time.Now().Add(5 * time.Second)
+				} else {
+					delete(m.TypingByConv[tp.ConversationID], tp.UserID)
+				}
+				m.bumpLocked()
+			})
+		}
+	case protocol.WireOpSignalPresence:
+		var pr struct {
+			UserID string `json:"user_id"`
+			Status string `json:"status"`
+			Online *bool  `json:"online,omitempty"`
+		}
+		if json.Unmarshal(ev.Data, &pr) == nil && pr.UserID != "" {
+			online := pr.Status == "online"
+			if pr.Online != nil {
+				online = *pr.Online
+			}
+			m.post(func() {
+				for i := range m.Members {
+					if m.Members[i].UserID == pr.UserID {
+						m.Members[i].Online = online
+						break
+					}
+				}
+				m.bumpLocked()
+			})
+		}
 	case protocol.WireOpReadACKSync:
 		var syncPayload struct {
 			ConversationID string `json:"conversation_id"`
@@ -738,7 +827,12 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 	chanResp, _ := m.activeClient.GetChannel(ctx)
 	spaces, _ := m.activeClient.ListSpaces(ctx)
 	convs, convErr := m.activeClient.ListConversations(ctx)
-	dms, _ := m.activeClient.ListGlobalDMs(ctx)
+	selfID := ""
+	if m.SelfUser != nil {
+		selfID = m.SelfUser.ID
+	}
+	dms, _ := m.activeClient.ListGlobalDMs(ctx, selfID)
+	inboxResp, _ := m.activeClient.ListInbox(ctx, "all", false, 30)
 	members, _ := m.activeClient.ListDirectoryMembers(ctx, "")
 	agents, _ := m.activeClient.ListAgents(ctx)
 	workViews, _ := m.activeClient.QueryWorkViews(ctx)
@@ -805,6 +899,10 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 		}
 		if workViews != nil {
 			m.WorkItems = workViews.Items
+		}
+		if inboxResp != nil {
+			m.InboxItems = inboxResp.Items
+			m.InboxUnreadCount = inboxResp.UnreadCount
 		}
 		if m.ActiveConvID == "" && len(m.Conversations) > 0 {
 			m.ActiveConvID = m.Conversations[0].ID
@@ -907,7 +1005,12 @@ func (m *AppModel) RefreshBoardAsync() {
 func (m *AppModel) SelectConversation(convID string) {
 	m.ActiveConvID = convID
 	m.StageMode = "chat"
+	m.ActiveThreadRoot = nil
+	m.ThreadReplies = nil
 	m.ShellState.SelectSection("messages")
+	if conv := m.ActiveConversation(); conv != nil {
+		m.GroupTitleInput.Set(conv.Title)
+	}
 	if m.MobileMode {
 		m.MobileTab = "messages"
 		m.MobileInChat = true
@@ -915,6 +1018,251 @@ func (m *AppModel) SelectConversation(convID string) {
 	m.saveStateLocked()
 	m.bumpLocked()
 	m.RefreshActiveMessagesAsync()
+}
+
+// OpenThreadSync loads the thread for rootMsg and opens the Thread panel.
+func (m *AppModel) OpenThreadSync(ctx context.Context, rootMsg protocol.MessageDto) error {
+	resp, err := m.activeClient.GetThread(ctx, rootMsg.ConversationID, rootMsg.ID, 50)
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "加载话题失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	m.post(func() {
+		cp := rootMsg
+		if resp != nil && resp.RootMessage.ID != "" {
+			cp = resp.RootMessage
+		}
+		m.ActiveThreadRoot = &cp
+		if resp != nil {
+			m.ThreadReplies = resp.Replies
+		} else {
+			m.ThreadReplies = nil
+		}
+		if !m.MobileMode {
+			m.ShellState.InspectorOpen = true
+		}
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// OpenThreadAsync opens a message thread in background.
+func (m *AppModel) OpenThreadAsync(rootMsg protocol.MessageDto) {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.OpenThreadSync(ctx, rootMsg)
+	}()
+}
+
+// CloseThread closes the active thread view.
+func (m *AppModel) CloseThread() {
+	m.ActiveThreadRoot = nil
+	m.ThreadReplies = nil
+	m.ThreadReplyInput.Set("")
+	m.bumpLocked()
+}
+
+// SendThreadReplySync posts ThreadReplyInput as a reply inside the active thread.
+func (m *AppModel) SendThreadReplySync(ctx context.Context) error {
+	if m.ActiveThreadRoot == nil {
+		return nil
+	}
+	text := strings.TrimSpace(m.ThreadReplyInput.Peek())
+	if text == "" {
+		return nil
+	}
+	root := *m.ActiveThreadRoot
+	msg, err := m.activeClient.SendMessageWithOptions(ctx, root.ConversationID, sdk.SendMessageOptions{
+		BodyText:     text,
+		ThreadRootID: root.ID,
+		ReplyToID:    root.ID,
+	})
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "发送话题回复失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	m.post(func() {
+		m.ThreadReplyInput.Set("")
+		m.ErrorMessage = ""
+		if msg != nil {
+			m.ThreadReplies = append(m.ThreadReplies, *msg)
+		}
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// SendThreadReplyAsync sends a thread reply in background.
+func (m *AppModel) SendThreadReplyAsync() {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.SendThreadReplySync(ctx)
+	}()
+}
+
+// SaveGroupSettingsSync updates the active group's title and announcement/topic via PATCH /api/v1/conversations/{id}.
+func (m *AppModel) SaveGroupSettingsSync(ctx context.Context) error {
+	conv := m.ActiveConversation()
+	if conv == nil || strings.HasPrefix(conv.ID, "dm_") {
+		return nil
+	}
+	title := strings.TrimSpace(m.GroupTitleInput.Peek())
+	topic := strings.TrimSpace(m.GroupTopicInput.Peek())
+	patch := sdk.ConversationPatch{}
+	if title != "" {
+		patch.Title = &title
+	}
+	if topic != "" {
+		patch.Topic = &topic
+	}
+	updated, err := m.activeClient.PatchConversation(ctx, conv.ID, patch)
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "保存群设置失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	m.post(func() {
+		if updated != nil && updated.ID != "" {
+			for i := range m.Conversations {
+				if m.Conversations[i].ID == updated.ID {
+					m.Conversations[i].Title = updated.Title
+					break
+				}
+			}
+		}
+		m.ErrorMessage = ""
+		m.StatusMessage = "群名称与公告已全端实时同步"
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// SaveGroupSettingsAsync saves group settings in background.
+func (m *AppModel) SaveGroupSettingsAsync() {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.SaveGroupSettingsSync(ctx)
+	}()
+}
+
+// RefreshInboxSync reloads actionable mentions/replies/approvals from GET /api/v1/inbox.
+func (m *AppModel) RefreshInboxSync(ctx context.Context) error {
+	resp, err := m.activeClient.ListInbox(ctx, "all", false, 30)
+	if err != nil {
+		return err
+	}
+	m.post(func() {
+		if resp != nil {
+			m.InboxItems = resp.Items
+			m.InboxUnreadCount = resp.UnreadCount
+		}
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// RefreshInboxAsync reloads inbox in background.
+func (m *AppModel) RefreshInboxAsync() {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.RefreshInboxSync(ctx)
+	}()
+}
+
+// MarkAllInboxReadSync marks all inbox notifications as read.
+func (m *AppModel) MarkAllInboxReadSync(ctx context.Context) error {
+	if err := m.activeClient.MarkInboxRead(ctx, nil, true); err != nil {
+		return err
+	}
+	m.post(func() {
+		for i := range m.InboxItems {
+			m.InboxItems[i].Read = true
+		}
+		m.InboxUnreadCount = 0
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// MarkAllInboxReadAsync marks all inbox items read in background.
+func (m *AppModel) MarkAllInboxReadAsync() {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.MarkAllInboxReadSync(ctx)
+	}()
+}
+
+// ActiveTypingLabel returns a formatted typing indicator for the active conversation.
+func (m *AppModel) ActiveTypingLabel() string {
+	if m.ActiveConvID == "" || m.TypingByConv == nil {
+		return ""
+	}
+	users := m.TypingByConv[m.ActiveConvID]
+	if len(users) == 0 {
+		return ""
+	}
+	now := time.Now()
+	names := make([]string, 0, len(users))
+	for uid, exp := range users {
+		if now.Before(exp) {
+			names = append(names, m.AuthorDisplayName(uid))
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	return strings.Join(names, "、") + " 正在输入…"
+}
+
+// AttachmentSummary describes an attachment stored inside msg.PayloadJSON["attachments"].
+type AttachmentSummary struct {
+	Name string
+	Mime string
+}
+
+// MessageAttachments extracts file/image attachment badges from msg.PayloadJSON["attachments"].
+func MessageAttachments(msg protocol.MessageDto) []AttachmentSummary {
+	if msg.PayloadJSON == nil {
+		return nil
+	}
+	raw, ok := msg.PayloadJSON["attachments"]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var list []struct {
+		FileName string `json:"file_name"`
+		Name     string `json:"name"`
+		MimeType string `json:"mime_type"`
+	}
+	if json.Unmarshal(raw, &list) != nil {
+		return nil
+	}
+	out := make([]AttachmentSummary, 0, len(list))
+	for _, a := range list {
+		name := strings.TrimSpace(a.FileName)
+		if name == "" {
+			name = strings.TrimSpace(a.Name)
+		}
+		if name == "" {
+			name = "附件"
+		}
+		out = append(out, AttachmentSummary{Name: name, Mime: a.MimeType})
+	}
+	return out
 }
 
 // SendMessageSync posts ComposerInput to the active conversation (supporting reply quote and inline edit).
@@ -1337,7 +1685,11 @@ func (m *AppModel) AdvanceWorkItemAsync(itemID string, next protocol.WorkItemSta
 
 // StartDirectDMSync creates/opens a DM with targetUserID.
 func (m *AppModel) StartDirectDMSync(ctx context.Context, targetUserID string) error {
-	conv, err := m.activeClient.CreateDirectDM(ctx, targetUserID)
+	selfID := ""
+	if m.SelfUser != nil {
+		selfID = m.SelfUser.ID
+	}
+	conv, err := m.activeClient.CreateDirectDM(ctx, targetUserID, selfID)
 	if err != nil {
 		m.post(func() {
 			m.ErrorMessage = err.Error()

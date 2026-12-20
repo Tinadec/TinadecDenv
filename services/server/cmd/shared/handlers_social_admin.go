@@ -1311,6 +1311,11 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		if s.hub != nil {
+			s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.updated", map[string]any{
+				"conversation": updated,
+			})
+		}
 		WriteJSON(w, http.StatusOK, updated)
 	}))
 

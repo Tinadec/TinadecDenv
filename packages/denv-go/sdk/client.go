@@ -567,15 +567,169 @@ func parseAPIError(status int, raw []byte) error {
 	}
 }
 
-// ListGlobalDMs fetches global direct message conversations (dm_*) from GET /api/v1/dms.
-func (c *Client) ListGlobalDMs(ctx context.Context) ([]protocol.ConversationDto, error) {
-	var res struct {
-		Items []protocol.ConversationDto `json:"items"`
+// ConversationPatch carries mutable fields for PATCH /api/v1/conversations/{id}.
+type ConversationPatch struct {
+	Title       *string `json:"title,omitempty"`
+	Topic       *string `json:"topic,omitempty"`
+	Description *string `json:"description,omitempty"`
+	AvatarURL   *string `json:"avatar_url,omitempty"`
+	Archived    *bool   `json:"archived,omitempty"`
+}
+
+// InboxItem mirrors GET /api/v1/inbox items.
+type InboxItem struct {
+	ItemID            string `json:"item_id"`
+	SourceType        string `json:"source_type"`
+	SourceID          string `json:"source_id"`
+	Category          string `json:"category"`
+	ChannelID         string `json:"channel_id"`
+	ConversationID    string `json:"conversation_id,omitempty"`
+	ConversationTitle string `json:"conversation_title,omitempty"`
+	MessageID         string `json:"message_id,omitempty"`
+	MessageSeq        int64  `json:"message_seq,omitempty"`
+	Title             string `json:"title"`
+	Preview           string `json:"preview"`
+	ActorID           string `json:"actor_id,omitempty"`
+	ActorName         string `json:"actor_name,omitempty"`
+	Read              bool   `json:"read"`
+	CreatedAt         int64  `json:"created_at"`
+}
+
+// InboxResponse mirrors GET /api/v1/inbox.
+type InboxResponse struct {
+	Items            []InboxItem    `json:"items"`
+	UnreadCount      int            `json:"unread_count"`
+	CountsByCategory map[string]int `json:"counts_by_category,omitempty"`
+	NextCursor       string         `json:"next_cursor,omitempty"`
+}
+
+func extractDMBodyText(bodyJSON map[string]json.RawMessage) string {
+	for _, key := range []string{"text", "body"} {
+		if raw, ok := bodyJSON[key]; ok && len(raw) > 0 {
+			var s string
+			if json.Unmarshal(raw, &s) == nil && s != "" {
+				return s
+			}
+		}
 	}
+	return ""
+}
+
+func dmMessageToMessageDto(dm protocol.DmMessageDto, fallbackConvID string) protocol.MessageDto {
+	convID := dm.DMID
+	if convID == "" {
+		convID = fallbackConvID
+	}
+	return protocol.MessageDto{
+		ID:             dm.ID,
+		ConversationID: convID,
+		Seq:            dm.Seq,
+		SenderKind:     protocol.MessageSenderKindUser,
+		SenderID:       dm.SenderID,
+		ClientMsgID:    dm.ClientMsgID,
+		Kind:           protocol.MessageKind(dm.Kind),
+		BodyText:       extractDMBodyText(dm.BodyJSON),
+		PayloadJSON:    dm.BodyJSON,
+		CreatedAt:      dm.CreatedAt,
+		EditedAt:       dm.EditedAt,
+		RecalledAt:     dm.RecalledAt,
+	}
+}
+
+func dmConversationToConversationDto(dm protocol.DmConversationDto, selfUserID string) protocol.ConversationDto {
+	title := ""
+	var readSeq int64
+	for _, mem := range dm.Members {
+		if selfUserID != "" && mem.UserID == selfUserID {
+			readSeq = mem.ReadSeq
+			continue
+		}
+		if title == "" {
+			if mem.User != nil && strings.TrimSpace(mem.User.DisplayName) != "" {
+				title = mem.User.DisplayName
+			} else if mem.User != nil && strings.TrimSpace(mem.User.Handle) != "" {
+				title = "@" + mem.User.Handle
+			} else if mem.UserID != "" {
+				title = mem.UserID
+			}
+		}
+	}
+	if title == "" {
+		title = "私信会话"
+	}
+	var preview *string
+	if dm.LastMessage != nil {
+		if t := extractDMBodyText(dm.LastMessage.BodyJSON); t != "" {
+			preview = &t
+		}
+	}
+	return protocol.ConversationDto{
+		ID:              dm.ID,
+		Kind:            protocol.ConversationKindMemberDM,
+		Visibility:      protocol.ConversationVisibilityPrivate,
+		Title:           title,
+		LastSeq:         dm.LastSeq,
+		ReadSeq:         readSeq,
+		LastPreviewText: preview,
+		CreatedAt:       dm.CreatedAt,
+		UpdatedAt:       dm.UpdatedAt,
+	}
+}
+
+// ListGlobalDMs fetches global direct message conversations (dm_*) from GET /api/v1/dms
+// and converts them into ConversationDto entries suitable for unified IM lists.
+func (c *Client) ListGlobalDMs(ctx context.Context, selfUserID ...string) ([]protocol.ConversationDto, error) {
+	selfID := ""
+	if len(selfUserID) > 0 {
+		selfID = strings.TrimSpace(selfUserID[0])
+	}
+	var res protocol.DmListResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/dms", true, nil, &res); err != nil {
 		return nil, err
 	}
-	return res.Items, nil
+	out := make([]protocol.ConversationDto, 0, len(res.Items))
+	for _, dm := range res.Items {
+		out = append(out, dmConversationToConversationDto(dm, selfID))
+	}
+	return out, nil
+}
+
+// PatchConversation updates a conversation's title, topic/announcement, avatar, or archived state.
+func (c *Client) PatchConversation(ctx context.Context, conversationID string, patch ConversationPatch) (*protocol.ConversationDto, error) {
+	path := fmt.Sprintf("/api/v1/conversations/%s", url.PathEscape(conversationID))
+	var res protocol.ConversationDto
+	if err := c.doJSON(ctx, http.MethodPatch, path, true, patch, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// ListInbox fetches actionable mentions, replies, and approvals from GET /api/v1/inbox.
+func (c *Client) ListInbox(ctx context.Context, filter string, unreadOnly bool, limit int) (*InboxResponse, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	q := url.Values{}
+	q.Set("limit", fmt.Sprintf("%d", limit))
+	if strings.TrimSpace(filter) != "" {
+		q.Set("filter", strings.TrimSpace(filter))
+	}
+	if unreadOnly {
+		q.Set("unread_only", "1")
+	}
+	var res InboxResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/inbox?"+q.Encode(), true, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// MarkInboxRead marks specific inbox items (or all items) as read via POST /api/v1/inbox/read.
+func (c *Client) MarkInboxRead(ctx context.Context, itemIDs []string, markAll bool) error {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/inbox/read", true, map[string]any{
+		"item_ids": itemIDs,
+		"mark_all": markAll,
+	}, nil)
 }
 
 // CreateConversation creates a new channel group or room conversation.
@@ -608,13 +762,38 @@ func (c *Client) ListMessagesAfterSeq(ctx context.Context, conversationID string
 	if limit <= 0 {
 		limit = 50
 	}
+	isDM := strings.HasPrefix(conversationID, "dm_")
 	prefix := "/api/v1/conversations/"
-	if strings.HasPrefix(conversationID, "dm_") {
+	if isDM {
 		prefix = "/api/v1/dms/"
 	}
 	path := fmt.Sprintf("%s%s/messages?limit=%d", prefix, url.PathEscape(conversationID), limit)
 	if afterSeq > 0 {
 		path += fmt.Sprintf("&after_seq=%d", afterSeq)
+	}
+	if isDM {
+		var raw struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		if err := c.doJSON(ctx, http.MethodGet, path, true, nil, &raw); err != nil {
+			return nil, err
+		}
+		out := make([]protocol.MessageDto, 0, len(raw.Items))
+		for _, item := range raw.Items {
+			var dm protocol.DmMessageDto
+			if json.Unmarshal(item, &dm) == nil && dm.ID != "" && (dm.DMID != "" || len(dm.BodyJSON) > 0) {
+				out = append(out, dmMessageToMessageDto(dm, conversationID))
+				continue
+			}
+			var msg protocol.MessageDto
+			if json.Unmarshal(item, &msg) == nil && msg.ID != "" {
+				if msg.ConversationID == "" {
+					msg.ConversationID = conversationID
+				}
+				out = append(out, msg)
+			}
+		}
+		return out, nil
 	}
 	var res struct {
 		Items []protocol.MessageDto `json:"items"`
@@ -665,9 +844,21 @@ func (c *Client) SendMessageWithOptions(ctx context.Context, conversationID stri
 		return nil, err
 	}
 
-	// Real server returns top-level MessageDto directly; support wrapped {message: ...} as fallback.
+	// Real DM endpoint returns DmMessageDto (dm_id + body_json.text).
+	if isDM {
+		var dm protocol.DmMessageDto
+		if err := json.Unmarshal(raw, &dm); err == nil && dm.ID != "" && (dm.DMID != "" || len(dm.BodyJSON) > 0) {
+			converted := dmMessageToMessageDto(dm, conversationID)
+			return &converted, nil
+		}
+	}
+
+	// Real channel endpoint returns top-level MessageDto directly; support wrapped {message: ...} as fallback.
 	var direct protocol.MessageDto
 	if err := json.Unmarshal(raw, &direct); err == nil && direct.ID != "" {
+		if direct.ConversationID == "" {
+			direct.ConversationID = conversationID
+		}
 		return &direct, nil
 	}
 	var wrapped struct {
@@ -827,14 +1018,27 @@ func (c *Client) ListAgents(ctx context.Context) ([]protocol.AgentProfileDto, er
 }
 
 // CreateDirectDM creates or returns an existing direct message conversation with targetUserID.
-func (c *Client) CreateDirectDM(ctx context.Context, targetUserID string) (*protocol.ConversationDto, error) {
+func (c *Client) CreateDirectDM(ctx context.Context, targetUserID string, selfUserID ...string) (*protocol.ConversationDto, error) {
+	selfID := ""
+	if len(selfUserID) > 0 {
+		selfID = strings.TrimSpace(selfUserID[0])
+	}
 	body := map[string]any{
 		"kind":            "direct",
 		"member_user_ids": []string{targetUserID},
 		"target_user_id":  targetUserID,
 	}
+	var raw json.RawMessage
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/dms", true, body, &raw); err != nil {
+		return nil, err
+	}
+	var dm protocol.DmConversationDto
+	if json.Unmarshal(raw, &dm) == nil && dm.ID != "" && len(dm.Members) > 0 {
+		conv := dmConversationToConversationDto(dm, selfID)
+		return &conv, nil
+	}
 	var res protocol.ConversationDto
-	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/dms", true, body, &res); err != nil {
+	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil

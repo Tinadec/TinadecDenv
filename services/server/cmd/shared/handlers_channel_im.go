@@ -515,9 +515,19 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 				}
 			}
 			if detail, dErr := s.getConversationDetail(r.Context(), cctx.ChannelID, dto.ID, cctx.Principal.UserID); dErr == nil {
+				if s.hub != nil {
+					s.hub.BroadcastConversationSignal(cctx.ChannelID, dto.ID, "conversation.created", map[string]any{
+						"conversation": detail,
+					})
+				}
 				WriteJSON(w, http.StatusCreated, detail)
 				return
 			}
+		}
+		if s.hub != nil {
+			s.hub.BroadcastConversationSignal(cctx.ChannelID, dto.ID, "conversation.created", map[string]any{
+				"conversation": dto,
+			})
 		}
 		WriteJSON(w, http.StatusCreated, dto)
 	}))

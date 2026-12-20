@@ -3221,6 +3221,32 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         applyChannelDtoUpdate(raw as unknown as ChannelDto)
       }
     }),
+    onWireEvent('conversation.updated', (_op, data) => {
+      if (!isRecord(data)) return
+      const raw = isRecord(data.conversation) ? data.conversation : data
+      if (typeof raw.id !== 'string') return
+      const conv = raw as unknown as ConversationDetailDto
+      if (conv.archived) {
+        conversations.value = conversations.value.filter((c) => c.id !== conv.id)
+        return
+      }
+      const idx = conversations.value.findIndex((c) => c.id === conv.id)
+      if (idx >= 0) {
+        conversations.value[idx] = { ...conversations.value[idx], ...conv }
+      } else {
+        conversations.value = [conv, ...conversations.value]
+      }
+    }),
+    onWireEvent('conversation.created', (_op, data) => {
+      if (!isRecord(data)) return
+      const raw = isRecord(data.conversation) ? data.conversation : data
+      if (typeof raw.id !== 'string') return
+      const conv = raw as unknown as ConversationDetailDto
+      if (conv.archived) return
+      if (!conversations.value.some((c) => c.id === conv.id)) {
+        conversations.value = [conv, ...conversations.value]
+      }
+    }),
     onWireEvent(WireOp.NodeManifestSync, (op, data) => handleNodeBusRealtimeEvent(op, data)),
     onWireEvent(WireOp.SessionDelta, (op, data) => handleNodeBusRealtimeEvent(op, data)),
     onWireEvent(WireOp.SessionProgress, (op, data) => handleNodeBusRealtimeEvent(op, data)),

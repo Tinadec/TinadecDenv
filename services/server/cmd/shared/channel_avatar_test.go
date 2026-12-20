@@ -350,4 +350,62 @@ func TestChannelAvatarUploadPermissionsRetrievalAndWSBroadcast(t *testing.T) {
 	if !gotChannelUpdated {
 		t.Fatal("did not receive real-time WS channel.updated event with new avatar_url")
 	}
+
+	// 9. Verify PATCH /api/v1/conversations/{id} broadcasts real-time conversation.updated to online member
+	code, convsBody := doAvatarJSONReq(t, http.MethodGet, ts.URL+"/api/v1/conversations", ownerTok, nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/conversations failed: %d %s", code, string(convsBody))
+	}
+	var convsResp struct {
+		Items []protocol.ConversationDto `json:"items"`
+	}
+	_ = json.Unmarshal(convsBody, &convsResp)
+	if len(convsResp.Items) == 0 {
+		t.Fatal("expected at least 1 default conversation")
+	}
+	convID := convsResp.Items[0].ID
+	code, patchConvBody := doAvatarJSONReq(t, http.MethodPatch, ts.URL+"/api/v1/conversations/"+convID, ownerTok, map[string]any{
+		"title": "核心协作主群",
+		"topic": "全端实时同步公告",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/conversations/%s failed: %d %s", convID, code, string(patchConvBody))
+	}
+
+	gotConvUpdated := false
+	deadline2 := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline2) {
+		rCtx, rCancel := context.WithDeadline(ctx, deadline2)
+		_, msgBytes, rErr := wsConn.Read(rCtx)
+		rCancel()
+		if rErr != nil {
+			t.Fatalf("reading WS for conversation.updated: %v", rErr)
+		}
+		f, dErr := protocol.DecodeFrame(msgBytes)
+		if dErr != nil {
+			continue
+		}
+		env, eErr := protocol.DecodeEnvelope(f.Payload)
+		if eErr != nil {
+			continue
+		}
+		if env.Op == "conversation.updated" {
+			var payload struct {
+				Conversation struct {
+					ID    string `json:"id"`
+					Title string `json:"title"`
+					Topic string `json:"topic"`
+				} `json:"conversation"`
+			}
+			if json.Unmarshal(env.Data, &payload) == nil &&
+				payload.Conversation.ID == convID &&
+				payload.Conversation.Title == "核心协作主群" {
+				gotConvUpdated = true
+				break
+			}
+		}
+	}
+	if !gotConvUpdated {
+		t.Fatal("did not receive real-time WS conversation.updated event after PATCH /api/v1/conversations/{id}")
+	}
 }

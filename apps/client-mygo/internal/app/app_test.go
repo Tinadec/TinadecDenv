@@ -145,6 +145,28 @@ func startMockOfficialAndSelfHost(t *testing.T) (officialSrv *httptest.Server, s
 				"body_text":       "",
 				"payload_json":    map[string]any{"recalled": true},
 			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/conversations/cnv_eng":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "cnv_eng",
+				"title": req["title"],
+				"kind":  "group",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/conversations/cnv_eng/threads/msg_1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"root_message": map[string]any{"id": "msg_1", "conversation_id": "cnv_eng", "seq": 1, "sender_id": "usr_ada", "body_text": "你好 TinadecDenv"},
+				"replies":      []any{},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/inbox":
+			_ = json.NewEncoder(w).Encode(sdk.InboxResponse{
+				UnreadCount: 1,
+				Items: []sdk.InboxItem{
+					{ItemID: "inb_1", Category: "mentions", ConversationID: "cnv_eng", Title: "@Ada 提及了你", Preview: "检查看板"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/inbox/read":
+			_ = json.NewEncoder(w).Encode(map[string]any{"marked_count": 1, "unread_count": 0})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/search":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"messages": []map[string]any{
@@ -303,6 +325,28 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	m.ChannelAvatarInput.Set("https://cdn.example.com/hq-icon.png")
 	if err := m.SaveChannelProfileSync(context.Background()); err != nil || m.ActiveChannelAvatarURL() != "https://cdn.example.com/hq-icon.png" {
 		t.Fatalf("SaveChannelProfileSync failed: err=%v avatar=%q", err, m.ActiveChannelAvatarURL())
+	}
+	// 2c. Thread drawer + Inbox + Group rename + Typing indicator
+	if err := m.OpenThreadSync(context.Background(), m.Messages[0]); err != nil || m.ActiveThreadRoot == nil {
+		t.Fatalf("OpenThreadSync failed: %v", err)
+	}
+	m.ThreadReplyInput.Set("话题内回复")
+	if err := m.SendThreadReplySync(context.Background()); err != nil || len(m.ThreadReplies) != 1 {
+		t.Fatalf("SendThreadReplySync failed: err=%v replies=%d", err, len(m.ThreadReplies))
+	}
+	tt.Frame()
+	m.CloseThread()
+	m.GroupTitleInput.Set("官方云协作群 Pro")
+	if err := m.SaveGroupSettingsSync(context.Background()); err != nil || m.ActiveConversation().Title != "官方云协作群 Pro" {
+		t.Fatalf("SaveGroupSettingsSync failed: %v", err)
+	}
+	m.ShellState.SelectSection("inbox")
+	if err := m.RefreshInboxSync(context.Background()); err != nil || m.InboxUnreadCount != 1 {
+		t.Fatalf("RefreshInboxSync failed: err=%v unread=%d", err, m.InboxUnreadCount)
+	}
+	tt.Frame()
+	if err := m.MarkAllInboxReadSync(context.Background()); err != nil || m.InboxUnreadCount != 0 {
+		t.Fatalf("MarkAllInboxReadSync failed: err=%v unread=%d", err, m.InboxUnreadCount)
 	}
 	tt.Frame()
 
