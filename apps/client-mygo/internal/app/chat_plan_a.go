@@ -13,14 +13,13 @@ import (
 )
 
 // renderChatStagePlanA renders the Plan A (Feishu / Slack / Discord / Hifox) chat stream
-// and multiline composer:
-//   - Unified left-aligned high-density message stream with 5-minute same-author grouping
-//   - Calendar date dividers ("今天" / "昨天" / "12月20日")
-//   - Zero permanent button clutter: Hover floating action pill + native Right-Click ContextMenu
-//   - Real ui.Image avatars & inline image thumbnails (click -> Lightbox)
-//   - Inline Hifox HITL approval cards (Approve / Deny right in the stream)
-//   - Inline optimistic delivery state ("发送中…" / "发送失败 [重试] [删除]")
-//   - Drag-and-drop file upload + native OS file picker + multiline ui.TextArea (Enter send, Shift+Enter newline)
+// inside Tinadec's authentic Floating Island + Borderless Tonal Card + 120fps GPU Spring Motion system:
+//   - Immersive Canvas message stream with 5-minute same-author grouping & floating Date Pills
+//   - Zero permanent button clutter & zero signal rebuilds on hover: uses native MyGo Group() + GroupHover()
+//     + tinadecui.SpringMicro to smoothly glide in the floating island action pill at 120fps!
+//   - Native Right-Click ContextMenu on every message row
+//   - Real ui.Image avatars & rounded hover-lifting inline image cards (click -> Apple-style LightboxOverlay)
+//   - Borderless tonal Island cards for inline Hifox HITL approvals & floating Island multiline Composer
 func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv *protocol.ConversationDto, isMobile bool) {
 	chatStage := ui.Column().
 		Style(
@@ -30,7 +29,6 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 			style.Position(style.Relative),
 		)
 
-	// Whole chat area accepts native drag-and-drop files from Explorer/Finder.
 	if conv != nil && !sdk.IsGlobalDMID(conv.ID) {
 		chatStage.
 			OnFileDragOver(func(over bool) {
@@ -43,26 +41,32 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 	}
 
 	chatStage.Children(func() {
-		// Drag-and-drop visual overlay cue
+		// Animated Floating Drag-and-Drop Dropzone Island
 		ui.DynamicOn(m.DragOverChat.Get, func(over bool) {
 			if !over {
 				return
 			}
-			ui.Row().Style(
+			ui.Column().Style(
 				style.Width(style.Fill),
-				style.Padding(tinadecui.Space(2), tinadecui.Space(4)),
-				style.Justify(style.Center),
-				style.Align(style.Center),
-				style.Background(t.Raised),
-				style.BorderWidth(0, 0, 1, 0),
-				style.BorderColor(t.TextPrimary),
+				style.Padding(tinadecui.Space(2), tinadecui.Space(4), 0),
 				style.Shrink(0),
+				style.Enter(style.Opacity(0), style.Y(-8), style.Scale(0.97)),
+				style.Exit(style.Opacity(0), style.Y(-6), style.Scale(0.98)),
+				ui.Animate(&ui.Transition{Animation: tinadecui.SpringSnappy, Opacity: true, Pose: true}),
 			).Children(func() {
-				ui.Text("松开鼠标即可上传图片或文件到当前会话").Style(
-					style.FontSize(12.5),
-					style.FontWeight(style.Semibold),
-					style.TextColor(t.TextPrimary),
-				)
+				tinadecui.IslandWith(c, tinadecui.IslandOptions{
+					Padding:    tinadecui.Space(2) + 2,
+					Radius:     tinadecui.RadiusIsland,
+					Background: t.Panel,
+				}, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Justify(style.Center), style.Align(style.Center)).Children(func() {
+						ui.Text("松开鼠标即可上传图片或文件到当前会话").Style(
+							style.FontSize(12.5),
+							style.FontWeight(style.Semibold),
+							style.TextColor(t.TextPrimary),
+						)
+					})
+				}).Style(style.Width(style.Fill))
 			})
 		})
 
@@ -71,8 +75,8 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 			ui.DynamicOn(m.TimelineRev.Get, func(int) {
 				ui.Column().Style(
 					style.Width(style.Fill),
-					style.Padding(tinadecui.Space(3), tinadecui.Space(2), tinadecui.Space(4)),
-					style.Gap(1),
+					style.Padding(tinadecui.Space(3), tinadecui.Space(3), tinadecui.Space(4)),
+					style.Gap(2),
 				).Children(func() {
 					if conv == nil {
 						tinadecui.EmptyState(c, tinadecui.EmptyStateProps{
@@ -95,7 +99,7 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 					for idx, msg := range m.Messages {
 						curDay := calendarDayKey(msg.CreatedAt)
 						if curDay != "" && curDay != prevDay {
-							m.renderDateDividerPlanA(t, formatDateDividerLabel(msg.CreatedAt))
+							m.renderDateDividerPlanA(c, t, formatDateDividerLabel(msg.CreatedAt))
 							prevDay = curDay
 						}
 						grouped := idx > 0 && shouldGroupWithPrev(m.Messages[idx-1], msg)
@@ -105,35 +109,31 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 			})
 		})
 
-		// Professional Multiline Composer Bar (stays mounted while messages stream in!)
+		// Floating Island Multiline Composer (stays mounted while messages stream in!)
 		if conv != nil {
 			m.renderComposerPlanA(c, t, conv)
 		}
 	})
 }
 
-func (m *AppModel) renderDateDividerPlanA(t tinadecui.Tokens, label string) {
+func (m *AppModel) renderDateDividerPlanA(c *ui.Context, t tinadecui.Tokens, label string) {
 	ui.Row().Style(
 		style.Width(style.Fill),
-		style.Padding(tinadecui.Space(2)+2, tinadecui.Space(4), tinadecui.Space(1)+2),
+		style.Padding(tinadecui.Space(3), tinadecui.Space(4), tinadecui.Space(2)),
 		style.Align(style.Center),
-		style.Gap(tinadecui.Space(3)),
+		style.Justify(style.Center),
 	).Children(func() {
-		ui.Box().Style(style.Grow(1), style.Height(1), style.Background(t.BorderMuted))
-		ui.Box().Style(
-			style.Padding(2, 10),
-			style.Radius(tinadecui.RadiusPill),
-			style.Background(t.Panel),
-			style.BorderWidth(1),
-			style.BorderColor(t.BorderCard),
-		).Children(func() {
+		tinadecui.IslandWith(c, tinadecui.IslandOptions{
+			Radius:     tinadecui.RadiusPill,
+			Background: t.Panel,
+		}, func() {
 			ui.Text(label).Style(
+				style.Padding(3, 12),
 				style.FontSize(11),
 				style.FontWeight(style.Medium),
 				style.TextColor(t.TextMuted),
 			)
 		})
-		ui.Box().Style(style.Grow(1), style.Height(1), style.Background(t.BorderMuted))
 	})
 }
 
@@ -150,31 +150,34 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 	clockStr := formatMessageClock(msg.CreatedAt)
 	approvalCard := extractInlineApprovalCard(msg)
 
-	topPad := float32(6)
+	topPad := float32(8)
 	if grouped {
-		topPad = 2
+		topPad = 3
 	}
 
+	// Native MyGo Group() + Hover + Enter micro-animation (ZERO Go signal rebuilds on hover!)
 	row := ui.Row().
+		Key("msg-"+msg.ID).
+		Group().
 		Style(
 			style.Width(style.Fill),
-			style.Padding(topPad, tinadecui.Space(4), 4, tinadecui.Space(4)),
+			style.Padding(topPad, tinadecui.Space(3), 5, tinadecui.Space(3)),
 			style.Gap(tinadecui.Space(3)),
 			style.Align(style.Start),
-			style.Radius(tinadecui.RadiusControl),
+			style.Radius(tinadecui.RadiusCard),
+			style.Background(style.Transparent),
 			style.Position(style.Relative),
+			style.Hover(style.Background(t.Panel)),
+			style.Enter(style.Opacity(0), style.Y(6)),
+			ui.Animate(&ui.Transition{
+				Animation: tinadecui.SpringMicro,
+				Colors:    true,
+				Opacity:   true,
+				Pose:      true,
+			}),
 		)
 
-	// Hover detection drives the Feishu / Slack / Discord floating action pill
-	row.OnHover(func(in bool) {
-		if in {
-			m.HoveredMsgID.Set(msg.ID)
-		} else if m.HoveredMsgID.Peek() == msg.ID {
-			m.HoveredMsgID.Set("")
-		}
-	})
-
-	// Native Right-Click Context Menu on EVERY non-recalled message (Feishu / Discord / Slack)
+	// Native Right-Click Context Menu on EVERY non-recalled message
 	if !recalled && !isOutbox {
 		msgCopy := msg
 		row.ContextMenu(func(menu *ui.Menu) {
@@ -206,7 +209,7 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 	}
 
 	row.Children(func() {
-		// Left 34px Avatar Gutter (avatar on first message, subtle hover clock on grouped rows)
+		// Left 34px Avatar Gutter (avatar on first message, GPU-animated GroupHover clock on grouped rows)
 		ui.Column().Style(
 			style.Width(34),
 			style.Align(style.Center),
@@ -216,14 +219,13 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 			if !grouped {
 				m.renderRealAvatar(c, t, avatarURL, author, 32, !isAgent)
 			} else if clockStr != "" {
-				ui.DynamicOn(m.HoveredMsgID.Get, func(hovered string) {
-					if hovered == msg.ID {
-						ui.Text(clockStr).Style(
-							style.FontSize(10),
-							style.TextColor(t.TextMuted),
-						)
-					}
-				})
+				ui.Text(clockStr).Style(
+					style.FontSize(10),
+					style.TextColor(t.TextMuted),
+					style.Opacity(0),
+					style.GroupHover(style.Opacity(0.85)),
+					ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro, Opacity: true}),
+				)
 			}
 		})
 
@@ -231,9 +233,8 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 		ui.Column().Style(
 			style.Grow(1),
 			style.MinWidth(0),
-			style.Gap(3),
+			style.Gap(4),
 		).Children(func() {
-			// Author header (hidden on grouped consecutive messages)
 			if !grouped {
 				ui.Row().Style(
 					style.Width(style.Fill),
@@ -263,7 +264,6 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 					if pinned && !recalled {
 						tinadecui.Badge(c, "置顶", tinadecui.ToneWarning)
 					}
-					// Inline Optimistic Delivery Status (QQ / Feishu / Slack standard)
 					if isOutbox {
 						if outbox.Status == core.OutboxSending {
 							ui.Text("发送中…").Style(
@@ -287,20 +287,18 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 				})
 			}
 
-			// Quoted reply preview strip
+			// Quoted reply subtle tonal pill
 			if !recalled && msg.ReplyToID != nil && strings.TrimSpace(*msg.ReplyToID) != "" {
 				quoteText := "引用消息"
 				if parent := m.MessageByID(*msg.ReplyToID); parent != nil {
 					quoteText = m.AuthorDisplayName(parent.SenderID) + ": " + parent.BodyText
 				}
 				ui.Row().Style(
-					style.Padding(3, 8),
+					style.Padding(4, 10),
 					style.Radius(tinadecui.RadiusControl),
-					style.Background(t.Panel),
-					style.BorderWidth(0, 0, 0, 2),
-					style.BorderColor(t.BorderDefault),
+					style.Background(t.Raised),
 				).Children(func() {
-					ui.Text(quoteText).Style(
+					ui.Text("↳ "+quoteText).Style(
 						style.FontSize(11.5),
 						style.TextColor(t.TextMuted),
 						style.MaxLines(1),
@@ -308,7 +306,7 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 				})
 			}
 
-			// Message body / Recalled / Inline Hifox HITL Approval Card
+			// Message body / Recalled / Inline Hifox HITL Approval Island Card
 			if recalled {
 				ui.Text("此消息已撤回").Style(
 					style.FontSize(12.5),
@@ -320,7 +318,6 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 				if strings.TrimSpace(msg.BodyText) != "" {
 					tinadecui.RichMarkdown(c, msg.BodyText)
 				}
-				// Inline Image Thumbnails (click -> Lightbox) & File Pills
 				if atts := MessageAttachments(msg); len(atts) > 0 {
 					m.renderAttachmentsPlanA(c, t, atts)
 				}
@@ -328,7 +325,7 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 
 			// Compact Emoji Reaction Pills
 			if !recalled && len(reactions) > 0 {
-				ui.Row().Style(style.Gap(4), style.Align(style.Center), style.Padding(2, 0, 0, 0)).Children(func() {
+				ui.Row().Style(style.Gap(5), style.Align(style.Center), style.Padding(2, 0, 0, 0)).Children(func() {
 					for _, r := range reactions {
 						r := r
 						tinadecui.TagPill(c, fmt.Sprintf("%s %d", r.Emoji, r.Count), false, func() {
@@ -339,30 +336,22 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 			}
 		})
 
-		// Feishu / Slack / Discord Hover Floating Mini-Toolbar (ZERO clutter at rest!)
+		// 120fps GPU-Animated Feishu/Slack/Discord Floating Island Action Pill (GroupHover -> smooth spring glide!)
 		if !recalled && !isOutbox && !isMobile && !sdk.IsGlobalDMID(msg.ConversationID) {
 			msgCopy := msg
-			ui.DynamicOn(m.HoveredMsgID.Get, func(hovered string) {
-				if hovered != msgCopy.ID {
-					return
-				}
+			tinadecui.IslandWith(c, tinadecui.IslandOptions{
+				Radius:     tinadecui.RadiusControlMD,
+				Background: t.Panel,
+			}, func() {
 				ui.Row().Style(
-					style.Position(style.Absolute),
-					style.Top(-10),
-					style.Right(16),
-					style.Padding(2, 5),
+					style.Padding(3, 5),
 					style.Gap(2),
 					style.Align(style.Center),
-					style.Radius(tinadecui.RadiusControl),
-					style.Background(t.Panel),
-					style.BorderWidth(1),
-					style.BorderColor(t.BorderDefault),
-					style.Shadow(style.BoxShadow{Y: 4, Blur: 12, Color: style.RGBA(0, 0, 0, 0.14)}),
 				).Children(func() {
 					m.renderMiniMsgAction(c, t, "👍", func() { m.ToggleReactionAsync(msgCopy.ID, "👍") })
 					m.renderMiniMsgAction(c, t, "❤️", func() { m.ToggleReactionAsync(msgCopy.ID, "❤️") })
 					m.renderMiniMsgAction(c, t, "🚀", func() { m.ToggleReactionAsync(msgCopy.ID, "🚀") })
-					ui.Box().Style(style.Width(1), style.Height(12), style.Background(t.BorderCard), style.Margin(0, 2))
+					ui.Box().Style(style.Width(1), style.Height(12), style.Background(t.BorderMuted), style.Margin(0, 2))
 					m.renderMiniMsgAction(c, t, "引用", func() { m.BeginReply(msgCopy) })
 					m.renderMiniMsgAction(c, t, "话题", func() { m.OpenThreadAsync(msgCopy) })
 					m.renderMiniMsgAction(c, t, "转任务", func() { m.CreateTaskFromMessageAsync(msgCopy) })
@@ -371,7 +360,20 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 						m.renderMiniMsgAction(c, t, "撤回", func() { m.RecallMessageAsync(msgCopy) })
 					}
 				})
-			})
+			}).Style(
+				style.Position(style.Absolute),
+				style.Top(-12),
+				style.Right(12),
+				style.Opacity(0),
+				style.Y(4),
+				style.Scale(0.96),
+				style.GroupHover(style.Opacity(1), style.Y(0), style.Scale(1)),
+				ui.Animate(&ui.Transition{
+					Animation: tinadecui.SpringMicro,
+					Opacity:   true,
+					Pose:      true,
+				}),
+			)
 		}
 	})
 }
@@ -383,20 +385,22 @@ func (m *AppModel) renderAttachmentsPlanA(c *ui.Context, t tinadecui.Tokens, att
 			if isImageAttachment(att) && strings.TrimSpace(att.URL) != "" {
 				ui.DynamicOn(m.MediaRev.Get, func(int) {
 					if bmp := m.GetOrFetchBitmap(att.URL); bmp != nil {
-						ui.Box().
+						tinadecui.IslandWith(c, tinadecui.IslandOptions{
+							Radius:     tinadecui.RadiusIsland,
+							Background: t.Panel,
+						}, func() {
+							ui.Image(bmp).
+								Fit(ui.Cover).
+								Style(style.Width(232), style.Height(152), style.Radius(tinadecui.RadiusIsland))
+						}).
 							Style(
-								style.Radius(tinadecui.RadiusCard),
-								style.BorderWidth(1),
-								style.BorderColor(t.BorderCard),
 								style.Cursor(style.CursorPointer),
+								style.Hover(style.Y(-2), style.Scale(1.015)),
+								style.Pressed(style.Scale(0.985)),
+								ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
 							).
 							Role(ui.RoleButton).
-							OnClick(func() { m.OpenLightbox(att.URL, att.Name) }).
-							Children(func() {
-								ui.Image(bmp).
-									Fit(ui.Cover).
-									Style(style.Width(220), style.Height(148), style.Radius(tinadecui.RadiusCard))
-							})
+							OnClick(func() { m.OpenLightbox(att.URL, att.Name) })
 						return
 					}
 					tinadecui.Badge(c, "图片: "+att.Name, tinadecui.ToneNeutral)
@@ -409,16 +413,13 @@ func (m *AppModel) renderAttachmentsPlanA(c *ui.Context, t tinadecui.Tokens, att
 }
 
 func (m *AppModel) renderInlineApprovalCardPlanA(c *ui.Context, t tinadecui.Tokens, card *InlineApprovalCardView) {
-	ui.Column().Style(
-		style.Width(style.Fill),
-		style.MaxWidth(480),
-		style.Padding(tinadecui.Space(3)),
-		style.Gap(tinadecui.Space(2)),
-		style.Radius(tinadecui.RadiusCard),
-		style.Background(t.Panel),
-		style.BorderWidth(1),
-		style.BorderColor(t.BorderDefault),
-	).Children(func() {
+	// Borderless tonal floating card (authentic Tinadec Card design)
+	tinadecui.IslandWith(c, tinadecui.IslandOptions{
+		Padding:    tinadecui.Space(3) + 2,
+		Gap:        tinadecui.Space(2),
+		Radius:     tinadecui.RadiusIsland,
+		Background: t.Panel,
+	}, func() {
 		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
 			tinadecui.Badge(c, "AI 审批请求", tinadecui.ToneWarning)
 			if card.RiskLevel != "" {
@@ -448,17 +449,22 @@ func (m *AppModel) renderInlineApprovalCardPlanA(c *ui.Context, t tinadecui.Toke
 				})
 			})
 		}
-	})
+	}).Style(
+		style.Width(style.Fill),
+		style.MaxWidth(480),
+		style.Hover(style.Y(-1)),
+		ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
+	)
 }
 
 func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *protocol.ConversationDto) {
 	ui.Column().Style(
 		style.Width(style.Fill),
 		style.Padding(tinadecui.Space(2), tinadecui.Space(4), tinadecui.Space(3)),
-		style.Gap(tinadecui.Space(1)+2),
+		style.Gap(tinadecui.Space(2)),
 		style.Shrink(0),
 	).Children(func() {
-		// Live typing + Error + Quote/Edit context strip (region-scoped so textarea never loses focus!)
+		// Live typing + Error + Quote/Edit floating context pills
 		ui.DynamicOn(m.TimelineRev.Get, func(int) {
 			if typingLabel := m.ActiveTypingLabel(); typingLabel != "" {
 				ui.Text(typingLabel).Style(style.FontSize(11.5), style.TextColor(t.TextMuted))
@@ -474,48 +480,45 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 				})
 			}
 			if m.EditingMessage != nil {
-				ui.Row().Style(
+				tinadecui.IslandWith(c, tinadecui.IslandOptions{
+					Radius:     tinadecui.RadiusControlMD,
+					Background: t.Panel,
+				}, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Padding(5, 10), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
+						tinadecui.Badge(c, "正在编辑", tinadecui.ToneInfo)
+						ui.Text(m.EditingMessage.BodyText).Style(style.FontSize(11.5), style.TextColor(t.TextMuted), style.MaxLines(1), style.Grow(1))
+						m.renderMiniMsgAction(c, t, "取消", m.CancelEdit)
+					})
+				}).Style(
 					style.Width(style.Fill),
-					style.Padding(4, 10),
-					style.Align(style.Center),
-					style.Gap(tinadecui.Space(2)),
-					style.Radius(tinadecui.RadiusControl),
-					style.Background(t.Panel),
-					style.BorderWidth(1),
-					style.BorderColor(t.BorderCard),
-				).Children(func() {
-					tinadecui.Badge(c, "正在编辑", tinadecui.ToneInfo)
-					ui.Text(m.EditingMessage.BodyText).Style(style.FontSize(11.5), style.TextColor(t.TextMuted), style.MaxLines(1), style.Grow(1))
-					m.renderMiniMsgAction(c, t, "取消", m.CancelEdit)
-				})
+					style.Enter(style.Opacity(0), style.Y(6)),
+					ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro, Opacity: true, Pose: true}),
+				)
 			} else if m.ReplyToMessage != nil {
-				ui.Row().Style(
+				tinadecui.IslandWith(c, tinadecui.IslandOptions{
+					Radius:     tinadecui.RadiusControlMD,
+					Background: t.Panel,
+				}, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Padding(5, 10), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
+						tinadecui.Badge(c, "回复 "+m.AuthorDisplayName(m.ReplyToMessage.SenderID), tinadecui.ToneNeutral)
+						ui.Text(m.ReplyToMessage.BodyText).Style(style.FontSize(11.5), style.TextColor(t.TextMuted), style.MaxLines(1), style.Grow(1))
+						m.renderMiniMsgAction(c, t, "取消", m.CancelReply)
+					})
+				}).Style(
 					style.Width(style.Fill),
-					style.Padding(4, 10),
-					style.Align(style.Center),
-					style.Gap(tinadecui.Space(2)),
-					style.Radius(tinadecui.RadiusControl),
-					style.Background(t.Panel),
-					style.BorderWidth(1),
-					style.BorderColor(t.BorderCard),
-				).Children(func() {
-					tinadecui.Badge(c, "回复 "+m.AuthorDisplayName(m.ReplyToMessage.SenderID), tinadecui.ToneNeutral)
-					ui.Text(m.ReplyToMessage.BodyText).Style(style.FontSize(11.5), style.TextColor(t.TextMuted), style.MaxLines(1), style.Grow(1))
-					m.renderMiniMsgAction(c, t, "取消", m.CancelReply)
-				})
+					style.Enter(style.Opacity(0), style.Y(6)),
+					ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro, Opacity: true, Pose: true}),
+				)
 			}
 		})
 
-		// Unified Feishu / Slack Rounded Multiline Composer Box
-		ui.Column().Style(
-			style.Width(style.Fill),
-			style.Padding(tinadecui.Space(2), tinadecui.Space(3)),
-			style.Gap(tinadecui.Space(1)+2),
-			style.Radius(tinadecui.RadiusCard),
-			style.Background(t.Panel),
-			style.BorderWidth(1),
-			style.BorderColor(t.BorderDefault),
-		).Children(func() {
+		// Floating Island Multiline Composer (Tinadec borderless island elevation, zero flat divider bar!)
+		tinadecui.IslandWith(c, tinadecui.IslandOptions{
+			Padding:    tinadecui.Space(3),
+			Gap:        tinadecui.Space(2),
+			Radius:     tinadecui.RadiusIsland,
+			Background: t.Panel,
+		}, func() {
 			placeholder := fmt.Sprintf("发消息到 %s（Enter 发送，Shift+Enter 换行，拖入文件上传）", conv.Title)
 			if m.EditingMessage != nil {
 				placeholder = "修改消息内容，Enter 保存，Esc 取消…"
@@ -559,7 +562,7 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 				style.Padding(2, 0),
 			)
 
-			// Composer bottom utility bar (+ native file picker, quick @, send button)
+			// Composer bottom utility bar
 			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(1)+2)).Children(func() {
 				if !sdk.IsGlobalDMID(conv.ID) {
 					tinadecui.IconButton(c, tinadecui.IconPlus, "选择本机图片或文件发送", m.PickAndUploadAttachmentAsync)
@@ -584,6 +587,13 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 					OnClick: m.SendMessageAsync,
 				})
 			})
-		})
+		}).Style(
+			style.Width(style.Fill),
+			style.FocusWithin(style.Shadow(
+				style.BoxShadow{X: 0, Y: 2, Blur: 12, Color: style.RGBA(0, 0, 0, 0.08)},
+				style.BoxShadow{X: 0, Y: 0, Blur: 0, Spread: 1, Color: t.BorderDefault, Inset: true},
+			)),
+			ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro, Shadow: true, Colors: true}),
+		)
 	})
 }

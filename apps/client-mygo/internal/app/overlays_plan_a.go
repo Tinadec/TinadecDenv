@@ -8,22 +8,31 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// renderOverlaysPlanA mounts global Slack/Feishu/QQNT overlays once at the window root:
-//   - Ctrl+K / Cmd+K Quick Switcher Dialog (fuzzy-search channels, conversations, members, agents, tasks)
-//   - Immersive Image Lightbox Dialog
-//   - Floating Toast Pill
+// renderOverlaysPlanA mounts global animated Tinadec Floating Island overlays:
+//   - Ctrl+K / Cmd+K Quick Switcher Floating Island Dialog (SpringSnappy enter/exit)
+//   - Apple-style tinadecui.LightboxOverlay (dimmed backdrop fade + spring scale/fade)
+//   - Floating Island Toast Pill (SpringSnappy enter/exit)
 func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
-	// 1. Slack-style Ctrl+K Quick Switcher Dialog
+	// 1. Slack-style Ctrl+K Quick Switcher Floating Island Dialog
 	ui.Dialog(m.QuickSwitcherOpen, func(panel ui.Element) {
 		panel.Style(
-			style.Width(520),
+			style.Width(536),
 			style.MaxWidth(560),
 			style.Padding(tinadecui.Space(4)),
 			style.Gap(tinadecui.Space(3)),
-			style.Radius(tinadecui.RadiusCard),
+			style.Radius(tinadecui.RadiusIsland),
 			style.Background(t.Panel),
-			style.BorderWidth(1),
-			style.BorderColor(t.BorderDefault),
+			style.Shadow(
+				style.BoxShadow{X: 0, Y: 14, Blur: 36, Color: style.RGBA(0, 0, 0, 0.22)},
+				style.BoxShadow{X: 0, Y: 2, Blur: 8, Color: style.RGBA(0, 0, 0, 0.08)},
+			),
+			style.Enter(style.Opacity(0), style.Y(14), style.Scale(0.96)),
+			style.Exit(style.Opacity(0), style.Y(6), style.Scale(0.98)),
+			ui.Animate(&ui.Transition{
+				Animation: tinadecui.SpringSnappy,
+				Opacity:   true,
+				Pose:      true,
+			}),
 		)
 
 		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
@@ -43,10 +52,9 @@ func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
 		ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(340)).Children(func() {
 			ui.DynamicOn(m.QuickSwitcherQuery.Get, func(rawQ string) {
 				q := strings.ToLower(strings.TrimSpace(rawQ))
-				ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1))).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Gap(3)).Children(func() {
 					shown := 0
 
-					// Conversations
 					for _, conv := range m.Conversations {
 						conv := conv
 						if q != "" && !strings.Contains(strings.ToLower(conv.Title), q) {
@@ -62,7 +70,6 @@ func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
 						}
 					}
 
-					// Joined Channels
 					for _, ch := range m.JoinedChannels {
 						ch := ch
 						if q != "" && !strings.Contains(strings.ToLower(ch.Name), q) {
@@ -79,7 +86,6 @@ func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
 						})
 					}
 
-					// Members & Direct DM
 					for _, mem := range m.Members {
 						mem := mem
 						name := mem.DisplayName
@@ -99,7 +105,6 @@ func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
 						}
 					}
 
-					// Work Items
 					for _, item := range m.WorkItems {
 						item := item
 						if q != "" && !strings.Contains(strings.ToLower(item.Title), q) {
@@ -129,52 +134,39 @@ func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
 		})
 	})
 
-	// 2. Immersive Image Lightbox Dialog
-	ui.DialogFor(m.LightboxURL, func(url string, panel ui.Element) {
-		panel.Style(
-			style.Padding(tinadecui.Space(3)),
-			style.Gap(tinadecui.Space(2)),
-			style.Radius(tinadecui.RadiusCard),
-			style.Background(t.Panel),
-			style.BorderWidth(1),
-			style.BorderColor(t.BorderDefault),
-			style.MaxWidth(920),
-		)
-		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
+	// 2. Authentic Apple-style TinadecUI LightboxOverlay (dimmed backdrop fade + spring scale/fade)
+	ui.DynamicOn(m.LightboxURL.Get, func(url string) {
+		if strings.TrimSpace(url) == "" {
+			return
+		}
+		ui.DynamicOn(m.MediaRev.Get, func(int) {
+			bmp := m.GetOrFetchBitmap(url)
 			title := m.LightboxTitle.Peek()
 			if title == "" {
 				title = "图片预览"
 			}
-			ui.Text(title).Style(
-				style.FontSize(13),
-				style.FontWeight(style.Semibold),
-				style.TextColor(t.TextPrimary),
-				style.Grow(1),
-				style.MaxLines(1),
-			)
-			tinadecui.ButtonWith(c, "关闭 (Esc)", tinadecui.ButtonOptions{
-				Variant: tinadecui.ButtonGhost,
-				Size:    tinadecui.SizeSM,
-				OnClick: m.CloseLightbox,
+			tinadecui.LightboxOverlay(c, tinadecui.LightboxOverlayProps{
+				Open: true,
+				Items: []tinadecui.ScreenshotItem{
+					{
+						ID:       url,
+						Image:    bmp,
+						Title:    title,
+						Fallback: t.Panel,
+					},
+				},
+				Index:   0,
+				OnClose: m.CloseLightbox,
 			})
-		})
-		ui.DynamicOn(m.MediaRev.Get, func(int) {
-			if bmp := m.GetOrFetchBitmap(url); bmp != nil {
-				ui.Image(bmp).
-					Fit(ui.Contain).
-					Style(style.Width(760), style.Height(520), style.Radius(tinadecui.RadiusControl))
-				return
-			}
-			ui.Text("正在加载原图…").Style(style.FontSize(12.5), style.TextColor(t.TextMuted), style.Padding(tinadecui.Space(6)))
 		})
 	})
 
-	// 3. Floating Toast Pill
+	// 3. Spring-Animated Floating Toast Pill
 	ui.Show(func() bool { return m.ToastText.Get() != "" }, func() {
 		ui.Overlay(func() {
 			ui.Row().Style(
 				style.Position(style.Absolute),
-				style.Bottom(24),
+				style.Bottom(26),
 				style.Left(0),
 				style.Right(0),
 				style.Justify(style.Center),
@@ -183,7 +175,14 @@ func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
 					style.Padding(8, 16),
 					style.Radius(tinadecui.RadiusPill),
 					style.Background(t.TextPrimary),
-					style.Shadow(style.BoxShadow{Y: 6, Blur: 18, Color: style.RGBA(0, 0, 0, 0.22)}),
+					style.Shadow(style.BoxShadow{Y: 8, Blur: 22, Color: style.RGBA(0, 0, 0, 0.24)}),
+					style.Enter(style.Opacity(0), style.Y(14), style.Scale(0.94)),
+					style.Exit(style.Opacity(0), style.Y(8), style.Scale(0.96)),
+					ui.Animate(&ui.Transition{
+						Animation: tinadecui.SpringSnappy,
+						Opacity:   true,
+						Pose:      true,
+					}),
 				).Children(func() {
 					ui.Text(m.ToastText.Get()).Style(
 						style.FontSize(12),
@@ -200,12 +199,15 @@ func (m *AppModel) renderQuickSwitchRow(c *ui.Context, t tinadecui.Tokens, kind,
 	ui.Row().
 		Style(
 			style.Width(style.Fill),
-			style.Padding(7, 10),
+			style.Padding(8, 10),
 			style.Gap(tinadecui.Space(2)),
 			style.Align(style.Center),
-			style.Radius(tinadecui.RadiusControl),
-			style.Background(t.Canvas),
+			style.Radius(tinadecui.RadiusControlMD),
+			style.Background(style.Transparent),
 			style.Cursor(style.CursorPointer),
+			style.Hover(style.Background(t.Hover), style.Y(-1)),
+			style.Pressed(style.Scale(0.985)),
+			ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
 		).
 		Role(ui.RoleButton).
 		Focusable().

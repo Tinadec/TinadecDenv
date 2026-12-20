@@ -67,18 +67,26 @@ type AppModel struct {
 	authCancel context.CancelFunc
 	authSess   *sdk.LoopbackAuthSession
 
-	// Fine-grained reactive signals (no full-window teardown on message/hover/media ticks).
-	Rev                *ui.Signal[int]
-	TimelineRev        *ui.Signal[int]
-	MediaRev           *ui.Signal[int]
-	HoveredMsgID       *ui.Signal[string]
-	QuickSwitcherOpen  *ui.Signal[bool]
-	QuickSwitcherQuery *ui.Signal[string]
-	LightboxURL        *ui.Signal[string]
-	LightboxTitle      *ui.Signal[string]
-	ToastText          *ui.Signal[string]
-	SidebarWidth       *ui.Signal[float32]
-	DragOverChat       *ui.Signal[bool]
+	// Fine-grained reactive signals (keep tinadecui.Shell persistently mounted for 120fps GPU springs!).
+	Rev                 *ui.Signal[int]
+	ShellKeySig         *ui.Signal[string]
+	ActiveSectionSig    *ui.Signal[string]
+	StageKeySig         *ui.Signal[string]
+	SidebarCollapsedSig *ui.Signal[bool]
+	InspectorOpenSig    *ui.Signal[bool]
+	InspectorWidth      *ui.Signal[float32]
+	SidebarRev          *ui.Signal[int]
+	InspectorRev        *ui.Signal[int]
+	TimelineRev         *ui.Signal[int]
+	MediaRev            *ui.Signal[int]
+	HoveredMsgID        *ui.Signal[string]
+	QuickSwitcherOpen   *ui.Signal[bool]
+	QuickSwitcherQuery  *ui.Signal[string]
+	LightboxURL         *ui.Signal[string]
+	LightboxTitle       *ui.Signal[string]
+	ToastText           *ui.Signal[string]
+	SidebarWidth        *ui.Signal[float32]
+	DragOverChat        *ui.Signal[bool]
 
 	// Input field signals (bound directly to ui.TextInput).
 	ComposerInput       *ui.Signal[string]
@@ -202,17 +210,25 @@ func NewAppModel(opts Options) *AppModel {
 		bitmaps:            make(map[string]*ui.Bitmap),
 		bgCtx:              ctx,
 		bgCancel:           cancel,
-		Rev:                ui.NewSignal(0),
-		TimelineRev:        ui.NewSignal(0),
-		MediaRev:           ui.NewSignal(0),
-		HoveredMsgID:       ui.NewSignal(""),
-		QuickSwitcherOpen:  ui.NewSignal(false),
-		QuickSwitcherQuery: ui.NewSignal(""),
-		LightboxURL:        ui.NewSignal(""),
-		LightboxTitle:      ui.NewSignal(""),
-		ToastText:          ui.NewSignal(""),
-		SidebarWidth:       ui.NewSignal[float32](264),
-		DragOverChat:       ui.NewSignal(false),
+		Rev:                 ui.NewSignal(0),
+		ShellKeySig:         ui.NewSignal(""),
+		ActiveSectionSig:    ui.NewSignal("messages"),
+		StageKeySig:         ui.NewSignal("messages:chat:"),
+		SidebarCollapsedSig: ui.NewSignal(false),
+		InspectorOpenSig:    ui.NewSignal(false),
+		InspectorWidth:      ui.NewSignal[float32](312),
+		SidebarRev:          ui.NewSignal(0),
+		InspectorRev:        ui.NewSignal(0),
+		TimelineRev:         ui.NewSignal(0),
+		MediaRev:            ui.NewSignal(0),
+		HoveredMsgID:        ui.NewSignal(""),
+		QuickSwitcherOpen:   ui.NewSignal(false),
+		QuickSwitcherQuery:  ui.NewSignal(""),
+		LightboxURL:         ui.NewSignal(""),
+		LightboxTitle:       ui.NewSignal(""),
+		ToastText:           ui.NewSignal(""),
+		SidebarWidth:        ui.NewSignal[float32](252),
+		DragOverChat:        ui.NewSignal(false),
 		ComposerInput:      ui.NewSignal(""),
 		AttachPathInput:    ui.NewSignal(""),
 		QuickTaskInput:     ui.NewSignal(""),
@@ -247,6 +263,7 @@ func NewAppModel(opts Options) *AppModel {
 		}
 	}
 
+	m.syncShellSignalsLocked()
 	m.rebuildWireLocked()
 	return m
 }
@@ -524,8 +541,40 @@ func (m *AppModel) post(fn func()) {
 	m.postToUI(fn)
 }
 
+func (m *AppModel) computeShellKeyLocked() string {
+	return fmt.Sprintf("%v|%v|%d", m.Authenticated, m.MobileMode, int(m.ThemeMode))
+}
+
+func (m *AppModel) computeStageKeyLocked() string {
+	if m.MobileMode {
+		return fmt.Sprintf("m:%s:%v:%s:%s", m.MobileTab, m.MobileInChat, m.StageMode, m.ActiveConvID)
+	}
+	return fmt.Sprintf("d:%s:%s:%s", m.ShellState.ActiveSection, m.StageMode, m.ActiveConvID)
+}
+
+func (m *AppModel) syncShellSignalsLocked() {
+	if sk := m.computeShellKeyLocked(); m.ShellKeySig.Peek() != sk {
+		m.ShellKeySig.Set(sk)
+	}
+	if sec := m.ShellState.ActiveSection; m.ActiveSectionSig.Peek() != sec {
+		m.ActiveSectionSig.Set(sec)
+	}
+	if m.SidebarCollapsedSig.Peek() != m.ShellState.SidebarCollapsed {
+		m.SidebarCollapsedSig.Set(m.ShellState.SidebarCollapsed)
+	}
+	if m.InspectorOpenSig.Peek() != m.ShellState.InspectorOpen {
+		m.InspectorOpenSig.Set(m.ShellState.InspectorOpen)
+	}
+	if st := m.computeStageKeyLocked(); m.StageKeySig.Peek() != st {
+		m.StageKeySig.Set(st)
+	}
+}
+
 func (m *AppModel) bumpLocked() {
+	m.syncShellSignalsLocked()
 	m.Rev.Set(m.Rev.Peek() + 1)
+	m.SidebarRev.Set(m.SidebarRev.Peek() + 1)
+	m.InspectorRev.Set(m.InspectorRev.Peek() + 1)
 	m.TimelineRev.Set(m.TimelineRev.Peek() + 1)
 }
 
