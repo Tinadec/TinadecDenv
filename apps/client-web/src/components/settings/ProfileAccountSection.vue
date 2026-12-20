@@ -50,7 +50,12 @@ import {
   uploadMyAvatar,
   type AuthSessionDto,
 } from '../../lib/realApi'
-import { currentAuthUser, currentBaseRole } from '../../lib/sessionBoot'
+import {
+  currentAuthUser,
+  currentAvatarLocked,
+  currentBaseRole,
+  setupStatus,
+} from '../../lib/sessionBoot'
 import { settingsFailed, settingsSaved } from '../../lib/settings'
 import { useUserProfile } from '../../lib/userProfile'
 import { useWorkspaceStore } from '../../stores/workspace'
@@ -97,6 +102,9 @@ const serverModeLabel = computed(() =>
 
 const roleBadgeLabel = computed(() =>
   formatRoleLabel(currentBaseRole.value || 'member', isZh.value),
+)
+const avatarLocked = computed(
+  () => currentAvatarLocked.value || Boolean(setupStatus.value?.avatar_locked),
 )
 
 // Manual ChannelTicket issuance is only default-open when officialBaseUrl() or official mode is active;
@@ -307,7 +315,7 @@ async function saveProfile(): Promise<void> {
   await persistProfilePatch({
     display_name: trimmedName,
     status_text: trimmedBio,
-    avatar_url: userProfile.value.avatar,
+    ...(avatarLocked.value ? {} : { avatar_url: userProfile.value.avatar }),
   })
 }
 
@@ -493,7 +501,15 @@ onMounted(() => {
             {{ userProfile.bio || t('settings.bioPlaceholder') }}
           </p>
         </div>
+        <span
+          v-if="avatarLocked"
+          class="settings-pill"
+          data-testid="settings-avatar-github-managed"
+        >
+          {{ copy('头像由 GitHub 自动同步', 'Avatar synced from GitHub') }}
+        </span>
         <UiButton
+          v-else
           variant="outline"
           size="sm"
           data-testid="settings-avatar-customize-toggle"
@@ -505,7 +521,7 @@ onMounted(() => {
       </div>
 
       <!-- Collapsible DS-Bot Vector & Custom Photo Avatar Customizer -->
-      <div v-if="avatarPickerOpen" class="avatar-customizer" data-testid="settings-avatar-picker">
+      <div v-if="!avatarLocked && avatarPickerOpen" class="avatar-customizer" data-testid="settings-avatar-picker">
         <div class="settings-segmented settings-segmented--inline" role="tablist">
           <button
             type="button"

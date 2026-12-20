@@ -318,6 +318,10 @@ func (s *Server) handleUploadMyAvatar(w http.ResponseWriter, r *http.Request) {
 		WriteProblemDetails(w, r, err)
 		return
 	}
+	if s.isAvatarManagedByGitHub(r.Context()) {
+		WriteProblem(w, http.StatusForbidden, "avatar_managed_by_github", "Avatar is managed by GitHub and cannot be uploaded manually", GetRequestID(r.Context()), nil)
+		return
+	}
 	// Selfhost readonly license check applies to writes; official Free tier is explicitly EXEMPT for avatars!
 	if s.gate != nil {
 		if err := s.gate.AllowWrite(r.Context()); err != nil {

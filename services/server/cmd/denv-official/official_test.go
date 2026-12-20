@@ -487,3 +487,230 @@ func TestOfficialGitHubOnlyAuthAndDesktopLoopbackFlow(t *testing.T) {
 		t.Fatalf("expected synced raw GitHub avatar_url %q, got %q", currentAvatar, user2.AvatarURL)
 	}
 }
+
+func TestOfficialAvatarLockedAndSuperAdminOps(t *testing.T) {
+	t.Setenv("DENV_RTC_LOOPBACK_ONLY", "1")
+	ctx := context.Background()
+
+	activeUser := "admin"
+	ghMux := http.NewServeMux()
+	ghMux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
+		shared.WriteJSON(w, http.StatusOK, map[string]any{
+			"access_token": "ghu_tok_" + activeUser,
+			"token_type":   "bearer",
+		})
+	})
+	ghMux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
+		if activeUser == "admin" {
+			shared.WriteJSON(w, http.StatusOK, map[string]any{
+				"id":         1001,
+				"login":      "wwiinnddyy",
+				"name":       "Lincube",
+				"email":      "lincube3@hotmail.com",
+				"avatar_url": "https://avatars.githubusercontent.com/u/1001?v=4",
+			})
+			return
+		}
+		shared.WriteJSON(w, http.StatusOK, map[string]any{
+			"id":         2002,
+			"login":      "member_dev",
+			"name":       "Member Dev",
+			"email":      "member@tinadec.dev",
+			"avatar_url": "https://avatars.githubusercontent.com/u/2002?v=4",
+		})
+	})
+	ghMux.HandleFunc("GET /user/emails", func(w http.ResponseWriter, r *http.Request) {
+		email := "lincube3@hotmail.com"
+		if activeUser != "admin" {
+			email = "member@tinadec.dev"
+		}
+		shared.WriteJSON(w, http.StatusOK, []map[string]any{
+			{"email": email, "primary": true, "verified": true},
+		})
+	})
+	ghTS := httptest.NewServer(ghMux)
+	t.Cleanup(ghTS.Close)
+
+	offSrv, offStore, _, err := NewOfficialServer(ctx, OfficialConfig{
+		ListenAddr:          "127.0.0.1:0",
+		PublicURL:           "https://denv.lincube.top",
+		DataDir:             t.TempDir(),
+		OfficialAuthMode:    "github_only",
+		OpsAdminIdentifiers: []string{"lincube3@hotmail.com", "wwiinnddyy"},
+		GitHubAuth: shared.GitHubAuthConfig{
+			ClientID:     "gh_client_test",
+			ClientSecret: "gh_secret_test",
+			AuthorizeURL: ghTS.URL + "/login/oauth/authorize",
+			TokenURL:     ghTS.URL + "/login/oauth/access_token",
+			APIBaseURL:   ghTS.URL,
+		},
+	}, shared.NewM3Extensions(shared.WithM3Config(shared.M3Config{
+		DisableDefaultSTUN: true, IncludeLoopback: true, LoopbackOnly: true,
+	})))
+	if err != nil {
+		t.Fatalf("NewOfficialServer: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = offSrv.Close()
+		_ = offStore.Close()
+	})
+	offTS := httptest.NewServer(offSrv.Handler())
+	t.Cleanup(offTS.Close)
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	signIn := func(which string) (string, protocol.UserDto) {
+		activeUser = which
+		startURL := offTS.URL + "/api/v1/auth/github/start?intent=web_login&return_to=" + url.QueryEscape(offTS.URL+"/")
+		resp, err := noRedirect.Get(startURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		locU, _ := url.Parse(resp.Header.Get("Location"))
+		state := locU.Query().Get("state")
+
+		cbResp, err := noRedirect.Get(offTS.URL + "/api/v1/auth/github/callback?code=gh_code&state=" + url.QueryEscape(state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = cbResp.Body.Close()
+		retU, _ := url.Parse(cbResp.Header.Get("Location"))
+		ohc := retU.Query().Get("official_code")
+
+		exCode, exBody := doTestJSON(t, http.MethodPost, offTS.URL+"/api/v1/official/handoff/exchange", "", map[string]any{
+			"code":   ohc,
+			"intent": "web_login",
+		})
+		if exCode != http.StatusOK {
+			t.Fatalf("exchange failed (%s): %d %s", which, exCode, string(exBody))
+		}
+		var exResp struct {
+			AccessToken string           `json:"access_token"`
+			User        protocol.UserDto `json:"user"`
+		}
+		if err := json.Unmarshal(exBody, &exResp); err != nil {
+			t.Fatal(err)
+		}
+		return exResp.AccessToken, exResp.User
+	}
+
+	adminTok, adminUser := signIn("admin")
+	memberTok, memberUser := signIn("member")
+
+	// 1. /auth/me reports is_ops_admin and avatar_locked accurately
+	code, adminMe := doTestJSON(t, http.MethodGet, offTS.URL+"/api/v1/auth/me", adminTok, nil)
+	if code != http.StatusOK || !strings.Contains(string(adminMe), `"is_ops_admin":true`) || !strings.Contains(string(adminMe), `"avatar_locked":true`) {
+		t.Fatalf("unexpected admin /auth/me: %d %s", code, string(adminMe))
+	}
+	code, memberMe := doTestJSON(t, http.MethodGet, offTS.URL+"/api/v1/auth/me", memberTok, nil)
+	if code != http.StatusOK || !strings.Contains(string(memberMe), `"is_ops_admin":false`) || !strings.Contains(string(memberMe), `"avatar_locked":true`) {
+		t.Fatalf("unexpected member /auth/me: %d %s", code, string(memberMe))
+	}
+
+	// 2. Avatar modification via PATCH profile or POST /media/avatars is blocked with 403 avatar_managed_by_github
+	code, patchReject := doTestJSON(t, http.MethodPatch, offTS.URL+"/api/v1/auth/me/profile", adminTok, map[string]any{
+		"avatar_url": "https://evil.example/custom.png",
+	})
+	if code != http.StatusForbidden || !strings.Contains(string(patchReject), "avatar_managed_by_github") {
+		t.Fatalf("expected 403 avatar_managed_by_github on PATCH avatar_url, got %d %s", code, string(patchReject))
+	}
+	code, uploadReject := doTestJSON(t, http.MethodPost, offTS.URL+"/api/v1/auth/me/avatar", adminTok, map[string]any{})
+	if code != http.StatusForbidden || !strings.Contains(string(uploadReject), "avatar_managed_by_github") {
+		t.Fatalf("expected 403 avatar_managed_by_github on POST /auth/me/avatar, got %d %s", code, string(uploadReject))
+	}
+
+	// Display name / status text update still succeeds without changing avatar
+	code, patchOK := doTestJSON(t, http.MethodPatch, offTS.URL+"/api/v1/auth/me/profile", adminTok, map[string]any{
+		"display_name": "Lincube Admin",
+		"status_text":  "Building Tinadec",
+	})
+	if code != http.StatusOK || !strings.Contains(string(patchOK), "Lincube Admin") {
+		t.Fatalf("expected display_name update to succeed, got %d %s", code, string(patchOK))
+	}
+
+	// 3. Non-admin gets 403 ops_admin_required on /api/v1/ops/*
+	code, opsDeny := doTestJSON(t, http.MethodGet, offTS.URL+"/api/v1/ops/overview", memberTok, nil)
+	if code != http.StatusForbidden || !strings.Contains(string(opsDeny), "ops_admin_required") {
+		t.Fatalf("expected 403 ops_admin_required for member, got %d %s", code, string(opsDeny))
+	}
+
+	// 4. Register a selfhost channel as member so ops can inspect, entitle, and mint offline license
+	instPubHex := strings.Repeat("ab", 32)
+	code, regBody := doTestJSON(t, http.MethodPost, offTS.URL+"/api/v1/registry/channels", memberTok, map[string]any{
+		"name":                "Member Lab",
+		"description":         "Team workspace",
+		"host_mode":           "selfhost",
+		"endpoint_url":        "https://lab.example.com",
+		"instance_pubkey_hex": instPubHex,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("register channel failed: %d %s", code, string(regBody))
+	}
+	var regResp struct {
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
+	}
+	if err := json.Unmarshal(regBody, &regResp); err != nil || regResp.Channel.ID == "" {
+		t.Fatalf("parse register channel resp: %v %s", err, string(regBody))
+	}
+	regChannelID := regResp.Channel.ID
+
+	// Member sees own channel in /api/v1/official/my-channels
+	code, myChBody := doTestJSON(t, http.MethodGet, offTS.URL+"/api/v1/official/my-channels", memberTok, nil)
+	if code != http.StatusOK || !strings.Contains(string(myChBody), regChannelID) {
+		t.Fatalf("my-channels failed: %d %s", code, string(myChBody))
+	}
+
+	// 5. Super Admin overview, users list, suspend/reactivate, channel entitlement, and offline license
+	code, ovBody := doTestJSON(t, http.MethodGet, offTS.URL+"/api/v1/ops/overview", adminTok, nil)
+	if code != http.StatusOK || !strings.Contains(string(ovBody), `"total_users":2`) || !strings.Contains(string(ovBody), `"total_channels":1`) {
+		t.Fatalf("ops/overview failed: %d %s", code, string(ovBody))
+	}
+
+	code, usersBody := doTestJSON(t, http.MethodGet, offTS.URL+"/api/v1/ops/users", adminTok, nil)
+	if code != http.StatusOK || !strings.Contains(string(usersBody), adminUser.ID) || !strings.Contains(string(usersBody), memberUser.ID) {
+		t.Fatalf("ops/users failed: %d %s", code, string(usersBody))
+	}
+
+	// Cannot suspend self
+	code, selfSuspend := doTestJSON(t, http.MethodPatch, offTS.URL+"/api/v1/ops/users/"+adminUser.ID+"/state", adminTok, map[string]any{"state": "suspended"})
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 cannot_suspend_self, got %d %s", code, string(selfSuspend))
+	}
+
+	// Suspend then reactivate member
+	code, suspBody := doTestJSON(t, http.MethodPatch, offTS.URL+"/api/v1/ops/users/"+memberUser.ID+"/state", adminTok, map[string]any{"state": "suspended"})
+	if code != http.StatusOK || !strings.Contains(string(suspBody), `"state":"suspended"`) {
+		t.Fatalf("suspend member failed: %d %s", code, string(suspBody))
+	}
+	code, actBody := doTestJSON(t, http.MethodPatch, offTS.URL+"/api/v1/ops/users/"+memberUser.ID+"/state", adminTok, map[string]any{"state": "active"})
+	if code != http.StatusOK || !strings.Contains(string(actBody), `"state":"active"`) {
+		t.Fatalf("reactivate member failed: %d %s", code, string(actBody))
+	}
+
+	// List channels & upgrade entitlement to Pro, then issue signed offline license
+	code, chListBody := doTestJSON(t, http.MethodGet, offTS.URL+"/api/v1/ops/channels", adminTok, nil)
+	if code != http.StatusOK || !strings.Contains(string(chListBody), "Member Lab") {
+		t.Fatalf("ops/channels failed: %d %s", code, string(chListBody))
+	}
+	code, entBody := doTestJSON(t, http.MethodPut, offTS.URL+"/api/v1/ops/channels/"+regChannelID+"/entitlement", adminTok, map[string]any{
+		"plan_tier":          "pro_expanded",
+		"max_members":        100,
+		"max_worker_devices": 25,
+		"relay_enabled":      true,
+		"allow_local_auth":   false,
+		"grace_days":         30,
+	})
+	if code != http.StatusOK || !strings.Contains(string(entBody), `"plan_tier":"pro_expanded"`) {
+		t.Fatalf("entitlement update failed: %d %s", code, string(entBody))
+	}
+	code, licBody := doTestJSON(t, http.MethodPost, offTS.URL+"/api/v1/ops/channels/"+regChannelID+"/license-file", adminTok, map[string]any{
+		"instance_pubkey_hex": instPubHex,
+	})
+	if code != http.StatusOK || !strings.Contains(string(licBody), `"signature_b64"`) {
+		t.Fatalf("license file mint failed: %d %s", code, string(licBody))
+	}
+}

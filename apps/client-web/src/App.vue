@@ -22,6 +22,7 @@ import {
   pendingInviteCode,
   pendingInviteServerUrl,
   readInviteFromUrl,
+  setupStatus,
 } from './lib/sessionBoot'
 import {
   configureP2pTransfer,
@@ -52,6 +53,7 @@ import InviteModal from './components/InviteModal.vue'
 import JoinChannelModal from './components/JoinChannelModal.vue'
 import MainStage from './components/MainStage.vue'
 import NewCompanionModal from './components/NewCompanionModal.vue'
+import OfficialHubPortal from './components/OfficialHubPortal.vue'
 import P2pTransferTray from './components/P2pTransferTray.vue'
 import QuickSwitcherModal from './components/QuickSwitcherModal.vue'
 import RtcCallOverlay from './components/RtcCallOverlay.vue'
@@ -240,8 +242,17 @@ function closeSettings(): void {
   window.location.hash = ''
 }
 
+const isOfficialHubHost = computed(
+  () =>
+    setupStatus.value?.host_mode === 'official_cloud' ||
+    setupStatus.value?.host_mode === 'official',
+)
+
 async function runBoot(): Promise<void> {
   await bootstrapSession(async () => {
+    if (isOfficialHubHost.value) {
+      return
+    }
     await workspace.hydrateWorkspace()
     void fetchStorageTransferPolicy(true)
   })
@@ -478,6 +489,10 @@ onBeforeUnmount(() => {
     v-if="appGateState !== 'ready'"
     @authenticated="handleAuthenticated"
     @retry="runBoot"
+  />
+  <OfficialHubPortal
+    v-else-if="isOfficialHubHost"
+    @logged-out="runBoot"
   />
   <Transition v-else name="settings-route" mode="out-in">
     <SettingsPage v-if="onSettings" @close="closeSettings" />

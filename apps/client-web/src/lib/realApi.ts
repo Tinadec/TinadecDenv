@@ -38,6 +38,7 @@ export interface SetupStatusDto {
   official_auth_mode?: string
   auth_methods?: string[]
   github_auth_enabled?: boolean
+  avatar_locked?: boolean
 }
 
 export interface ChannelPreviewDto {
@@ -83,6 +84,8 @@ export interface AuthMeResponse {
   role_tag_ids?: string[]
   status?: string
   channel?: ChannelDto
+  is_ops_admin?: boolean
+  avatar_locked?: boolean
 }
 
 export interface RegisterRequestPayload {
@@ -1463,4 +1466,176 @@ export function getStorageTransferPolicyApi(
     token: opts.token,
     signal: opts.signal,
   })
+}
+
+export interface OpsUserDto {
+  id: string
+  handle: string
+  email: string
+  email_verified: boolean
+  display_name: string
+  avatar_url: string
+  status_text: string
+  state: 'active' | 'suspended' | string
+  github_linked: boolean
+  github_subject?: string
+  is_ops_admin: boolean
+  owned_channels: number
+  created_at: number
+  updated_at: number
+}
+
+export interface OpsChannelDto {
+  id: string
+  owner_user_id: string
+  owner_handle?: string
+  owner_display_name?: string
+  owner_email?: string
+  owner_avatar_url?: string
+  host_mode: string
+  name: string
+  description: string
+  endpoint_url: string
+  is_public_listed: boolean
+  instance_pubkey_hex: string
+  plan_tier: 'free' | 'pro_expanded' | 'enterprise_custom' | string
+  max_members: number
+  max_worker_devices: number
+  relay_enabled: boolean
+  allow_local_auth: boolean
+  grace_days: number
+  license_expires_at?: number | null
+  reported_members: number
+  reported_workers: number
+  last_heartbeat_at?: number | null
+  online: boolean
+  created_at: number
+  updated_at: number
+}
+
+export interface OpsOverviewDto {
+  service: string
+  issuer_url: string
+  official_auth_mode: string
+  github_auth_enabled: boolean
+  avatar_locked: boolean
+  license_pubkey_hex: string
+  license_key_id: string
+  ops_admins_configured: number
+  current_admin: UserDto
+  stats: {
+    total_users: number
+    active_users: number
+    suspended_users: number
+    ops_admin_users: number
+    total_channels: number
+    selfhost_channels: number
+    online_channels: number
+    paid_channels: number
+  }
+}
+
+export interface OpsChannelEntitlementPayload {
+  plan_tier: 'free' | 'pro_expanded' | 'enterprise_custom'
+  max_members: number
+  max_worker_devices: number
+  relay_enabled: boolean
+  allow_local_auth: boolean
+  grace_days: number
+  license_expires_at?: number | null
+}
+
+export function getOfficialMyChannels(
+  opts: RequestTargetOpts = {},
+): Promise<{ channels: OpsChannelDto[] }> {
+  return requestJson<{ channels: OpsChannelDto[] }>('/api/v1/official/my-channels', {
+    method: 'GET',
+    baseUrl: opts.baseUrl,
+    token: opts.token,
+    signal: opts.signal,
+  })
+}
+
+export function getOpsOverview(opts: RequestTargetOpts = {}): Promise<OpsOverviewDto> {
+  return requestJson<OpsOverviewDto>('/api/v1/ops/overview', {
+    method: 'GET',
+    baseUrl: opts.baseUrl,
+    token: opts.token,
+    signal: opts.signal,
+  })
+}
+
+export function getOpsUsers(
+  q = '',
+  opts: RequestTargetOpts = {},
+): Promise<{ users: OpsUserDto[] }> {
+  const qs = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ''
+  return requestJson<{ users: OpsUserDto[] }>(`/api/v1/ops/users${qs}`, {
+    method: 'GET',
+    baseUrl: opts.baseUrl,
+    token: opts.token,
+    signal: opts.signal,
+  })
+}
+
+export function patchOpsUserState(
+  userId: string,
+  state: 'active' | 'suspended',
+  opts: RequestTargetOpts = {},
+): Promise<{ user: OpsUserDto }> {
+  return requestJson<{ user: OpsUserDto }>(
+    `/api/v1/ops/users/${encodeURIComponent(userId)}/state`,
+    {
+      method: 'PATCH',
+      body: { state },
+      baseUrl: opts.baseUrl,
+      token: opts.token,
+      signal: opts.signal,
+    },
+  )
+}
+
+export function getOpsChannels(
+  opts: RequestTargetOpts = {},
+): Promise<{ channels: OpsChannelDto[] }> {
+  return requestJson<{ channels: OpsChannelDto[] }>('/api/v1/ops/channels', {
+    method: 'GET',
+    baseUrl: opts.baseUrl,
+    token: opts.token,
+    signal: opts.signal,
+  })
+}
+
+export function putOpsChannelEntitlement(
+  channelId: string,
+  payload: OpsChannelEntitlementPayload,
+  opts: RequestTargetOpts = {},
+): Promise<{ channel: OpsChannelDto }> {
+  return requestJson<{ channel: OpsChannelDto }>(
+    `/api/v1/ops/channels/${encodeURIComponent(channelId)}/entitlement`,
+    {
+      method: 'PUT',
+      body: payload,
+      baseUrl: opts.baseUrl,
+      token: opts.token,
+      signal: opts.signal,
+    },
+  )
+}
+
+export function postOpsIssueLicenseFile(
+  channelId: string,
+  instancePubkeyHex = '',
+  opts: RequestTargetOpts = {},
+): Promise<Record<string, unknown>> {
+  return requestJson<Record<string, unknown>>(
+    `/api/v1/ops/channels/${encodeURIComponent(channelId)}/license-file`,
+    {
+      method: 'POST',
+      body: instancePubkeyHex.trim() ? { instance_pubkey_hex: instancePubkeyHex.trim() } : {},
+      baseUrl: opts.baseUrl,
+      token: opts.token,
+      signal: opts.signal,
+    },
+  )
 }

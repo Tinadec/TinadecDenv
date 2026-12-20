@@ -291,12 +291,14 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 		}
 
 		WriteJSON(w, http.StatusOK, map[string]any{
-			"user":         userDto,
-			"channel_id":   channelID,
-			"base_role":    baseRole,
-			"role_tag_ids": roleTagIDs,
-			"status":       string(userDto.State),
-			"channel":      channelDto,
+			"user":          userDto,
+			"channel_id":    channelID,
+			"base_role":     baseRole,
+			"role_tag_ids":  roleTagIDs,
+			"status":        string(userDto.State),
+			"channel":       channelDto,
+			"is_ops_admin":  s.isOpsAdmin(r.Context(), principal),
+			"avatar_locked": s.isAvatarManagedByGitHub(r.Context()),
 		})
 	})
 
@@ -334,12 +336,24 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 			patch.StatusText = &st
 		}
 		if req.AvatarURL != nil {
-			cleanAvatar, vErr := validateProfileAvatarURL(*req.AvatarURL)
-			if vErr != nil {
-				WriteProblemDetails(w, r, vErr)
-				return
+			if s.isAvatarManagedByGitHub(r.Context()) {
+				existingAvatar := ""
+				if uRec, uErr := s.store.GetUserByID(r.Context(), principal.UserID); uErr == nil {
+					existingAvatar = strings.TrimSpace(uRec.AvatarURL)
+				}
+				requestedAvatar := strings.TrimSpace(*req.AvatarURL)
+				if (req.DisplayName == nil && req.StatusText == nil) || requestedAvatar != existingAvatar {
+					WriteProblem(w, http.StatusForbidden, "avatar_managed_by_github", "Avatar is managed by GitHub and cannot be customized manually", GetRequestID(r.Context()), nil)
+					return
+				}
+			} else {
+				cleanAvatar, vErr := validateProfileAvatarURL(*req.AvatarURL)
+				if vErr != nil {
+					WriteProblemDetails(w, r, vErr)
+					return
+				}
+				patch.AvatarURL = &cleanAvatar
 			}
-			patch.AvatarURL = &cleanAvatar
 		}
 
 		updated, err := s.store.UpdateUserProfile(r.Context(), principal.UserID, patch, s.clock())

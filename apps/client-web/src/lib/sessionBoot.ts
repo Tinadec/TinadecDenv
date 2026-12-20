@@ -58,6 +58,8 @@ export const setupStatus = ref<SetupStatusDto | null>(null)
 export const currentAuthUser = ref<UserDto | null>(null)
 export const currentBaseRole = ref<string>('member')
 export const currentRoleTagIds = ref<string[]>([])
+export const currentIsOpsAdmin = ref<boolean>(false)
+export const currentAvatarLocked = ref<boolean>(false)
 export const bootError = ref<string | null>(null)
 export const pendingConnectServerUrl = ref<string>('')
 export const pendingInviteCode = ref<string | null>(null)
@@ -225,6 +227,8 @@ export function applyAuthenticatedUser(me: AuthMeResponse, baseUrl = '', hostMod
   currentAuthUser.value = me.user
   currentBaseRole.value = me.base_role || 'member'
   currentRoleTagIds.value = me.role_tag_ids ?? []
+  currentIsOpsAdmin.value = Boolean(me.is_ops_admin)
+  currentAvatarLocked.value = Boolean(me.avatar_locked ?? setupStatus.value?.avatar_locked)
   if (me.channel_id && session.channelId !== me.channel_id) {
     session.saveChannelTicket(me.channel_id, session.channelTicket ?? '', 0)
   }
@@ -342,6 +346,7 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
         )
       }
       setupStatus.value = status
+      currentAvatarLocked.value = Boolean(status.avatar_locked)
     } catch (err: unknown) {
       // In web-hosted mode, if a previously active external server is offline, fall back to probing origin ''
       if (!desktop && targetBaseUrl !== '') {
@@ -356,6 +361,7 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
         }
         status = originStatus
         setupStatus.value = status
+      currentAvatarLocked.value = Boolean(status.avatar_locked)
       } else {
         bootError.value =
           err instanceof Error
@@ -396,6 +402,7 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
           }
           status = await getSetupStatus({ baseUrl: targetBaseUrl })
           setupStatus.value = status
+      currentAvatarLocked.value = Boolean(status.avatar_locked)
         } else if (status.initialized) {
           const exRes = await postAuthOfficialExchange(
             {

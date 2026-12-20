@@ -86,6 +86,8 @@ type Server struct {
 	githubAuth          GitHubAuthConfig
 	githubStates        *githubOAuthStateStore
 	officialHandoff     *officialHandoffStore
+	opsAdminIdentifiers map[string]struct{}
+	serveOpsUI          bool
 	licensePrivKey      ed25519.PrivateKey
 	licenseKeyID   string
 	originPatterns       []string
@@ -281,6 +283,14 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		licKid = "official_license_1"
 	}
 
+	opsAdmins := make(map[string]struct{}, len(cfg.OpsAdminIdentifiers))
+	for _, raw := range cfg.OpsAdminIdentifiers {
+		norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "@"))
+		if norm != "" {
+			opsAdmins[norm] = struct{}{}
+		}
+	}
+
 	srv := &Server{
 		serviceName:    cfg.ServiceName,
 		mode:           cfg.Mode,
@@ -308,6 +318,8 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		githubAuth:          cfg.GitHubAuth,
 		githubStates:        newGitHubOAuthStateStore(),
 		officialHandoff:     newOfficialHandoffStore(),
+		opsAdminIdentifiers: opsAdmins,
+		serveOpsUI:          cfg.ServeOpsUI,
 		licensePrivKey:      cfg.LicensePrivateKey,
 		licenseKeyID:   licKid,
 		originPatterns:   append(([]string)(nil), cfg.OriginPatterns...),
@@ -381,7 +393,7 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 
-	srv.mountRoutes(cfg.ServeWebUI, cfg.ServeAdminUI, cfg.Extensions.Registrars)
+	srv.mountRoutes(cfg.ServeWebUI, cfg.ServeAdminUI, cfg.ServeOpsUI, cfg.Extensions.Registrars)
 	for _, fn := range cfg.Extensions.Validate {
 		if fn != nil {
 			if err := fn(); err != nil {
@@ -393,12 +405,13 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	return srv, nil
 }
 
-func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []RouteRegistrar) {
+func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, serveOpsUI bool, registrars []RouteRegistrar) {
 	mux := s.mux
 
 	registerAuthRoutes(mux, s)
 	registerGitHubAuthRoutes(mux, s)
 	registerOfficialSSORoutes(mux, s)
+	registerOpsRoutes(mux, s)
 	registerHubRoutes(mux, s)
 	registerChannelAndIMRoutes(mux, s)
 	registerPermRoutes(mux, s)
@@ -499,6 +512,15 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []Ro
 		webHandler = webui.Handler()
 	}
 
+	opsUIEnabled := serveOpsUI && webHandler != nil && s.mode == protocol.HostModeOfficialCloud
+	if opsUIEnabled {
+		opsHandler := http.StripPrefix("/ops", webHandler)
+		mux.HandleFunc("GET /ops", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/ops/", http.StatusFound)
+		})
+		mux.Handle("/ops/", opsHandler)
+	}
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if isUnregisteredM3Path(p) {
@@ -509,7 +531,7 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []Ro
 			strings.HasPrefix(p, "/ws/") || p == "/ws" ||
 			strings.HasPrefix(p, "/.well-known/") || p == "/.well-known" ||
 			strings.HasPrefix(p, "/admin/") || p == "/admin" ||
-			strings.HasPrefix(p, "/ops/") || p == "/ops" {
+			(!opsUIEnabled && (strings.HasPrefix(p, "/ops/") || p == "/ops")) {
 			WriteProblem(w, http.StatusNotFound, "not_found", "endpoint not found", GetRequestID(r.Context()), nil)
 			return
 		}

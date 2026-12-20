@@ -103,7 +103,13 @@ function redirectToOfficialGitHubLogin(): void {
     if (handoff.inviteCode) params.set('invite', handoff.inviteCode)
   } else {
     params.set('intent', 'web_login')
-    params.set('return_to', typeof window !== 'undefined' ? window.location.origin : base)
+    const returnTarget =
+      typeof window !== 'undefined'
+        ? window.location.pathname.startsWith('/ops')
+          ? `${window.location.origin}/ops/`
+          : window.location.origin
+        : base
+    params.set('return_to', returnTarget)
   }
   window.location.assign(`${base}/api/v1/auth/github/start?${params.toString()}`)
 }
