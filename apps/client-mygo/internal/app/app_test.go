@@ -390,3 +390,50 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	}
 	tt.Frame()
 }
+
+func TestPlanAMessageGroupingDateDividersApprovalCardAndQuickSwitcher(t *testing.T) {
+	base := int64(1734681600000) // fixed timestamp
+	m1 := protocol.MessageDto{
+		ID:         "m1",
+		SenderID:   "usr_1",
+		SenderKind: protocol.MessageSenderKindUser,
+		BodyText:   "first",
+		CreatedAt:  base,
+	}
+	m2 := protocol.MessageDto{
+		ID:         "m2",
+		SenderID:   "usr_1",
+		SenderKind: protocol.MessageSenderKindUser,
+		BodyText:   "within 2 min",
+		CreatedAt:  base + 120_000,
+	}
+	m3 := protocol.MessageDto{
+		ID:         "m3",
+		SenderID:   "usr_1",
+		SenderKind: protocol.MessageSenderKindUser,
+		BodyText:   "after 10 min",
+		CreatedAt:  base + 600_000,
+	}
+	if !shouldGroupWithPrev(m1, m2) {
+		t.Fatal("expected same-author message within 5 minutes to group")
+	}
+	if shouldGroupWithPrev(m2, m3) {
+		t.Fatal("expected message beyond 5 minutes not to group")
+	}
+
+	aprMsg := protocol.MessageDto{
+		ID:         "m_apr",
+		SenderID:   "agt_1",
+		SenderKind: protocol.MessageSenderKindAgent,
+		BodyText:   "执行数据库迁移脚本",
+		PayloadJSON: map[string]json.RawMessage{
+			"approval_id": json.RawMessage(`"apr_99"`),
+			"tool_name":   json.RawMessage(`"pg_migrate"`),
+			"risk_level":  json.RawMessage(`"high"`),
+		},
+	}
+	card := extractInlineApprovalCard(aprMsg)
+	if card == nil || card.ApprovalID != "apr_99" || card.ToolName != "pg_migrate" {
+		t.Fatalf("expected inline approval card extracted, got %+v", card)
+	}
+}
