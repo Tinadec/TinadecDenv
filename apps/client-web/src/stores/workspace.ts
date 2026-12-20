@@ -1563,6 +1563,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         syncSpacesFromRegistry()
       }
       mainView.value = 'home'
+      const isOfficialHost =
+        setupStatus.value?.host_mode === 'official_cloud' ||
+        setupStatus.value?.host_mode === 'official'
+      if (isOfficialHost && !activeChannelEntry.value && session.accessToken) {
+        void startAdapter({
+          baseUrl: '',
+          channelId: 'official_home',
+          token: session.accessToken,
+        })
+      }
       if (joinedChannels.value.length > 0) {
         void refreshGlobalDirectory()
       }
@@ -3132,6 +3142,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let recoveryRequested = false
   function recoverRealtimeSnapshot(): void {
     if (!session.accessToken) return
+    const isOfficialHost =
+      setupStatus.value?.host_mode === 'official_cloud' ||
+      setupStatus.value?.host_mode === 'official'
+    if (isOfficialHost && activeSpaceId.value === 'home' && !activeChannelEntry.value) {
+      if (joinedChannels.value.length > 0) {
+        void refreshGlobalDirectory()
+      }
+      return
+    }
     recoveryRequested = true
     if (recovery) return
     recovery = (async () => {

@@ -946,7 +946,10 @@ public sealed class WasmChannelSession : IAsyncDisposable
             builder.Path = $"{path}{ApiRoute.WireWs}";
         }
 
-        if (channelId is not null)
+        if (!string.IsNullOrWhiteSpace(channelId) &&
+            !string.Equals(channelId, "official_home", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(channelId, "home", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(channelId, "chn_default", StringComparison.OrdinalIgnoreCase))
         {
             var query = System.Web.HttpUtility.ParseQueryString(builder.Query);
             query["channel_id"] = channelId;

@@ -15,7 +15,12 @@ import {
   upsertJoinedChannel,
 } from './lib/channelRegistry'
 import { getOfficialMyChannels } from './lib/realApi'
-import { getDesktopBridge, session as authClientSession, type DesktopDeepLinkPayload } from './lib/client'
+import {
+  getDesktopBridge,
+  session as authClientSession,
+  startAdapter,
+  type DesktopDeepLinkPayload,
+} from './lib/client'
 import {
   bindDesktopBridgeListeners,
   syncDesktopUnreadBadge,
@@ -415,8 +420,16 @@ async function runBoot(): Promise<void> {
         }
       }
       // On Official Unified App root (`/`), default cleanly to Global Home (🏠) with all
-      // Official Cloud Workspaces & joined Self-Host Servers ready in the left SpaceRail!
+      // Official Cloud Workspaces & joined Self-Host Servers ready in the left SpaceRail,
+      // and connect the .NET WASM real-time worker to Official Hub `/ws/v1` for global DMs/presence.
       workspace.selectSpace('home')
+      if (authClientSession.accessToken) {
+        void startAdapter({
+          baseUrl: '',
+          channelId: 'official_home',
+          token: authClientSession.accessToken,
+        })
+      }
       return
     }
     await workspace.hydrateWorkspace()

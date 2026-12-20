@@ -45,6 +45,12 @@ func (h *Hub) handleCtrlHello(
 	}
 
 	channelID := strings.TrimSpace(requestedChannelID)
+	if h.cfg.Store != nil && h.cfg.Store.Mode() != protocol.HostModeSelfhost {
+		switch strings.ToLower(channelID) {
+		case "official_home", "home", "chn_default":
+			channelID = ""
+		}
+	}
 	if h.cfg.LicenseGate != nil {
 		bound := h.cfg.LicenseGate.BoundChannelID(ctx)
 		if channelID != "" && bound != "" && channelID != bound {
