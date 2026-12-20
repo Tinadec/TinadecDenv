@@ -254,6 +254,7 @@ export interface ConversationDetailDto extends ConversationDto {
 export interface RequestTargetOpts {
   baseUrl?: string
   token?: string | null
+  channelId?: string
   signal?: AbortSignal
 }
 
@@ -632,6 +633,7 @@ export function listDirectoryMembers(
   return requestJson<DirectoryMembersResponse>(`/api/v1/directory/members${suffix}`, {
     baseUrl: opts.baseUrl,
     token: opts.token,
+    channelId: opts.channelId,
     signal: opts.signal,
   })
 }

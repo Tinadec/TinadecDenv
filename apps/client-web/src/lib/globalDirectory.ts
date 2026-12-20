@@ -84,8 +84,8 @@ export async function refreshGlobalDirectory(
       }
 
       const [membersRes, compsRes] = await Promise.allSettled([
-        listDirectoryMembers({}, { baseUrl: ch.baseUrl, token: ch.accessToken }),
-        fetchOfficeCompanionsForServer(ch.baseUrl, ch.accessToken, ch.spaceId),
+        listDirectoryMembers({}, { baseUrl: ch.baseUrl, token: ch.accessToken, channelId: ch.channelId }),
+        fetchOfficeCompanionsForServer(ch.baseUrl, ch.accessToken, ch.spaceId, ch.channelId),
       ])
 
       const errs: string[] = []

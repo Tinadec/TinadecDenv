@@ -10,7 +10,7 @@ import {
   type RestCallOptions,
   type RestClient,
 } from '@denv/ui-core/adapter'
-import { getActiveBaseUrl } from './channelRegistry'
+import { activeChannelEntry, getActiveBaseUrl } from './channelRegistry'
 
 const ACCESS_TOKEN_KEY = 'denv_access_token'
 const REFRESH_TOKEN_KEY = 'denv_refresh_token'
@@ -294,7 +294,16 @@ function createDynamicBaseRestClient(getToken: () => string | null): RestClient 
         client = createRestClient({
           baseUrl,
           getAccessToken: getToken,
-          fetchImpl: (input, init) => globalThis.fetch(input, init),
+          fetchImpl: (input, init) => {
+            const cid =
+              activeChannelEntry.value?.hostMode === 'official' ? activeChannelEntry.value.channelId : ''
+            if (!cid) return globalThis.fetch(input, init)
+            const headers = new Headers(init?.headers)
+            if (!headers.has('X-Channel-Id')) {
+              headers.set('X-Channel-Id', cid)
+            }
+            return globalThis.fetch(input, { ...init, headers })
+          },
         })
         clientsByBaseUrl.set(baseUrl, client)
       }

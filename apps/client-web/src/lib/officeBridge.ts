@@ -1,5 +1,5 @@
 import { computed, ref } from 'vue'
-import { getActiveBaseUrl, normalizeServerBaseUrl, resolveShareOrigin } from './channelRegistry'
+import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl, resolveShareOrigin } from './channelRegistry'
 import { session } from './client'
 import { handleNodeBusRealtimeEvent } from './workThreads'
 
@@ -230,11 +230,21 @@ function resolveBridgeUrl(path: string, baseUrl?: string): string {
   return `${base.replace(/\/+$/, '')}${path}`
 }
 
-function authHeaders(extra: Record<string, string> = {}, explicitToken?: string | null): Record<string, string> {
+function authHeaders(
+  extra: Record<string, string> = {},
+  explicitToken?: string | null,
+  explicitChannelId?: string,
+): Record<string, string> {
   const headers: Record<string, string> = { Accept: 'application/json', ...extra }
   const token = explicitToken !== undefined ? explicitToken : session.accessToken
   if (token) {
     headers.Authorization = `Bearer ${token}`
+  }
+  const cid =
+    explicitChannelId ||
+    (activeChannelEntry.value?.hostMode === 'official' ? activeChannelEntry.value.channelId : '')
+  if (cid && !headers['X-Channel-Id']) {
+    headers['X-Channel-Id'] = cid
   }
   return headers
 }
@@ -242,7 +252,7 @@ function authHeaders(extra: Record<string, string> = {}, explicitToken?: string 
 async function apiJson<T>(
   path: string,
   init: RequestInit = {},
-  target: { baseUrl?: string; token?: string | null } = {},
+  target: { baseUrl?: string; token?: string | null; channelId?: string } = {},
 ): Promise<T> {
   const url = resolveBridgeUrl(path, target.baseUrl)
   const res = await fetch(url, {
@@ -253,6 +263,7 @@ async function apiJson<T>(
         ...(init.headers as Record<string, string> | undefined),
       },
       target.token,
+      target.channelId,
     ),
   })
   const text = await res.text()
@@ -283,10 +294,11 @@ export function fetchOfficeCompanionsForServer(
   baseUrl: string,
   token: string,
   spaceId?: string,
+  channelId?: string,
 ): Promise<{ items?: SyncedCompanionDto[] }> {
   const safeSpaceId = sanitizeBackendSpaceId(spaceId)
   const q = safeSpaceId ? `?space_id=${encodeURIComponent(safeSpaceId)}&include_offline=true` : '?include_offline=true'
-  return apiJson<{ items?: SyncedCompanionDto[] }>(`/api/v1/office-bridge/companions${q}`, {}, { baseUrl, token })
+  return apiJson<{ items?: SyncedCompanionDto[] }>(`/api/v1/office-bridge/companions${q}`, {}, { baseUrl, token, channelId })
 }
 
 /**
@@ -964,12 +976,16 @@ async function runAuthenticatedSseLoop(
 ): Promise<void> {
   if (generation !== sseGeneration || signal.aborted) return
   const sseUrl = resolveBridgeUrl('/api/v1/office-bridge/events', baseUrl)
+  const sseHeaders: Record<string, string> = {
+    Accept: 'text/event-stream',
+    Authorization: `Bearer ${token}`,
+  }
+  if (activeChannelEntry.value?.hostMode === 'official' && activeChannelEntry.value.channelId) {
+    sseHeaders['X-Channel-Id'] = activeChannelEntry.value.channelId
+  }
   const response = await fetch(sseUrl, {
     method: 'GET',
-    headers: {
-      Accept: 'text/event-stream',
-      Authorization: `Bearer ${token}`,
-    },
+    headers: sseHeaders,
     signal,
   })
 
