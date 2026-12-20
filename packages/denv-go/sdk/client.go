@@ -576,6 +576,12 @@ type ConversationPatch struct {
 	Archived    *bool   `json:"archived,omitempty"`
 }
 
+// IsGlobalDMID reports whether conversationID refers to a global Hub DM (dmc_* or legacy dm_*).
+func IsGlobalDMID(conversationID string) bool {
+	return strings.HasPrefix(conversationID, protocol.IdPrefixDMConversation) ||
+		strings.HasPrefix(conversationID, "dm_")
+}
+
 // InboxItem mirrors GET /api/v1/inbox items.
 type InboxItem struct {
 	ItemID            string `json:"item_id"`
@@ -587,6 +593,7 @@ type InboxItem struct {
 	ConversationTitle string `json:"conversation_title,omitempty"`
 	MessageID         string `json:"message_id,omitempty"`
 	MessageSeq        int64  `json:"message_seq,omitempty"`
+	ApprovalID        string `json:"approval_id,omitempty"`
 	Title             string `json:"title"`
 	Preview           string `json:"preview"`
 	ActorID           string `json:"actor_id,omitempty"`
@@ -694,6 +701,76 @@ func (c *Client) ListGlobalDMs(ctx context.Context, selfUserID ...string) ([]pro
 	return out, nil
 }
 
+// ConversationAvatarUploadResponse mirrors POST /api/v1/conversations/{id}/avatar.
+type ConversationAvatarUploadResponse struct {
+	AvatarURL    string                    `json:"avatar_url"`
+	Conversation *protocol.ConversationDto `json:"conversation,omitempty"`
+}
+
+// UploadConversationAvatar uploads a group chat icon via POST /api/v1/conversations/{id}/avatar.
+func (c *Client) UploadConversationAvatar(ctx context.Context, conversationID string, data []byte, mimeType string) (*ConversationAvatarUploadResponse, error) {
+	c.mu.RLock()
+	base := c.baseURL
+	token := c.accessToken
+	cid := c.channelID
+	c.mu.RUnlock()
+
+	if base == "" {
+		return nil, errors.New("server URL is not configured")
+	}
+	if len(data) == 0 {
+		return nil, errors.New("conversation avatar image data is empty")
+	}
+	ct := strings.TrimSpace(mimeType)
+	if ct == "" {
+		ct = http.DetectContentType(data)
+	}
+	reqURL := fmt.Sprintf("%s/api/v1/conversations/%s/avatar", base, url.PathEscape(conversationID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", ct)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if cid != "" {
+		req.Header.Set("X-Channel-Id", cid)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, parseAPIError(resp.StatusCode, raw)
+	}
+	var out ConversationAvatarUploadResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DecideApproval submits an approval or rejection decision for an Agent execution gate.
+func (c *Client) DecideApproval(ctx context.Context, approvalID string, decision protocol.ApprovalDecisionValue, reason string) error {
+	path := fmt.Sprintf("/api/v1/exec/approvals/%s/decision", url.PathEscape(approvalID))
+	body := map[string]any{
+		"approval_id":     approvalID,
+		"decision":        decision,
+		"idempotency_key": fmt.Sprintf("idem_%d", time.Now().UnixNano()),
+	}
+	if strings.TrimSpace(reason) != "" {
+		body["reason"] = strings.TrimSpace(reason)
+	}
+	return c.doJSON(ctx, http.MethodPost, path, true, body, nil)
+}
+
 // PatchConversation updates a conversation's title, topic/announcement, avatar, or archived state.
 func (c *Client) PatchConversation(ctx context.Context, conversationID string, patch ConversationPatch) (*protocol.ConversationDto, error) {
 	path := fmt.Sprintf("/api/v1/conversations/%s", url.PathEscape(conversationID))
@@ -762,7 +839,7 @@ func (c *Client) ListMessagesAfterSeq(ctx context.Context, conversationID string
 	if limit <= 0 {
 		limit = 50
 	}
-	isDM := strings.HasPrefix(conversationID, "dm_")
+	isDM := IsGlobalDMID(conversationID)
 	prefix := "/api/v1/conversations/"
 	if isDM {
 		prefix = "/api/v1/dms/"
@@ -811,7 +888,7 @@ func (c *Client) SendMessage(ctx context.Context, conversationID, bodyText strin
 
 // SendMessageWithOptions posts a text message with optional quote/reply, thread root, and metadata.
 func (c *Client) SendMessageWithOptions(ctx context.Context, conversationID string, opts SendMessageOptions) (*protocol.MessageDto, error) {
-	isDM := strings.HasPrefix(conversationID, "dm_")
+	isDM := IsGlobalDMID(conversationID)
 	clientMsgID := strings.TrimSpace(opts.ClientMsgID)
 	if clientMsgID == "" {
 		clientMsgID = fmt.Sprintf("mygo_%d", time.Now().UnixNano())
@@ -876,7 +953,7 @@ func (c *Client) MarkReadAck(ctx context.Context, conversationID string, readSeq
 		return nil
 	}
 	prefix := "/api/v1/conversations/"
-	if strings.HasPrefix(conversationID, "dm_") {
+	if IsGlobalDMID(conversationID) {
 		prefix = "/api/v1/dms/"
 	}
 	path := fmt.Sprintf("%s%s/read-ack", prefix, url.PathEscape(conversationID))

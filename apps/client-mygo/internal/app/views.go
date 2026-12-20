@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"tinadec.dev/denv/go-sdk/protocol"
+	"tinadec.dev/denv/go-sdk/sdk"
 )
 
 // Render mounts the entire reactive TinadecDenv Native UI inside a MyGo ui.View,
@@ -1050,7 +1051,7 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 						}
 
 						// Inline IM message action bar
-						if !recalled && !strings.HasPrefix(msg.ConversationID, "dm_") {
+						if !recalled && !sdk.IsGlobalDMID(msg.ConversationID) {
 							ui.Row().Style(style.Gap(tinadecui.Space(1)+2), style.Align(style.Center)).Children(func() {
 								m.renderMiniMsgAction(c, t, "回复", func() { m.BeginReply(msg) })
 								m.renderMiniMsgAction(c, t, "话题", func() { m.OpenThreadAsync(msg) })
@@ -1141,12 +1142,40 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 						m.renderMiniMsgAction(c, t, "取消", m.CancelReply)
 					})
 				}
+				if m.AttachOpen && !sdk.IsGlobalDMID(conv.ID) {
+					ui.Row().Style(
+						style.Width(style.Fill),
+						style.Padding(tinadecui.Space(1)+2, tinadecui.Space(3), 0),
+						style.Align(style.Center),
+						style.Gap(tinadecui.Space(2)),
+					).Children(func() {
+						ui.TextInput(m.AttachPathInput).
+							Placeholder("输入本机文件路径（如 C:\\report.png），回车上传并发送…").
+							OnSubmit(m.SendAttachmentFileAsync).
+							Style(style.Grow(1), style.Height(34))
+						tinadecui.ButtonWith(c, "上传发送", tinadecui.ButtonOptions{
+							Variant: tinadecui.ButtonSecondary,
+							Size:    tinadecui.SizeSM,
+							OnClick: m.SendAttachmentFileAsync,
+						})
+						m.renderMiniMsgAction(c, t, "取消", func() {
+							m.AttachOpen = false
+							m.bumpLocked()
+						})
+					})
+				}
 				ui.Row().Style(
 					style.Width(style.Fill),
 					style.Padding(tinadecui.Space(2)+2, tinadecui.Space(3)),
 					style.Gap(tinadecui.Space(2)),
 					style.Align(style.Center),
 				).Children(func() {
+					if !sdk.IsGlobalDMID(conv.ID) {
+						tinadecui.IconButton(c, tinadecui.IconPlus, "上传本机文件或图片附件", func() {
+							m.AttachOpen = !m.AttachOpen
+							m.bumpLocked()
+						})
+					}
 					placeholder := "输入消息或 @AI 伙伴，回车发送…"
 					cta := "发送"
 					if m.EditingMessage != nil {
@@ -1726,6 +1755,20 @@ func (m *AppModel) renderInboxView(c *ui.Context, t tinadecui.Tokens, isMobile b
 									style.MaxLines(2),
 								)
 							}
+							if !item.Read && (item.Category == "approvals" || item.SourceType == "approval" || item.ApprovalID != "") {
+								ui.Row().Style(style.Gap(tinadecui.Space(2)), style.Align(style.Center)).Children(func() {
+									tinadecui.ButtonWith(c, "批准执行", tinadecui.ButtonOptions{
+										Variant: tinadecui.ButtonPrimary,
+										Size:    tinadecui.SizeSM,
+										OnClick: func() { m.DecideInboxApprovalAsync(item, true) },
+									})
+									tinadecui.ButtonWith(c, "拒绝", tinadecui.ButtonOptions{
+										Variant: tinadecui.ButtonDanger,
+										Size:    tinadecui.SizeSM,
+										OnClick: func() { m.DecideInboxApprovalAsync(item, false) },
+									})
+								})
+							}
 						})
 				}
 			})
@@ -1807,14 +1850,17 @@ func (m *AppModel) renderInspector(c *ui.Context, t tinadecui.Tokens) {
 					}
 					tinadecui.Badge(c, label, tone)
 				})
-				if conv := m.ActiveConversation(); conv != nil && !strings.HasPrefix(conv.ID, "dm_") {
-					tinadecui.SectionCard(c, "群名称与公告设置", "修改后实时同步至所有在线成员", nil, func() {
+				if conv := m.ActiveConversation(); conv != nil && !sdk.IsGlobalDMID(conv.ID) {
+					tinadecui.SectionCard(c, "群名称、公告与群头像", "修改后实时同步至所有在线成员", nil, func() {
 						ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
 							ui.TextInput(m.GroupTitleInput).
 								Placeholder("群聊名称").
 								Style(style.Width(style.Fill), style.Height(34))
 							ui.TextInput(m.GroupTopicInput).
 								Placeholder("群公告 / 主题说明（可选）").
+								Style(style.Width(style.Fill), style.Height(34))
+							ui.TextInput(m.GroupAvatarInput).
+								Placeholder("群头像 URL 或本机图片路径（可选）").
 								OnSubmit(m.SaveGroupSettingsAsync).
 								Style(style.Width(style.Fill), style.Height(34))
 							tinadecui.ButtonWith(c, "保存群设置", tinadecui.ButtonOptions{

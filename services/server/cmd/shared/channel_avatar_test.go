@@ -408,4 +408,25 @@ func TestChannelAvatarUploadPermissionsRetrievalAndWSBroadcast(t *testing.T) {
 	if !gotConvUpdated {
 		t.Fatal("did not receive real-time WS conversation.updated event after PATCH /api/v1/conversations/{id}")
 	}
+
+	// 10. Verify POST /api/v1/conversations/{id}/avatar uploads group icon and serves it
+	reqGrpAv, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/conversations/"+convID+"/avatar", bytes.NewReader(pngBytes))
+	reqGrpAv.Header.Set("Authorization", "Bearer "+ownerTok)
+	reqGrpAv.Header.Set("Content-Type", "image/png")
+	respGrpAv, err := http.DefaultClient.Do(reqGrpAv)
+	if err != nil {
+		t.Fatalf("POST conversation avatar: %v", err)
+	}
+	grpAvBody, _ := io.ReadAll(respGrpAv.Body)
+	respGrpAv.Body.Close()
+	if respGrpAv.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for conversation avatar upload, got %d: %s", respGrpAv.StatusCode, string(grpAvBody))
+	}
+	var grpAvResp struct {
+		AvatarURL string `json:"avatar_url"`
+	}
+	_ = json.Unmarshal(grpAvBody, &grpAvResp)
+	if !strings.HasPrefix(grpAvResp.AvatarURL, "/api/v1/media/avatars/") {
+		t.Fatalf("expected /api/v1/media/avatars/... for group avatar, got %q", grpAvResp.AvatarURL)
+	}
 }

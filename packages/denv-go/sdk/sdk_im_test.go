@@ -91,24 +91,24 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 				SenderID:       "usr_1",
 				BodyText:       "hello channel",
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dms/dm_1/messages":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dms/dmc_1/messages":
 			hitDMPost.Store(true)
 			// Real server returns DmMessageDto (dm_id + body_json.text)!
 			_ = json.NewEncoder(w).Encode(protocol.DmMessageDto{
-				ID:       "msg_dm_1",
-				DMID:     "dm_1",
+				ID:       "dmm_1",
+				DMID:     "dmc_1",
 				Seq:      2,
 				SenderID: "usr_1",
 				Kind:     protocol.DmMessageKindText,
 				BodyJSON: map[string]json.RawMessage{"text": json.RawMessage(`"hello dm"`)},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dms/dm_1/messages":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dms/dmc_1/messages":
 			hitDMList.Store(true)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []protocol.DmMessageDto{
 					{
-						ID:       "msg_dm_1",
-						DMID:     "dm_1",
+						ID:       "dmm_1",
+						DMID:     "dmc_1",
 						Seq:      2,
 						SenderID: "usr_1",
 						Kind:     protocol.DmMessageKindText,
@@ -120,7 +120,7 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(protocol.DmListResponse{
 				Items: []protocol.DmConversationDto{
 					{
-						ID:      "dm_1",
+						ID:      "dmc_1",
 						Kind:    protocol.DmKindDirect,
 						LastSeq: 2,
 						Members: []protocol.DmMemberDto{
@@ -128,8 +128,8 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 							{UserID: "usr_2", User: &protocol.UserSummaryDto{ID: "usr_2", Handle: "bob", DisplayName: "Bob Dev"}},
 						},
 						LastMessage: &protocol.DmMessageDto{
-							ID:       "msg_dm_1",
-							DMID:     "dm_1",
+							ID:       "dmm_1",
+							DMID:     "dmc_1",
 							BodyJSON: map[string]json.RawMessage{"text": json.RawMessage(`"hello dm"`)},
 						},
 					},
@@ -141,6 +141,11 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 				Title: "Renamed Group",
 				Kind:  protocol.ConversationKindGroup,
 			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/conversations/cnv_1/avatar":
+			av := "/api/v1/media/avatars/conv123456789012"
+			_ = json.NewEncoder(w).Encode(ConversationAvatarUploadResponse{AvatarURL: av})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/exec/approvals/apr_1/decision":
+			_ = json.NewEncoder(w).Encode(map[string]any{"approval_id": "apr_1", "decision": "approved"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/inbox":
 			_ = json.NewEncoder(w).Encode(InboxResponse{
 				UnreadCount: 1,
@@ -150,9 +155,9 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/inbox/read":
 			_ = json.NewEncoder(w).Encode(map[string]any{"marked_count": 1, "unread_count": 0})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dms/dm_1/read-ack":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dms/dmc_1/read-ack":
 			hitDMReadAck.Store(true)
-			_ = json.NewEncoder(w).Encode(map[string]any{"dm_id": "dm_1", "read_seq": 2})
+			_ = json.NewEncoder(w).Encode(map[string]any{"dm_id": "dmc_1", "read_seq": 2})
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/conversations/cnv_1/messages/msg_101":
 			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
 				ID:             "msg_101",
@@ -208,21 +213,27 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 		t.Fatalf("SendMessage cnv_1 failed: msg=%+v err=%v", msg, err)
 	}
 
-	// Global DM routing (dm_*) + real DmMessageDto & DmConversationDto decoding
-	dmMsg, err := c.SendMessage(ctx, "dm_1", "hello dm")
-	if err != nil || dmMsg.ID != "msg_dm_1" || dmMsg.BodyText != "hello dm" || dmMsg.ConversationID != "dm_1" || !hitDMPost.Load() {
-		t.Fatalf("SendMessage dm_1 failed: msg=%+v err=%v hit=%v", dmMsg, err, hitDMPost.Load())
+	// Global DM routing (dmc_* canonical prefix!) + real DmMessageDto & DmConversationDto decoding
+	dmMsg, err := c.SendMessage(ctx, "dmc_1", "hello dm")
+	if err != nil || dmMsg.ID != "dmm_1" || dmMsg.BodyText != "hello dm" || dmMsg.ConversationID != "dmc_1" || !hitDMPost.Load() {
+		t.Fatalf("SendMessage dmc_1 failed: msg=%+v err=%v hit=%v", dmMsg, err, hitDMPost.Load())
 	}
-	dmMsgs, err := c.ListMessages(ctx, "dm_1", 20)
+	dmMsgs, err := c.ListMessages(ctx, "dmc_1", 20)
 	if err != nil || len(dmMsgs) != 1 || dmMsgs[0].BodyText != "hello dm" || !hitDMList.Load() {
-		t.Fatalf("ListMessages dm_1 failed: msgs=%+v err=%v hit=%v", dmMsgs, err, hitDMList.Load())
+		t.Fatalf("ListMessages dmc_1 failed: msgs=%+v err=%v hit=%v", dmMsgs, err, hitDMList.Load())
 	}
 	dms, err := c.ListGlobalDMs(ctx, "usr_1")
-	if err != nil || len(dms) != 1 || dms[0].Title != "Bob Dev" || dms[0].ReadSeq != 1 || dms[0].LastPreviewText == nil || *dms[0].LastPreviewText != "hello dm" {
+	if err != nil || len(dms) != 1 || dms[0].ID != "dmc_1" || dms[0].Title != "Bob Dev" || dms[0].ReadSeq != 1 || dms[0].LastPreviewText == nil || *dms[0].LastPreviewText != "hello dm" {
 		t.Fatalf("ListGlobalDMs failed: dms=%+v err=%v", dms, err)
 	}
-	if err := c.MarkReadAck(ctx, "dm_1", 2); err != nil || !hitDMReadAck.Load() {
-		t.Fatalf("MarkReadAck dm_1 failed: err=%v hit=%v", err, hitDMReadAck.Load())
+	if err := c.MarkReadAck(ctx, "dmc_1", 2); err != nil || !hitDMReadAck.Load() {
+		t.Fatalf("MarkReadAck dmc_1 failed: err=%v hit=%v", err, hitDMReadAck.Load())
+	}
+	if grpAv, err := c.UploadConversationAvatar(ctx, "cnv_1", []byte{0x89, 0x50, 0x4E, 0x47}, "image/png"); err != nil || grpAv.AvatarURL == "" {
+		t.Fatalf("UploadConversationAvatar failed: %+v %v", grpAv, err)
+	}
+	if err := c.DecideApproval(ctx, "apr_1", protocol.ApprovalDecisionValueApproved, "LGTM"); err != nil {
+		t.Fatalf("DecideApproval failed: %v", err)
 	}
 	newTitle := "Renamed Group"
 	if patched, err := c.PatchConversation(ctx, "cnv_1", ConversationPatch{Title: &newTitle}); err != nil || patched.Title != "Renamed Group" {

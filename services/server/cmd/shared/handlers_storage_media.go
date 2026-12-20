@@ -154,6 +154,11 @@ func registerStorageAndMediaRoutes(mux *http.ServeMux, s *Server) {
 		s.handleUploadChannelAvatar(w, r, cctx)
 	}))
 
+	// Group Conversation Avatar Upload (non-guest conversation members)
+	mux.HandleFunc("POST /api/v1/conversations/{id}/avatar", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		s.handleUploadConversationAvatar(w, r, cctx, r.PathValue("id"))
+	}))
+
 	// Public unguessable 24-byte hex Avatar Serve
 	mux.HandleFunc("GET /api/v1/media/avatars/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleServeAvatar(w, r)
@@ -604,6 +609,154 @@ func (s *Server) handleUploadChannelAvatar(w http.ResponseWriter, r *http.Reques
 		"storage_backend": string(meta.Backend),
 		"channel":         patchResp.Channel,
 	})
+}
+
+func (s *Server) handleUploadConversationAvatar(w http.ResponseWriter, r *http.Request, cctx ChannelContext, convID string) {
+	ctx := r.Context()
+	if _, err := s.store.GetConversation(ctx, cctx.ChannelID, convID, cctx.Principal.UserID); err != nil {
+		WriteProblemDetails(w, r, err)
+		return
+	}
+	if cctx.Member.BaseRole == protocol.BaseRoleGuest {
+		WriteProblem(w, http.StatusForbidden, "forbidden", "guests cannot update conversation avatar", GetRequestID(ctx), nil)
+		return
+	}
+
+	raw, err := readImageUploadBody(w, r, "conversation avatar")
+	if err != nil {
+		WriteProblemDetails(w, r, err)
+		return
+	}
+
+	encodedBytes, contentType, ext, width, height, err := sanitizeAndReencodeAvatar(raw)
+	if err != nil {
+		WriteProblemDetails(w, r, err)
+		return
+	}
+
+	avatarID, err := randomHexToken(24)
+	if err != nil {
+		WriteProblemDetails(w, r, err)
+		return
+	}
+	storageKey := "avatars/" + avatarID + "." + ext
+	ownerKey := "conv:" + convID
+	prevAvatars, _ := s.store.ListMediaAvatarsByUser(ctx, ownerKey)
+
+	meta, err := s.blobStore.Put(ctx, storageKey, contentType, encodedBytes)
+	if err != nil {
+		WriteProblemDetails(w, r, mapBlobStoreHTTPError(err))
+		return
+	}
+
+	sum := sha256.Sum256(encodedBytes)
+	nowMs := s.clock()
+	rec := store.MediaAvatarRecord{
+		ID:             avatarID,
+		UserID:         ownerKey,
+		StorageBackend: string(meta.Backend),
+		StorageKey:     meta.Key,
+		ExternalURL:    meta.ExternalURL,
+		ContentType:    contentType,
+		SizeBytes:      int64(len(encodedBytes)),
+		Width:          int32(width),
+		Height:         int32(height),
+		SHA256Hex:      hex.EncodeToString(sum[:]),
+		CreatedAt:      nowMs,
+	}
+	if err := s.store.CreateMediaAvatar(ctx, rec); err != nil {
+		_ = s.blobStore.DeleteByBackend(context.Background(), meta.Backend, meta.Key)
+		WriteProblemDetails(w, r, err)
+		return
+	}
+
+	avatarURL := "/api/v1/media/avatars/" + avatarID
+	if meta.Backend == blobstore.BackendCustomHTTP && strings.HasPrefix(strings.ToLower(meta.ExternalURL), "https://") {
+		avatarURL = meta.ExternalURL
+	}
+
+	if err := s.withSocialTx(ctx, func(tx socialQuerier) error {
+		_, uErr := tx.ExecContext(ctx, `UPDATE conversations SET avatar_url = ?, updated_at = ? WHERE id = ? AND channel_id = ?`, avatarURL, nowMs, convID, cctx.ChannelID)
+		return uErr
+	}); err != nil {
+		_ = s.store.DeleteMediaAvatar(context.Background(), avatarID)
+		_ = s.blobStore.DeleteByBackend(context.Background(), meta.Backend, meta.Key)
+		WriteProblemDetails(w, r, err)
+		return
+	}
+
+	for _, old := range prevAvatars {
+		if old.ID == avatarID {
+			continue
+		}
+		_ = s.blobStore.DeleteByBackend(ctx, blobstore.BackendKind(old.StorageBackend), old.StorageKey)
+		_ = s.store.DeleteMediaAvatar(ctx, old.ID)
+	}
+
+	updated, updErr := s.getConversationDetail(ctx, cctx.ChannelID, convID, cctx.Principal.UserID)
+	if s.hub != nil && updErr == nil {
+		s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.updated", map[string]any{
+			"conversation": updated,
+		})
+	}
+
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"avatar_id":       avatarID,
+		"avatar_url":      avatarURL,
+		"content_type":    contentType,
+		"size_bytes":      int64(len(encodedBytes)),
+		"width":           width,
+		"height":          height,
+		"storage_backend": string(meta.Backend),
+		"conversation":    updated,
+	})
+}
+
+func readImageUploadBody(w http.ResponseWriter, r *http.Request, label string) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAvatarUploadBytes+64*1024)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	var raw []byte
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(maxAvatarUploadBytes + 32*1024); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return nil, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", label+" exceeds 2 MiB limit", nil, err)
+			}
+			return nil, NewHTTPError(http.StatusBadRequest, "validation_error", "invalid multipart/form-data body", nil, err)
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			f, _, err = r.FormFile("avatar")
+			if err != nil {
+				return nil, NewHTTPError(http.StatusBadRequest, "validation_error", "multipart field 'file' (or 'avatar') is required", nil, err)
+			}
+		}
+		defer f.Close()
+		raw, err = io.ReadAll(io.LimitReader(f, maxAvatarUploadBytes+1))
+		if err != nil {
+			return nil, NewHTTPError(http.StatusBadRequest, "validation_error", "failed to read "+label, nil, err)
+		}
+	} else {
+		var readErr error
+		raw, readErr = io.ReadAll(io.LimitReader(r.Body, maxAvatarUploadBytes+1))
+		if readErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				return nil, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", label+" exceeds 2 MiB limit", nil, readErr)
+			}
+			return nil, NewHTTPError(http.StatusBadRequest, "validation_error", "failed to read "+label, nil, readErr)
+		}
+	}
+	if len(raw) == 0 {
+		return nil, NewHTTPError(http.StatusBadRequest, "validation_error", label+" is empty", nil, nil)
+	}
+	if len(raw) > maxAvatarUploadBytes {
+		return nil, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", label+" exceeds 2 MiB limit", nil, nil)
+	}
+	return raw, nil
 }
 
 func sanitizeAndReencodeAvatar(raw []byte) (encoded []byte, contentType, ext string, width, height int, err error) {

@@ -64,12 +64,14 @@ type AppModel struct {
 
 	// Input field signals (bound directly to ui.TextInput).
 	ComposerInput       *ui.Signal[string]
+	AttachPathInput     *ui.Signal[string]
 	QuickTaskInput      *ui.Signal[string]
 	SearchInput         *ui.Signal[string]
 	MsgSearchInput      *ui.Signal[string]
 	NewGroupTitleInput  *ui.Signal[string]
 	GroupTitleInput     *ui.Signal[string]
 	GroupTopicInput     *ui.Signal[string]
+	GroupAvatarInput    *ui.Signal[string]
 	ThreadReplyInput    *ui.Signal[string]
 	ChannelNameInput    *ui.Signal[string]
 	ChannelAvatarInput  *ui.Signal[string]
@@ -86,6 +88,7 @@ type AppModel struct {
 	BoardColMobile string // "running" | "review" | "queue" | "done"
 	SearchOpen     bool
 	NewGroupOpen   bool
+	AttachOpen     bool
 
 	// Official Auth & Channel state
 	Authenticated      bool
@@ -174,12 +177,14 @@ func NewAppModel(opts Options) *AppModel {
 		bgCancel:           cancel,
 		Rev:                ui.NewSignal(0),
 		ComposerInput:      ui.NewSignal(""),
+		AttachPathInput:    ui.NewSignal(""),
 		QuickTaskInput:     ui.NewSignal(""),
 		SearchInput:        ui.NewSignal(""),
 		MsgSearchInput:     ui.NewSignal(""),
 		NewGroupTitleInput: ui.NewSignal(""),
 		GroupTitleInput:    ui.NewSignal(""),
 		GroupTopicInput:    ui.NewSignal(""),
+		GroupAvatarInput:   ui.NewSignal(""),
 		ThreadReplyInput:   ui.NewSignal(""),
 		ChannelNameInput:   ui.NewSignal(""),
 		ChannelAvatarInput: ui.NewSignal(""),
@@ -230,7 +235,7 @@ func (m *AppModel) rebuildWireLocked() {
 		defer m.mu.RUnlock()
 		subs := make([]protocol.ConversationSyncCursor, 0, len(m.Conversations))
 		for _, conv := range m.Conversations {
-			if strings.HasPrefix(conv.ID, "dm_") {
+			if sdk.IsGlobalDMID(conv.ID) {
 				continue
 			}
 			afterSeq := conv.LastSeq
@@ -933,7 +938,7 @@ func (m *AppModel) RefreshMessagesSync(ctx context.Context, convID string) {
 	}
 	msgs, err := m.activeClient.ListMessages(ctx, convID, 60)
 	var threads []protocol.WorkThreadDto
-	if !strings.HasPrefix(convID, "dm_") {
+	if !sdk.IsGlobalDMID(convID) {
 		threads, _ = m.activeClient.ListWorkThreads(ctx, convID)
 	}
 	var maxSeq int64
@@ -1108,43 +1113,199 @@ func (m *AppModel) SendThreadReplyAsync() {
 	}()
 }
 
-// SaveGroupSettingsSync updates the active group's title and announcement/topic via PATCH /api/v1/conversations/{id}.
+// SaveGroupSettingsSync updates the active group's title, announcement/topic, and optional avatar
+// (supporting both URL and local image file upload via POST /api/v1/conversations/{id}/avatar).
 func (m *AppModel) SaveGroupSettingsSync(ctx context.Context) error {
 	conv := m.ActiveConversation()
-	if conv == nil || strings.HasPrefix(conv.ID, "dm_") {
+	if conv == nil || sdk.IsGlobalDMID(conv.ID) {
 		return nil
 	}
 	title := strings.TrimSpace(m.GroupTitleInput.Peek())
 	topic := strings.TrimSpace(m.GroupTopicInput.Peek())
+	avatarInput := strings.TrimSpace(m.GroupAvatarInput.Peek())
+
+	var uploadedURL string
+	if avatarInput != "" && !strings.HasPrefix(avatarInput, "http://") &&
+		!strings.HasPrefix(avatarInput, "https://") &&
+		!strings.HasPrefix(avatarInput, "/api/") &&
+		!strings.HasPrefix(avatarInput, "data:") {
+		raw, err := os.ReadFile(avatarInput)
+		if err != nil {
+			m.post(func() {
+				m.ErrorMessage = "无法读取群头像文件: " + err.Error()
+				m.bumpLocked()
+			})
+			return err
+		}
+		upRes, err := m.activeClient.UploadConversationAvatar(ctx, conv.ID, raw, "")
+		if err != nil {
+			m.post(func() {
+				m.ErrorMessage = "上传群头像失败: " + err.Error()
+				m.bumpLocked()
+			})
+			return err
+		}
+		uploadedURL = upRes.AvatarURL
+		m.post(func() { m.GroupAvatarInput.Set(uploadedURL) })
+	}
+
 	patch := sdk.ConversationPatch{}
+	hasPatch := false
 	if title != "" {
 		patch.Title = &title
+		hasPatch = true
 	}
 	if topic != "" {
 		patch.Topic = &topic
+		hasPatch = true
 	}
-	updated, err := m.activeClient.PatchConversation(ctx, conv.ID, patch)
+	if uploadedURL == "" && avatarInput != "" {
+		patch.AvatarURL = &avatarInput
+		hasPatch = true
+	}
+	if hasPatch {
+		updated, err := m.activeClient.PatchConversation(ctx, conv.ID, patch)
+		if err != nil {
+			m.post(func() {
+				m.ErrorMessage = "保存群设置失败: " + err.Error()
+				m.bumpLocked()
+			})
+			return err
+		}
+		m.post(func() {
+			if updated != nil && updated.ID != "" {
+				for i := range m.Conversations {
+					if m.Conversations[i].ID == updated.ID {
+						m.Conversations[i].Title = updated.Title
+						break
+					}
+				}
+			}
+		})
+	}
+	m.post(func() {
+		m.ErrorMessage = ""
+		m.StatusMessage = "群名称、公告与头像已全端实时同步"
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// SendAttachmentFileSync uploads a local file via POST /api/v1/attachments/upload and posts a chat message referencing it.
+func (m *AppModel) SendAttachmentFileSync(ctx context.Context) error {
+	convID := m.ActiveConvID
+	filePath := strings.TrimSpace(m.AttachPathInput.Peek())
+	if convID == "" || filePath == "" || sdk.IsGlobalDMID(convID) {
+		return nil
+	}
+	raw, err := os.ReadFile(filePath)
 	if err != nil {
 		m.post(func() {
-			m.ErrorMessage = "保存群设置失败: " + err.Error()
+			m.ErrorMessage = "无法读取附件文件: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	fileName := filepath.Base(filePath)
+	att, err := m.activeClient.UploadAttachment(ctx, protocol.AttachmentScopeKindConversation, convID, fileName, "", raw)
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "上传附件失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	body := strings.TrimSpace(m.ComposerInput.Peek())
+	if body == "" {
+		body = "[附件] " + att.FileName
+	}
+	msg, err := m.activeClient.SendMessageWithOptions(ctx, convID, sdk.SendMessageOptions{
+		BodyText: body,
+		PayloadJSON: map[string]any{
+			"attachments": []map[string]any{
+				{
+					"id":        att.ID,
+					"file_name": att.FileName,
+					"mime_type": att.MimeType,
+					"size":      att.SizeBytes,
+				},
+			},
+		},
+	})
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "发送附件消息失败: " + err.Error()
 			m.bumpLocked()
 		})
 		return err
 	}
 	m.post(func() {
-		if updated != nil && updated.ID != "" {
-			for i := range m.Conversations {
-				if m.Conversations[i].ID == updated.ID {
-					m.Conversations[i].Title = updated.Title
-					break
-				}
-			}
-		}
+		m.AttachPathInput.Set("")
+		m.AttachOpen = false
+		m.ComposerInput.Set("")
 		m.ErrorMessage = ""
-		m.StatusMessage = "群名称与公告已全端实时同步"
+		if msg != nil {
+			m.upsertMessageLocked(*msg)
+		}
 		m.bumpLocked()
 	})
 	return nil
+}
+
+// SendAttachmentFileAsync uploads and sends a local attachment in background.
+func (m *AppModel) SendAttachmentFileAsync() {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 30*time.Second)
+		defer cancel()
+		_ = m.SendAttachmentFileSync(ctx)
+	}()
+}
+
+// DecideInboxApprovalSync approves or rejects a pending Agent approval item in Action Inbox.
+func (m *AppModel) DecideInboxApprovalSync(ctx context.Context, item sdk.InboxItem, approve bool) error {
+	aprID := strings.TrimSpace(item.ApprovalID)
+	if aprID == "" {
+		aprID = strings.TrimSpace(item.SourceID)
+	}
+	if aprID == "" {
+		return nil
+	}
+	decision := protocol.ApprovalDecisionValueRejected
+	if approve {
+		decision = protocol.ApprovalDecisionValueApproved
+	}
+	if err := m.activeClient.DecideApproval(ctx, aprID, decision, ""); err != nil {
+		m.post(func() {
+			m.ErrorMessage = "审批提交失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	_ = m.activeClient.MarkInboxRead(ctx, []string{item.ItemID}, false)
+	m.post(func() {
+		for i := range m.InboxItems {
+			if m.InboxItems[i].ItemID == item.ItemID {
+				m.InboxItems[i].Read = true
+				break
+			}
+		}
+		if m.InboxUnreadCount > 0 {
+			m.InboxUnreadCount--
+		}
+		m.ErrorMessage = ""
+		m.StatusMessage = "审批决定已同步至 Agent 执行器"
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// DecideInboxApprovalAsync submits an approval decision in background.
+func (m *AppModel) DecideInboxApprovalAsync(item sdk.InboxItem, approve bool) {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.DecideInboxApprovalSync(ctx, item, approve)
+	}()
 }
 
 // SaveGroupSettingsAsync saves group settings in background.
