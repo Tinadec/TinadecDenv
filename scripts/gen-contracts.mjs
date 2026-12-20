@@ -648,11 +648,18 @@ export async function generateContracts(options = {}) {
 
   const lookup = validateRegistry(registry);
 
+  const goContent = normalizeLf(emitGo(registry, lookup));
+
   const outputs = [
     {
       relPath: "services/server/internal/protocol/gen_types.go",
       absPath: resolve(rootDir, "services/server/internal/protocol/gen_types.go"),
-      content: normalizeLf(emitGo(registry, lookup)),
+      content: goContent,
+    },
+    {
+      relPath: "packages/denv-go/protocol/gen_types.go",
+      absPath: resolve(rootDir, "packages/denv-go/protocol/gen_types.go"),
+      content: goContent,
     },
     {
       relPath: "services/client-core/TinadecDenv.Contracts/Generated/Contracts.g.cs",

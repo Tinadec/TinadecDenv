@@ -1,0 +1,25 @@
+{
+  "name": "TinadecDenv",
+  "identifier": "dev.tinadec.denv",
+  "version": "0.2.0",
+  "description": "TinadecDenv Native Desktop & Mobile Client powered by MyGo + TinadecUI",
+  "protocols": [
+    {
+      "scheme": "denv",
+      "description": "TinadecDenv Deep Link & Official SSO Callback"
+    }
+  ],
+  "desktop": {
+    "singleInstance": true
+  },
+  "mobile": {
+    "ios": {
+      "bundleId": "dev.tinadec.denv",
+      "supportsTablet": true
+    },
+    "android": {
+      "applicationId": "dev.tinadec.denv",
+      "minSdk": 26
+    }
+  }
+}
