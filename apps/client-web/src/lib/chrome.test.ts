@@ -343,6 +343,33 @@ describe('chrome UI contract invariants', () => {
       expect(templateMatch?.[0] ?? '', `Middle dot found in template of ${rel}`).not.toContain('·')
     }
   })
+
+  it('OfficialHubPortal & /ops console enforce semantic theme tokens, theme switcher, zero <select>, and zero middots', () => {
+    const portalFiles = [
+      'OfficialHubPortal.vue',
+      'official/OfficialPortalPanels.vue',
+      'official/OfficialOpsPanels.vue',
+      'official/officialHubStyles.css',
+    ]
+    const forbiddenTokens = ['--bg-canvas', '--bg-surface', '--bg-subtle', '--border-subtle', '--text-success', '#0d1117', '#161b22']
+    for (const rel of portalFiles) {
+      const src = readFileSync(path.join(componentsDir, rel), 'utf8')
+      for (const bad of forbiddenTokens) {
+        expect(src, `Forbidden token ${bad} found in ${rel}`).not.toContain(bad)
+      }
+      if (rel.endsWith('.vue')) {
+        expect(src, `Native <select> found in ${rel}`).not.toMatch(/<select[\s>]/i)
+        const tpl = src.match(/<template>[\s\S]*<\/template>/)?.[0] ?? ''
+        expect(tpl, `Middle dot found in template of ${rel}`).not.toContain('·')
+      }
+    }
+    const hubSrc = readFileSync(path.join(componentsDir, 'OfficialHubPortal.vue'), 'utf8')
+    expect(hubSrc).toContain('useTheme')
+    expect(hubSrc).toContain('official-theme-switcher')
+    expect(hubSrc).toContain('cloud-workspaces')
+    expect(hubSrc).toContain('ops-overview')
+    expect(hubSrc).toContain('ops-audit')
+  })
 })
 
 describe('domain label formatters', () => {

@@ -88,6 +88,9 @@ type Server struct {
 	officialHandoff     *officialHandoffStore
 	opsAdminIdentifiers map[string]struct{}
 	serveOpsUI          bool
+	startedAt           int64
+	opsSchemaMu         sync.Mutex
+	opsSchemaReady      bool
 	licensePrivKey      ed25519.PrivateKey
 	licenseKeyID   string
 	originPatterns       []string
@@ -320,6 +323,7 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		officialHandoff:     newOfficialHandoffStore(),
 		opsAdminIdentifiers: opsAdmins,
 		serveOpsUI:          cfg.ServeOpsUI,
+		startedAt:           cfg.Clock(),
 		licensePrivKey:      cfg.LicensePrivateKey,
 		licenseKeyID:   licKid,
 		originPatterns:   append(([]string)(nil), cfg.OriginPatterns...),

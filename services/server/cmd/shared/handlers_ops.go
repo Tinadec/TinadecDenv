@@ -25,12 +25,15 @@ type opsUserItem struct {
 	AvatarURL     string             `json:"avatar_url"`
 	StatusText    string             `json:"status_text"`
 	State         protocol.UserState `json:"state"`
-	GitHubLinked  bool               `json:"github_linked"`
-	GitHubSubject string             `json:"github_subject,omitempty"`
-	IsOpsAdmin    bool               `json:"is_ops_admin"`
-	OwnedChannels int                `json:"owned_channels"`
-	CreatedAt     int64              `json:"created_at"`
-	UpdatedAt     int64              `json:"updated_at"`
+	GitHubLinked    bool               `json:"github_linked"`
+	GitHubSubject   string             `json:"github_subject,omitempty"`
+	IsOpsAdmin      bool               `json:"is_ops_admin"`
+	IsRootOpsAdmin  bool               `json:"is_root_ops_admin"`
+	OpsRole         string             `json:"ops_role,omitempty"`
+	ActiveSessions  int                `json:"active_sessions"`
+	OwnedChannels   int                `json:"owned_channels"`
+	CreatedAt       int64              `json:"created_at"`
+	UpdatedAt       int64              `json:"updated_at"`
 }
 
 type opsChannelItem struct {
@@ -45,6 +48,8 @@ type opsChannelItem struct {
 	Description       string            `json:"description"`
 	EndpointURL       string            `json:"endpoint_url"`
 	IsPublicListed    bool              `json:"is_public_listed"`
+	Status            string            `json:"status"`
+	DefaultChatStyle  string            `json:"default_chat_style,omitempty"`
 	InstancePubkeyHex string            `json:"instance_pubkey_hex"`
 	PlanTier          protocol.PlanTier `json:"plan_tier"`
 	MaxMembers        int32             `json:"max_members"`
@@ -91,17 +96,51 @@ func (s *Server) isOpsAdminIdentifierMatch(userID, handle, email string) bool {
 	return false
 }
 
-func (s *Server) isOpsAdmin(ctx context.Context, p auth.Principal) bool {
-	if s.mode != protocol.HostModeOfficialCloud || len(s.opsAdminIdentifiers) == 0 {
-		return false
+func (s *Server) resolveOpsRole(ctx context.Context, p auth.Principal) string {
+	if s.mode != protocol.HostModeOfficialCloud {
+		return ""
 	}
 	if s.isOpsAdminIdentifierMatch(p.UserID, p.Handle, "") {
-		return true
+		return "root_super_admin"
 	}
 	if uRec, err := s.store.GetUserByID(ctx, p.UserID); err == nil {
-		return s.isOpsAdminIdentifierMatch(uRec.ID, uRec.Handle, uRec.Email)
+		if s.isOpsAdminIdentifierMatch(uRec.ID, uRec.Handle, uRec.Email) {
+			return "root_super_admin"
+		}
 	}
-	return false
+	if role := s.lookupDBOpsRole(ctx, p.UserID); role != "" {
+		return role
+	}
+	return ""
+}
+
+func (s *Server) isOpsAdmin(ctx context.Context, p auth.Principal) bool {
+	role := s.resolveOpsRole(ctx, p)
+	return role == "root_super_admin" || role == "super_admin" || role == "readonly_auditor"
+}
+
+func (s *Server) isOpsWriter(ctx context.Context, p auth.Principal) bool {
+	role := s.resolveOpsRole(ctx, p)
+	return role == "root_super_admin" || role == "super_admin"
+}
+
+func (s *Server) requireOpsReader(next func(http.ResponseWriter, *http.Request, auth.Principal)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.mode != protocol.HostModeOfficialCloud {
+			WriteProblem(w, http.StatusNotFound, "not_found", "Official ops endpoints are only available on denv-official", GetRequestID(r.Context()), nil)
+			return
+		}
+		principal, _, err := s.authenticateMePrincipal(r)
+		if err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		if !s.isOpsAdmin(r.Context(), principal) {
+			WriteProblem(w, http.StatusForbidden, "ops_admin_required", "Super admin privilege is required for this operation", GetRequestID(r.Context()), nil)
+			return
+		}
+		next(w, r, principal)
+	}
 }
 
 func (s *Server) requireOpsAdmin(next func(http.ResponseWriter, *http.Request, auth.Principal)) http.HandlerFunc {
@@ -115,7 +154,11 @@ func (s *Server) requireOpsAdmin(next func(http.ResponseWriter, *http.Request, a
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if !s.isOpsAdmin(r.Context(), principal) {
+		if !s.isOpsWriter(r.Context(), principal) {
+			if s.isOpsAdmin(r.Context(), principal) {
+				WriteProblem(w, http.StatusForbidden, "ops_write_required", "Read-only auditor role cannot perform mutating operations", GetRequestID(r.Context()), nil)
+				return
+			}
 			WriteProblem(w, http.StatusForbidden, "ops_admin_required", "Super admin privilege is required for this operation", GetRequestID(r.Context()), nil)
 			return
 		}
@@ -137,7 +180,7 @@ func registerOpsRoutes(mux *http.ServeMux, s *Server) {
 		return
 	}
 
-	// Authenticated Official user: list my own registered selfhost/cloud instances.
+	// Authenticated Official user: list my own registered selfhost/cloud instances + cloud quota.
 	mux.HandleFunc("GET /api/v1/official/my-channels", func(w http.ResponseWriter, r *http.Request) {
 		principal, _, err := s.authenticateMePrincipal(r)
 		if err != nil {
@@ -149,13 +192,31 @@ func registerOpsRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		policy := s.getCloudHostingPolicy(r.Context())
+		cloudUsed := 0
+		for _, it := range items {
+			if it.HostMode == protocol.HostModeOfficialCloud {
+				cloudUsed++
+			}
+		}
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"channels": items,
+			"cloud_quota": map[string]any{
+				"used":                cloudUsed,
+				"limit":               policy.FreeCloudWorkspacesPerUser,
+				"unlimited":           s.isOpsWriter(r.Context(), principal),
+				"default_max_members": policy.DefaultMaxMembers,
+				"default_max_workers": policy.DefaultMaxWorkers,
+			},
 		})
 	})
 
-	// Super Admin: platform overview KPIs and signing metadata.
-	mux.HandleFunc("GET /api/v1/ops/overview", s.requireOpsAdmin(func(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+	// Super Admin: platform overview KPIs, DB latency, uptime, and signing metadata.
+	mux.HandleFunc("GET /api/v1/ops/overview", s.requireOpsReader(func(w http.ResponseWriter, r *http.Request, p auth.Principal) {
+		pingStart := time.Now()
+		dbBackend, dbErr := s.pingOfficialDB(r.Context())
+		dbLatencyMs := time.Since(pingStart).Milliseconds()
+
 		users, err := s.listOfficialUsers(r.Context(), "")
 		if err != nil {
 			WriteProblemDetails(w, r, err)
@@ -181,12 +242,15 @@ func registerOpsRoutes(mux *http.ServeMux, s *Server) {
 			}
 		}
 
+		cloudChannels := 0
 		selfhostChannels := 0
 		onlineChannels := 0
 		paidChannels := 0
 		for _, ch := range channels {
 			if ch.HostMode == protocol.HostModeSelfhost {
 				selfhostChannels++
+			} else {
+				cloudChannels++
 			}
 			if ch.Online {
 				onlineChannels++
@@ -209,31 +273,45 @@ func registerOpsRoutes(mux *http.ServeMux, s *Server) {
 			}
 		}
 
+		uptimeSec := int64(0)
+		if s.startedAt > 0 && s.clock() >= s.startedAt {
+			uptimeSec = (s.clock() - s.startedAt) / 1000
+		}
+
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"service":               s.serviceName,
+			"server_version":        ResolvedServerVersion(),
+			"uptime_seconds":        uptimeSec,
+			"db_backend":            dbBackend,
+			"db_healthy":            dbErr == nil,
+			"db_latency_ms":         dbLatencyMs,
 			"issuer_url":            requestServerURL(r, s.issuerURL),
 			"official_auth_mode":    s.resolvedOfficialAuthMode(),
 			"github_auth_enabled":   s.githubAuth.Enabled(),
 			"avatar_locked":         s.isAvatarManagedByGitHub(r.Context()),
 			"license_pubkey_hex":    s.licensePubkeyHex(),
 			"license_key_id":        s.licenseKeyID,
+			"ed25519_key_healthy":   len(s.licensePrivKey) == ed25519.PrivateKeySize,
 			"ops_admins_configured": len(s.opsAdminIdentifiers),
+			"ops_role":              s.resolveOpsRole(r.Context(), p),
 			"current_admin":         adminDto,
 			"stats": map[string]any{
-				"total_users":       len(users),
-				"active_users":      activeUsers,
-				"suspended_users":   suspendedUsers,
-				"ops_admin_users":   opsAdminUsers,
-				"total_channels":    len(channels),
-				"selfhost_channels": selfhostChannels,
-				"online_channels":   onlineChannels,
-				"paid_channels":     paidChannels,
+				"total_users":        len(users),
+				"active_users":       activeUsers,
+				"suspended_users":    suspendedUsers,
+				"ops_admin_users":    opsAdminUsers,
+				"total_channels":     len(channels),
+				"cloud_channels":     cloudChannels,
+				"selfhost_channels":  selfhostChannels,
+				"online_channels":    onlineChannels,
+				"paid_channels":      paidChannels,
+				"recent_audit_count": s.countOpsAuditLogs(r.Context()),
 			},
 		})
 	}))
 
 	// Super Admin: list all Official accounts.
-	mux.HandleFunc("GET /api/v1/ops/users", s.requireOpsAdmin(func(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	mux.HandleFunc("GET /api/v1/ops/users", s.requireOpsReader(func(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		users, err := s.listOfficialUsers(r.Context(), q)
 		if err != nil {
@@ -267,30 +345,65 @@ func registerOpsRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblem(w, http.StatusConflict, "cannot_suspend_self", "You cannot suspend your own super admin account", GetRequestID(r.Context()), nil)
 			return
 		}
+		var prevState string
+		if prevUser, uErr := s.store.GetUserByID(r.Context(), targetID); uErr == nil {
+			prevState = string(prevUser.State)
+		}
 		updated, err := s.updateOfficialUserState(r.Context(), targetID, req.State)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		if req.State == protocol.UserStateSuspended {
+			_, _ = s.revokeAllOfficialUserSessions(r.Context(), targetID)
+		}
+		s.recordOpsAudit(r.Context(), p, s.ClientIPString(r), "ops.user.state_updated", "user", targetID,
+			map[string]any{"state": prevState}, map[string]any{"state": string(req.State)})
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"user": updated,
 		})
 	}))
 
 	// Super Admin: list all registered selfhost/cloud channels.
-	mux.HandleFunc("GET /api/v1/ops/channels", s.requireOpsAdmin(func(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	mux.HandleFunc("GET /api/v1/ops/channels", s.requireOpsReader(func(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 		items, err := s.listOfficialChannels(r.Context(), "")
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		hostModeFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("host_mode")))
+		planFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("plan_tier")))
+		onlineFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("online")))
+		q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+		filtered := make([]opsChannelItem, 0, len(items))
+		for _, it := range items {
+			if hostModeFilter != "" && strings.ToLower(string(it.HostMode)) != hostModeFilter {
+				continue
+			}
+			if planFilter != "" && strings.ToLower(string(it.PlanTier)) != planFilter {
+				continue
+			}
+			if onlineFilter == "true" && !it.Online {
+				continue
+			}
+			if onlineFilter == "false" && it.Online {
+				continue
+			}
+			if q != "" {
+				hay := strings.ToLower(it.ID + " " + it.Name + " " + it.Description + " " + it.EndpointURL + " " + it.OwnerHandle + " " + it.OwnerDisplayName + " " + it.OwnerEmail)
+				if !strings.Contains(hay, q) {
+					continue
+				}
+			}
+			filtered = append(filtered, it)
+		}
 		WriteJSON(w, http.StatusOK, map[string]any{
-			"channels": items,
+			"channels": filtered,
 		})
 	}))
 
 	// Super Admin: update plan entitlement for any registered channel.
-	mux.HandleFunc("PUT /api/v1/ops/channels/{id}/entitlement", s.requireOpsAdmin(func(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	mux.HandleFunc("PUT /api/v1/ops/channels/{id}/entitlement", s.requireOpsAdmin(func(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 		channelID := strings.TrimSpace(r.PathValue("id"))
 		if channelID == "" {
 			WriteProblem(w, http.StatusBadRequest, "validation_error", "channel id is required", GetRequestID(r.Context()), nil)
@@ -329,6 +442,7 @@ func registerOpsRoutes(mux *http.ServeMux, s *Server) {
 			req.GraceDays = license.DefaultGraceDays
 		}
 
+		prevReg, _ := s.store.GetRegisteredChannel(r.Context(), channelID)
 		updated, err := s.store.EntitleRegisteredChannel(
 			r.Context(),
 			channelID,
@@ -345,13 +459,16 @@ func registerOpsRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.recordOpsAudit(r.Context(), p, s.ClientIPString(r), "ops.channel.entitlement_updated", "channel", channelID,
+			map[string]any{"plan_tier": prevReg.PlanTier, "max_members": prevReg.MaxMembers, "max_worker_devices": prevReg.MaxWorkerDevices, "license_expires_at": prevReg.LicenseExpiresAt},
+			map[string]any{"plan_tier": updated.PlanTier, "max_members": updated.MaxMembers, "max_worker_devices": updated.MaxWorkerDevices, "license_expires_at": updated.LicenseExpiresAt})
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"channel": s.toOpsChannelItem(updated, "", "", "", ""),
 		})
 	}))
 
 	// Super Admin: issue signed offline .denv-license JSON for an entitled channel.
-	mux.HandleFunc("POST /api/v1/ops/channels/{id}/license-file", s.requireOpsAdmin(func(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	mux.HandleFunc("POST /api/v1/ops/channels/{id}/license-file", s.requireOpsAdmin(func(w http.ResponseWriter, r *http.Request, p auth.Principal) {
 		channelID := strings.TrimSpace(r.PathValue("id"))
 		if channelID == "" {
 			WriteProblem(w, http.StatusBadRequest, "validation_error", "channel id is required", GetRequestID(r.Context()), nil)
@@ -371,19 +488,30 @@ func registerOpsRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		pol, err := license.IssueOfflineLicenseFile(reg, strings.TrimSpace(req.InstancePubkeyHex), s.clock(), s.licensePrivKey, s.licenseKeyID)
+		pubHex := strings.TrimSpace(req.InstancePubkeyHex)
+		if pubHex == "" {
+			pubHex = reg.InstancePubkeyHex
+		}
+		pol, err := license.IssueOfflineLicenseFile(reg, pubHex, s.clock(), s.licensePrivKey, s.licenseKeyID)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.recordLicenseIssuance(r.Context(), p, reg, pubHex)
+		s.recordOpsAudit(r.Context(), p, s.ClientIPString(r), "ops.license.issued", "channel", channelID, nil,
+			map[string]any{"plan_tier": reg.PlanTier, "max_members": reg.MaxMembers, "max_worker_devices": reg.MaxWorkerDevices, "instance_pubkey_hex": pubHex})
 		WriteJSON(w, http.StatusOK, pol)
 	}))
+
+	registerOpsExtendedRoutes(mux, s)
 }
 
 func (s *Server) toOpsChannelItem(rec store.RegisteredChannelRecord, ownerHandle, ownerDisplayName, ownerEmail, ownerAvatar string) opsChannelItem {
 	nowMs := s.clock()
 	online := false
-	if rec.LastHeartbeatAt != nil && nowMs-*rec.LastHeartbeatAt <= (15*time.Minute).Milliseconds() {
+	if rec.HostMode == protocol.HostModeOfficialCloud {
+		online = true
+	} else if rec.LastHeartbeatAt != nil && nowMs-*rec.LastHeartbeatAt <= (15*time.Minute).Milliseconds() {
 		online = true
 	}
 	return opsChannelItem{
@@ -398,6 +526,7 @@ func (s *Server) toOpsChannelItem(rec store.RegisteredChannelRecord, ownerHandle
 		Description:       rec.Description,
 		EndpointURL:       rec.EndpointURL,
 		IsPublicListed:    rec.IsPublicListed,
+		Status:            "active",
 		InstancePubkeyHex: rec.InstancePubkeyHex,
 		PlanTier:          rec.PlanTier,
 		MaxMembers:        rec.MaxMembers,
@@ -445,7 +574,14 @@ func (s *Server) listOfficialUsers(ctx context.Context, query string) ([]opsUser
 			}
 			it.State = protocol.UserState(state)
 			it.GitHubLinked = strings.TrimSpace(it.GitHubSubject) != ""
-			it.IsOpsAdmin = s.isOpsAdminIdentifierMatch(it.ID, it.Handle, it.Email)
+			it.IsRootOpsAdmin = s.isOpsAdminIdentifierMatch(it.ID, it.Handle, it.Email)
+			if it.IsRootOpsAdmin {
+				it.OpsRole = "root_super_admin"
+			} else if dbRole := s.lookupDBOpsRole(ctx, it.ID); dbRole != "" {
+				it.OpsRole = dbRole
+			}
+			it.IsOpsAdmin = it.OpsRole != ""
+			it.ActiveSessions = s.countActiveUserSessions(ctx, it.ID)
 			items = append(items, it)
 		}
 		return items, rows.Err()
@@ -479,7 +615,14 @@ func (s *Server) listOfficialUsers(ctx context.Context, query string) ([]opsUser
 			it.EmailVerified = emailVerifiedInt != 0
 			it.State = protocol.UserState(state)
 			it.GitHubLinked = strings.TrimSpace(it.GitHubSubject) != ""
-			it.IsOpsAdmin = s.isOpsAdminIdentifierMatch(it.ID, it.Handle, it.Email)
+			it.IsRootOpsAdmin = s.isOpsAdminIdentifierMatch(it.ID, it.Handle, it.Email)
+			if it.IsRootOpsAdmin {
+				it.OpsRole = "root_super_admin"
+			} else if dbRole := s.lookupDBOpsRole(ctx, it.ID); dbRole != "" {
+				it.OpsRole = dbRole
+			}
+			it.IsOpsAdmin = it.OpsRole != ""
+			it.ActiveSessions = s.countActiveUserSessions(ctx, it.ID)
 			items = append(items, it)
 		}
 		return items, rows.Err()
@@ -569,7 +712,9 @@ func (s *Server) listOfficialChannels(ctx context.Context, ownerUserID string) (
 				v := lastHeartbeatAt.Int64
 				rec.LastHeartbeatAt = &v
 			}
-			items = append(items, s.toOpsChannelItem(rec, ownerHandle, ownerDisplayName, ownerEmail, ownerAva))
+			item := s.toOpsChannelItem(rec, ownerHandle, ownerDisplayName, ownerEmail, ownerAva)
+			s.enrichOpsChannelMeta(ctx, &item)
+			items = append(items, item)
 		}
 		return items, rows.Err()
 	}
@@ -621,7 +766,9 @@ func (s *Server) listOfficialChannels(ctx context.Context, ownerUserID string) (
 				v := lastHeartbeatAt.Int64
 				rec.LastHeartbeatAt = &v
 			}
-			items = append(items, s.toOpsChannelItem(rec, ownerHandle, ownerDisplayName, ownerEmail, ownerAva))
+			item := s.toOpsChannelItem(rec, ownerHandle, ownerDisplayName, ownerEmail, ownerAva)
+			s.enrichOpsChannelMeta(ctx, &item)
+			items = append(items, item)
 		}
 		return items, rows.Err()
 	}

@@ -41,7 +41,136 @@ func (s *OfficialSQLiteStore) Mode() protocol.HostMode {
 	return protocol.HostModeOfficialCloud
 }
 
+// CreateChannelSingleton overrides SQLiteStore's single-channel guard so OfficialSQLiteStore
+// supports multiple Official Cloud Workspaces identically to pgstore.
+func (s *OfficialSQLiteStore) CreateChannelSingleton(ctx context.Context, params store.CreateSingletonChannelParams) (store.ChannelRecord, error) {
+	ch := params.Channel
+	ch.SingletonLock = 1
+	if ch.DefaultChatStyle == "" {
+		ch.DefaultChatStyle = protocol.ChatStyleBubble
+	}
+	convID := params.DefaultConversationID
+	if convID == "" {
+		convID = protocol.NewID(protocol.IdPrefixConversation)
+	}
+	convTitle := params.DefaultConversation
+	if convTitle == "" {
+		convTitle = "General"
+	}
+
+	tx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return store.ChannelRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO channels (
+			id, singleton_lock, name, description, default_chat_style,
+			owner_user_id, quota_token_jwt, offline_license_blob,
+			last_official_sync_at, created_at, updated_at
+		) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ch.ID, ch.Name, ch.Description, string(ch.DefaultChatStyle),
+		ch.OwnerUserID, ch.QuotaTokenJWT, ch.OfflineLicenseBlob,
+		ch.LastOfficialSyncAt, ch.CreatedAt, ch.UpdatedAt,
+	); err != nil {
+		return store.ChannelRecord{}, fmt.Errorf("official sqlite insert channel: %w", err)
+	}
+
+	owner := params.OwnerMember
+	if owner.ChannelID == "" {
+		owner.ChannelID = ch.ID
+	}
+	if owner.UserID == "" {
+		owner.UserID = ch.OwnerUserID
+	}
+	convCreatedBy := owner.UserID
+	if convCreatedBy == "" {
+		convCreatedBy = "system"
+	}
+	if owner.UserID != "" {
+		if owner.BaseRole == "" {
+			owner.BaseRole = protocol.BaseRoleOwner
+		}
+		if owner.JoinedAt == 0 {
+			owner.JoinedAt = ch.CreatedAt
+		}
+		if owner.UpdatedAt == 0 {
+			owner.UpdatedAt = ch.UpdatedAt
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO channel_members (
+				channel_id, user_id, handle, display_name, avatar_url,
+				base_role, joined_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			owner.ChannelID, owner.UserID, owner.Handle, owner.DisplayName,
+			owner.AvatarURL, string(owner.BaseRole), owner.JoinedAt, owner.UpdatedAt,
+		); err != nil {
+			return store.ChannelRecord{}, err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO conversations (
+			id, channel_id, kind, title, avatar_url, visibility,
+			autonomous_agent_ids_json, last_seq, last_message_at,
+			last_preview_text, created_by, created_at, updated_at
+		) VALUES (?, ?, ?, ?, '', ?, '[]', 0, 0, '', ?, ?, ?)`,
+		convID, ch.ID, string(protocol.ConversationKindGroup), convTitle,
+		string(protocol.ConversationVisibilityMembers), convCreatedBy, ch.CreatedAt, ch.UpdatedAt,
+	); err != nil {
+		return store.ChannelRecord{}, err
+	}
+
+	if owner.UserID != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO conversation_members (
+				conversation_id, member_kind, member_id, role,
+				read_seq, mention_unread, pinned, muted, joined_at
+			) VALUES (?, 'user', ?, 'owner', 0, 0, 0, 0, ?)`,
+			convID, owner.UserID, owner.JoinedAt,
+		); err != nil {
+			return store.ChannelRecord{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return store.ChannelRecord{}, err
+	}
+	return ch, nil
+}
+
 func (s *OfficialSQLiteStore) migrateOfficialTables(ctx context.Context) error {
+	// Relax selfhost UNIQUE(singleton_lock) constraint on channels so OfficialSQLiteStore
+	// supports multiple Official Cloud Workspaces just like pgstore.
+	var createSQL string
+	if err := s.DB().QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'channels'`).Scan(&createSQL); err == nil {
+		if strings.Contains(strings.ToUpper(createSQL), "UNIQUE") && strings.Contains(strings.ToLower(createSQL), "singleton_lock") {
+			if _, err := s.DB().ExecContext(ctx, `
+				PRAGMA foreign_keys = OFF;
+				CREATE TABLE channels_multi (
+					id TEXT PRIMARY KEY,
+					singleton_lock INTEGER NOT NULL DEFAULT 1,
+					name TEXT NOT NULL,
+					description TEXT NOT NULL DEFAULT '',
+					default_chat_style TEXT NOT NULL DEFAULT 'bubble',
+					owner_user_id TEXT NOT NULL,
+					quota_token_jwt TEXT NOT NULL DEFAULT '',
+					offline_license_blob TEXT NOT NULL DEFAULT '',
+					last_official_sync_at INTEGER NOT NULL DEFAULT 0,
+					created_at INTEGER NOT NULL,
+					updated_at INTEGER NOT NULL
+				);
+				INSERT INTO channels_multi SELECT id, singleton_lock, name, description, default_chat_style, owner_user_id, quota_token_jwt, offline_license_blob, last_official_sync_at, created_at, updated_at FROM channels;
+				DROP TABLE channels;
+				ALTER TABLE channels_multi RENAME TO channels;
+				PRAGMA foreign_keys = ON;
+			`); err != nil {
+				return fmt.Errorf("relax official sqlite channels table: %w", err)
+			}
+		}
+	}
+
 	_, err := s.DB().ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS registered_channels (
 			id TEXT PRIMARY KEY,

@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Monitor, Phone, PhoneOff, Video } from '@lucide/vue'
+import { ArrowLeft, Monitor, Phone, PhoneOff, Video } from '@lucide/vue'
 import { usePanelStyles } from '@denv/tinadec-ui/composables/usePanelStyles.ts'
 import { useAccent } from './composables/useAccent'
 import { bindShellResponsiveCollapse, useShellLayout } from './composables/useShellLayout'
 import { useShortcuts } from './composables/useShortcuts'
 import { useTheme } from './composables/useTheme'
 import { closeBusinessCard } from './lib/businessCard'
-import { getDesktopBridge, type DesktopDeepLinkPayload } from './lib/client'
+import { setActiveChannelEntry, upsertJoinedChannel } from './lib/channelRegistry'
+import { getDesktopBridge, session as authClientSession, type DesktopDeepLinkPayload } from './lib/client'
 import {
   bindDesktopBridgeListeners,
   syncDesktopUnreadBadge,
@@ -18,6 +19,7 @@ import {
   appGateState,
   bootstrapSession,
   clearInviteQueryParam,
+  currentAuthUser,
   pendingConnectServerUrl,
   pendingInviteCode,
   pendingInviteServerUrl,
@@ -217,10 +219,23 @@ function isSettingsHash(hash: string): boolean {
   return hash === SETTINGS_HASH || hash.startsWith(`${SETTINGS_HASH}/`)
 }
 
+const WORKSPACE_HASH_PREFIX = '#/workspace/'
+
+function parseWorkspaceHash(hash: string): string {
+  if (!hash.startsWith(WORKSPACE_HASH_PREFIX)) return ''
+  try {
+    return decodeURIComponent(hash.slice(WORKSPACE_HASH_PREFIX.length)).split('/')[0] || ''
+  } catch {
+    return hash.slice(WORKSPACE_HASH_PREFIX.length).split('/')[0] || ''
+  }
+}
+
 const onSettings = ref(isSettingsHash(window.location.hash))
+const activeOfficialWorkspaceId = ref(parseWorkspaceHash(window.location.hash))
 
 function syncFromHash(): void {
   onSettings.value = isSettingsHash(window.location.hash)
+  activeOfficialWorkspaceId.value = parseWorkspaceHash(window.location.hash)
   const invite = readInviteFromUrl()
   if (invite) {
     if (appGateState.value === 'ready') {
@@ -239,7 +254,9 @@ function openSettings(): void {
 }
 
 function closeSettings(): void {
-  window.location.hash = ''
+  window.location.hash = activeOfficialWorkspaceId.value
+    ? `${WORKSPACE_HASH_PREFIX}${encodeURIComponent(activeOfficialWorkspaceId.value)}`
+    : ''
 }
 
 const isOfficialHubHost = computed(
@@ -248,9 +265,48 @@ const isOfficialHubHost = computed(
     setupStatus.value?.host_mode === 'official',
 )
 
+const showOfficialHubPortal = computed(
+  () => isOfficialHubHost.value && !activeOfficialWorkspaceId.value,
+)
+
+async function enterOfficialCloudWorkspace(payload: {
+  id: string
+  name: string
+  description?: string
+}): Promise<void> {
+  if (!payload?.id) return
+  const user = currentAuthUser.value
+  const entry = upsertJoinedChannel({
+    name: payload.name || payload.id,
+    description: payload.description || '',
+    hostMode: 'official',
+    baseUrl: '',
+    channelId: payload.id,
+    spaceId: payload.id,
+    accessToken: authClientSession.accessToken || '',
+    refreshToken: authClientSession.refreshToken || '',
+    userId: user?.id || '',
+    handle: user?.handle || '',
+    displayName: user?.display_name || user?.handle || '',
+    online: true,
+    lastError: null,
+    unreadCount: 0,
+  })
+  setActiveChannelEntry(entry.id)
+  activeOfficialWorkspaceId.value = payload.id
+  window.location.hash = `${WORKSPACE_HASH_PREFIX}${encodeURIComponent(payload.id)}`
+  await workspace.hydrateWorkspace()
+  void fetchStorageTransferPolicy(true)
+}
+
+function returnToOfficialPortal(): void {
+  activeOfficialWorkspaceId.value = ''
+  window.location.hash = ''
+}
+
 async function runBoot(): Promise<void> {
   await bootstrapSession(async () => {
-    if (isOfficialHubHost.value) {
+    if (isOfficialHubHost.value && !activeOfficialWorkspaceId.value) {
       return
     }
     await workspace.hydrateWorkspace()
@@ -491,7 +547,8 @@ onBeforeUnmount(() => {
     @retry="runBoot"
   />
   <OfficialHubPortal
-    v-else-if="isOfficialHubHost"
+    v-else-if="showOfficialHubPortal"
+    @enter-workspace="enterOfficialCloudWorkspace"
     @logged-out="runBoot"
   />
   <Transition v-else name="settings-route" mode="out-in">
@@ -592,6 +649,16 @@ onBeforeUnmount(() => {
       </aside>
       <Teleport to="body">
         <div class="shell-corner-dock" data-testid="shell-corner-dock">
+          <button
+            v-if="isOfficialHubHost && activeOfficialWorkspaceId"
+            type="button"
+            class="official-portal-return-pill"
+            data-testid="return-official-portal-btn"
+            @click="returnToOfficialPortal"
+          >
+            <ArrowLeft :size="13" aria-hidden="true" />
+            <span>{{ isZh ? '返回官方控制台' : 'Back to Official Hub' }}</span>
+          </button>
           <RtcCallOverlay />
           <P2pTransferTray />
           <UpdateReminderIsland />
@@ -691,5 +758,27 @@ onBeforeUnmount(() => {
   max-width: calc(100vw - 24px);
   max-height: calc(100dvh - 36px);
   pointer-events: none;
+}
+
+.official-portal-return-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-overlay);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: var(--shadow-panel);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.official-portal-return-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
 }
 </style>
