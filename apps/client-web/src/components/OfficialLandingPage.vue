@@ -52,6 +52,7 @@ const dockerCommand = computed(
 )
 
 const copiedDocker = ref(false)
+const pageRef = ref<HTMLElement | null>(null)
 
 async function copyDockerCommand(): Promise<void> {
   try {
@@ -65,6 +66,10 @@ async function copyDockerCommand(): Promise<void> {
   }
 }
 
+function scrollToTop(): void {
+  pageRef.value?.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
 function scrollToSection(id: string): void {
   if (typeof document === 'undefined') return
   document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -76,11 +81,11 @@ function handleTheme(mode: ThemeMode): void {
 </script>
 
 <template>
-  <div class="olp-page" data-testid="auth-github-only-panel">
+  <div ref="pageRef" class="olp-page" data-testid="auth-github-only-panel">
     <!-- Sticky Top Navbar -->
     <header class="olp-nav-wrap">
       <div class="olp-container olp-nav">
-        <a href="#top" class="olp-brand" aria-label="Tinadec">
+        <a href="#top" class="olp-brand" aria-label="Tinadec" @click.prevent="scrollToTop">
           <img
             src="/favicon.png"
             alt="Tinadec"
@@ -518,11 +523,18 @@ function handleTheme(mode: ThemeMode): void {
 
 <style scoped>
 .olp-page {
-  min-height: 100dvh;
+  height: 100vh;
+  height: 100dvh;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  scroll-behavior: smooth;
   background: var(--bg-primary);
   color: var(--text-primary);
-  display: flex;
-  flex-direction: column;
+  display: block;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .olp-container {
@@ -813,6 +825,7 @@ function handleTheme(mode: ThemeMode): void {
 .olp-section {
   padding-top: 56px;
   padding-bottom: 32px;
+  scroll-margin-top: 76px;
 }
 
 .olp-section-head {
