@@ -1476,6 +1476,33 @@ export function uploadChannelAvatar(
   return requestMultipartJson<ChannelAvatarUploadResponseDto>('/api/v1/channel/avatar', form, opts)
 }
 
+export interface ConversationAvatarUploadResponseDto {
+  avatar_id: string
+  avatar_url: string
+  content_type: string
+  size_bytes: number
+  width: number
+  height: number
+  conversation?: ConversationDetailDto
+}
+
+export function uploadConversationAvatar(
+  convId: string,
+  blob: Blob,
+  mimeType?: string,
+  opts: RequestTargetOpts = {},
+): Promise<ConversationAvatarUploadResponseDto> {
+  const ct = (mimeType || blob.type || 'image/webp').toLowerCase()
+  const ext = ct.includes('png') ? 'png' : ct.includes('jpeg') || ct.includes('jpg') ? 'jpg' : 'webp'
+  const form = new FormData()
+  form.append('file', blob, `group-avatar.${ext}`)
+  return requestMultipartJson<ConversationAvatarUploadResponseDto>(
+    `/api/v1/conversations/${encodeURIComponent(convId)}/avatar`,
+    form,
+    opts,
+  )
+}
+
 export function patchChannelProfile(
   payload: { name?: string; description?: string; avatar_url?: string; default_chat_style?: ChatStyle },
   opts: RequestTargetOpts = {},

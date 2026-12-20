@@ -112,6 +112,7 @@ import {
   updateDirectoryMemberPrefs,
   uploadChannelAvatar,
   uploadConversationAttachment,
+  uploadConversationAvatar,
   type CompanionPolicy,
   type ConversationDetailDto,
   type ConversationMemberDetailDto,
@@ -3333,6 +3334,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return res.avatar_url
   }
 
+  async function uploadGroupAvatar(convId: string, file: Blob, mimeType?: string): Promise<string> {
+    const res = await uploadConversationAvatar(convId, file, mimeType)
+    const updated = res.conversation
+    if (updated?.id) {
+      const idx = conversations.value.findIndex((c) => c.id === updated.id)
+      if (idx >= 0) {
+        conversations.value[idx] = { ...conversations.value[idx], ...updated }
+      }
+    } else {
+      const idx = conversations.value.findIndex((c) => c.id === convId)
+      if (idx >= 0) {
+        conversations.value[idx] = { ...conversations.value[idx], avatar_url: res.avatar_url }
+      }
+    }
+    return res.avatar_url
+  }
+
   return {
     spaces,
     channels,
@@ -3484,5 +3502,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     jumpToSearchResult,
     applyChannelDtoUpdate,
     uploadActiveChannelIcon,
+    uploadGroupAvatar,
   }
 })

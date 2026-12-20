@@ -83,7 +83,33 @@ const groupTopicDraft = ref('')
 const groupCompanionPolicy = ref<CompanionPolicy>('all')
 const groupAllowedCompanions = ref<string[]>([])
 const savingGroupSettings = ref(false)
+const uploadingGroupAvatar = ref(false)
+const groupAvatarInputRef = ref<HTMLInputElement | null>(null)
 const groupSettingsSavedMsg = ref('')
+
+function triggerGroupAvatarPicker(): void {
+  if (uploadingGroupAvatar.value) return
+  groupAvatarInputRef.value?.click()
+}
+
+async function handleGroupAvatarSelected(event: Event): Promise<void> {
+  const conv = workspace.activeConversation
+  const input = event.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  if (!conv || !file) return
+  uploadingGroupAvatar.value = true
+  groupSettingsSavedMsg.value = ''
+  try {
+    await workspace.uploadGroupAvatar(conv.id, file, file.type)
+    groupSettingsSavedMsg.value = isZh.value ? '群头像已同步' : 'Group avatar synced'
+    setTimeout(() => {
+      groupSettingsSavedMsg.value = ''
+    }, 2000)
+  } finally {
+    uploadingGroupAvatar.value = false
+  }
+}
 const groupSettingsOpen = ref(false)
 watch(
   () => workspace.activeConvId,
@@ -568,6 +594,36 @@ onMounted(() => {
                     <ChevronRight class="inspector-disclosure-chevron" :class="{ 'is-open': groupSettingsOpen }" :size="13" aria-hidden="true" />
                   </button>
                   <div v-if="groupSettingsOpen" class="group-settings-card">
+                    <div class="group-field">
+                      <label class="group-field-label">{{ isZh ? '群头像' : 'Group icon' }}</label>
+                      <div class="group-avatar-row">
+                        <DenvAvatar
+                          :id="workspace.activeConversation?.id || 'group'"
+                          :name="workspace.activeConversation?.title || 'Group'"
+                          :avatar="workspace.activeConversation?.avatar_url || null"
+                          kind="channel"
+                          :size="36"
+                          rounded="rounded"
+                        />
+                        <UiButton
+                          variant="outline"
+                          size="sm"
+                          :disabled="uploadingGroupAvatar"
+                          data-testid="inspector-group-avatar-btn"
+                          @click="triggerGroupAvatarPicker"
+                        >
+                          {{ uploadingGroupAvatar ? (isZh ? '上传中…' : 'Uploading…') : (isZh ? '更换群头像' : 'Change icon') }}
+                        </UiButton>
+                        <input
+                          ref="groupAvatarInputRef"
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/gif"
+                          class="sr-only-file-input"
+                          data-testid="inspector-group-avatar-input"
+                          @change="handleGroupAvatarSelected"
+                        />
+                      </div>
+                    </div>
                     <div class="group-field">
                       <label class="group-field-label" for="insp-group-title">{{ isZh ? '群名称' : 'Group name' }}</label>
                       <UiInput
@@ -1152,5 +1208,15 @@ onMounted(() => {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-primary);
+}
+
+.group-avatar-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sr-only-file-input {
+  display: none;
 }
 </style>
