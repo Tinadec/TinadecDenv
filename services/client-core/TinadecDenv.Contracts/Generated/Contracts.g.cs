@@ -2032,6 +2032,8 @@ public sealed record ChannelDto
     public required string Name { get; init; }
     [JsonPropertyName("description")]
     public required string Description { get; init; }
+    [JsonPropertyName("avatar_url")]
+    public string? AvatarUrl { get; init; }
     [JsonPropertyName("default_chat_style")]
     public required string DefaultChatStyle { get; init; }
     [JsonPropertyName("owner_user_id")]
@@ -2058,6 +2060,8 @@ public sealed record ChannelPatchRequest
     public string? Name { get; init; }
     [JsonPropertyName("description")]
     public string? Description { get; init; }
+    [JsonPropertyName("avatar_url")]
+    public string? AvatarUrl { get; init; }
     [JsonPropertyName("default_chat_style")]
     public string? DefaultChatStyle { get; init; }
 }

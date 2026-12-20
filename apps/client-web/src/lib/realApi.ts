@@ -1453,6 +1453,42 @@ export function uploadMyAvatar(
   return requestMultipartJson<AvatarUploadResponseDto>('/api/v1/auth/me/avatar', form, opts)
 }
 
+export interface ChannelAvatarUploadResponseDto {
+  avatar_id: string
+  avatar_url: string
+  content_type: string
+  size_bytes: number
+  width: number
+  height: number
+  storage_backend?: string
+  channel: ChannelDto
+}
+
+export function uploadChannelAvatar(
+  blob: Blob,
+  mimeType?: string,
+  opts: RequestTargetOpts = {},
+): Promise<ChannelAvatarUploadResponseDto> {
+  const ct = (mimeType || blob.type || 'image/webp').toLowerCase()
+  const ext = ct.includes('png') ? 'png' : ct.includes('jpeg') || ct.includes('jpg') ? 'jpg' : 'webp'
+  const form = new FormData()
+  form.append('file', blob, `channel-icon.${ext}`)
+  return requestMultipartJson<ChannelAvatarUploadResponseDto>('/api/v1/channel/avatar', form, opts)
+}
+
+export function patchChannelProfile(
+  payload: { name?: string; description?: string; avatar_url?: string; default_chat_style?: ChatStyle },
+  opts: RequestTargetOpts = {},
+): Promise<{ channel: ChannelDto }> {
+  return requestJson<{ channel: ChannelDto }>('/api/v1/channel', {
+    method: 'PATCH',
+    body: payload,
+    baseUrl: opts.baseUrl,
+    token: opts.token,
+    channelId: opts.channelId,
+  })
+}
+
 export function uploadConversationAttachment(
   file: Blob,
   params: {
@@ -1640,6 +1676,7 @@ export interface OpsChannelDto {
   host_mode: string
   name: string
   description: string
+  avatar_url?: string
   endpoint_url: string
   is_public_listed: boolean
   status?: 'active' | 'paused' | 'banned' | string

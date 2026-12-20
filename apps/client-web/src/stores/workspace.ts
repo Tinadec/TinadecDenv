@@ -110,6 +110,7 @@ import {
   toggleMessageReaction,
   unpinMessage,
   updateDirectoryMemberPrefs,
+  uploadChannelAvatar,
   uploadConversationAttachment,
   type CompanionPolicy,
   type ConversationDetailDto,
@@ -146,6 +147,7 @@ export interface DenvSpace {
   name: string
   kind: 'home' | 'channel'
   description?: string
+  avatarUrl?: string
   hostMode?: 'selfhost' | 'official'
   baseUrl?: string
   online?: boolean
@@ -366,6 +368,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         name: ch.name,
         kind: 'channel',
         description: ch.description,
+        avatarUrl: ch.avatarUrl,
         hostMode: ch.hostMode,
         baseUrl: ch.baseUrl,
         online: ch.online,
@@ -957,6 +960,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           updateChannelEntryStatus(entry.id, {
             name: chanRes.channel.name || entry.name,
             description: chanRes.channel.description ?? entry.description,
+            avatarUrl: chanRes.channel.avatar_url ?? entry.avatarUrl,
             channelId: chanRes.channel.id,
             spaceId: resolvedBackendSpaceId || entry.spaceId,
             ...(meRes?.user?.display_name ? { displayName: meRes.user.display_name } : {}),
@@ -977,6 +981,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             name: chanRes.channel.name,
             kind: 'channel',
             description: chanRes.channel.description,
+            avatarUrl: chanRes.channel.avatar_url,
           })
         }
         spaces.value = realSpaces
@@ -3209,6 +3214,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         applyReadAckSync(data as { conversation_id?: string; last_read_seq?: number; source_device_id?: string })
       }
     }),
+    onWireEvent('channel.updated', (_op, data) => {
+      if (!isRecord(data)) return
+      const raw = isRecord(data.channel) ? data.channel : data
+      if (typeof raw.id === 'string') {
+        applyChannelDtoUpdate(raw as unknown as ChannelDto)
+      }
+    }),
     onWireEvent(WireOp.NodeManifestSync, (op, data) => handleNodeBusRealtimeEvent(op, data)),
     onWireEvent(WireOp.SessionDelta, (op, data) => handleNodeBusRealtimeEvent(op, data)),
     onWireEvent(WireOp.SessionProgress, (op, data) => handleNodeBusRealtimeEvent(op, data)),
@@ -3251,6 +3263,49 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       mergeMessagesForConversation(rec.conversationId, [persisted])
     },
   })
+
+  function applyChannelDtoUpdate(ch: ChannelDto): void {
+    if (!ch || !ch.id) return
+    const idx = channels.value.findIndex((c) => c.id === ch.id)
+    if (idx >= 0) {
+      channels.value[idx] = { ...channels.value[idx], ...ch }
+    } else if (channels.value.length === 0) {
+      channels.value = [ch]
+    }
+    const matching = joinedChannels.value.filter(
+      (entry) => entry.channelId === ch.id || entry.id === activeChannelEntryId.value,
+    )
+    for (const entry of matching) {
+      if (entry.channelId && entry.channelId !== ch.id) continue
+      updateChannelEntryStatus(entry.id, {
+        name: ch.name || entry.name,
+        description: ch.description ?? entry.description,
+        avatarUrl: ch.avatar_url ?? '',
+      })
+    }
+    if (joinedChannels.value.length > 0) {
+      syncSpacesFromRegistry()
+    } else {
+      spaces.value = spaces.value.map((sp) =>
+        sp.id === ch.id
+          ? {
+              ...sp,
+              name: ch.name || sp.name,
+              description: ch.description ?? sp.description,
+              avatarUrl: ch.avatar_url ?? '',
+            }
+          : sp,
+      )
+    }
+  }
+
+  async function uploadActiveChannelIcon(file: Blob, mimeType?: string): Promise<string> {
+    const res = await uploadChannelAvatar(file, mimeType)
+    if (res.channel) {
+      applyChannelDtoUpdate(res.channel)
+    }
+    return res.avatar_url
+  }
 
   return {
     spaces,
@@ -3401,5 +3456,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     emitTypingStatus,
     ingestPublishedMessage,
     jumpToSearchResult,
+    applyChannelDtoUpdate,
+    uploadActiveChannelIcon,
   }
 })

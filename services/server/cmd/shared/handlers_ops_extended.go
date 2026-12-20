@@ -1583,6 +1583,9 @@ func (s *Server) enrichOpsChannelMeta(ctx context.Context, item *opsChannelItem)
 		}
 	}
 	if item.HostMode == protocol.HostModeOfficialCloud {
+		if chRec, err := s.store.GetChannel(ctx, item.ID); err == nil && chRec.AvatarURL != "" {
+			item.AvatarURL = chRec.AvatarURL
+		}
 		if cnt, err := s.store.CountChannelMembers(ctx, item.ID); err == nil && cnt > 0 {
 			item.ReportedMembers = cnt
 		}

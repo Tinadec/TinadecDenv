@@ -2,8 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +66,10 @@ type AppModel struct {
 	ComposerInput       *ui.Signal[string]
 	QuickTaskInput      *ui.Signal[string]
 	SearchInput         *ui.Signal[string]
+	MsgSearchInput      *ui.Signal[string]
+	NewGroupTitleInput  *ui.Signal[string]
+	ChannelNameInput    *ui.Signal[string]
+	ChannelAvatarInput  *ui.Signal[string]
 	JoinSelfHostURL     *ui.Signal[string]
 	JoinSelfHostInvite  *ui.Signal[string]
 
@@ -73,30 +81,37 @@ type AppModel struct {
 	MobileInChat   bool
 	StageMode      string // "chat" | "board"
 	BoardColMobile string // "running" | "review" | "queue" | "done"
+	SearchOpen     bool
+	NewGroupOpen   bool
 
 	// Official Auth & Channel state
 	Authenticated      bool
 	AuthPending        bool
 	AuthPendingURL     string
 	JoinBusy           bool
+	SendBusy           bool
 	WSConnected        bool
 	StatusMessage      string
 	ErrorMessage       string
 	SelfUser           *protocol.UserDto
 	BaseRole           string
+	ActiveChannel      *protocol.ChannelDto
 	OfficialChannels   []sdk.OfficialChannelSummary
 	JoinedChannels     []sdk.SavedChannelEntry
 	ActiveEntryID      string
 
 	// Live active workspace data
-	Spaces        []sdk.SpaceSummary
-	Conversations []protocol.ConversationDto
-	ActiveConvID  string
-	Messages      []protocol.MessageDto
-	WorkThreads   []protocol.WorkThreadDto
-	WorkItems     []protocol.WorkItemDto
-	Members       []sdk.DirectoryMember
-	Agents        []protocol.AgentProfileDto
+	Spaces          []sdk.SpaceSummary
+	Conversations   []protocol.ConversationDto
+	ActiveConvID    string
+	Messages        []protocol.MessageDto
+	SearchResults   []protocol.MessageDto
+	ReplyToMessage  *protocol.MessageDto
+	EditingMessage  *protocol.MessageDto
+	WorkThreads     []protocol.WorkThreadDto
+	WorkItems       []protocol.WorkItemDto
+	Members         []sdk.DirectoryMember
+	Agents          []protocol.AgentProfileDto
 }
 
 // NewAppModel constructs an AppModel bound to Tinadec Official Hub.
@@ -153,6 +168,10 @@ func NewAppModel(opts Options) *AppModel {
 		ComposerInput:      ui.NewSignal(""),
 		QuickTaskInput:     ui.NewSignal(""),
 		SearchInput:        ui.NewSignal(""),
+		MsgSearchInput:     ui.NewSignal(""),
+		NewGroupTitleInput: ui.NewSignal(""),
+		ChannelNameInput:   ui.NewSignal(""),
+		ChannelAvatarInput: ui.NewSignal(""),
 		JoinSelfHostURL:    ui.NewSignal(""),
 		JoinSelfHostInvite: ui.NewSignal(""),
 		ShellState:         tinadecui.NewShellState("messages"),
@@ -185,12 +204,7 @@ func (m *AppModel) rebuildWireLocked() {
 	m.wire = sdk.NewWireClient(
 		m.activeClient,
 		func(ev sdk.WireEvent) {
-			if strings.Contains(ev.Op, "message") || strings.Contains(ev.Channel, "chat") {
-				m.RefreshActiveMessagesAsync()
-			}
-			if strings.Contains(ev.Op, "work") || strings.Contains(ev.Channel, "work") {
-				m.RefreshBoardAsync()
-			}
+			m.handleWireEvent(ev)
 		},
 		func(connected bool) {
 			m.post(func() {
@@ -199,6 +213,163 @@ func (m *AppModel) rebuildWireLocked() {
 			})
 		},
 	)
+	m.wire.SetSubscriptionsProvider(func() []protocol.ConversationSyncCursor {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		subs := make([]protocol.ConversationSyncCursor, 0, len(m.Conversations))
+		for _, conv := range m.Conversations {
+			if strings.HasPrefix(conv.ID, "dm_") {
+				continue
+			}
+			afterSeq := conv.LastSeq
+			if conv.ID == m.ActiveConvID {
+				for _, msg := range m.Messages {
+					if msg.Seq > afterSeq {
+						afterSeq = msg.Seq
+					}
+				}
+			}
+			subs = append(subs, protocol.ConversationSyncCursor{
+				ConversationID: conv.ID,
+				AfterSeq:       afterSeq,
+			})
+		}
+		return subs
+	})
+}
+
+func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
+	switch ev.Op {
+	case protocol.WireOpCtrlHelloOk:
+		m.RefreshWorkspaceAsync()
+	case protocol.WireOpIMEvent, "message.updated":
+		var wrapped struct {
+			Message *protocol.MessageDto `json:"message"`
+		}
+		var msg protocol.MessageDto
+		if json.Unmarshal(ev.Data, &wrapped) == nil && wrapped.Message != nil && wrapped.Message.ID != "" {
+			msg = *wrapped.Message
+		} else if json.Unmarshal(ev.Data, &msg) != nil || msg.ID == "" {
+			m.RefreshActiveMessagesAsync()
+			return
+		}
+		m.post(func() {
+			m.upsertMessageLocked(msg)
+			m.bumpLocked()
+		})
+		if msg.ConversationID == m.ActiveConvID && msg.Seq > 0 {
+			go func(cid string, seq int64) {
+				ctx, cancel := context.WithTimeout(m.bgCtx, 5*time.Second)
+				defer cancel()
+				_ = m.activeClient.MarkReadAck(ctx, cid, seq)
+			}(msg.ConversationID, msg.Seq)
+		}
+	case "channel.updated":
+		var wrapped struct {
+			Channel *protocol.ChannelDto `json:"channel"`
+		}
+		var ch protocol.ChannelDto
+		if json.Unmarshal(ev.Data, &wrapped) == nil && wrapped.Channel != nil && wrapped.Channel.ID != "" {
+			ch = *wrapped.Channel
+		} else if json.Unmarshal(ev.Data, &ch) != nil || ch.ID == "" {
+			return
+		}
+		m.post(func() {
+			m.applyChannelUpdateLocked(ch)
+			m.saveStateLocked()
+			m.bumpLocked()
+		})
+	case protocol.WireOpReadACKSync:
+		var syncPayload struct {
+			ConversationID string `json:"conversation_id"`
+			LastReadSeq    int64  `json:"last_read_seq"`
+		}
+		if json.Unmarshal(ev.Data, &syncPayload) == nil && syncPayload.ConversationID != "" {
+			m.post(func() {
+				for i := range m.Conversations {
+					if m.Conversations[i].ID == syncPayload.ConversationID && syncPayload.LastReadSeq > m.Conversations[i].ReadSeq {
+						m.Conversations[i].ReadSeq = syncPayload.LastReadSeq
+						break
+					}
+				}
+				m.bumpLocked()
+			})
+		}
+	case protocol.WireOpExecWorkUpdated:
+		m.RefreshBoardAsync()
+	default:
+		if strings.Contains(ev.Op, "message") {
+			m.RefreshActiveMessagesAsync()
+		} else if strings.Contains(ev.Op, "work") {
+			m.RefreshBoardAsync()
+		}
+	}
+}
+
+func (m *AppModel) applyChannelUpdateLocked(ch protocol.ChannelDto) {
+	cCopy := ch
+	m.ActiveChannel = &cCopy
+	avatar := ""
+	if ch.AvatarURL != nil {
+		avatar = strings.TrimSpace(*ch.AvatarURL)
+	}
+	for i := range m.JoinedChannels {
+		if m.JoinedChannels[i].ChannelID == ch.ID || m.JoinedChannels[i].ID == m.ActiveEntryID {
+			if m.JoinedChannels[i].ChannelID != "" && m.JoinedChannels[i].ChannelID != ch.ID {
+				continue
+			}
+			if ch.Name != "" {
+				m.JoinedChannels[i].Name = ch.Name
+			}
+			m.JoinedChannels[i].AvatarURL = avatar
+		}
+	}
+	for i := range m.OfficialChannels {
+		if m.OfficialChannels[i].ID == ch.ID {
+			if ch.Name != "" {
+				m.OfficialChannels[i].Name = ch.Name
+			}
+			m.OfficialChannels[i].AvatarURL = avatar
+		}
+	}
+}
+
+func (m *AppModel) upsertMessageLocked(msg protocol.MessageDto) {
+	if msg.ConversationID == m.ActiveConvID {
+		replaced := false
+		for i := range m.Messages {
+			if m.Messages[i].ID == msg.ID ||
+				(msg.ClientMsgID != "" && m.Messages[i].ClientMsgID == msg.ClientMsgID) {
+				m.Messages[i] = msg
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			m.Messages = append(m.Messages, msg)
+			sort.SliceStable(m.Messages, func(i, j int) bool {
+				if m.Messages[i].Seq != m.Messages[j].Seq {
+					return m.Messages[i].Seq < m.Messages[j].Seq
+				}
+				return m.Messages[i].CreatedAt < m.Messages[j].CreatedAt
+			})
+		}
+	}
+	for i := range m.Conversations {
+		if m.Conversations[i].ID == msg.ConversationID {
+			if msg.Seq > m.Conversations[i].LastSeq {
+				m.Conversations[i].LastSeq = msg.Seq
+			}
+			if msg.ConversationID == m.ActiveConvID && msg.Seq > m.Conversations[i].ReadSeq {
+				m.Conversations[i].ReadSeq = msg.Seq
+			}
+			preview := strings.TrimSpace(msg.BodyText)
+			if preview != "" {
+				m.Conversations[i].LastPreviewText = &preview
+			}
+			break
+		}
+	}
 }
 
 // SetWindowControls attaches native window control callbacks once mygo.NewWindow returns.
@@ -464,6 +635,7 @@ func (m *AppModel) JoinSelfHostViaOfficialSync(ctx context.Context) error {
 	entry := sdk.SavedChannelEntry{
 		ID:           fmt.Sprintf("selfhost:%s:%s", joined.ServerURL, joined.ChannelID),
 		Name:         joined.ChannelName,
+		AvatarURL:    joined.AvatarURL,
 		HostMode:     "selfhost",
 		ServerURL:    joined.ServerURL,
 		ChannelID:    joined.ChannelID,
@@ -559,12 +731,14 @@ func (m *AppModel) ActiveChannelBadge() string {
 	return "官方云"
 }
 
-// RefreshWorkspaceSync fetches official channels + active channel conversations,
-// contacts, AI companions, and board items.
+// RefreshWorkspaceSync fetches official channels + active channel metadata (including icon),
+// conversations, global DMs, contacts, AI companions, and board items.
 func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 	offChannels, _ := m.officialClient.ListOfficialMyChannels(ctx)
+	chanResp, _ := m.activeClient.GetChannel(ctx)
 	spaces, _ := m.activeClient.ListSpaces(ctx)
 	convs, convErr := m.activeClient.ListConversations(ctx)
+	dms, _ := m.activeClient.ListGlobalDMs(ctx)
 	members, _ := m.activeClient.ListDirectoryMembers(ctx, "")
 	agents, _ := m.activeClient.ListAgents(ctx)
 	workViews, _ := m.activeClient.QueryWorkViews(ctx)
@@ -581,6 +755,7 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 				m.upsertChannelEntryLocked(sdk.SavedChannelEntry{
 					ID:        "official:" + oc.ID,
 					Name:      oc.Name,
+					AvatarURL: oc.AvatarURL,
 					HostMode:  "official",
 					ServerURL: srvURL,
 					ChannelID: oc.ID,
@@ -594,11 +769,33 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 				}
 			}
 		}
+		if chanResp != nil && chanResp.Channel.ID != "" {
+			m.applyChannelUpdateLocked(chanResp.Channel)
+			if strings.TrimSpace(m.ChannelNameInput.Peek()) == "" {
+				m.ChannelNameInput.Set(chanResp.Channel.Name)
+			}
+			if strings.TrimSpace(m.ChannelAvatarInput.Peek()) == "" && chanResp.Channel.AvatarURL != nil {
+				m.ChannelAvatarInput.Set(*chanResp.Channel.AvatarURL)
+			}
+		}
 		if spaces != nil {
 			m.Spaces = spaces
 		}
-		if convErr == nil {
-			m.Conversations = convs
+		if convErr == nil || len(dms) > 0 {
+			merged := make([]protocol.ConversationDto, 0, len(convs)+len(dms))
+			seen := make(map[string]struct{}, len(convs)+len(dms))
+			for _, c := range convs {
+				seen[c.ID] = struct{}{}
+				merged = append(merged, c)
+			}
+			for _, d := range dms {
+				if _, ok := seen[d.ID]; ok {
+					continue
+				}
+				seen[d.ID] = struct{}{}
+				merged = append(merged, d)
+			}
+			m.Conversations = merged
 		}
 		if members != nil {
 			m.Members = members
@@ -631,19 +828,44 @@ func (m *AppModel) RefreshWorkspaceAsync() {
 	}()
 }
 
-// RefreshMessagesSync loads messages and work threads for convID.
+// RefreshMessagesSync loads messages and work threads for convID and sends read-ack.
 func (m *AppModel) RefreshMessagesSync(ctx context.Context, convID string) {
 	if convID == "" {
 		return
 	}
 	msgs, err := m.activeClient.ListMessages(ctx, convID, 60)
-	threads, _ := m.activeClient.ListWorkThreads(ctx, convID)
+	var threads []protocol.WorkThreadDto
+	if !strings.HasPrefix(convID, "dm_") {
+		threads, _ = m.activeClient.ListWorkThreads(ctx, convID)
+	}
+	var maxSeq int64
+	for _, msg := range msgs {
+		if msg.Seq > maxSeq {
+			maxSeq = msg.Seq
+		}
+	}
+	if err == nil && maxSeq > 0 {
+		_ = m.activeClient.MarkReadAck(ctx, convID, maxSeq)
+	}
 	m.post(func() {
 		if m.ActiveConvID != convID {
 			return
 		}
 		if err == nil {
 			m.Messages = msgs
+			if maxSeq > 0 {
+				for i := range m.Conversations {
+					if m.Conversations[i].ID == convID {
+						if maxSeq > m.Conversations[i].ReadSeq {
+							m.Conversations[i].ReadSeq = maxSeq
+						}
+						if maxSeq > m.Conversations[i].LastSeq {
+							m.Conversations[i].LastSeq = maxSeq
+						}
+						break
+					}
+				}
+			}
 		}
 		if threads != nil {
 			m.WorkThreads = threads
@@ -695,30 +917,344 @@ func (m *AppModel) SelectConversation(convID string) {
 	m.RefreshActiveMessagesAsync()
 }
 
-// SendMessageSync posts ComposerInput to the active conversation.
+// SendMessageSync posts ComposerInput to the active conversation (supporting reply quote and inline edit).
 func (m *AppModel) SendMessageSync(ctx context.Context) error {
 	convID := m.ActiveConvID
 	text := strings.TrimSpace(m.ComposerInput.Peek())
 	if convID == "" || text == "" {
 		return nil
 	}
-	msg, err := m.activeClient.SendMessage(ctx, convID, text)
+
+	editing := m.EditingMessage
+	replyTo := m.ReplyToMessage
+
+	m.post(func() {
+		m.SendBusy = true
+		m.ErrorMessage = ""
+		m.bumpLocked()
+	})
+
+	var (
+		msg *protocol.MessageDto
+		err error
+	)
+	if editing != nil {
+		msg, err = m.activeClient.EditMessage(ctx, convID, editing.ID, text)
+	} else {
+		opts := sdk.SendMessageOptions{BodyText: text}
+		if replyTo != nil {
+			opts.ReplyToID = replyTo.ID
+		}
+		msg, err = m.activeClient.SendMessageWithOptions(ctx, convID, opts)
+	}
 	if err != nil {
 		m.post(func() {
-			m.ErrorMessage = err.Error()
+			m.SendBusy = false
+			m.ErrorMessage = "发送失败: " + err.Error()
 			m.bumpLocked()
 		})
 		return err
 	}
 	m.post(func() {
+		m.SendBusy = false
 		m.ComposerInput.Set("")
+		m.ReplyToMessage = nil
+		m.EditingMessage = nil
 		m.ErrorMessage = ""
 		if msg != nil {
-			m.Messages = append(m.Messages, *msg)
+			m.upsertMessageLocked(*msg)
 		}
 		m.bumpLocked()
 	})
 	return nil
+}
+
+// BeginReply selects a message to quote in the next outgoing reply.
+func (m *AppModel) BeginReply(msg protocol.MessageDto) {
+	cp := msg
+	m.EditingMessage = nil
+	m.ReplyToMessage = &cp
+	m.bumpLocked()
+}
+
+// CancelReply clears any pending quoted reply.
+func (m *AppModel) CancelReply() {
+	m.ReplyToMessage = nil
+	m.bumpLocked()
+}
+
+// BeginEdit loads an own message into the composer for inline editing.
+func (m *AppModel) BeginEdit(msg protocol.MessageDto) {
+	cp := msg
+	m.ReplyToMessage = nil
+	m.EditingMessage = &cp
+	m.ComposerInput.Set(msg.BodyText)
+	m.bumpLocked()
+}
+
+// CancelEdit aborts inline editing and clears the composer.
+func (m *AppModel) CancelEdit() {
+	m.EditingMessage = nil
+	m.ComposerInput.Set("")
+	m.bumpLocked()
+}
+
+// RecallMessageSync recalls a message on the server and updates local state.
+func (m *AppModel) RecallMessageSync(ctx context.Context, msg protocol.MessageDto) error {
+	updated, err := m.activeClient.RecallMessage(ctx, msg.ConversationID, msg.ID)
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "撤回失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	m.post(func() {
+		if updated != nil {
+			m.upsertMessageLocked(*updated)
+		}
+		m.ErrorMessage = ""
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// RecallMessageAsync recalls a message in the background.
+func (m *AppModel) RecallMessageAsync(msg protocol.MessageDto) {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.RecallMessageSync(ctx, msg)
+	}()
+}
+
+// ToggleReactionSync toggles an emoji reaction on messageID.
+func (m *AppModel) ToggleReactionSync(ctx context.Context, messageID, emoji string) error {
+	updated, err := m.activeClient.ToggleReaction(ctx, messageID, emoji)
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "表情回应失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	m.post(func() {
+		if updated != nil {
+			m.upsertMessageLocked(*updated)
+		}
+		m.ErrorMessage = ""
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// ToggleReactionAsync toggles an emoji reaction in the background.
+func (m *AppModel) ToggleReactionAsync(messageID, emoji string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.ToggleReactionSync(ctx, messageID, emoji)
+	}()
+}
+
+// TogglePinMessageSync pins or unpins a message in its conversation.
+func (m *AppModel) TogglePinMessageSync(ctx context.Context, msg protocol.MessageDto) error {
+	var (
+		updated *protocol.MessageDto
+		err     error
+	)
+	if IsMessagePinned(msg) {
+		updated, err = m.activeClient.UnpinMessage(ctx, msg.ID)
+	} else {
+		updated, err = m.activeClient.PinMessage(ctx, msg.ID)
+	}
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "置顶操作失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	m.post(func() {
+		if updated != nil {
+			m.upsertMessageLocked(*updated)
+		}
+		m.ErrorMessage = ""
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// TogglePinMessageAsync toggles pin state in the background.
+func (m *AppModel) TogglePinMessageAsync(msg protocol.MessageDto) {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.TogglePinMessageSync(ctx, msg)
+	}()
+}
+
+// SearchMessagesSync executes full-text message search across the active channel.
+func (m *AppModel) SearchMessagesSync(ctx context.Context) error {
+	q := strings.TrimSpace(m.MsgSearchInput.Peek())
+	if q == "" {
+		m.post(func() {
+			m.SearchResults = nil
+			m.bumpLocked()
+		})
+		return nil
+	}
+	res, err := m.activeClient.SearchMessages(ctx, q, "", 30)
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "搜索失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	m.post(func() {
+		m.SearchResults = res.Messages
+		m.ErrorMessage = ""
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// SearchMessagesAsync runs message search in the background.
+func (m *AppModel) SearchMessagesAsync() {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.SearchMessagesSync(ctx)
+	}()
+}
+
+// CreateGroupSync creates a new channel group conversation and switches to it.
+func (m *AppModel) CreateGroupSync(ctx context.Context) error {
+	title := strings.TrimSpace(m.NewGroupTitleInput.Peek())
+	if title == "" {
+		return nil
+	}
+	conv, err := m.activeClient.CreateConversation(ctx, title, protocol.ConversationKindGroup, nil)
+	if err != nil {
+		m.post(func() {
+			m.ErrorMessage = "创建群聊失败: " + err.Error()
+			m.bumpLocked()
+		})
+		return err
+	}
+	m.post(func() {
+		m.NewGroupTitleInput.Set("")
+		m.NewGroupOpen = false
+		m.ErrorMessage = ""
+		if conv != nil && conv.ID != "" {
+			m.Conversations = append([]protocol.ConversationDto{*conv}, m.Conversations...)
+			m.SelectConversation(conv.ID)
+		}
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// CreateGroupAsync creates a new group conversation in the background.
+func (m *AppModel) CreateGroupAsync() {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		_ = m.CreateGroupSync(ctx)
+	}()
+}
+
+// SaveChannelProfileSync updates the active channel's name and icon (supports both image URL
+// and local PNG/JPG/WebP/GIF file paths uploaded to POST /api/v1/channel/avatar).
+func (m *AppModel) SaveChannelProfileSync(ctx context.Context) error {
+	name := strings.TrimSpace(m.ChannelNameInput.Peek())
+	avatarInput := strings.TrimSpace(m.ChannelAvatarInput.Peek())
+
+	var uploadedURL string
+	if avatarInput != "" && !strings.HasPrefix(avatarInput, "http://") &&
+		!strings.HasPrefix(avatarInput, "https://") &&
+		!strings.HasPrefix(avatarInput, "/api/") &&
+		!strings.HasPrefix(avatarInput, "data:") {
+		raw, err := os.ReadFile(avatarInput)
+		if err != nil {
+			m.post(func() {
+				m.ErrorMessage = "无法读取本地图标文件: " + err.Error()
+				m.bumpLocked()
+			})
+			return err
+		}
+		ext := strings.ToLower(filepath.Ext(avatarInput))
+		mime := ""
+		switch ext {
+		case ".png":
+			mime = "image/png"
+		case ".jpg", ".jpeg":
+			mime = "image/jpeg"
+		case ".webp":
+			mime = "image/webp"
+		case ".gif":
+			mime = "image/gif"
+		}
+		upRes, err := m.activeClient.UploadChannelAvatar(ctx, raw, mime)
+		if err != nil {
+			m.post(func() {
+				m.ErrorMessage = "上传频道图标失败: " + err.Error()
+				m.bumpLocked()
+			})
+			return err
+		}
+		uploadedURL = upRes.AvatarURL
+		if upRes.Channel != nil {
+			m.post(func() {
+				m.applyChannelUpdateLocked(*upRes.Channel)
+				m.ChannelAvatarInput.Set(uploadedURL)
+			})
+		}
+	}
+
+	patch := protocol.ChannelPatchRequest{}
+	hasPatch := false
+	if name != "" {
+		patch.Name = &name
+		hasPatch = true
+	}
+	if uploadedURL == "" && avatarInput != "" {
+		patch.AvatarURL = &avatarInput
+		hasPatch = true
+	}
+	if hasPatch {
+		res, err := m.activeClient.PatchChannel(ctx, patch)
+		if err != nil {
+			m.post(func() {
+				m.ErrorMessage = "更新频道资料失败: " + err.Error()
+				m.bumpLocked()
+			})
+			return err
+		}
+		if res != nil && res.Channel.ID != "" {
+			m.post(func() {
+				m.applyChannelUpdateLocked(res.Channel)
+			})
+		}
+	}
+
+	m.post(func() {
+		m.ErrorMessage = ""
+		m.StatusMessage = "频道名称与图标已同步至所有端"
+		m.saveStateLocked()
+		m.bumpLocked()
+	})
+	return nil
+}
+
+// SaveChannelProfileAsync saves channel profile and icon in background.
+func (m *AppModel) SaveChannelProfileAsync() {
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 15*time.Second)
+		defer cancel()
+		_ = m.SaveChannelProfileSync(ctx)
+	}()
 }
 
 // SendMessageAsync sends the composer text in the background.
@@ -931,4 +1467,138 @@ func ConversationUnreadCount(c protocol.ConversationDto) int {
 		return int(c.LastSeq - c.ReadSeq)
 	}
 	return 0
+}
+
+// AuthorDisplayName resolves a sender ID to a friendly human or AI companion display name.
+func (m *AppModel) AuthorDisplayName(senderID string) string {
+	if m.SelfUser != nil && senderID == m.SelfUser.ID {
+		if m.SelfUser.DisplayName != "" {
+			return m.SelfUser.DisplayName
+		}
+		if m.SelfUser.Handle != "" {
+			return m.SelfUser.Handle
+		}
+		return "我"
+	}
+	for _, mem := range m.Members {
+		if mem.UserID == senderID {
+			if mem.DisplayName != "" {
+				return mem.DisplayName
+			}
+			if mem.Handle != "" {
+				return mem.Handle
+			}
+		}
+	}
+	for _, ag := range m.Agents {
+		if ag.ID == senderID {
+			if ag.DisplayName != "" {
+				return ag.DisplayName
+			}
+			if ag.Handle != "" {
+				return ag.Handle
+			}
+		}
+	}
+	return senderID
+}
+
+// ActiveChannelAvatarURL returns the active channel's configured icon URL, if any.
+func (m *AppModel) ActiveChannelAvatarURL() string {
+	if m.ActiveChannel != nil && m.ActiveChannel.AvatarURL != nil && strings.TrimSpace(*m.ActiveChannel.AvatarURL) != "" {
+		return strings.TrimSpace(*m.ActiveChannel.AvatarURL)
+	}
+	for _, ch := range m.JoinedChannels {
+		if ch.ID == m.ActiveEntryID && strings.TrimSpace(ch.AvatarURL) != "" {
+			return strings.TrimSpace(ch.AvatarURL)
+		}
+	}
+	return ""
+}
+
+// IsChannelAdmin reports whether the signed-in user can modify channel settings/icons.
+func (m *AppModel) IsChannelAdmin() bool {
+	r := strings.ToLower(strings.TrimSpace(m.BaseRole))
+	return r == "owner" || r == "admin"
+}
+
+// MessageByID looks up a message in the active conversation by ID.
+func (m *AppModel) MessageByID(id string) *protocol.MessageDto {
+	for i := range m.Messages {
+		if m.Messages[i].ID == id {
+			return &m.Messages[i]
+		}
+	}
+	return nil
+}
+
+// PinnedMessages returns non-recalled pinned messages in the active conversation.
+func (m *AppModel) PinnedMessages() []protocol.MessageDto {
+	var out []protocol.MessageDto
+	for _, msg := range m.Messages {
+		if IsMessagePinned(msg) && !IsMessageRecalled(msg) {
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
+// ReactionSummary describes an emoji reaction count on a message.
+type ReactionSummary struct {
+	Emoji string
+	Count int
+}
+
+// MessageReactions extracts sorted emoji reactions from msg.PayloadJSON["reactions"].
+func MessageReactions(msg protocol.MessageDto) []ReactionSummary {
+	if msg.PayloadJSON == nil {
+		return nil
+	}
+	raw, ok := msg.PayloadJSON["reactions"]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var m map[string][]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	out := make([]ReactionSummary, 0, len(m))
+	for emoji, list := range m {
+		if len(list) > 0 {
+			out = append(out, ReactionSummary{Emoji: emoji, Count: len(list)})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Emoji < out[j].Emoji })
+	return out
+}
+
+func payloadBool(payload map[string]json.RawMessage, key string) bool {
+	if payload == nil {
+		return false
+	}
+	raw, ok := payload[key]
+	if !ok || len(raw) == 0 {
+		return false
+	}
+	var b bool
+	return json.Unmarshal(raw, &b) == nil && b
+}
+
+// IsMessagePinned reports whether msg.PayloadJSON["pinned"] is true.
+func IsMessagePinned(msg protocol.MessageDto) bool {
+	return payloadBool(msg.PayloadJSON, "pinned")
+}
+
+// IsMessageRecalled reports whether msg was recalled or soft-deleted.
+func IsMessageRecalled(msg protocol.MessageDto) bool {
+	return payloadBool(msg.PayloadJSON, "recalled") || payloadBool(msg.PayloadJSON, "deleted")
+}
+
+// IsMessageEdited reports whether msg has an edited_at marker.
+func IsMessageEdited(msg protocol.MessageDto) bool {
+	if msg.PayloadJSON == nil {
+		return false
+	}
+	raw, ok := msg.PayloadJSON["edited_at"]
+	return ok && len(raw) > 0 && string(raw) != "null"
 }

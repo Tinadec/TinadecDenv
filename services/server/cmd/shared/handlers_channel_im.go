@@ -360,10 +360,23 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		if req.AvatarURL != nil && strings.TrimSpace(*req.AvatarURL) != "" {
+			cleanAvatar, vErr := validateProfileAvatarURL(*req.AvatarURL)
+			if vErr != nil {
+				WriteProblemDetails(w, r, vErr)
+				return
+			}
+			req.AvatarURL = &cleanAvatar
+		}
 		resp, err := s.imSvc.PatchChannel(r.Context(), cctx.ChannelID, cctx.Principal.UserID, req)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
+		}
+		if s.hub != nil {
+			s.hub.BroadcastConversationSignal(cctx.ChannelID, "", "channel.updated", map[string]any{
+				"channel": resp.Channel,
+			})
 		}
 		WriteJSON(w, http.StatusOK, resp)
 	}))

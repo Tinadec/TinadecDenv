@@ -2506,6 +2506,7 @@ type ChannelDto struct {
 	ID                 string    `json:"id"`
 	Name               string    `json:"name"`
 	Description        string    `json:"description"`
+	AvatarURL          *string   `json:"avatar_url,omitempty"`
 	DefaultChatStyle   ChatStyle `json:"default_chat_style"`
 	OwnerUserID        string    `json:"owner_user_id"`
 	LastOfficialSyncAt *int64    `json:"last_official_sync_at,omitempty"`
@@ -2521,6 +2522,7 @@ type ChannelGetResponse struct {
 type ChannelPatchRequest struct {
 	Name             *string    `json:"name,omitempty"`
 	Description      *string    `json:"description,omitempty"`
+	AvatarURL        *string    `json:"avatar_url,omitempty"`
 	DefaultChatStyle *ChatStyle `json:"default_chat_style,omitempty"`
 }
 

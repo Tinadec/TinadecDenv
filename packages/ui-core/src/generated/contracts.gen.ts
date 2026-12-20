@@ -1542,6 +1542,7 @@ export interface ChannelDto {
   id: string;
   name: string;
   description: string;
+  avatar_url?: string;
   default_chat_style: ChatStyle;
   owner_user_id: string;
   last_official_sync_at?: number | null;
@@ -1557,6 +1558,7 @@ export interface ChannelGetResponse {
 export interface ChannelPatchRequest {
   name?: string;
   description?: string;
+  avatar_url?: string;
   default_chat_style?: ChatStyle;
 }
 

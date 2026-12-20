@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
   ArrowUpRight,
+  Camera,
   Hash,
   MessageSquare,
   Plus,
@@ -23,7 +24,7 @@ import {
   officeBridgeLoading,
 } from '../lib/officeBridge'
 import { roles } from '../lib/perm'
-import type { DirectoryMemberDto } from '../lib/realApi'
+import { resolveMediaAssetUrl, type DirectoryMemberDto } from '../lib/realApi'
 import { currentBaseRole } from '../lib/sessionBoot'
 import { hasAdminPermission } from '../lib/settings'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -66,6 +67,39 @@ const activeChannelName = computed(
 const activeChannelDescription = computed(
   () => activeChannelEntry.value?.description || workspace.channels[0]?.description || '',
 )
+
+const activeChannelId = computed(
+  () => activeChannelEntry.value?.channelId || workspace.channels[0]?.id || 'channel',
+)
+
+const activeChannelAvatarUrl = computed(() => {
+  const raw = activeChannelEntry.value?.avatarUrl || workspace.channels[0]?.avatar_url || ''
+  return raw ? resolveMediaAssetUrl(raw, activeChannelEntry.value?.baseUrl) : null
+})
+
+const channelIconInputRef = ref<HTMLInputElement | null>(null)
+const uploadingChannelIcon = ref(false)
+
+function triggerChannelIconPicker(): void {
+  if (!isAdmin.value || uploadingChannelIcon.value) return
+  channelIconInputRef.value?.click()
+}
+
+async function handleChannelIconSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  if (!file) return
+  uploadingChannelIcon.value = true
+  actionError.value = ''
+  try {
+    await workspace.uploadActiveChannelIcon(file, file.type)
+  } catch (err: unknown) {
+    actionError.value = err instanceof Error ? err.message : copy('上传频道图标失败', 'Failed to upload channel icon')
+  } finally {
+    uploadingChannelIcon.value = false
+  }
+}
 
 const channelRoomRows = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -258,11 +292,42 @@ onMounted(() => {
             <!-- Header: one word, one primary action. Channel name already lives
            in the breadcrumb; member counts are visible in the list itself. -->
       <header class="cmv-header">
-        <div class="cmv-header-title-wrap">
-          <h1 class="cmv-title">{{ activeChannelName }}</h1>
-          <p class="cmv-subtitle">
-            {{ activeChannelDescription || copy('频道主页与通讯录 — 选择群聊或成员发起对话', 'Channel Home & Directory — pick a group or contact to chat') }}
-          </p>
+        <div class="cmv-header-identity">
+          <button
+            type="button"
+            class="cmv-channel-icon-btn"
+            :class="{ 'is-editable': isAdmin }"
+            :disabled="!isAdmin || uploadingChannelIcon"
+            data-testid="cmv-channel-icon-btn"
+            :title="isAdmin ? copy('点击更换频道图标', 'Click to change channel icon') : activeChannelName"
+            @click="triggerChannelIconPicker"
+          >
+            <DenvAvatar
+              :id="activeChannelId"
+              :name="activeChannelName"
+              :avatar="activeChannelAvatarUrl"
+              kind="channel"
+              :size="44"
+              rounded="rounded"
+            />
+            <span v-if="isAdmin" class="cmv-channel-icon-overlay" aria-hidden="true">
+              <Camera :size="13" />
+            </span>
+          </button>
+          <input
+            ref="channelIconInputRef"
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            class="cmv-hidden-file"
+            data-testid="cmv-channel-icon-input"
+            @change="handleChannelIconSelected"
+          />
+          <div class="cmv-header-title-wrap">
+            <h1 class="cmv-title">{{ activeChannelName }}</h1>
+            <p class="cmv-subtitle">
+              {{ activeChannelDescription || copy('频道主页与通讯录 — 选择群聊或成员发起对话', 'Channel Home & Directory — pick a group or contact to chat') }}
+            </p>
+          </div>
         </div>
         <div class="cmv-header-actions">
           <a
@@ -547,6 +612,53 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
+}
+
+.cmv-header-identity {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.cmv-channel-icon-btn {
+  position: relative;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 10px;
+  cursor: default;
+}
+
+.cmv-channel-icon-btn.is-editable {
+  cursor: pointer;
+}
+
+.cmv-channel-icon-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.48);
+  color: #ffffff;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  pointer-events: none;
+}
+
+.cmv-channel-icon-btn.is-editable:hover .cmv-channel-icon-overlay,
+.cmv-channel-icon-btn.is-editable:focus-visible .cmv-channel-icon-overlay {
+  opacity: 1;
+}
+
+.cmv-hidden-file {
+  display: none;
 }
 
 .cmv-title {

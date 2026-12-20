@@ -17,6 +17,7 @@ import { logout } from '../lib/auth'
 import { activeChannelEntry } from '../lib/channelRegistry'
 import { session } from '../lib/client'
 import { formatRoleLabel } from '../lib/labels'
+import { resolveMediaAssetUrl } from '../lib/realApi'
 import { currentAuthUser, currentBaseRole } from '../lib/sessionBoot'
 import { hasClientUpdateBadge } from '../lib/updateReminder'
 import { useUserProfile } from '../lib/userProfile'
@@ -142,6 +143,7 @@ async function handleSignOut(): Promise<void> {
         <DenvAvatar
           :id="space.id"
           :name="space.name"
+          :avatar="space.avatarUrl ? resolveMediaAssetUrl(space.avatarUrl, space.baseUrl) : null"
           kind="channel"
           :size="26"
           rounded="rounded"

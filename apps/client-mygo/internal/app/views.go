@@ -502,12 +502,26 @@ func (m *AppModel) renderDesktopSidebar(c *ui.Context, t tinadecui.Tokens) {
 			},
 		},
 		Footer: func() {
-			tinadecui.ButtonWith(c, "刷新工作区", tinadecui.ButtonOptions{
-				Variant:   tinadecui.ButtonGhost,
-				Size:      tinadecui.SizeSM,
-				Icon:      tinadecui.IconRefresh,
-				FullWidth: true,
-				OnClick:   m.RefreshWorkspaceAsync,
+			ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1)+2)).Children(func() {
+				tinadecui.ButtonWith(c, "新建群聊", tinadecui.ButtonOptions{
+					Variant:   tinadecui.ButtonSecondary,
+					Size:      tinadecui.SizeSM,
+					Icon:      tinadecui.IconPlus,
+					FullWidth: true,
+					OnClick: func() {
+						m.NewGroupOpen = !m.NewGroupOpen
+						m.ShellState.SelectSection("messages")
+						m.StageMode = "chat"
+						m.bumpLocked()
+					},
+				})
+				tinadecui.ButtonWith(c, "刷新工作区", tinadecui.ButtonOptions{
+					Variant:   tinadecui.ButtonGhost,
+					Size:      tinadecui.SizeSM,
+					Icon:      tinadecui.IconRefresh,
+					FullWidth: true,
+					OnClick:   m.RefreshWorkspaceAsync,
+				})
 			})
 		},
 	})
@@ -735,6 +749,10 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 				}
 			},
 			Trailing: func() {
+				tinadecui.IconButton(c, tinadecui.IconSearch, "全文搜索消息", func() {
+					m.SearchOpen = !m.SearchOpen
+					m.bumpLocked()
+				})
 				activeIdx := 0
 				if m.StageMode == "board" {
 					activeIdx = 1
@@ -762,6 +780,136 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 			return
 		}
 
+		// Inline Create Group bar
+		if m.NewGroupOpen {
+			ui.Row().Style(
+				style.Width(style.Fill),
+				style.Padding(tinadecui.Space(2), tinadecui.Space(4)),
+				style.Gap(tinadecui.Space(2)),
+				style.Align(style.Center),
+				style.Background(t.Panel),
+				style.BorderWidth(0, 0, 1, 0),
+				style.BorderColor(t.BorderCard),
+				style.Shrink(0),
+			).Children(func() {
+				ui.TextInput(m.NewGroupTitleInput).
+					Placeholder("输入新群聊名称，回车创建…").
+					OnSubmit(m.CreateGroupAsync).
+					Style(style.Grow(1), style.Height(34))
+				tinadecui.ButtonWith(c, "创建", tinadecui.ButtonOptions{
+					Variant: tinadecui.ButtonPrimary,
+					Size:    tinadecui.SizeSM,
+					OnClick: m.CreateGroupAsync,
+				})
+				tinadecui.ButtonWith(c, "取消", tinadecui.ButtonOptions{
+					Variant: tinadecui.ButtonGhost,
+					Size:    tinadecui.SizeSM,
+					OnClick: func() {
+						m.NewGroupOpen = false
+						m.bumpLocked()
+					},
+				})
+			})
+		}
+
+		// Full-Text Server Message Search bar
+		if m.SearchOpen {
+			ui.Column().Style(
+				style.Width(style.Fill),
+				style.Padding(tinadecui.Space(2), tinadecui.Space(4)),
+				style.Gap(tinadecui.Space(2)),
+				style.Background(t.Panel),
+				style.BorderWidth(0, 0, 1, 0),
+				style.BorderColor(t.BorderCard),
+				style.Shrink(0),
+			).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2)), style.Align(style.Center)).Children(func() {
+					ui.TextInput(m.MsgSearchInput).
+						Placeholder("全文搜索频道消息关键词，回车搜索…").
+						OnSubmit(m.SearchMessagesAsync).
+						Style(style.Grow(1), style.Height(34))
+					tinadecui.ButtonWith(c, "搜索", tinadecui.ButtonOptions{
+						Variant: tinadecui.ButtonPrimary,
+						Size:    tinadecui.SizeSM,
+						Icon:    tinadecui.IconSearch,
+						OnClick: m.SearchMessagesAsync,
+					})
+					tinadecui.ButtonWith(c, "关闭", tinadecui.ButtonOptions{
+						Variant: tinadecui.ButtonGhost,
+						Size:    tinadecui.SizeSM,
+						OnClick: func() {
+							m.SearchOpen = false
+							m.SearchResults = nil
+							m.bumpLocked()
+						},
+					})
+				})
+				if len(m.SearchResults) > 0 {
+					ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1))).Children(func() {
+						maxShow := len(m.SearchResults)
+						if maxShow > 5 {
+							maxShow = 5
+						}
+						for _, hit := range m.SearchResults[:maxShow] {
+							hit := hit
+							ui.Row().
+								Style(
+									style.Width(style.Fill),
+									style.Padding(tinadecui.Space(1)+2, tinadecui.Space(2)),
+									style.Gap(tinadecui.Space(2)),
+									style.Align(style.Center),
+									style.Radius(tinadecui.RadiusControl),
+									style.Background(t.Canvas),
+									style.Cursor(style.CursorPointer),
+								).
+								Role(ui.RoleButton).
+								Focusable().
+								OnClick(func() {
+									m.SearchOpen = false
+									m.SelectConversation(hit.ConversationID)
+								}).
+								Children(func() {
+									ui.Text(m.AuthorDisplayName(hit.SenderID)+":").Style(
+										style.FontSize(11.5),
+										style.FontWeight(style.Semibold),
+										style.TextColor(t.TextPrimary),
+									)
+									ui.Text(hit.BodyText).Style(
+										style.FontSize(11.5),
+										style.TextColor(t.TextSecondary),
+										style.MaxLines(1),
+										style.Grow(1),
+									)
+								})
+						}
+					})
+				}
+			})
+		}
+
+		// Pinned Messages Banner
+		if pinned := m.PinnedMessages(); len(pinned) > 0 {
+			latestPin := pinned[len(pinned)-1]
+			ui.Row().Style(
+				style.Width(style.Fill),
+				style.Padding(tinadecui.Space(1)+2, tinadecui.Space(4)),
+				style.Gap(tinadecui.Space(2)),
+				style.Align(style.Center),
+				style.Background(t.Raised),
+				style.BorderWidth(0, 0, 1, 0),
+				style.BorderColor(t.BorderCard),
+				style.Shrink(0),
+			).Children(func() {
+				tinadecui.Badge(c, fmt.Sprintf("置顶 %d", len(pinned)), tinadecui.ToneInfo)
+				ui.Text(m.AuthorDisplayName(latestPin.SenderID)+": "+latestPin.BodyText).Style(
+					style.FontSize(12),
+					style.TextColor(t.TextSecondary),
+					style.MaxLines(1),
+					style.Grow(1),
+				)
+			})
+		}
+
 		// Message stream
 		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
 			ui.Column().Style(
@@ -787,59 +935,220 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 				}
 				for _, msg := range m.Messages {
 					msg := msg
-					author := msg.SenderID
-					if m.SelfUser != nil && msg.SenderID == m.SelfUser.ID {
-						author = m.SelfUser.DisplayName
-						if author == "" {
-							author = "我"
-						}
-					}
+					author := m.AuthorDisplayName(msg.SenderID)
+					isOwn := m.SelfUser != nil && msg.SenderID == m.SelfUser.ID
+					recalled := IsMessageRecalled(msg)
+					pinned := IsMessagePinned(msg)
+					edited := IsMessageEdited(msg)
+					reactions := MessageReactions(msg)
+
 					ui.Column().Style(
 						style.Width(style.Fill),
 						style.Padding(tinadecui.Space(3)),
-						style.Gap(tinadecui.Space(1)+2),
+						style.Gap(tinadecui.Space(2)),
 						style.Radius(tinadecui.RadiusCard),
 						style.Background(t.Panel),
+						style.BorderWidth(1),
+						style.BorderColor(t.BorderCard),
 					).Children(func() {
-						ui.Row().Style(style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
 							tinadecui.Avatar(c, author, 24)
 							ui.Text(author).Style(
 								style.FontSize(t.Type.Compact),
 								style.FontWeight(style.Semibold),
 								style.TextColor(t.TextPrimary),
 							)
+							if pinned && !recalled {
+								tinadecui.Badge(c, "已置顶", tinadecui.ToneInfo)
+							}
+							if edited && !recalled {
+								ui.Text("已编辑").Style(
+									style.FontSize(10.5),
+									style.TextColor(t.TextMuted),
+								)
+							}
+							ui.Spacer()
+							if msg.Seq > 0 {
+								ui.Text(fmt.Sprintf("#%d", msg.Seq)).Style(
+									style.FontSize(10.5),
+									style.TextColor(t.TextMuted),
+								)
+							}
 						})
-						tinadecui.RichMarkdown(c, msg.BodyText)
+
+						// Quoted reply preview
+						if !recalled && msg.ReplyToID != nil && strings.TrimSpace(*msg.ReplyToID) != "" {
+							quoteText := "引用消息"
+							if parent := m.MessageByID(*msg.ReplyToID); parent != nil {
+								quoteText = m.AuthorDisplayName(parent.SenderID) + ": " + parent.BodyText
+							}
+							ui.Row().Style(
+								style.Width(style.Fill),
+								style.Padding(4, 8),
+								style.Radius(tinadecui.RadiusControl),
+								style.Background(t.Canvas),
+								style.BorderWidth(0, 0, 0, 2),
+								style.BorderColor(t.BorderDefault),
+							).Children(func() {
+								ui.Text(quoteText).Style(
+									style.FontSize(11.5),
+									style.TextColor(t.TextMuted),
+									style.MaxLines(1),
+								)
+							})
+						}
+
+						if recalled {
+							ui.Text("此消息已撤回").Style(
+								style.FontSize(t.Type.Compact),
+								style.TextColor(t.TextMuted),
+							)
+						} else {
+							tinadecui.RichMarkdown(c, msg.BodyText)
+						}
+
+						// Emoji reaction summary pills
+						if !recalled && len(reactions) > 0 {
+							ui.Row().Style(style.Gap(tinadecui.Space(1)+2), style.Align(style.Center)).Children(func() {
+								for _, r := range reactions {
+									r := r
+									tinadecui.TagPill(c, fmt.Sprintf("%s %d", r.Emoji, r.Count), false, func() {
+										m.ToggleReactionAsync(msg.ID, r.Emoji)
+									})
+								}
+							})
+						}
+
+						// Inline IM message action bar
+						if !recalled && !strings.HasPrefix(msg.ConversationID, "dm_") {
+							ui.Row().Style(style.Gap(tinadecui.Space(1)+2), style.Align(style.Center)).Children(func() {
+								m.renderMiniMsgAction(c, t, "回复", func() { m.BeginReply(msg) })
+								m.renderMiniMsgAction(c, t, "👍", func() { m.ToggleReactionAsync(msg.ID, "👍") })
+								m.renderMiniMsgAction(c, t, "🚀", func() { m.ToggleReactionAsync(msg.ID, "🚀") })
+								pinLabel := "置顶"
+								if pinned {
+									pinLabel = "取消置顶"
+								}
+								m.renderMiniMsgAction(c, t, pinLabel, func() { m.TogglePinMessageAsync(msg) })
+								if isOwn {
+									m.renderMiniMsgAction(c, t, "编辑", func() { m.BeginEdit(msg) })
+									m.renderMiniMsgAction(c, t, "撤回", func() { m.RecallMessageAsync(msg) })
+								}
+							})
+						}
 					})
 				}
 			})
 		})
 
-		// Composer bar
+		// Composer bar (with Error banner + Reply/Edit context bar)
 		if conv != nil {
-			ui.Row().Style(
+			ui.Column().Style(
 				style.Width(style.Fill),
-				style.Padding(tinadecui.Space(2)+2, tinadecui.Space(3)),
-				style.Gap(tinadecui.Space(2)),
-				style.Align(style.Center),
 				style.Background(t.Panel),
 				style.BorderWidth(1, 0, 0, 0),
 				style.BorderColor(t.BorderCard),
 				style.Shrink(0),
 			).Children(func() {
-				ui.TextInput(m.ComposerInput).
-					Placeholder("输入消息或 @AI 伙伴，回车发送…").
-					OnSubmit(m.SendMessageAsync).
-					Style(style.Grow(1), style.Height(38))
-				tinadecui.ButtonWith(c, "发送", tinadecui.ButtonOptions{
-					Variant: tinadecui.ButtonPrimary,
-					Size:    tinadecui.SizeMD,
-					Icon:    tinadecui.IconSend,
-					OnClick: m.SendMessageAsync,
+				if m.ErrorMessage != "" {
+					ui.Row().Style(
+						style.Width(style.Fill),
+						style.Padding(tinadecui.Space(1)+2, tinadecui.Space(3), 0),
+						style.Align(style.Center),
+						style.Gap(tinadecui.Space(2)),
+					).Children(func() {
+						tinadecui.Badge(c, m.ErrorMessage, tinadecui.ToneDanger)
+						ui.Spacer()
+						m.renderMiniMsgAction(c, t, "关闭", func() {
+							m.ErrorMessage = ""
+							m.bumpLocked()
+						})
+					})
+				}
+				if m.EditingMessage != nil {
+					ui.Row().Style(
+						style.Width(style.Fill),
+						style.Padding(tinadecui.Space(1)+2, tinadecui.Space(3), 0),
+						style.Align(style.Center),
+						style.Gap(tinadecui.Space(2)),
+					).Children(func() {
+						tinadecui.Badge(c, "正在编辑消息", tinadecui.ToneInfo)
+						ui.Text(m.EditingMessage.BodyText).Style(
+							style.FontSize(11.5),
+							style.TextColor(t.TextMuted),
+							style.MaxLines(1),
+							style.Grow(1),
+						)
+						m.renderMiniMsgAction(c, t, "取消编辑", m.CancelEdit)
+					})
+				} else if m.ReplyToMessage != nil {
+					ui.Row().Style(
+						style.Width(style.Fill),
+						style.Padding(tinadecui.Space(1)+2, tinadecui.Space(3), 0),
+						style.Align(style.Center),
+						style.Gap(tinadecui.Space(2)),
+					).Children(func() {
+						tinadecui.Badge(c, "回复 "+m.AuthorDisplayName(m.ReplyToMessage.SenderID), tinadecui.ToneNeutral)
+						ui.Text(m.ReplyToMessage.BodyText).Style(
+							style.FontSize(11.5),
+							style.TextColor(t.TextMuted),
+							style.MaxLines(1),
+							style.Grow(1),
+						)
+						m.renderMiniMsgAction(c, t, "取消", m.CancelReply)
+					})
+				}
+				ui.Row().Style(
+					style.Width(style.Fill),
+					style.Padding(tinadecui.Space(2)+2, tinadecui.Space(3)),
+					style.Gap(tinadecui.Space(2)),
+					style.Align(style.Center),
+				).Children(func() {
+					placeholder := "输入消息或 @AI 伙伴，回车发送…"
+					cta := "发送"
+					if m.EditingMessage != nil {
+						placeholder = "修改消息内容，回车保存…"
+						cta = "保存"
+					}
+					ui.TextInput(m.ComposerInput).
+						Placeholder(placeholder).
+						OnSubmit(m.SendMessageAsync).
+						Style(style.Grow(1), style.Height(38))
+					tinadecui.ButtonWith(c, cta, tinadecui.ButtonOptions{
+						Variant:  tinadecui.ButtonPrimary,
+						Size:     tinadecui.SizeMD,
+						Icon:     tinadecui.IconSend,
+						Disabled: m.SendBusy,
+						OnClick:  m.SendMessageAsync,
+					})
 				})
 			})
 		}
 	})
+}
+
+func (m *AppModel) renderMiniMsgAction(c *ui.Context, t tinadecui.Tokens, label string, onClick func()) {
+	ui.Box().
+		Style(
+			style.Padding(2, 7),
+			style.Radius(tinadecui.RadiusControl),
+			style.Background(t.Canvas),
+			style.BorderWidth(1),
+			style.BorderColor(t.BorderCard),
+			style.Cursor(style.CursorPointer),
+			style.Hover(style.Background(t.Hover)),
+		).
+		Role(ui.RoleButton).
+		Label(label).
+		Focusable().
+		OnClick(onClick).
+		Children(func() {
+			ui.Text(label).Style(
+				style.FontSize(11),
+				style.FontWeight(style.Medium),
+				style.TextColor(t.TextSecondary),
+			)
+		})
 }
 
 func (m *AppModel) renderBoardView(c *ui.Context, t tinadecui.Tokens, isMobile bool) {
@@ -1176,7 +1485,11 @@ func (m *AppModel) renderChannelsAndAccountView(c *ui.Context, t tinadecui.Token
 								tinadecui.Avatar(c, ch.Name, 32)
 								ui.Column().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
 									ui.Text(ch.Name).Style(style.FontSize(t.Type.Body), style.FontWeight(style.Semibold), style.TextColor(t.TextPrimary))
-									ui.Text(ch.ServerURL).Style(style.FontSize(t.Type.Meta), style.TextColor(t.TextMuted), style.MaxLines(1))
+									subLine := ch.ServerURL
+									if strings.TrimSpace(ch.AvatarURL) != "" {
+										subLine = subLine + " · 图标已同步"
+									}
+									ui.Text(subLine).Style(style.FontSize(t.Type.Meta), style.TextColor(t.TextMuted), style.MaxLines(1))
 								})
 								tinadecui.Badge(c, badgeText, badgeTone)
 								btnLabel := "进入"
@@ -1194,6 +1507,40 @@ func (m *AppModel) renderChannelsAndAccountView(c *ui.Context, t tinadecui.Token
 						}
 					})
 				})
+
+				// Active Channel Name & Icon Sync Card (Owner/Admin)
+				if m.IsChannelAdmin() {
+					tinadecui.SectionCard(
+						c,
+						"当前频道名称与图标（全端实时同步）",
+						"支持填入图标图片 URL 或本机 PNG/JPG/WebP 文件路径，保存后实时广播至网页端与桌面/手机客户端",
+						nil,
+						func() {
+							ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
+								ui.TextInput(m.ChannelNameInput).
+									Placeholder("频道名称").
+									Style(style.Width(style.Fill), style.Height(36))
+								ui.TextInput(m.ChannelAvatarInput).
+									Placeholder("频道图标 URL 或本机图片绝对路径（如 C:\\icon.png）").
+									OnSubmit(m.SaveChannelProfileAsync).
+									Style(style.Width(style.Fill), style.Height(36))
+								if av := m.ActiveChannelAvatarURL(); av != "" {
+									ui.Text("当前图标: "+av).Style(
+										style.FontSize(11.5),
+										style.TextColor(t.TextMuted),
+										style.MaxLines(1),
+									)
+								}
+								tinadecui.ButtonWith(c, "保存并同步频道图标", tinadecui.ButtonOptions{
+									Variant:   tinadecui.ButtonSecondary,
+									Size:      tinadecui.SizeSM,
+									FullWidth: isMobile,
+									OnClick:   m.SaveChannelProfileAsync,
+								})
+							})
+						},
+					)
+				}
 
 				// Official-to-SelfHost Handoff Card (ONLY available post-login!)
 				tinadecui.SectionCard(

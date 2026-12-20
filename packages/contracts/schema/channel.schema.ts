@@ -73,6 +73,7 @@ export const ChannelDto = T.Object("ChannelDto", {
   id: T.String(),
   name: T.String(),
   description: T.String(),
+  avatar_url: T.Optional(T.String()),
   default_chat_style: T.Ref("ChatStyle"),
   owner_user_id: T.String(),
   last_official_sync_at: T.Optional(T.Nullable(T.Int64())),
@@ -88,6 +89,7 @@ export const ChannelGetResponse = T.Object("ChannelGetResponse", {
 export const ChannelPatchRequest = T.Object("ChannelPatchRequest", {
   name: T.Optional(T.String()),
   description: T.Optional(T.String()),
+  avatar_url: T.Optional(T.String()),
   default_chat_style: T.Optional(T.Ref("ChatStyle")),
 });
 

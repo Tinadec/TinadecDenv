@@ -7,6 +7,7 @@ export interface JoinedChannelEntry {
   id: string
   name: string
   description: string
+  avatarUrl?: string
   hostMode: ChannelHostMode
   /** Empty string `''` means current browser origin; otherwise `http://host:port` (no trailing slash). */
   baseUrl: string
@@ -192,6 +193,7 @@ function readStoredChannels(): JoinedChannelEntry[] {
         id: rec.id,
         name: typeof rec.name === 'string' && rec.name.trim() ? rec.name : 'Tinadec Channel',
         description: typeof rec.description === 'string' ? rec.description : '',
+        avatarUrl: typeof rec.avatarUrl === 'string' ? rec.avatarUrl : '',
         hostMode,
         baseUrl: typeof rec.baseUrl === 'string' ? normalizeServerBaseUrl(rec.baseUrl) : '',
         channelId,
@@ -288,7 +290,7 @@ export function setActiveChannelEntry(entryId: string): JoinedChannelEntry | nul
 
 export function updateChannelEntryStatus(
   entryId: string,
-  patch: Partial<Pick<JoinedChannelEntry, 'online' | 'lastError' | 'unreadCount' | 'name' | 'description' | 'accessToken' | 'refreshToken' | 'channelId' | 'spaceId' | 'displayName' | 'handle'>>,
+  patch: Partial<Pick<JoinedChannelEntry, 'online' | 'lastError' | 'unreadCount' | 'name' | 'description' | 'avatarUrl' | 'accessToken' | 'refreshToken' | 'channelId' | 'spaceId' | 'displayName' | 'handle'>>,
 ): void {
   const idx = joinedChannels.value.findIndex((c) => c.id === entryId)
   if (idx < 0) return

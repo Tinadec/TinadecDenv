@@ -481,6 +481,10 @@ func (s *Service) PatchChannel(ctx context.Context, channelID, actorID string, r
 		desc := *req.Description
 		patch.Description = &desc
 	}
+	if req.AvatarURL != nil {
+		ava := strings.TrimSpace(*req.AvatarURL)
+		patch.AvatarURL = &ava
+	}
 	if req.DefaultChatStyle != nil {
 		if !req.DefaultChatStyle.Valid() {
 			return protocol.ChannelPatchResponse{}, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid default_chat_style", nil)

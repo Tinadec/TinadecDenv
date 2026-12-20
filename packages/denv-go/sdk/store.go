@@ -11,6 +11,7 @@ import (
 type SavedChannelEntry struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
+	AvatarURL    string `json:"avatar_url,omitempty"`
 	HostMode     string `json:"host_mode"` // "official" | "selfhost"
 	ServerURL    string `json:"server_url"`
 	ChannelID    string `json:"channel_id,omitempty"`

@@ -1,0 +1,280 @@
+package sdk
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/klauspost/compress/zstd"
+	"tinadec.dev/denv/go-sdk/protocol"
+)
+
+func TestBinaryWireCodecAndZstdDecompression(t *testing.T) {
+	// 1. Standard JSON frame roundtrip
+	raw, err := EncodeWireJSONFrame(
+		protocol.WireChannelIM,
+		protocol.WireFrameKindJSONEvent,
+		42,
+		protocol.WireFlagExpectACK,
+		protocol.WireOpIMEvent,
+		map[string]any{"hello": "world"},
+	)
+	if err != nil {
+		t.Fatalf("EncodeWireJSONFrame: %v", err)
+	}
+	ev, err := DecodeWireFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeWireFrame: %v", err)
+	}
+	if ev.ChannelID != protocol.WireChannelIM || ev.ReqID != 42 || ev.Op != protocol.WireOpIMEvent {
+		t.Fatalf("unexpected decoded wire event: %+v", ev)
+	}
+
+	// 2. Zstd-compressed frame decoding (>2KB server push simulation)
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd writer: %v", err)
+	}
+	defer enc.Close()
+	bigText := strings.Repeat("TinadecDenv-Realtime-IM-Payload-", 100)
+	envBytes, _ := json.Marshal(wireJSONEnvelope{
+		Op:   "channel.updated",
+		Data: json.RawMessage(`{"note":"` + bigText + `"}`),
+	})
+	compressed := enc.EncodeAll(envBytes, nil)
+	frame := make([]byte, int(protocol.WireProtocolHeaderSize)+len(compressed))
+	frame[0] = uint8(protocol.WireProtocolMagic)
+	frame[1] = uint8(protocol.WireProtocolVersion)
+	frame[2] = protocol.WireChannelSignal
+	frame[3] = protocol.WireFrameKindJSONEvent
+	binary.BigEndian.PutUint16(frame[4:6], protocol.WireFlagCompressedZstd)
+	binary.BigEndian.PutUint16(frame[6:8], 0)
+	binary.BigEndian.PutUint32(frame[8:12], 7)
+	binary.BigEndian.PutUint32(frame[12:16], uint32(len(compressed)))
+	copy(frame[int(protocol.WireProtocolHeaderSize):], compressed)
+
+	decoded, err := DecodeWireFrame(frame)
+	if err != nil {
+		t.Fatalf("DecodeWireFrame zstd: %v", err)
+	}
+	if decoded.Op != "channel.updated" || !strings.Contains(string(decoded.Data), bigText) {
+		t.Fatalf("unexpected zstd decoded payload: op=%q len=%d", decoded.Op, len(decoded.Data))
+	}
+
+	// 3. Ping/Pong control frames
+	pingRaw := EncodeWireControlFrame(protocol.WireChannelCtrl, protocol.WireFrameKindPing, 99)
+	pingEv, err := DecodeWireFrame(pingRaw)
+	if err != nil || pingEv.FrameType != protocol.WireFrameKindPing || pingEv.ReqID != 99 {
+		t.Fatalf("unexpected ping decode: ev=%+v err=%v", pingEv, err)
+	}
+}
+
+func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
+	var hitDMPost, hitDMList, hitDMReadAck, hitChannelAvatar atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/conversations/cnv_1/messages":
+			// Real server returns top-level MessageDto directly!
+			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
+				ID:             "msg_101",
+				ConversationID: "cnv_1",
+				Seq:            5,
+				SenderID:       "usr_1",
+				BodyText:       "hello channel",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dms/dm_1/messages":
+			hitDMPost.Store(true)
+			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
+				ID:             "msg_dm_1",
+				ConversationID: "dm_1",
+				Seq:            2,
+				SenderID:       "usr_1",
+				BodyText:       "hello dm",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/dms/dm_1/messages":
+			hitDMList.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []protocol.MessageDto{
+					{ID: "msg_dm_1", ConversationID: "dm_1", Seq: 2, BodyText: "hello dm"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dms/dm_1/read-ack":
+			hitDMReadAck.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"dm_id": "dm_1", "read_seq": 2})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/conversations/cnv_1/messages/msg_101":
+			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
+				ID:             "msg_101",
+				ConversationID: "cnv_1",
+				Seq:            5,
+				BodyText:       "edited body",
+				PayloadJSON:    map[string]json.RawMessage{"edited_at": json.RawMessage(`123456`)},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/conversations/cnv_1/messages/msg_101":
+			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
+				ID:             "msg_101",
+				ConversationID: "cnv_1",
+				Seq:            5,
+				BodyText:       "",
+				PayloadJSON:    map[string]json.RawMessage{"recalled": json.RawMessage(`true`)},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/messages/msg_101/reactions":
+			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
+				ID:             "msg_101",
+				ConversationID: "cnv_1",
+				PayloadJSON:    map[string]json.RawMessage{"reactions": json.RawMessage(`{"👍":["usr_1"]}`)},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/messages/msg_101/pin":
+			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
+				ID:             "msg_101",
+				ConversationID: "cnv_1",
+				PayloadJSON:    map[string]json.RawMessage{"pinned": json.RawMessage(`true`)},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/search":
+			_ = json.NewEncoder(w).Encode(protocol.SearchResponse{
+				Messages: []protocol.MessageDto{{ID: "msg_101", ConversationID: "cnv_1", BodyText: "hello channel"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/channel/avatar":
+			hitChannelAvatar.Store(true)
+			av := "/api/v1/media/avatars/abc1234567890123"
+			_ = json.NewEncoder(w).Encode(ChannelAvatarUploadResponse{
+				AvatarURL: av,
+				Channel:   &protocol.ChannelDto{ID: "chn_1", Name: "HQ", AvatarURL: &av},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	c.SetAuth("tok_1", "ref_1", "chn_1")
+	ctx := context.Background()
+
+	// Channel send (top-level MessageDto!)
+	msg, err := c.SendMessage(ctx, "cnv_1", "hello channel")
+	if err != nil || msg.ID != "msg_101" || msg.Seq != 5 {
+		t.Fatalf("SendMessage cnv_1 failed: msg=%+v err=%v", msg, err)
+	}
+
+	// Global DM routing (dm_*)
+	dmMsg, err := c.SendMessage(ctx, "dm_1", "hello dm")
+	if err != nil || dmMsg.ID != "msg_dm_1" || !hitDMPost.Load() {
+		t.Fatalf("SendMessage dm_1 failed: msg=%+v err=%v hit=%v", dmMsg, err, hitDMPost.Load())
+	}
+	if _, err := c.ListMessages(ctx, "dm_1", 20); err != nil || !hitDMList.Load() {
+		t.Fatalf("ListMessages dm_1 failed: err=%v hit=%v", err, hitDMList.Load())
+	}
+	if err := c.MarkReadAck(ctx, "dm_1", 2); err != nil || !hitDMReadAck.Load() {
+		t.Fatalf("MarkReadAck dm_1 failed: err=%v hit=%v", err, hitDMReadAck.Load())
+	}
+
+	// Edit, Reaction, Pin, Recall, Search, Channel Avatar
+	if edited, err := c.EditMessage(ctx, "cnv_1", "msg_101", "edited body"); err != nil || edited.BodyText != "edited body" {
+		t.Fatalf("EditMessage failed: %+v %v", edited, err)
+	}
+	if reacted, err := c.ToggleReaction(ctx, "msg_101", "👍"); err != nil || reacted.PayloadJSON["reactions"] == nil {
+		t.Fatalf("ToggleReaction failed: %+v %v", reacted, err)
+	}
+	if pinned, err := c.PinMessage(ctx, "msg_101"); err != nil || string(pinned.PayloadJSON["pinned"]) != "true" {
+		t.Fatalf("PinMessage failed: %+v %v", pinned, err)
+	}
+	if recalled, err := c.RecallMessage(ctx, "cnv_1", "msg_101"); err != nil || string(recalled.PayloadJSON["recalled"]) != "true" {
+		t.Fatalf("RecallMessage failed: %+v %v", recalled, err)
+	}
+	if searchRes, err := c.SearchMessages(ctx, "hello", "", 10); err != nil || len(searchRes.Messages) != 1 {
+		t.Fatalf("SearchMessages failed: %+v %v", searchRes, err)
+	}
+	if avRes, err := c.UploadChannelAvatar(ctx, []byte{0x89, 0x50, 0x4E, 0x47}, "image/png"); err != nil || !hitChannelAvatar.Load() || avRes.AvatarURL == "" {
+		t.Fatalf("UploadChannelAvatar failed: %+v %v", avRes, err)
+	}
+}
+
+func TestWireClientTicketHelloAndRealtimePush(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/ws/ticket":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(WSTicketResponse{Ticket: "wst_test_123", ExpiresInSeconds: 30})
+		case r.Method == http.MethodGet && r.URL.Path == "/ws/v1":
+			if r.URL.Query().Get("ws_ticket") != "wst_test_123" {
+				http.Error(w, "bad ticket", http.StatusUnauthorized)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close(websocket.StatusNormalClosure, "done")
+
+			// Read client ctrl.hello binary frame
+			mt, raw, err := conn.Read(r.Context())
+			if err != nil || mt != websocket.MessageBinary {
+				return
+			}
+			ev, err := DecodeWireFrame(raw)
+			if err != nil || ev.Op != protocol.WireOpCtrlHello {
+				return
+			}
+			// Send ctrl.hello_ok
+			ackRaw, _ := EncodeWireJSONFrame(protocol.WireChannelCtrl, protocol.WireFrameKindACK, ev.ReqID, protocol.WireFlagNone, protocol.WireOpCtrlHelloOk, map[string]any{"server_time": time.Now().UnixMilli()})
+			_ = conn.Write(r.Context(), websocket.MessageBinary, ackRaw)
+
+			// Push a live im.event binary frame
+			imRaw, _ := EncodeWireJSONFrame(protocol.WireChannelIM, protocol.WireFrameKindJSONEvent, 0, protocol.WireFlagNone, protocol.WireOpIMEvent, map[string]any{
+				"message": protocol.MessageDto{ID: "msg_live_1", ConversationID: "cnv_1", Seq: 10, BodyText: "realtime push works"},
+			})
+			_ = conn.Write(r.Context(), websocket.MessageBinary, imRaw)
+
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	c.SetAuth("tok_live", "ref_live", "chn_1")
+
+	connectedCh := make(chan bool, 4)
+	eventCh := make(chan WireEvent, 4)
+	wire := NewWireClient(
+		c,
+		func(ev WireEvent) { eventCh <- ev },
+		func(ok bool) {
+			if ok {
+				connectedCh <- true
+			}
+		},
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wire.Start(ctx)
+	defer wire.Stop()
+
+	select {
+	case <-connectedCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for WireClient ctrl.hello_ok connected status")
+	}
+
+	gotIM := false
+	for !gotIM {
+		select {
+		case ev := <-eventCh:
+			if ev.Op == protocol.WireOpIMEvent && strings.Contains(string(ev.Data), "msg_live_1") {
+				gotIM = true
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for live im.event over binary /ws/v1")
+		}
+	}
+}

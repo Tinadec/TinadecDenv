@@ -184,6 +184,9 @@ func migrateSQLiteV1(ctx context.Context, tx *sql.Conn) error {
 	if err := ensureSQLiteConversationMemberColumns(ctx, tx); err != nil {
 		return err
 	}
+	if err := ensureSQLiteChannelColumns(ctx, tx); err != nil {
+		return err
+	}
 	for _, table := range rebuild {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+` SELECT * FROM `+table+`_old; DROP TABLE `+table+`_old`); err != nil {
 			return err
@@ -260,6 +263,7 @@ var sqliteMigrations = []string{
 		singleton_lock INTEGER NOT NULL DEFAULT 1 CHECK (singleton_lock = 1),
 		name TEXT NOT NULL,
 		description TEXT NOT NULL DEFAULT '',
+		avatar_url TEXT NOT NULL DEFAULT '',
 		default_chat_style TEXT NOT NULL DEFAULT 'bubble',
 		owner_user_id TEXT NOT NULL,
 		quota_token_jwt TEXT NOT NULL DEFAULT '',
@@ -1175,6 +1179,38 @@ func ensureSQLiteConversationMemberColumns(ctx context.Context, tx *sql.Conn) er
 			return fmt.Errorf("sqlitestore: add conversation_members.notification_pref: %w", err)
 		}
 		_, _ = tx.ExecContext(ctx, `UPDATE conversation_members SET notification_pref = 'muted' WHERE muted != 0`)
+	}
+	return nil
+}
+
+func ensureSQLiteChannelColumns(ctx context.Context, tx *sql.Conn) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(channels)`)
+	if err != nil {
+		return fmt.Errorf("sqlitestore: pragma table_info(channels): %w", err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if !existing["avatar_url"] {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE channels ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("sqlitestore: add channels.avatar_url: %w", err)
+		}
 	}
 	return nil
 }

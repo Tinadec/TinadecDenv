@@ -149,6 +149,11 @@ func registerStorageAndMediaRoutes(mux *http.ServeMux, s *Server) {
 		s.handleUploadMyAvatar(w, r)
 	})
 
+	// Channel Icon / Avatar Upload (owner/admin only, works on both Official Cloud & Self-Host)
+	mux.HandleFunc("POST /api/v1/channel/avatar", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		s.handleUploadChannelAvatar(w, r, cctx)
+	}))
+
 	// Public unguessable 24-byte hex Avatar Serve
 	mux.HandleFunc("GET /api/v1/media/avatars/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleServeAvatar(w, r)
@@ -447,6 +452,157 @@ func (s *Server) handleUploadMyAvatar(w http.ResponseWriter, r *http.Request) {
 		"storage_backend": string(meta.Backend),
 		"external_url":    meta.ExternalURL,
 		"user":            updatedUser.ToDto(),
+	})
+}
+
+func (s *Server) handleUploadChannelAvatar(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+	// Authorize owner/admin BEFORE reading or storing any upload payload.
+	member, err := s.store.GetChannelMember(r.Context(), cctx.ChannelID, cctx.Principal.UserID)
+	if err != nil {
+		WriteProblemDetails(w, r, NewHTTPError(http.StatusForbidden, "forbidden", "channel admin permission required", nil, err))
+		return
+	}
+	if member.BaseRole != protocol.BaseRoleOwner && member.BaseRole != protocol.BaseRoleAdmin {
+		WriteProblemDetails(w, r, NewHTTPError(http.StatusForbidden, "forbidden", "only channel owners and admins can update the channel icon", nil, nil))
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAvatarUploadBytes+64*1024)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	var raw []byte
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(maxAvatarUploadBytes + 32*1024); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "channel icon exceeds 2 MiB limit", nil, err))
+				return
+			}
+			WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "invalid multipart/form-data body", nil, err))
+			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			f, _, err = r.FormFile("avatar")
+			if err != nil {
+				WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "multipart field 'file' (or 'avatar') is required", nil, err))
+				return
+			}
+		}
+		defer f.Close()
+
+		raw, err = io.ReadAll(io.LimitReader(f, maxAvatarUploadBytes+1))
+		if err != nil {
+			WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "failed to read channel icon file", nil, err))
+			return
+		}
+	} else {
+		var readErr error
+		raw, readErr = io.ReadAll(io.LimitReader(r.Body, maxAvatarUploadBytes+1))
+		if readErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "channel icon exceeds 2 MiB limit", nil, readErr))
+				return
+			}
+			WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "failed to read channel icon body", nil, readErr))
+			return
+		}
+	}
+	if len(raw) == 0 {
+		WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "channel icon file is empty", nil, nil))
+		return
+	}
+	if len(raw) > maxAvatarUploadBytes {
+		WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "channel icon exceeds 2 MiB limit", nil, nil))
+		return
+	}
+
+	encodedBytes, contentType, ext, width, height, err := sanitizeAndReencodeAvatar(raw)
+	if err != nil {
+		WriteProblemDetails(w, r, err)
+		return
+	}
+
+	avatarID, err := randomHexToken(24)
+	if err != nil {
+		WriteProblemDetails(w, r, err)
+		return
+	}
+	storageKey := "avatars/" + avatarID + "." + ext
+	ownerKey := "channel:" + cctx.ChannelID
+	prevAvatars, _ := s.store.ListMediaAvatarsByUser(r.Context(), ownerKey)
+
+	meta, err := s.blobStore.Put(r.Context(), storageKey, contentType, encodedBytes)
+	if err != nil {
+		WriteProblemDetails(w, r, mapBlobStoreHTTPError(err))
+		return
+	}
+
+	sum := sha256.Sum256(encodedBytes)
+	shaHex := hex.EncodeToString(sum[:])
+	nowMs := s.clock()
+
+	rec := store.MediaAvatarRecord{
+		ID:             avatarID,
+		UserID:         ownerKey,
+		StorageBackend: string(meta.Backend),
+		StorageKey:     meta.Key,
+		ExternalURL:    meta.ExternalURL,
+		ContentType:    contentType,
+		SizeBytes:      int64(len(encodedBytes)),
+		Width:          int32(width),
+		Height:         int32(height),
+		SHA256Hex:      shaHex,
+		CreatedAt:      nowMs,
+	}
+	if err := s.store.CreateMediaAvatar(r.Context(), rec); err != nil {
+		_ = s.blobStore.DeleteByBackend(context.Background(), meta.Backend, meta.Key)
+		WriteProblemDetails(w, r, err)
+		return
+	}
+
+	avatarURL := "/api/v1/media/avatars/" + avatarID
+	if meta.Backend == blobstore.BackendCustomHTTP && strings.HasPrefix(strings.ToLower(meta.ExternalURL), "https://") {
+		avatarURL = meta.ExternalURL
+	}
+
+	patchResp, err := s.imSvc.PatchChannel(r.Context(), cctx.ChannelID, cctx.Principal.UserID, protocol.ChannelPatchRequest{
+		AvatarURL: &avatarURL,
+	})
+	if err != nil {
+		_ = s.store.DeleteMediaAvatar(context.Background(), avatarID)
+		_ = s.blobStore.DeleteByBackend(context.Background(), meta.Backend, meta.Key)
+		WriteProblemDetails(w, r, err)
+		return
+	}
+
+	for _, old := range prevAvatars {
+		if old.ID == avatarID {
+			continue
+		}
+		_ = s.blobStore.DeleteByBackend(r.Context(), blobstore.BackendKind(old.StorageBackend), old.StorageKey)
+		_ = s.store.DeleteMediaAvatar(r.Context(), old.ID)
+	}
+
+	if s.hub != nil {
+		s.hub.BroadcastConversationSignal(cctx.ChannelID, "", "channel.updated", map[string]any{
+			"channel": patchResp.Channel,
+		})
+	}
+
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"avatar_id":       avatarID,
+		"avatar_url":      avatarURL,
+		"content_type":    contentType,
+		"size_bytes":      int64(len(encodedBytes)),
+		"width":           width,
+		"height":          height,
+		"storage_backend": string(meta.Backend),
+		"channel":         patchResp.Channel,
 	})
 }
 

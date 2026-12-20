@@ -49,25 +49,106 @@ func startMockOfficialAndSelfHost(t *testing.T) (officialSrv *httptest.Server, s
 				Code:   "ohc_selfhost_ticket",
 				Intent: "channel_login",
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/channel":
+			av := "/api/v1/media/avatars/abcdef0123456789"
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"channel": map[string]any{
+					"id":         "chn_official_1",
+					"name":       "Tinadec Cloud HQ",
+					"avatar_url": av,
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/channel":
+			var req protocol.ChannelPatchRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			name := "Tinadec Cloud HQ"
+			if req.Name != nil {
+				name = *req.Name
+			}
+			av := ""
+			if req.AvatarURL != nil {
+				av = *req.AvatarURL
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"channel": map[string]any{
+					"id":         "chn_official_1",
+					"name":       name,
+					"avatar_url": av,
+				},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/conversations":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []map[string]any{
-					{"id": "cnv_eng", "title": "官方云协作群", "kind": "group", "last_preview_text": "欢迎使用 MyGo 原生客户端"},
+					{"id": "cnv_eng", "title": "官方云协作群", "kind": "group", "last_seq": 1, "read_seq": 0, "last_preview_text": "欢迎使用 MyGo 原生客户端"},
 				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/conversations":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    "cnv_new_grp",
+				"title": req["title"],
+				"kind":  "group",
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/conversations/cnv_eng/messages":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []map[string]any{
-					{"id": "msg_1", "conversation_id": "cnv_eng", "sender_id": "usr_ada", "body_text": "你好 TinadecDenv"},
+					{"id": "msg_1", "conversation_id": "cnv_eng", "seq": 1, "sender_id": "usr_ada", "body_text": "你好 TinadecDenv"},
 				},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/conversations/cnv_eng/messages":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"message": map[string]any{
-					"id":              "msg_2",
-					"conversation_id": "cnv_eng",
-					"sender_id":       "usr_ada",
-					"body_text":       "实时消息发送成功",
+				"id":              "msg_2",
+				"conversation_id": "cnv_eng",
+				"seq":             2,
+				"sender_id":       "usr_ada",
+				"reply_to_id":     req["reply_to_id"],
+				"body_text":       req["body_text"],
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/conversations/cnv_eng/messages/msg_2":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "msg_2",
+				"conversation_id": "cnv_eng",
+				"seq":             2,
+				"sender_id":       "usr_ada",
+				"body_text":       req["body_text"],
+				"payload_json":    map[string]any{"edited_at": 1700000001},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/messages/msg_2/reactions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "msg_2",
+				"conversation_id": "cnv_eng",
+				"seq":             2,
+				"sender_id":       "usr_ada",
+				"body_text":       "已编辑消息",
+				"payload_json":    map[string]any{"reactions": map[string]any{"👍": []string{"usr_ada"}}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/messages/msg_2/pin":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "msg_2",
+				"conversation_id": "cnv_eng",
+				"seq":             2,
+				"sender_id":       "usr_ada",
+				"body_text":       "已编辑消息",
+				"payload_json":    map[string]any{"pinned": true, "reactions": map[string]any{"👍": []string{"usr_ada"}}},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/conversations/cnv_eng/messages/msg_2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":              "msg_2",
+				"conversation_id": "cnv_eng",
+				"seq":             2,
+				"sender_id":       "usr_ada",
+				"body_text":       "",
+				"payload_json":    map[string]any{"recalled": true},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []map[string]any{
+					{"id": "msg_1", "conversation_id": "cnv_eng", "seq": 1, "sender_id": "usr_ada", "body_text": "你好 TinadecDenv"},
 				},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/directory/members":
@@ -178,6 +259,50 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	if !m.Authenticated || len(m.OfficialChannels) != 1 || len(m.Conversations) != 1 {
 		t.Fatalf("unexpected post-GitHub state: auth=%v offCh=%d convs=%d",
 			m.Authenticated, len(m.OfficialChannels), len(m.Conversations))
+	}
+	if m.ActiveChannelAvatarURL() != "/api/v1/media/avatars/abcdef0123456789" {
+		t.Fatalf("expected channel avatar synced, got %q", m.ActiveChannelAvatarURL())
+	}
+	tt.Frame()
+
+	// 2b. Full IM pipeline: Quote Reply -> Edit -> Reaction -> Pin -> Search -> Recall -> Channel Icon Patch
+	m.BeginReply(m.Messages[0])
+	m.ComposerInput.Set("引用回复测试消息")
+	if err := m.SendMessageSync(context.Background()); err != nil {
+		t.Fatalf("SendMessageSync failed: %v", err)
+	}
+	if len(m.Messages) != 2 || m.Messages[1].ID != "msg_2" || m.Messages[1].ReplyToID == nil {
+		t.Fatalf("expected msg_2 with reply_to_id, got %+v", m.Messages)
+	}
+	tt.Frame()
+
+	m.BeginEdit(m.Messages[1])
+	m.ComposerInput.Set("已编辑消息")
+	if err := m.SendMessageSync(context.Background()); err != nil {
+		t.Fatalf("EditMessage via SendMessageSync failed: %v", err)
+	}
+	if m.Messages[1].BodyText != "已编辑消息" {
+		t.Fatalf("expected edited text, got %q", m.Messages[1].BodyText)
+	}
+	if err := m.ToggleReactionSync(context.Background(), "msg_2", "👍"); err != nil {
+		t.Fatalf("ToggleReactionSync failed: %v", err)
+	}
+	if err := m.TogglePinMessageSync(context.Background(), m.Messages[1]); err != nil || len(m.PinnedMessages()) != 1 {
+		t.Fatalf("TogglePinMessageSync failed: err=%v pinned=%d", err, len(m.PinnedMessages()))
+	}
+	tt.Frame()
+
+	m.MsgSearchInput.Set("TinadecDenv")
+	if err := m.SearchMessagesSync(context.Background()); err != nil || len(m.SearchResults) != 1 {
+		t.Fatalf("SearchMessagesSync failed: err=%v hits=%d", err, len(m.SearchResults))
+	}
+	if err := m.RecallMessageSync(context.Background(), m.Messages[1]); err != nil || !IsMessageRecalled(m.Messages[1]) {
+		t.Fatalf("RecallMessageSync failed: err=%v recalled=%v", err, IsMessageRecalled(m.Messages[1]))
+	}
+	m.ChannelNameInput.Set("Tinadec Cloud HQ Pro")
+	m.ChannelAvatarInput.Set("https://cdn.example.com/hq-icon.png")
+	if err := m.SaveChannelProfileSync(context.Background()); err != nil || m.ActiveChannelAvatarURL() != "https://cdn.example.com/hq-icon.png" {
+		t.Fatalf("SaveChannelProfileSync failed: err=%v avatar=%q", err, m.ActiveChannelAvatarURL())
 	}
 	tt.Frame()
 

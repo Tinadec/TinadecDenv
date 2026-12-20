@@ -14,6 +14,7 @@ import {
 import { DenvAvatar } from '@denv/chat-kit'
 import { useShellLayout, type MobileShellTab } from '../composables/useShellLayout'
 import { formatBadgeCount, spaceUnreadSummary } from '../lib/chrome'
+import { resolveMediaAssetUrl } from '../lib/realApi'
 import { hasClientUpdateBadge } from '../lib/updateReminder'
 import { allWorkThreads, interactionGates } from '../lib/workThreads'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -194,6 +195,7 @@ function openJoinFromSheet(): void {
               <DenvAvatar
                 :id="space.id"
                 :name="space.name"
+                :avatar="space.avatarUrl ? resolveMediaAssetUrl(space.avatarUrl, space.baseUrl) : null"
                 kind="channel"
                 :size="34"
                 rounded="rounded"

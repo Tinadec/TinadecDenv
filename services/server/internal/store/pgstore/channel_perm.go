@@ -19,7 +19,7 @@ func scanPGChannel(row pgx.Row) (store.ChannelRecord, error) {
 	var c store.ChannelRecord
 	var style string
 	err := row.Scan(
-		&c.ID, &c.SingletonLock, &c.Name, &c.Description, &style,
+		&c.ID, &c.SingletonLock, &c.Name, &c.Description, &c.AvatarURL, &style,
 		&c.OwnerUserID, &c.QuotaTokenJWT, &c.OfflineLicenseBlob,
 		&c.LastOfficialSyncAt, &c.CreatedAt, &c.UpdatedAt,
 	)
@@ -32,7 +32,7 @@ func scanPGChannel(row pgx.Row) (store.ChannelRecord, error) {
 
 func (s *PGStore) GetChannel(ctx context.Context, channelID string) (store.ChannelRecord, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, singleton_lock, name, description, default_chat_style,
+		SELECT id, singleton_lock, name, description, COALESCE(avatar_url, ''), default_chat_style,
 		       owner_user_id, quota_token_jwt, offline_license_blob,
 		       last_official_sync_at, created_at, updated_at
 		FROM channels WHERE id = $1`, channelID)
@@ -41,7 +41,7 @@ func (s *PGStore) GetChannel(ctx context.Context, channelID string) (store.Chann
 
 func (s *PGStore) GetSingletonChannel(ctx context.Context) (store.ChannelRecord, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, singleton_lock, name, description, default_chat_style,
+		SELECT id, singleton_lock, name, description, COALESCE(avatar_url, ''), default_chat_style,
 		       owner_user_id, quota_token_jwt, offline_license_blob,
 		       last_official_sync_at, created_at, updated_at
 		FROM channels ORDER BY created_at ASC LIMIT 1`)
@@ -71,11 +71,11 @@ func (s *PGStore) CreateChannelSingleton(ctx context.Context, params store.Creat
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO channels (
-			id, singleton_lock, name, description, default_chat_style,
+			id, singleton_lock, name, description, avatar_url, default_chat_style,
 			owner_user_id, quota_token_jwt, offline_license_blob,
 			last_official_sync_at, created_at, updated_at
-		) VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		ch.ID, ch.Name, ch.Description, string(ch.DefaultChatStyle),
+		) VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		ch.ID, ch.Name, ch.Description, ch.AvatarURL, string(ch.DefaultChatStyle),
 		ch.OwnerUserID, ch.QuotaTokenJWT, ch.OfflineLicenseBlob,
 		ch.LastOfficialSyncAt, ch.CreatedAt, ch.UpdatedAt,
 	); err != nil {
@@ -154,7 +154,7 @@ func (s *PGStore) UpdateChannel(ctx context.Context, channelID string, patch sto
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	cur, err := scanPGChannel(tx.QueryRow(ctx, `
-		SELECT id, singleton_lock, name, description, default_chat_style,
+		SELECT id, singleton_lock, name, description, COALESCE(avatar_url, ''), default_chat_style,
 		       owner_user_id, quota_token_jwt, offline_license_blob,
 		       last_official_sync_at, created_at, updated_at
 		FROM channels WHERE id = $1 FOR UPDATE`, channelID))
@@ -167,15 +167,18 @@ func (s *PGStore) UpdateChannel(ctx context.Context, channelID string, patch sto
 	if patch.Description != nil {
 		cur.Description = *patch.Description
 	}
+	if patch.AvatarURL != nil {
+		cur.AvatarURL = *patch.AvatarURL
+	}
 	if patch.DefaultChatStyle != nil {
 		cur.DefaultChatStyle = *patch.DefaultChatStyle
 	}
 	cur.UpdatedAt = now
 
 	if _, err := tx.Exec(ctx, `
-		UPDATE channels SET name = $1, description = $2, default_chat_style = $3, updated_at = $4
-		WHERE id = $5`,
-		cur.Name, cur.Description, string(cur.DefaultChatStyle), cur.UpdatedAt, channelID,
+		UPDATE channels SET name = $1, description = $2, avatar_url = $3, default_chat_style = $4, updated_at = $5
+		WHERE id = $6`,
+		cur.Name, cur.Description, cur.AvatarURL, string(cur.DefaultChatStyle), cur.UpdatedAt, channelID,
 	); err != nil {
 		return store.ChannelRecord{}, mapPGErr(err)
 	}
@@ -270,7 +273,7 @@ func (s *PGStore) JoinChannelWithQuotaCheck(ctx context.Context, channelID, invi
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	ch, err := scanPGChannel(tx.QueryRow(ctx, `
-		SELECT id, singleton_lock, name, description, default_chat_style,
+		SELECT id, singleton_lock, name, description, avatar_url, default_chat_style,
 		       owner_user_id, quota_token_jwt, offline_license_blob,
 		       last_official_sync_at, created_at, updated_at
 		FROM channels WHERE id = $1 FOR UPDATE`, channelID))

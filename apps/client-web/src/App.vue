@@ -343,6 +343,7 @@ async function syncOfficialCloudWorkspacesToSidebar(): Promise<void> {
         id: buildRegistryEntryId('official', '', ch.id),
         name: ch.name || ch.id,
         description: ch.description || '',
+        avatarUrl: ch.avatar_url || '',
         hostMode: 'official',
         baseUrl: '',
         channelId: ch.id,

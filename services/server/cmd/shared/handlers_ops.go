@@ -46,6 +46,7 @@ type opsChannelItem struct {
 	HostMode          protocol.HostMode `json:"host_mode"`
 	Name              string            `json:"name"`
 	Description       string            `json:"description"`
+	AvatarURL         string            `json:"avatar_url,omitempty"`
 	EndpointURL       string            `json:"endpoint_url"`
 	IsPublicListed    bool              `json:"is_public_listed"`
 	Status            string            `json:"status"`

@@ -170,6 +170,7 @@ type ChannelRecord struct {
 	SingletonLock      int32
 	Name               string
 	Description        string
+	AvatarURL          string
 	DefaultChatStyle   protocol.ChatStyle
 	OwnerUserID        string
 	QuotaTokenJWT      string
@@ -185,10 +186,16 @@ func (c ChannelRecord) ToDto() protocol.ChannelDto {
 		v := c.LastOfficialSyncAt
 		syncAt = &v
 	}
+	var avatarPtr *string
+	if c.AvatarURL != "" {
+		v := c.AvatarURL
+		avatarPtr = &v
+	}
 	return protocol.ChannelDto{
 		ID:                 c.ID,
 		Name:               c.Name,
 		Description:        c.Description,
+		AvatarURL:          avatarPtr,
 		DefaultChatStyle:   c.DefaultChatStyle,
 		OwnerUserID:        c.OwnerUserID,
 		LastOfficialSyncAt: syncAt,
@@ -207,6 +214,7 @@ type CreateSingletonChannelParams struct {
 type ChannelPatch struct {
 	Name             *string
 	Description      *string
+	AvatarURL        *string
 	DefaultChatStyle *protocol.ChatStyle
 }
 

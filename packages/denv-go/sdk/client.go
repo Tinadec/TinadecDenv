@@ -3,6 +3,7 @@ package sdk
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -226,6 +227,22 @@ func (c *Client) ChannelID() string {
 	return c.channelID
 }
 
+// DeviceID returns the stable device identifier used for auth, read-acks, and ctrl.hello.
+func (c *Client) DeviceID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.deviceID
+}
+
+// SetDeviceID overrides the device identifier for this client instance.
+func (c *Client) SetDeviceID(id string) {
+	if trimmed := strings.TrimSpace(id); trimmed != "" {
+		c.mu.Lock()
+		c.deviceID = trimmed
+		c.mu.Unlock()
+	}
+}
+
 // ProbeServer tests connectivity to any candidate TinadecDenv backend URL.
 func (c *Client) ProbeServer(ctx context.Context, rawURL string) ProbeResult {
 	norm, err := NormalizeServerURL(rawURL)
@@ -423,12 +440,182 @@ func (c *Client) ListConversations(ctx context.Context) ([]protocol.Conversation
 	return res.Items, nil
 }
 
-// ListMessages fetches recent messages for a conversation.
+// WSTicketResponse mirrors POST /api/v1/ws/ticket.
+type WSTicketResponse struct {
+	Ticket           string `json:"ticket"`
+	ExpiresInSeconds int    `json:"expires_in_seconds"`
+}
+
+// ChannelAvatarUploadResponse mirrors POST /api/v1/channel/avatar.
+type ChannelAvatarUploadResponse struct {
+	AvatarURL string               `json:"avatar_url"`
+	Channel   *protocol.ChannelDto `json:"channel,omitempty"`
+}
+
+// SendMessageOptions carries optional IM reply/thread/metadata fields.
+type SendMessageOptions struct {
+	BodyText     string
+	ReplyToID    string
+	ThreadRootID string
+	ClientMsgID  string
+	PayloadJSON  map[string]any
+}
+
+// CreateWSTicket requests a single-use WebSocket upgrade ticket for /ws/v1.
+func (c *Client) CreateWSTicket(ctx context.Context) (*WSTicketResponse, error) {
+	var res WSTicketResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/ws/ticket", true, nil, &res); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(res.Ticket) == "" {
+		return nil, errors.New("ws ticket response returned empty ticket")
+	}
+	return &res, nil
+}
+
+// GetChannel fetches the active channel metadata (including avatar_url) and policy.
+func (c *Client) GetChannel(ctx context.Context) (*protocol.ChannelGetResponse, error) {
+	var res protocol.ChannelGetResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/channel", true, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// PatchChannel updates the active channel's name, description, avatar_url, or default chat style.
+func (c *Client) PatchChannel(ctx context.Context, patch protocol.ChannelPatchRequest) (*protocol.ChannelGetResponse, error) {
+	var res protocol.ChannelGetResponse
+	if err := c.doJSON(ctx, http.MethodPatch, "/api/v1/channel", true, patch, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// UploadChannelAvatar uploads a channel icon image via POST /api/v1/channel/avatar (owner/admin only).
+func (c *Client) UploadChannelAvatar(ctx context.Context, data []byte, mimeType string) (*ChannelAvatarUploadResponse, error) {
+	c.mu.RLock()
+	base := c.baseURL
+	token := c.accessToken
+	cid := c.channelID
+	c.mu.RUnlock()
+
+	if base == "" {
+		return nil, errors.New("server URL is not configured")
+	}
+	if len(data) == 0 {
+		return nil, errors.New("channel avatar image data is empty")
+	}
+	ct := strings.TrimSpace(mimeType)
+	if ct == "" {
+		ct = http.DetectContentType(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/channel/avatar", bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", ct)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if cid != "" {
+		req.Header.Set("X-Channel-Id", cid)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, parseAPIError(resp.StatusCode, raw)
+	}
+	var out ChannelAvatarUploadResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func parseAPIError(status int, raw []byte) error {
+	var errPayload struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+		Code    string `json:"code"`
+	}
+	_ = json.Unmarshal(raw, &errPayload)
+	msg := errPayload.Message
+	if msg == "" {
+		msg = errPayload.Detail
+	}
+	if msg == "" {
+		msg = errPayload.Error
+	}
+	if msg == "" {
+		msg = strings.TrimSpace(string(raw))
+	}
+	return &APIError{
+		StatusCode: status,
+		Code:       errPayload.Code,
+		Message:    msg,
+	}
+}
+
+// ListGlobalDMs fetches global direct message conversations (dm_*) from GET /api/v1/dms.
+func (c *Client) ListGlobalDMs(ctx context.Context) ([]protocol.ConversationDto, error) {
+	var res struct {
+		Items []protocol.ConversationDto `json:"items"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/dms", true, nil, &res); err != nil {
+		return nil, err
+	}
+	return res.Items, nil
+}
+
+// CreateConversation creates a new channel group or room conversation.
+func (c *Client) CreateConversation(ctx context.Context, title string, kind protocol.ConversationKind, memberUserIDs []string) (*protocol.ConversationDto, error) {
+	if kind == "" {
+		kind = protocol.ConversationKindGroup
+	}
+	body := map[string]any{
+		"title":      strings.TrimSpace(title),
+		"kind":       kind,
+		"visibility": protocol.ConversationVisibilityMembers,
+	}
+	if len(memberUserIDs) > 0 {
+		body["member_user_ids"] = memberUserIDs
+	}
+	var res protocol.ConversationDto
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/conversations", true, body, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// ListMessages fetches recent messages for a channel conversation (cnv_*) or global DM (dm_*).
 func (c *Client) ListMessages(ctx context.Context, conversationID string, limit int) ([]protocol.MessageDto, error) {
+	return c.ListMessagesAfterSeq(ctx, conversationID, 0, limit)
+}
+
+// ListMessagesAfterSeq fetches messages incrementally after afterSeq (or latest when afterSeq <= 0).
+func (c *Client) ListMessagesAfterSeq(ctx context.Context, conversationID string, afterSeq int64, limit int) ([]protocol.MessageDto, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	path := fmt.Sprintf("/api/v1/conversations/%s/messages?limit=%d", url.PathEscape(conversationID), limit)
+	prefix := "/api/v1/conversations/"
+	if strings.HasPrefix(conversationID, "dm_") {
+		prefix = "/api/v1/dms/"
+	}
+	path := fmt.Sprintf("%s%s/messages?limit=%d", prefix, url.PathEscape(conversationID), limit)
+	if afterSeq > 0 {
+		path += fmt.Sprintf("&after_seq=%d", afterSeq)
+	}
 	var res struct {
 		Items []protocol.MessageDto `json:"items"`
 	}
@@ -438,28 +625,181 @@ func (c *Client) ListMessages(ctx context.Context, conversationID string, limit 
 	return res.Items, nil
 }
 
-// SendMessage posts a text message to conversationID.
+// SendMessage posts a text message to conversationID (supporting both cnv_* and dm_*).
 func (c *Client) SendMessage(ctx context.Context, conversationID, bodyText string) (*protocol.MessageDto, error) {
-	path := fmt.Sprintf("/api/v1/conversations/%s/messages", url.PathEscape(conversationID))
+	return c.SendMessageWithOptions(ctx, conversationID, SendMessageOptions{BodyText: bodyText})
+}
+
+// SendMessageWithOptions posts a text message with optional quote/reply, thread root, and metadata.
+func (c *Client) SendMessageWithOptions(ctx context.Context, conversationID string, opts SendMessageOptions) (*protocol.MessageDto, error) {
+	isDM := strings.HasPrefix(conversationID, "dm_")
+	clientMsgID := strings.TrimSpace(opts.ClientMsgID)
+	if clientMsgID == "" {
+		clientMsgID = fmt.Sprintf("mygo_%d", time.Now().UnixNano())
+	}
+
+	var path string
 	body := map[string]any{
-		"kind":           "text",
-		"body_text":      bodyText,
-		"client_msg_id":  fmt.Sprintf("mygo_%d", time.Now().UnixNano()),
+		"body_text":     opts.BodyText,
+		"client_msg_id": clientMsgID,
 	}
-	var res struct {
-		Message protocol.MessageDto `json:"message"`
+	if isDM {
+		path = fmt.Sprintf("/api/v1/dms/%s/messages", url.PathEscape(conversationID))
+		body["body"] = opts.BodyText
+	} else {
+		path = fmt.Sprintf("/api/v1/conversations/%s/messages", url.PathEscape(conversationID))
+		body["kind"] = "text"
 	}
-	if err := c.doJSON(ctx, http.MethodPost, path, true, body, &res); err != nil {
+	if strings.TrimSpace(opts.ReplyToID) != "" {
+		body["reply_to_id"] = strings.TrimSpace(opts.ReplyToID)
+	}
+	if strings.TrimSpace(opts.ThreadRootID) != "" {
+		body["thread_root_id"] = strings.TrimSpace(opts.ThreadRootID)
+	}
+	if len(opts.PayloadJSON) > 0 {
+		body["payload_json"] = opts.PayloadJSON
+	}
+
+	var raw json.RawMessage
+	if err := c.doJSON(ctx, http.MethodPost, path, true, body, &raw); err != nil {
 		return nil, err
 	}
-	if res.Message.ID != "" {
-		return &res.Message, nil
-	}
-	// Some endpoints return MessageDto directly at top level.
+
+	// Real server returns top-level MessageDto directly; support wrapped {message: ...} as fallback.
 	var direct protocol.MessageDto
-	direct.ConversationID = conversationID
-	direct.BodyText = bodyText
-	return &direct, nil
+	if err := json.Unmarshal(raw, &direct); err == nil && direct.ID != "" {
+		return &direct, nil
+	}
+	var wrapped struct {
+		Message protocol.MessageDto `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Message.ID != "" {
+		return &wrapped.Message, nil
+	}
+	return nil, errors.New("server returned unexpected message payload without id")
+}
+
+// MarkReadAck updates the server-side read cursor for a conversation or global DM.
+func (c *Client) MarkReadAck(ctx context.Context, conversationID string, readSeq int64) error {
+	if strings.TrimSpace(conversationID) == "" || readSeq <= 0 {
+		return nil
+	}
+	prefix := "/api/v1/conversations/"
+	if strings.HasPrefix(conversationID, "dm_") {
+		prefix = "/api/v1/dms/"
+	}
+	path := fmt.Sprintf("%s%s/read-ack", prefix, url.PathEscape(conversationID))
+	return c.doJSON(ctx, http.MethodPost, path, true, map[string]any{
+		"read_seq":         readSeq,
+		"source_device_id": c.DeviceID(),
+	}, nil)
+}
+
+// EditMessage edits an existing message's text content.
+func (c *Client) EditMessage(ctx context.Context, conversationID, messageID, bodyText string) (*protocol.MessageDto, error) {
+	path := fmt.Sprintf("/api/v1/conversations/%s/messages/%s", url.PathEscape(conversationID), url.PathEscape(messageID))
+	var res protocol.MessageDto
+	if err := c.doJSON(ctx, http.MethodPatch, path, true, map[string]any{
+		"body_text": bodyText,
+	}, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// RecallMessage recalls (soft-deletes) a message.
+func (c *Client) RecallMessage(ctx context.Context, conversationID, messageID string) (*protocol.MessageDto, error) {
+	path := fmt.Sprintf("/api/v1/conversations/%s/messages/%s", url.PathEscape(conversationID), url.PathEscape(messageID))
+	var res protocol.MessageDto
+	if err := c.doJSON(ctx, http.MethodDelete, path, true, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// ToggleReaction adds or removes an emoji reaction on a message.
+func (c *Client) ToggleReaction(ctx context.Context, messageID, emoji string) (*protocol.MessageDto, error) {
+	path := fmt.Sprintf("/api/v1/messages/%s/reactions", url.PathEscape(messageID))
+	var res protocol.MessageDto
+	if err := c.doJSON(ctx, http.MethodPost, path, true, map[string]any{
+		"emoji": strings.TrimSpace(emoji),
+	}, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// PinMessage pins a message in its conversation.
+func (c *Client) PinMessage(ctx context.Context, messageID string) (*protocol.MessageDto, error) {
+	path := fmt.Sprintf("/api/v1/messages/%s/pin", url.PathEscape(messageID))
+	var res protocol.MessageDto
+	if err := c.doJSON(ctx, http.MethodPost, path, true, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// UnpinMessage unpins a previously pinned message.
+func (c *Client) UnpinMessage(ctx context.Context, messageID string) (*protocol.MessageDto, error) {
+	path := fmt.Sprintf("/api/v1/messages/%s/pin", url.PathEscape(messageID))
+	var res protocol.MessageDto
+	if err := c.doJSON(ctx, http.MethodDelete, path, true, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// SearchMessages performs full-text search across messages, files, and work items.
+func (c *Client) SearchMessages(ctx context.Context, query, conversationID string, limit int) (*protocol.SearchResponse, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	q := url.Values{}
+	q.Set("q", strings.TrimSpace(query))
+	q.Set("limit", fmt.Sprintf("%d", limit))
+	if strings.TrimSpace(conversationID) != "" {
+		q.Set("conversation_id", strings.TrimSpace(conversationID))
+	}
+	var res protocol.SearchResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/search?"+q.Encode(), true, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// GetThread fetches a message thread (root + replies).
+func (c *Client) GetThread(ctx context.Context, conversationID, rootMessageID string, limit int) (*protocol.ThreadResponse, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	path := fmt.Sprintf("/api/v1/conversations/%s/threads/%s?limit=%d", url.PathEscape(conversationID), url.PathEscape(rootMessageID), limit)
+	var res protocol.ThreadResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, true, nil, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// UploadAttachment uploads a file attachment via POST /api/v1/attachments/upload.
+func (c *Client) UploadAttachment(ctx context.Context, scopeKind protocol.AttachmentScopeKind, scopeID, fileName, mimeType string, data []byte) (*protocol.AttachmentDto, error) {
+	if scopeKind == "" {
+		scopeKind = protocol.AttachmentScopeKindConversation
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	var res protocol.AttachmentDto
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/attachments/upload", true, map[string]any{
+		"file_name":   fileName,
+		"mime_type":   mimeType,
+		"scope_kind":  scopeKind,
+		"scope_id":    scopeID,
+		"content_b64": base64.StdEncoding.EncodeToString(data),
+	}, &res)
+	if err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
 // ListDirectoryMembers fetches human contacts in the current channel.

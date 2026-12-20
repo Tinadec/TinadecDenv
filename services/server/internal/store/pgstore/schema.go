@@ -343,6 +343,7 @@ var pgMigrations = []string{
 		singleton_lock INTEGER NOT NULL DEFAULT 1,
 		name TEXT NOT NULL,
 		description TEXT NOT NULL DEFAULT '',
+		avatar_url TEXT NOT NULL DEFAULT '',
 		default_chat_style TEXT NOT NULL DEFAULT 'bubble',
 		owner_user_id TEXT NOT NULL,
 		quota_token_jwt TEXT NOT NULL DEFAULT '',
@@ -1007,4 +1008,5 @@ var pgSchemaV2Statements = []string{
 	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS allowed_companion_ids_json TEXT NOT NULL DEFAULT '[]'`,
 	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS companion_policy TEXT NOT NULL DEFAULT 'all'`,
 	`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS archived INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE channels ADD COLUMN IF NOT EXISTS avatar_url TEXT NOT NULL DEFAULT ''`,
 }

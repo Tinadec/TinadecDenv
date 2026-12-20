@@ -19,6 +19,7 @@ type OfficialChannelSummary struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	AvatarURL   string `json:"avatar_url,omitempty"`
 	HostMode    string `json:"host_mode,omitempty"`
 	ServerURL   string `json:"server_url,omitempty"`
 	SpaceID     string `json:"space_id,omitempty"`
@@ -52,6 +53,7 @@ type JoinedSelfHostChannel struct {
 	ServerURL    string
 	ChannelID    string
 	ChannelName  string
+	AvatarURL    string
 	SpaceID      string
 	AccessToken  string
 	RefreshToken string
@@ -313,10 +315,16 @@ func (c *Client) JoinSelfHostViaOfficial(
 		spaceID = probe.Status.SpaceID
 	}
 
+	avatarURL := ""
+	if ex.Channel != nil && ex.Channel.AvatarURL != nil {
+		avatarURL = strings.TrimSpace(*ex.Channel.AvatarURL)
+	}
+
 	return &JoinedSelfHostChannel{
 		ServerURL:    normURL,
 		ChannelID:    cid,
 		ChannelName:  name,
+		AvatarURL:    avatarURL,
 		SpaceID:      spaceID,
 		AccessToken:  ex.AccessToken,
 		RefreshToken: ex.RefreshToken,

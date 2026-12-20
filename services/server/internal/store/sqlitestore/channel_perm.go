@@ -18,7 +18,7 @@ func scanChannel(row interface{ Scan(...any) error }) (store.ChannelRecord, erro
 	var c store.ChannelRecord
 	var style string
 	err := row.Scan(
-		&c.ID, &c.SingletonLock, &c.Name, &c.Description, &style,
+		&c.ID, &c.SingletonLock, &c.Name, &c.Description, &c.AvatarURL, &style,
 		&c.OwnerUserID, &c.QuotaTokenJWT, &c.OfflineLicenseBlob,
 		&c.LastOfficialSyncAt, &c.CreatedAt, &c.UpdatedAt,
 	)
@@ -31,7 +31,7 @@ func scanChannel(row interface{ Scan(...any) error }) (store.ChannelRecord, erro
 
 func (s *SQLiteStore) GetChannel(ctx context.Context, channelID string) (store.ChannelRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, singleton_lock, name, description, default_chat_style,
+		SELECT id, singleton_lock, name, description, COALESCE(avatar_url, ''), default_chat_style,
 		       owner_user_id, quota_token_jwt, offline_license_blob,
 		       last_official_sync_at, created_at, updated_at
 		FROM channels WHERE id = ?`, channelID)
@@ -40,7 +40,7 @@ func (s *SQLiteStore) GetChannel(ctx context.Context, channelID string) (store.C
 
 func (s *SQLiteStore) GetSingletonChannel(ctx context.Context) (store.ChannelRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, singleton_lock, name, description, default_chat_style,
+		SELECT id, singleton_lock, name, description, COALESCE(avatar_url, ''), default_chat_style,
 		       owner_user_id, quota_token_jwt, offline_license_blob,
 		       last_official_sync_at, created_at, updated_at
 		FROM channels LIMIT 1`)
@@ -73,11 +73,11 @@ func (s *SQLiteStore) CreateChannelSingleton(ctx context.Context, params store.C
 
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO channels (
-				id, singleton_lock, name, description, default_chat_style,
+				id, singleton_lock, name, description, avatar_url, default_chat_style,
 				owner_user_id, quota_token_jwt, offline_license_blob,
 				last_official_sync_at, created_at, updated_at
-			) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			ch.ID, ch.Name, ch.Description, string(ch.DefaultChatStyle),
+			) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			ch.ID, ch.Name, ch.Description, ch.AvatarURL, string(ch.DefaultChatStyle),
 			ch.OwnerUserID, ch.QuotaTokenJWT, ch.OfflineLicenseBlob,
 			ch.LastOfficialSyncAt, ch.CreatedAt, ch.UpdatedAt,
 		); err != nil {
@@ -157,7 +157,7 @@ func (s *SQLiteStore) UpdateChannel(ctx context.Context, channelID string, patch
 	var updated store.ChannelRecord
 	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
 		row := tx.QueryRowContext(ctx, `
-			SELECT id, singleton_lock, name, description, default_chat_style,
+			SELECT id, singleton_lock, name, description, COALESCE(avatar_url, ''), default_chat_style,
 			       owner_user_id, quota_token_jwt, offline_license_blob,
 			       last_official_sync_at, created_at, updated_at
 			FROM channels WHERE id = ?`, channelID)
@@ -171,14 +171,17 @@ func (s *SQLiteStore) UpdateChannel(ctx context.Context, channelID string, patch
 		if patch.Description != nil {
 			cur.Description = *patch.Description
 		}
+		if patch.AvatarURL != nil {
+			cur.AvatarURL = *patch.AvatarURL
+		}
 		if patch.DefaultChatStyle != nil {
 			cur.DefaultChatStyle = *patch.DefaultChatStyle
 		}
 		cur.UpdatedAt = now
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE channels SET name = ?, description = ?, default_chat_style = ?, updated_at = ?
+			UPDATE channels SET name = ?, description = ?, avatar_url = ?, default_chat_style = ?, updated_at = ?
 			WHERE id = ?`,
-			cur.Name, cur.Description, string(cur.DefaultChatStyle), cur.UpdatedAt, channelID,
+			cur.Name, cur.Description, cur.AvatarURL, string(cur.DefaultChatStyle), cur.UpdatedAt, channelID,
 		); err != nil {
 			return mapSQLiteErr(err)
 		}
@@ -271,7 +274,7 @@ func (s *SQLiteStore) JoinChannelWithQuotaCheck(ctx context.Context, channelID, 
 
 	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
 		chRow := tx.QueryRowContext(ctx, `
-			SELECT id, singleton_lock, name, description, default_chat_style,
+			SELECT id, singleton_lock, name, description, avatar_url, default_chat_style,
 			       owner_user_id, quota_token_jwt, offline_license_blob,
 			       last_official_sync_at, created_at, updated_at
 			FROM channels WHERE id = ?`, channelID)

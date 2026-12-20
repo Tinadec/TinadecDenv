@@ -26,6 +26,7 @@ import { activeChannelEntry } from '../lib/channelRegistry'
 import { adapterStatus, session } from '../lib/client'
 import { homeBadgeCount } from '../lib/home'
 import { formatRoleLabel } from '../lib/labels'
+import { resolveMediaAssetUrl } from '../lib/realApi'
 import { currentAuthUser, currentBaseRole } from '../lib/sessionBoot'
 import { hasClientUpdateBadge } from '../lib/updateReminder'
 import { useUserProfile } from '../lib/userProfile'
@@ -275,6 +276,7 @@ onBeforeUnmount(() => {
           <DenvAvatar
             :id="space.id"
             :name="space.name"
+            :avatar="space.avatarUrl ? resolveMediaAssetUrl(space.avatarUrl, space.baseUrl) : null"
             kind="channel"
             :size="34"
             rounded="rounded"

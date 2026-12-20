@@ -256,6 +256,7 @@ export function applyAuthenticatedUser(me: AuthMeResponse, baseUrl = '', hostMod
       id: buildRegistryEntryId(hostMode, baseUrl, resolvedChannelId),
       name: channelName,
       description: me.channel?.description || setupStatus.value?.description || '',
+      avatarUrl: me.channel?.avatar_url || '',
       hostMode,
       baseUrl,
       channelId: resolvedChannelId,
