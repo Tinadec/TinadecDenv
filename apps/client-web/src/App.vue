@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ArrowLeft, Monitor, Phone, PhoneOff, Video } from '@lucide/vue'
+import { Monitor, Phone, PhoneOff, Video } from '@lucide/vue'
 import { usePanelStyles } from '@denv/tinadec-ui/composables/usePanelStyles.ts'
 import { useAccent } from './composables/useAccent'
 import { bindShellResponsiveCollapse, useShellLayout } from './composables/useShellLayout'
@@ -68,7 +68,6 @@ import MainStage from './components/MainStage.vue'
 import MobileBottomNav from './components/MobileBottomNav.vue'
 import MobileMeView from './components/MobileMeView.vue'
 import NewCompanionModal from './components/NewCompanionModal.vue'
-import OfficialHubPortal from './components/OfficialHubPortal.vue'
 import P2pTransferTray from './components/P2pTransferTray.vue'
 import QuickSwitcherModal from './components/QuickSwitcherModal.vue'
 import RtcCallOverlay from './components/RtcCallOverlay.vue'
@@ -325,22 +324,6 @@ const isOfficialHubHost = computed(
     setupStatus.value?.host_mode === 'official',
 )
 
-const isOfficialConsoleRoute = computed(
-  () => typeof window !== 'undefined' && window.location.pathname.startsWith('/console'),
-)
-
-const isOfficialOpsRoute = computed(
-  () => typeof window !== 'undefined' && window.location.pathname.startsWith('/ops'),
-)
-
-// Plan A architecture:
-// - `/` on denv.lincube.top renders the Unified Tinadec Web App (Home + Cloud Workspaces + Self-Host Servers).
-// - `/console/` renders the Developer & Self-Host Fleet Console.
-// - `/ops/` renders the isolated Super Admin Console.
-const showOfficialHubPortal = computed(
-  () => isOfficialHubHost.value && (isOfficialConsoleRoute.value || isOfficialOpsRoute.value),
-)
-
 async function syncOfficialCloudWorkspacesToSidebar(): Promise<void> {
   if (!isOfficialHubHost.value || !authClientSession.accessToken) return
   try {
@@ -398,10 +381,6 @@ async function enterOfficialCloudWorkspace(payload: {
     lastError: null,
     unreadCount: 0,
   })
-  if (typeof window !== 'undefined' && (isOfficialConsoleRoute.value || isOfficialOpsRoute.value)) {
-    window.location.assign(`/#/workspace/${encodeURIComponent(payload.id)}`)
-    return
-  }
   setActiveChannelEntry(entry.id)
   activeOfficialWorkspaceId.value = payload.id
   window.location.hash = `${WORKSPACE_HASH_PREFIX}${encodeURIComponent(payload.id)}`
@@ -409,17 +388,8 @@ async function enterOfficialCloudWorkspace(payload: {
   void fetchStorageTransferPolicy(true)
 }
 
-function returnToOfficialPortal(): void {
-  if (typeof window !== 'undefined') {
-    window.location.assign('/console/')
-  }
-}
-
 async function runBoot(): Promise<void> {
   await bootstrapSession(async () => {
-    if (showOfficialHubPortal.value) {
-      return
-    }
     if (isOfficialHubHost.value) {
       await syncOfficialCloudWorkspacesToSidebar()
       const requestedWsId = activeOfficialWorkspaceId.value
@@ -683,13 +653,6 @@ onBeforeUnmount(() => {
   />
   <Transition v-else name="settings-route" mode="out-in">
     <SettingsPage v-if="onSettings" key="settings" @close="closeSettings" />
-    <OfficialHubPortal
-      v-else-if="showOfficialHubPortal"
-      key="official-portal"
-      @enter-workspace="enterOfficialCloudWorkspace"
-      @open-settings="openSettings"
-      @logged-out="runBoot"
-    />
     <div
       v-else
       key="workspace-shell"
@@ -802,16 +765,6 @@ onBeforeUnmount(() => {
       </aside>
       <Teleport to="body">
         <div class="shell-corner-dock" data-testid="shell-corner-dock">
-          <button
-            v-if="isOfficialHubHost && activeOfficialWorkspaceId"
-            type="button"
-            class="official-portal-return-pill"
-            data-testid="return-official-portal-btn"
-            @click="returnToOfficialPortal"
-          >
-            <ArrowLeft :size="13" aria-hidden="true" />
-            <span>{{ isZh ? '返回官方控制台' : 'Back to Official Hub' }}</span>
-          </button>
           <RtcCallOverlay />
           <P2pTransferTray />
           <UpdateReminderIsland />

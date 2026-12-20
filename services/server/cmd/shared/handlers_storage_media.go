@@ -328,7 +328,7 @@ func (s *Server) handleUploadMyAvatar(w http.ResponseWriter, r *http.Request) {
 		WriteProblemDetails(w, r, err)
 		return
 	}
-	if s.isAvatarManagedByGitHub(r.Context()) {
+	if s.officialAuthRequired(r.Context()) {
 		WriteProblem(w, http.StatusForbidden, "avatar_managed_by_github", "Avatar is managed by GitHub and cannot be uploaded manually", GetRequestID(r.Context()), nil)
 		return
 	}

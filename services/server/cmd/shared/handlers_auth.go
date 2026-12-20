@@ -192,12 +192,6 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 	})
 
 	mux.HandleFunc("POST /api/v1/auth/register", func(w http.ResponseWriter, r *http.Request) {
-		if s.isOfficialGitHubOnly() {
-			WriteProblem(w, http.StatusForbidden, "github_auth_required", "Tinadec Official accounts require signing in with GitHub (GET /api/v1/auth/github/start)", GetRequestID(r.Context()), map[string]any{
-				"github_auth_start_url": strings.TrimRight(requestServerURL(r, s.issuerURL), "/") + "/api/v1/auth/github/start",
-			})
-			return
-		}
 		var body struct {
 			protocol.RegisterRequest
 			InviteCode string `json:"invite_code,omitempty"`
@@ -222,12 +216,6 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 	})
 
 	mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
-		if s.isOfficialGitHubOnly() {
-			WriteProblem(w, http.StatusForbidden, "github_auth_required", "Tinadec Official accounts require signing in with GitHub (GET /api/v1/auth/github/start)", GetRequestID(r.Context()), map[string]any{
-				"github_auth_start_url": strings.TrimRight(requestServerURL(r, s.issuerURL), "/") + "/api/v1/auth/github/start",
-			})
-			return
-		}
 		var req protocol.LoginRequest
 		if err := decodeJSONBody(r, &req, 1<<20); err != nil {
 			WriteProblemDetails(w, r, err)
@@ -297,8 +285,7 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 			"role_tag_ids":  roleTagIDs,
 			"status":        string(userDto.State),
 			"channel":       channelDto,
-			"is_ops_admin":  s.isOpsAdmin(r.Context(), principal),
-			"avatar_locked": s.isAvatarManagedByGitHub(r.Context()),
+			"avatar_locked": s.officialAuthRequired(r.Context()),
 		})
 	})
 
@@ -336,7 +323,7 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 			patch.StatusText = &st
 		}
 		if req.AvatarURL != nil {
-			if s.isAvatarManagedByGitHub(r.Context()) {
+			if s.officialAuthRequired(r.Context()) {
 				existingAvatar := ""
 				if uRec, uErr := s.store.GetUserByID(r.Context(), principal.UserID); uErr == nil {
 					existingAvatar = strings.TrimSpace(uRec.AvatarURL)

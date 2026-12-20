@@ -26,34 +26,28 @@ import (
 	"tinadec.dev/denv/server/internal/work"
 )
 
-// ServerConfig configures shared HTTP/WS server assembly for denv-official and denv-selfhost.
+// ServerConfig configures shared HTTP/WS server assembly for denv-selfhost.
 type ServerConfig struct {
-	ServiceName       string
-	Mode              protocol.HostMode
-	Store             store.Store
-	Gate              license.LicenseGate // required for selfhost, nil for official
-	IssuerURL         string
-	SigningKey        *auth.SigningKey
-	LicensePrivateKey ed25519.PrivateKey // optional for official license minting
-	LicenseKeyID      string
-	OIDCConfigs       []auth.OIDCProviderConfig
+	ServiceName         string
+	Mode                protocol.HostMode
+	Store               store.Store
+	Gate                license.LicenseGate // required for selfhost, nil for official
+	IssuerURL           string
+	SigningKey          *auth.SigningKey
+	LicensePrivateKey   ed25519.PrivateKey // optional for test harnesses
+	LicenseKeyID        string
+	OIDCConfigs         []auth.OIDCProviderConfig
 	OfficialURL         string
 	OfficialIssuer      string
 	OfficialJWKS        []auth.JWK
 	EnforceOfficialAuth bool
 	OfficialAuthMode    string
-	GitHubAuth          GitHubAuthConfig
 	DataDir             string
-	ServeWebUI           bool
-	ServeAdminUI         bool
-	ServeOpsUI           bool
-	OpsAdminIdentifiers  []string
-	OpsBootstrapHandle   string
-	OpsBootstrapEmail    string
-	OpsBootstrapPassword string
-	OriginPatterns       []string
-	Clock             func() int64
-	Extensions        Extensions
+	ServeWebUI          bool
+	ServeAdminUI        bool
+	OriginPatterns      []string
+	Clock               func() int64
+	Extensions          Extensions
 }
 
 // Server holds the wired HTTP handler, WebSocket Hub, domain services, and background task starters.
@@ -83,14 +77,7 @@ type Server struct {
 	officialURL         string
 	enforceOfficialAuth bool
 	officialAuthMode    string
-	githubAuth          GitHubAuthConfig
-	githubStates        *githubOAuthStateStore
-	officialHandoff     *officialHandoffStore
-	opsAdminIdentifiers map[string]struct{}
-	serveOpsUI          bool
 	startedAt           int64
-	opsSchemaMu         sync.Mutex
-	opsSchemaReady      bool
 	licensePrivKey      ed25519.PrivateKey
 	licenseKeyID   string
 	originPatterns       []string
@@ -286,14 +273,6 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		licKid = "official_license_1"
 	}
 
-	opsAdmins := make(map[string]struct{}, len(cfg.OpsAdminIdentifiers))
-	for _, raw := range cfg.OpsAdminIdentifiers {
-		norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "@"))
-		if norm != "" {
-			opsAdmins[norm] = struct{}{}
-		}
-	}
-
 	srv := &Server{
 		serviceName:    cfg.ServiceName,
 		mode:           cfg.Mode,
@@ -318,11 +297,6 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		officialURL:         strings.TrimRight(strings.TrimSpace(cfg.OfficialURL), "/"),
 		enforceOfficialAuth: cfg.EnforceOfficialAuth,
 		officialAuthMode:    strings.TrimSpace(cfg.OfficialAuthMode),
-		githubAuth:          cfg.GitHubAuth,
-		githubStates:        newGitHubOAuthStateStore(),
-		officialHandoff:     newOfficialHandoffStore(),
-		opsAdminIdentifiers: opsAdmins,
-		serveOpsUI:          cfg.ServeOpsUI,
 		startedAt:           cfg.Clock(),
 		licensePrivKey:      cfg.LicensePrivateKey,
 		licenseKeyID:   licKid,
@@ -397,7 +371,7 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 
-	srv.mountRoutes(cfg.ServeWebUI, cfg.ServeAdminUI, cfg.ServeOpsUI, cfg.Extensions.Registrars)
+	srv.mountRoutes(cfg.ServeWebUI, cfg.ServeAdminUI, cfg.Extensions.Registrars)
 	for _, fn := range cfg.Extensions.Validate {
 		if fn != nil {
 			if err := fn(); err != nil {
@@ -409,13 +383,11 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	return srv, nil
 }
 
-func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, serveOpsUI bool, registrars []RouteRegistrar) {
+func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []RouteRegistrar) {
 	mux := s.mux
 
 	registerAuthRoutes(mux, s)
-	registerGitHubAuthRoutes(mux, s)
 	registerOfficialSSORoutes(mux, s)
-	registerOpsRoutes(mux, s)
 	registerHubRoutes(mux, s)
 	registerChannelAndIMRoutes(mux, s)
 	registerPermRoutes(mux, s)
@@ -509,29 +481,11 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, serveOpsUI bool
 		mux.Handle("/admin/", adminHandler)
 	}
 
-	// Fallback handler: 501 not_implemented for unregistered M3 prefixes, 404 not_found for unknown /api/*, /ws/*, /.well-known/*, /admin/*, /ops/*,
+	// Fallback handler: 501 not_implemented for unregistered M3 prefixes, 404 not_found for unknown /api/*, /ws/*, /.well-known/*, /admin/*,
 	// and embedded WebUI for everything else when ServeWebUI is enabled.
 	var webHandler http.Handler
 	if serveWebUI {
 		webHandler = webui.Handler()
-	}
-
-	consoleUIEnabled := webHandler != nil && s.mode == protocol.HostModeOfficialCloud
-	if consoleUIEnabled {
-		consoleHandler := http.StripPrefix("/console", webHandler)
-		mux.HandleFunc("GET /console", func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "/console/", http.StatusFound)
-		})
-		mux.Handle("/console/", consoleHandler)
-	}
-
-	opsUIEnabled := serveOpsUI && webHandler != nil && s.mode == protocol.HostModeOfficialCloud
-	if opsUIEnabled {
-		opsHandler := http.StripPrefix("/ops", webHandler)
-		mux.HandleFunc("GET /ops", func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "/ops/", http.StatusFound)
-		})
-		mux.Handle("/ops/", opsHandler)
 	}
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -544,8 +498,7 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, serveOpsUI bool
 			strings.HasPrefix(p, "/ws/") || p == "/ws" ||
 			strings.HasPrefix(p, "/.well-known/") || p == "/.well-known" ||
 			strings.HasPrefix(p, "/admin/") || p == "/admin" ||
-			(!consoleUIEnabled && (strings.HasPrefix(p, "/console/") || p == "/console")) ||
-			(!opsUIEnabled && (strings.HasPrefix(p, "/ops/") || p == "/ops")) {
+			strings.HasPrefix(p, "/ops/") || p == "/ops" {
 			WriteProblem(w, http.StatusNotFound, "not_found", "endpoint not found", GetRequestID(r.Context()), nil)
 			return
 		}
