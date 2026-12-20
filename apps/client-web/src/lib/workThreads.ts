@@ -21,7 +21,7 @@ import {
   type WorkThreadDto,
   type WorkThreadsListResponse,
 } from '@denv/ui-core/generated/contracts.gen'
-import { getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
+import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
 import { session } from './client'
 import type { CompanionToolTraceStepDto } from './officeBridge'
 
@@ -121,6 +121,11 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
   if (session.accessToken) {
     headers.Authorization = `Bearer ${session.accessToken}`
   }
+  const officialChannelId =
+    activeChannelEntry.value?.hostMode === 'official' ? activeChannelEntry.value.channelId : ''
+  if (officialChannelId && !headers['X-Channel-Id']) {
+    headers['X-Channel-Id'] = officialChannelId
+  }
   const resp = await fetch(resolveApiUrl(path), { ...init, headers })
   const text = await resp.text()
   let parsed: unknown = null
@@ -182,7 +187,7 @@ export async function loadSpaceCatalog(spaceId: string): Promise<SpaceCatalogRes
 }
 
 export async function loadConversationWorkThreads(convId: string): Promise<WorkThreadDto[]> {
-  if (!convId || !session.accessToken) {
+  if (!convId || convId.startsWith('dmc_') || !session.accessToken) {
     return workThreadsByConvId.value[convId] ?? []
   }
   workThreadsLoading.value = true

@@ -798,10 +798,96 @@ export function createConversation(
   })
 }
 
-export function getConversationDetail(
+function isGlobalDmConversationId(conversationId: string): boolean {
+  return conversationId.startsWith('dmc_')
+}
+
+interface RawDmMessageDto {
+  id: string
+  dm_id?: string
+  conversation_id?: string
+  seq: number
+  sender_id: string
+  client_msg_id?: string
+  kind?: string
+  body_text?: string
+  body_json?: Record<string, unknown>
+  payload_json?: Record<string, unknown>
+  created_at: number
+  edited_at?: number | null
+  recalled_at?: number | null
+}
+
+function extractDmBodyText(raw: RawDmMessageDto): string {
+  if (typeof raw.body_text === 'string' && raw.body_text.length > 0) return raw.body_text
+  const bj = raw.body_json ?? raw.payload_json
+  if (bj && typeof bj === 'object') {
+    if (typeof bj.text === 'string') return bj.text
+    if (typeof bj.body === 'string') return bj.body
+  }
+  return ''
+}
+
+function normalizeDmMessageToMessageDto(raw: RawDmMessageDto, dmId: string): MessageDto {
+  const payload = raw.body_json ?? raw.payload_json ?? {}
+  return {
+    id: raw.id,
+    channel_id: '',
+    conversation_id: raw.dm_id || raw.conversation_id || dmId,
+    seq: raw.seq,
+    sender_kind: 'user',
+    sender_id: raw.sender_id,
+    client_msg_id: raw.client_msg_id || raw.id,
+    kind: (raw.kind as MessageDto['kind']) || 'text',
+    body_text: extractDmBodyText(raw),
+    payload_json: payload,
+    created_at: raw.created_at,
+    edited_at: raw.edited_at ?? null,
+    recalled_at: raw.recalled_at ?? null,
+  }
+}
+
+export async function getConversationDetail(
   conversationId: string,
   opts: RequestTargetOpts = {},
 ): Promise<ConversationDetailDto> {
+  if (isGlobalDmConversationId(conversationId)) {
+    const dmsRes = await requestJson<{ items?: Array<Record<string, unknown>> }>('/api/v1/dms', {
+      baseUrl: opts.baseUrl,
+      token: opts.token,
+    }).catch(() => ({ items: [] }))
+    const found = (dmsRes.items ?? []).find((d) => String(d.id || '') === conversationId)
+    const rawMembers = Array.isArray(found?.members) ? (found.members as Array<Record<string, unknown>>) : []
+    const members: ConversationMemberDetailDto[] = rawMembers.map((m) => ({
+      conversation_id: conversationId,
+      member_kind: 'user',
+      member_id: String(m.user_id || m.member_id || ''),
+      role: 'member',
+      handle: typeof m.handle === 'string' ? m.handle : '',
+      display_name:
+        typeof m.display_name === 'string' && m.display_name
+          ? m.display_name
+          : String(m.handle || m.user_id || ''),
+      avatar_url: typeof m.avatar_url === 'string' ? m.avatar_url : '',
+      online: Boolean(m.online),
+      joined_at: Number(m.joined_at || 0),
+    }))
+    return {
+      id: conversationId,
+      channel_id: '',
+      kind: 'member_dm',
+      title: typeof found?.title === 'string' && found.title ? found.title : 'Direct Message',
+      visibility: 'private',
+      last_seq: Number(found?.last_seq || 0),
+      read_seq: 0,
+      mention_unread: 0,
+      pinned: false,
+      muted: false,
+      created_at: Number(found?.created_at || 0),
+      updated_at: Number(found?.updated_at || 0),
+      members,
+    }
+  }
   return requestJson<ConversationDetailDto>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
     { baseUrl: opts.baseUrl, token: opts.token },
@@ -828,10 +914,14 @@ export function patchConversation(
   )
 }
 
-export function listConversationMembers(
+export async function listConversationMembers(
   conversationId: string,
   opts: RequestTargetOpts = {},
 ): Promise<{ items: ConversationMemberDetailDto[] }> {
+  if (isGlobalDmConversationId(conversationId)) {
+    const detail = await getConversationDetail(conversationId, opts)
+    return { items: detail.members ?? [] }
+  }
   return requestJson<{ items: ConversationMemberDetailDto[] }>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}/members`,
     { baseUrl: opts.baseUrl, token: opts.token },
@@ -880,13 +970,13 @@ export interface ConversationMessagesPageDto {
   target_status?: 'found' | 'recalled' | 'not_found'
 }
 
-export function listConversationMessages(
+export async function listConversationMessages(
   conversationId: string,
   params: { after_seq?: number; before_seq?: number; around_seq?: number; limit?: number } = {},
   opts: RequestTargetOpts = {},
 ): Promise<ConversationMessagesPageDto> {
   const qs = new URLSearchParams()
-  if (params.around_seq !== undefined && params.around_seq > 0) {
+  if (params.around_seq !== undefined && params.around_seq > 0 && !isGlobalDmConversationId(conversationId)) {
     // Mutually exclusive with after_seq / before_seq per Pillar 1.1 contract
     qs.set('around_seq', String(params.around_seq))
   } else {
@@ -895,6 +985,17 @@ export function listConversationMessages(
   }
   if (params.limit !== undefined) qs.set('limit', String(params.limit))
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  if (isGlobalDmConversationId(conversationId)) {
+    const raw = await requestJson<{ items?: RawDmMessageDto[]; has_more?: boolean }>(
+      `/api/v1/dms/${encodeURIComponent(conversationId)}/messages${suffix}`,
+      { baseUrl: opts.baseUrl, token: opts.token, signal: opts.signal },
+    )
+    return {
+      items: (raw.items ?? []).map((m) => normalizeDmMessageToMessageDto(m, conversationId)),
+      has_more: Boolean(raw.has_more),
+      has_more_before: Boolean(raw.has_more),
+    }
+  }
   return requestJson<ConversationMessagesPageDto>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages${suffix}`,
     { baseUrl: opts.baseUrl, token: opts.token, signal: opts.signal },
@@ -911,7 +1012,7 @@ export function messageDispatches(messageId: string, signal: AbortSignal, retryI
   return requestJson(url, { signal })
 }
 
-export function postConversationMessage(
+export async function postConversationMessage(
   conversationId: string,
   payload: {
     client_msg_id?: string
@@ -923,17 +1024,46 @@ export function postConversationMessage(
   },
   opts: RequestTargetOpts = {},
 ): Promise<MessageDto> {
+  if (isGlobalDmConversationId(conversationId)) {
+    const raw = await requestJson<RawDmMessageDto>(
+      `/api/v1/dms/${encodeURIComponent(conversationId)}/messages`,
+      {
+        method: 'POST',
+        body: {
+          client_msg_id: payload.client_msg_id,
+          kind: payload.kind || 'text',
+          body_text: payload.body_text,
+          body_json: { ...(payload.payload_json ?? {}), text: payload.body_text },
+        },
+        baseUrl: opts.baseUrl,
+        token: opts.token,
+      },
+    )
+    return normalizeDmMessageToMessageDto(raw, conversationId)
+  }
   return requestJson<MessageDto>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
     { method: 'POST', body: payload, baseUrl: opts.baseUrl, token: opts.token },
   )
 }
 
-export function postConversationReadAck(
+export async function postConversationReadAck(
   conversationId: string,
   readSeq: number,
   opts: RequestTargetOpts = {},
 ): Promise<{ conversation_id: string; read_seq: number }> {
+  if (isGlobalDmConversationId(conversationId)) {
+    await requestJson(
+      `/api/v1/dms/${encodeURIComponent(conversationId)}/read-ack`,
+      {
+        method: 'POST',
+        body: { read_seq: readSeq },
+        baseUrl: opts.baseUrl,
+        token: opts.token,
+      },
+    )
+    return { conversation_id: conversationId, read_seq: readSeq }
+  }
   return requestJson(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}/read-ack`,
     {

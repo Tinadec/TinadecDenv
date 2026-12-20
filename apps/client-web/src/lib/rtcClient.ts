@@ -6,7 +6,7 @@ import {
   type MessageDto,
   type WorkItemDto,
 } from '@denv/ui-core/generated/contracts.gen'
-import { getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
+import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
 import { deviceId, session } from './client'
 import { onWireEvent, sendWireFrame } from './wireClient'
 
@@ -263,6 +263,11 @@ async function rtcRequestJson<T>(
   if (session.accessToken) {
     headers.Authorization = `Bearer ${session.accessToken}`
   }
+  const officialChannelId =
+    activeChannelEntry.value?.hostMode === 'official' ? activeChannelEntry.value.channelId : ''
+  if (officialChannelId) {
+    headers['X-Channel-Id'] = officialChannelId
+  }
   let body: BodyInit | undefined
   if (options.isFormData && options.body instanceof FormData) {
     body = options.body
@@ -319,6 +324,9 @@ export function createRtcRoom(
 }
 
 export function getActiveCallRoomApi(conversationId: string): Promise<RtcActiveRoomResponseDto> {
+  if (!conversationId || conversationId.startsWith('dmc_')) {
+    return Promise.resolve({ active: false })
+  }
   return rtcRequestJson<RtcActiveRoomResponseDto>(
     `/api/v1/rtc/conversations/${encodeURIComponent(conversationId)}/active-room`,
   )

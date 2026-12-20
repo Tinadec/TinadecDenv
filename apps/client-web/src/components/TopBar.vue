@@ -26,12 +26,19 @@ const isDesktopWinOrLinux = computed(() => inDesktop.value && desktopPlatform() 
 const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || '')
 const modKeyLabel = isMac ? '⌘' : 'Ctrl'
 
-const offline = computed(() => adapterStatus.value !== 'ws_connected')
+const connecting = computed(
+  () => adapterStatus.value === 'booting' || adapterStatus.value === 'ready',
+)
+const offline = computed(
+  () => adapterStatus.value !== 'ws_connected' && !connecting.value,
+)
 
 // No breadcrumb: the conversation title lives in the chat header and the
 // workspace name in the sidebar header — the top bar repeating either one is
 // the same information shown twice.
-const hasStatusPills = computed(() => offline.value || outboxPending.value.length > 0)
+const hasStatusPills = computed(
+  () => connecting.value || offline.value || outboxPending.value.length > 0,
+)
 
 const leftToggleLabel = computed(() => {
   const action = shell.leftCollapsed.value
@@ -104,7 +111,16 @@ const quickSwitchLabel = computed(() =>
 
     <div v-if="hasStatusPills" class="topbar-status-group">
       <UiBadge
-        v-if="offline"
+        v-if="connecting"
+        variant="secondary"
+        class="topbar-status-pill"
+        data-testid="ws-connecting-badge"
+      >
+        <Clock class="topbar-pill-icon" aria-hidden="true" />
+        <span>{{ isZh ? '实时通道连接中…' : 'Connecting…' }}</span>
+      </UiBadge>
+      <UiBadge
+        v-else-if="offline"
         variant="secondary"
         class="topbar-status-pill"
         data-testid="offline-cache-badge"

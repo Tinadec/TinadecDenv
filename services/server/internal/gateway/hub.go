@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -984,6 +985,18 @@ func (h *Hub) BroadcastReadAck(channelID, userID string, ack protocol.ImReadAckP
 }
 
 func (h *Hub) BroadcastDMMessage(dmID string, memberUserIDs []string, msg protocol.DmMessageDto) {
+	bodyText := ""
+	if msg.BodyJSON != nil {
+		for _, key := range []string{"text", "body"} {
+			if raw, ok := msg.BodyJSON[key]; ok && len(raw) > 0 {
+				var s string
+				if err := json.Unmarshal(raw, &s); err == nil && s != "" {
+					bodyText = s
+					break
+				}
+			}
+		}
+	}
 	msgDto := protocol.MessageDto{
 		ID:             msg.ID,
 		ChannelID:      "",
@@ -993,6 +1006,7 @@ func (h *Hub) BroadcastDMMessage(dmID string, memberUserIDs []string, msg protoc
 		SenderID:       msg.SenderID,
 		ClientMsgID:    msg.ClientMsgID,
 		Kind:           protocol.MessageKind(msg.Kind),
+		BodyText:       bodyText,
 		PayloadJSON:    msg.BodyJSON,
 		CreatedAt:      msg.CreatedAt,
 		EditedAt:       msg.EditedAt,

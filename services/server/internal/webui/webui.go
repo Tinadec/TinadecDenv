@@ -125,8 +125,7 @@ func Handler() http.Handler {
 		}
 
 		if fs.ValidPath(rel) {
-			if data, readErr := fs.ReadFile(sub, rel); readErr == nil {
-				serveEmbeddedFile(w, r, rel, data)
+			if serveEmbeddedWithCompression(w, r, sub, rel) {
 				return
 			}
 		}
@@ -137,12 +136,10 @@ func Handler() http.Handler {
 			return
 		}
 
-		indexBytes, err := fs.ReadFile(sub, "index.html")
-		if err != nil {
-			writeTraversalProblem(w, r, http.StatusNotFound, "not_found", "index.html not found")
+		if serveEmbeddedWithCompression(w, r, sub, "index.html") {
 			return
 		}
-		serveEmbeddedFile(w, r, "index.html", indexBytes)
+		writeTraversalProblem(w, r, http.StatusNotFound, "not_found", "index.html not found")
 	})
 }
 
@@ -154,11 +151,76 @@ func hasFileExtension(cleanPath string) bool {
 	return path.Ext(base) != ""
 }
 
+func acceptsEncoding(r *http.Request, enc string) bool {
+	if r == nil {
+		return false
+	}
+	ae := strings.ToLower(r.Header.Get("Accept-Encoding"))
+	for _, part := range strings.Split(ae, ",") {
+		tok := strings.TrimSpace(strings.Split(part, ";")[0])
+		if tok == enc {
+			return true
+		}
+	}
+	return false
+}
+
+func isImmutableHashedAsset(rel string) bool {
+	if strings.HasPrefix(rel, "assets/") {
+		return true
+	}
+	if strings.HasPrefix(rel, "_framework/") {
+		base := path.Base(rel)
+		if base == "dotnet.js" || base == "denv-wasm-worker.mjs" || base == "blazor.boot.json" {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func serveEmbeddedWithCompression(w http.ResponseWriter, r *http.Request, sub fs.FS, rel string) bool {
+	// Skip trying to double-compress already-compressed endpoints
+	ext := strings.ToLower(path.Ext(rel))
+	if ext != ".br" && ext != ".gz" && r != nil && r.Header.Get("Range") == "" {
+		if acceptsEncoding(r, "br") {
+			if brData, err := fs.ReadFile(sub, rel+".br"); err == nil {
+				w.Header().Set("Content-Encoding", "br")
+				w.Header().Add("Vary", "Accept-Encoding")
+				serveEmbeddedFile(w, r, rel, brData)
+				return true
+			}
+		}
+		if acceptsEncoding(r, "gzip") {
+			if gzData, err := fs.ReadFile(sub, rel+".gz"); err == nil {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Add("Vary", "Accept-Encoding")
+				serveEmbeddedFile(w, r, rel, gzData)
+				return true
+			}
+		}
+	}
+	data, err := fs.ReadFile(sub, rel)
+	if err != nil {
+		return false
+	}
+	if ext != ".br" && ext != ".gz" && strings.HasPrefix(rel, "_framework/") {
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
+	serveEmbeddedFile(w, r, rel, data)
+	return true
+}
+
 func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name string, data []byte) {
 	ct := detectContentType(name, data)
 	w.Header().Set("Content-Type", ct)
-	if name == "index.html" || name == "manifest.webmanifest" || strings.HasSuffix(name, "blazor.boot.json") {
+	if name == "index.html" || name == "manifest.webmanifest" ||
+		strings.HasSuffix(name, "blazor.boot.json") ||
+		strings.HasSuffix(name, "/dotnet.js") ||
+		strings.HasSuffix(name, "/denv-wasm-worker.mjs") {
 		w.Header().Set("Cache-Control", "no-cache")
+	} else if isImmutableHashedAsset(name) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }

@@ -7,9 +7,14 @@
  * - Cleans up all previous cache versions on `activate`.
  */
 
-const CACHE_NAME = 'denv-static-v2'
-const HASHED_ASSET_RE = /^\/assets\/[^?#]+\.(?:js|mjs|css|woff2?|ttf|svg|png|jpe?g|webp|wasm)$/i
-const SAFE_ROOT_STATIC = new Set(['/favicon.svg', '/manifest.webmanifest'])
+const CACHE_NAME = 'denv-static-v3'
+const HASHED_ASSET_RE = /^\/(?:assets|_framework)\/[^?#]+\.(?:js|mjs|css|woff2?|ttf|svg|png|jpe?g|webp|wasm)$/i
+const UNCACHEABLE_FRAMEWORK_FILES = new Set([
+  '/_framework/dotnet.js',
+  '/_framework/denv-wasm-worker.mjs',
+  '/_framework/blazor.boot.json',
+])
+const SAFE_ROOT_STATIC = new Set(['/favicon.png', '/favicon.svg', '/manifest.webmanifest'])
 
 function shouldCacheRequest(request) {
   if (!request || request.method !== 'GET') return false
@@ -32,7 +37,8 @@ function shouldCacheRequest(request) {
     p.startsWith('/ws/') ||
     p === '/ws' ||
     p.startsWith('/auth/') ||
-    p.startsWith('/local/')
+    p.startsWith('/local/') ||
+    UNCACHEABLE_FRAMEWORK_FILES.has(p)
   ) {
     return false
   }
