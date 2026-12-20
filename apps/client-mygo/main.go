@@ -38,6 +38,19 @@ func main() {
 			HideWindowButtons: true,
 			Content:           ui.View(model.Render),
 		})
+		model.SetFilePicker(func(title string, imagesOnly bool) ([]string, error) {
+			opts := mygo.OpenDialogOptions{
+				Parent:   win,
+				Title:    title,
+				Multiple: !imagesOnly,
+			}
+			if imagesOnly {
+				opts.Filters = []mygo.FileFilter{
+					{Name: "Images", Extensions: []string{"png", "jpg", "jpeg", "webp", "gif"}, MIMETypes: []string{"image/*"}},
+				}
+			}
+			return mygo.Dialog.Open(opts)
+		})
 		model.SetWindowControls(&app.WindowControls{
 			Minimize: func() { win.Minimize() },
 			ToggleMax: func() {

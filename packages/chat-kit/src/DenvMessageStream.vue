@@ -68,6 +68,9 @@ const props = withDefaults(defineProps<{
   canDelete?: boolean
   canPin?: boolean
   canReact?: boolean
+  canCreateTask?: boolean
+  firstUnreadMessageId?: string | null
+  deliveryStatusByMsgId?: Record<string, { status: 'sending' | 'failed'; error?: string }>
   resolveAttachmentUrl?: (attachment: ChatMessageAttachment) => Promise<string> | string
   downloadAttachment?: (attachment: ChatMessageAttachment) => Promise<void> | void
   activeCallRoomId?: string | null
@@ -98,6 +101,9 @@ const props = withDefaults(defineProps<{
   canDelete: true,
   canPin: true,
   canReact: true,
+  canCreateTask: true,
+  firstUnreadMessageId: null,
+  deliveryStatusByMsgId: () => ({}),
   resolveAttachmentUrl: undefined,
   downloadAttachment: undefined,
   activeCallRoomId: null,
@@ -120,6 +126,9 @@ const emit = defineEmits<{
   'edit-save': [payload: { message: MessageDto; body: string }]
   'edit-cancel': [message: MessageDto]
   delete: [message: MessageDto]
+  'create-task': [message: MessageDto]
+  retry: [message: MessageDto]
+  discard: [message: MessageDto]
   'jump-to-message': [messageId: string]
   'load-older': []
   'open-media': [payload: {
@@ -192,6 +201,34 @@ const resolvedPinnedItems = computed<readonly ChatPinnedMessageItem[]>(() => {
   return items
 })
 
+function calendarDayKey(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return ''
+  const d = new Date(ts)
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`
+}
+
+function formatDateDividerLabel(ts: number, zh: boolean, locale: string): string {
+  if (!Number.isFinite(ts) || ts <= 0) return ''
+  const target = new Date(ts)
+  const now = new Date()
+  const todayKey = calendarDayKey(now.getTime())
+  const yesterdayKey = calendarDayKey(now.getTime() - 86_400_000)
+  const key = calendarDayKey(ts)
+  if (key === todayKey) return zh ? '今天' : 'Today'
+  if (key === yesterdayKey) return zh ? '昨天' : 'Yesterday'
+  const sameYear = target.getFullYear() === now.getFullYear()
+  try {
+    return new Intl.DateTimeFormat(locale || (zh ? 'zh-CN' : 'en-US'), {
+      year: sameYear ? undefined : 'numeric',
+      month: 'short',
+      day: 'numeric',
+      weekday: 'short',
+    }).format(target)
+  } catch {
+    return `${target.getMonth() + 1}/${target.getDate()}`
+  }
+}
+
 const renderedRows = computed(() => {
   const list = props.messages
   const contexts: ChatMessageGroupingContext[] = list.map((msg) => {
@@ -207,14 +244,26 @@ const renderedRows = computed(() => {
   return list.map((msg, index) => {
     const summary = props.inTopicPanel ? null : (props.topicSummariesByMsgId[msg.id] ?? null)
     const mirrored = props.inTopicPanel ? null : (props.mirroredRefsByMsgId[msg.id] ?? null)
-    const grouped = index > 0
-      ? canGroupChatMessages(list[index - 1]!, msg, props.layout, contexts[index - 1], contexts[index])
+    const prevMsg = index > 0 ? list[index - 1]! : null
+    const curDay = calendarDayKey(msg.created_at)
+    const prevDay = prevMsg ? calendarDayKey(prevMsg.created_at) : ''
+    const dateDivider = curDay && curDay !== prevDay
+      ? formatDateDividerLabel(msg.created_at, isZh.value, props.locale)
+      : null
+    const showUnreadDivider = Boolean(props.firstUnreadMessageId && props.firstUnreadMessageId === msg.id)
+    const grouped = index > 0 && !dateDivider && !showUnreadDivider
+      ? canGroupChatMessages(prevMsg!, msg, props.layout, contexts[index - 1], contexts[index])
       : false
+    const delivery = props.deliveryStatusByMsgId[msg.id] ?? props.deliveryStatusByMsgId[msg.client_msg_id] ?? null
     return {
       key: buildVirtualRowKey(props.serverOrigin, props.conversationId, msg),
       message: msg,
       author: props.resolveAuthor(msg),
       grouped,
+      dateDivider,
+      showUnreadDivider,
+      deliveryStatus: delivery?.status ?? 'sent',
+      deliveryError: delivery?.error ?? '',
       topicSummary: summary,
       mirroredFromTopic: mirrored,
       reactions: props.reactionsByMsgId[msg.id] ?? [],
@@ -705,6 +754,26 @@ defineExpose({
           class="denv-virtual-row"
           :style="{ transform: `translateY(${virtualRow.start}px)` }"
         >
+          <div
+            v-if="renderedRows[virtualRow.index]?.dateDivider"
+            class="denv-date-divider"
+            role="separator"
+            data-testid="msg-date-divider"
+          >
+            <span class="denv-date-divider-line" aria-hidden="true" />
+            <span class="denv-date-divider-label">{{ renderedRows[virtualRow.index]!.dateDivider }}</span>
+            <span class="denv-date-divider-line" aria-hidden="true" />
+          </div>
+          <div
+            v-if="renderedRows[virtualRow.index]?.showUnreadDivider"
+            class="denv-unread-divider"
+            role="separator"
+            data-testid="msg-unread-divider"
+          >
+            <span class="denv-unread-divider-line" aria-hidden="true" />
+            <span class="denv-unread-divider-label">{{ isZh ? '以下为新消息' : 'New messages' }}</span>
+            <span class="denv-unread-divider-line" aria-hidden="true" />
+          </div>
           <DenvMessageItem
             v-if="renderedRows[virtualRow.index]"
             :message="renderedRows[virtualRow.index]!.message"
@@ -721,6 +790,9 @@ defineExpose({
             :can-delete="canDelete"
             :can-pin="canPin"
             :can-react="canReact"
+            :can-create-task="canCreateTask"
+            :delivery-status="renderedRows[virtualRow.index]!.deliveryStatus"
+            :delivery-error="renderedRows[virtualRow.index]!.deliveryError"
             :resolve-attachment-url="resolveAttachmentUrl"
             :download-attachment="downloadAttachment"
             :active-call-room-id="activeCallRoomId"
@@ -741,6 +813,9 @@ defineExpose({
             @edit-save="emit('edit-save', $event)"
             @edit-cancel="emit('edit-cancel', $event)"
             @delete="emit('delete', $event)"
+            @create-task="emit('create-task', $event)"
+            @retry="emit('retry', $event)"
+            @discard="emit('discard', $event)"
             @jump-to-quote="onJumpToQuote"
             @open-media="onItemOpenMedia"
             @download-attachment="emit('download-attachment', $event)"
@@ -1040,6 +1115,51 @@ defineExpose({
   font-size: 12.5px;
   color: var(--text-muted);
   text-align: center;
+}
+
+/* ── Date & Unread Dividers (Feishu / Slack / Discord Plan A) ── */
+.denv-date-divider,
+.denv-unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 6px;
+  user-select: none;
+}
+
+.denv-date-divider-line {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--border-card, var(--border-muted));
+}
+
+.denv-date-divider-label {
+  flex: none;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-card, var(--border-muted));
+  background: var(--surface-panel, var(--surface-raised));
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.denv-unread-divider-line {
+  flex: 1 1 auto;
+  height: 1px;
+  background: color-mix(in srgb, var(--accent-danger, #cf222e) 55%, transparent);
+}
+
+.denv-unread-divider-label {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-danger, #cf222e) 12%, transparent);
+  color: var(--accent-danger, #cf222e);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
 }
 
 /* ── Scroll-to-Bottom Floating Capsule ── */

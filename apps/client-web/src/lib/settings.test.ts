@@ -133,26 +133,26 @@ describe('settings save feedback toast state', () => {
 })
 
 describe('user preferences and profile state', () => {
-  it('provides DM bubble & group compact defaults and updates cleanly', () => {
+  it('provides Plan A unified compact & drawer defaults and updates cleanly', () => {
     const { prefs, setPref, resetPrefs } = usePrefs()
     resetPrefs()
-    expect(prefs.value.dmDefaultChatStyle).toBe('bubble')
+    expect(prefs.value.dmDefaultChatStyle).toBe('compact')
     expect(prefs.value.groupDefaultChatStyle).toBe('compact')
     expect(prefs.value.sendOnEnter).toBe(true)
-    expect(prefs.value.detailViewMode).toBe('focus')
-    expect(prefs.value.topicOpenMode).toBe('focus')
-    expect(prefs.value.highRiskToolPolicy).toBe('ask')
-
-    setPref('detailViewMode', 'drawer')
     expect(prefs.value.detailViewMode).toBe('drawer')
     expect(prefs.value.topicOpenMode).toBe('drawer')
+    expect(prefs.value.highRiskToolPolicy).toBe('ask')
 
-    setPref('dmDefaultChatStyle', 'compact')
+    setPref('detailViewMode', 'focus')
+    expect(prefs.value.detailViewMode).toBe('focus')
+    expect(prefs.value.topicOpenMode).toBe('focus')
+
+    setPref('dmDefaultChatStyle', 'bubble')
     setPref('quietHoursEnabled', true)
-    expect(prefs.value.dmDefaultChatStyle).toBe('compact')
+    expect(prefs.value.dmDefaultChatStyle).toBe('bubble')
     expect(prefs.value.quietHoursEnabled).toBe(true)
     resetPrefs()
-    expect(prefs.value.detailViewMode).toBe('focus')
+    expect(prefs.value.detailViewMode).toBe('drawer')
   })
 
   it('updates and resets user profile avatar and bio', () => {

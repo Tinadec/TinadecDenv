@@ -40,12 +40,12 @@ export interface LocalPrefs {
 const STORAGE_KEY = 'denv_prefs'
 
 const DEFAULTS: LocalPrefs = {
-  dmDefaultChatStyle: 'bubble',
+  dmDefaultChatStyle: 'compact',
   groupDefaultChatStyle: 'compact',
   sendOnEnter: true,
   groupConsecutiveMessages: true,
-  detailViewMode: 'focus',
-  topicOpenMode: 'focus',
+  detailViewMode: 'drawer',
+  topicOpenMode: 'drawer',
   topicReplyAlsoBroadcast: false,
   notifyDesktop: false,
   notifyMentionOnly: true,

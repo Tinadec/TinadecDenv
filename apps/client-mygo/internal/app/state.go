@@ -14,6 +14,7 @@ import (
 
 	tinadecui "github.com/Tinadec/TinadecUI/mygo"
 	"github.com/egoist/mygo/ui"
+	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
 )
@@ -32,9 +33,11 @@ type WindowControls struct {
 type Options struct {
 	OfficialURL string
 	StatePath   string
+	CacheDir    string
 	MobileMode  bool
 	PostToUI    func(fn func())
 	OpenURL     func(rawURL string)
+	PickFiles   func(title string, imagesOnly bool) ([]string, error)
 	Window      *WindowControls
 }
 
@@ -52,15 +55,30 @@ type AppModel struct {
 	statePath      string
 	postToUI       func(fn func())
 	openURL        func(rawURL string)
+	pickFiles      func(title string, imagesOnly bool) ([]string, error)
 	windowControls *WindowControls
+	localStore     *core.LocalStore
+	mediaCache     *core.MediaCache
+	bitmapMu       sync.RWMutex
+	bitmaps        map[string]*ui.Bitmap
 	bgCtx          context.Context
 	bgCancel       context.CancelFunc
 
 	authCancel context.CancelFunc
 	authSess   *sdk.LoopbackAuthSession
 
-	// Revision signal bumped on every model mutation so ui.DynamicOn redraws cleanly.
-	Rev *ui.Signal[int]
+	// Fine-grained reactive signals (no full-window teardown on message/hover/media ticks).
+	Rev                *ui.Signal[int]
+	TimelineRev        *ui.Signal[int]
+	MediaRev           *ui.Signal[int]
+	HoveredMsgID       *ui.Signal[string]
+	QuickSwitcherOpen  *ui.Signal[bool]
+	QuickSwitcherQuery *ui.Signal[string]
+	LightboxURL        *ui.Signal[string]
+	LightboxTitle      *ui.Signal[string]
+	ToastText          *ui.Signal[string]
+	SidebarWidth       *ui.Signal[float32]
+	DragOverChat       *ui.Signal[bool]
 
 	// Input field signals (bound directly to ui.TextInput).
 	ComposerInput       *ui.Signal[string]
@@ -165,6 +183,11 @@ func NewAppModel(opts Options) *AppModel {
 		activeClient.SetAuth(officialClient.AccessToken(), officialClient.RefreshToken(), persisted.ChannelID)
 	}
 
+	cacheDir := opts.CacheDir
+	if cacheDir == "" && opts.StatePath == "memory" {
+		cacheDir = filepath.Join(os.TempDir(), fmt.Sprintf("denv-mem-%d", time.Now().UnixNano()))
+	}
+
 	m := &AppModel{
 		officialURL:        officialURL,
 		officialClient:     officialClient,
@@ -172,10 +195,24 @@ func NewAppModel(opts Options) *AppModel {
 		statePath:          opts.StatePath,
 		postToUI:           post,
 		openURL:            opts.OpenURL,
+		pickFiles:          opts.PickFiles,
 		windowControls:     opts.Window,
+		localStore:         core.NewLocalStore(cacheDir),
+		mediaCache:         core.NewMediaCache(cacheDir),
+		bitmaps:            make(map[string]*ui.Bitmap),
 		bgCtx:              ctx,
 		bgCancel:           cancel,
 		Rev:                ui.NewSignal(0),
+		TimelineRev:        ui.NewSignal(0),
+		MediaRev:           ui.NewSignal(0),
+		HoveredMsgID:       ui.NewSignal(""),
+		QuickSwitcherOpen:  ui.NewSignal(false),
+		QuickSwitcherQuery: ui.NewSignal(""),
+		LightboxURL:        ui.NewSignal(""),
+		LightboxTitle:      ui.NewSignal(""),
+		ToastText:          ui.NewSignal(""),
+		SidebarWidth:       ui.NewSignal[float32](264),
+		DragOverChat:       ui.NewSignal(false),
 		ComposerInput:      ui.NewSignal(""),
 		AttachPathInput:    ui.NewSignal(""),
 		QuickTaskInput:     ui.NewSignal(""),
@@ -489,6 +526,49 @@ func (m *AppModel) post(fn func()) {
 
 func (m *AppModel) bumpLocked() {
 	m.Rev.Set(m.Rev.Peek() + 1)
+	m.TimelineRev.Set(m.TimelineRev.Peek() + 1)
+}
+
+func (m *AppModel) bumpTimelineLocked() {
+	m.TimelineRev.Set(m.TimelineRev.Peek() + 1)
+}
+
+// SetFilePicker injects the OS native file dialog (mygo.Dialog.Open) after window creation.
+func (m *AppModel) SetFilePicker(fn func(title string, imagesOnly bool) ([]string, error)) {
+	m.pickFiles = fn
+}
+
+func (m *AppModel) scopeKeyLocked() string {
+	uid := ""
+	if m.SelfUser != nil {
+		uid = m.SelfUser.ID
+	}
+	return strings.Join([]string{m.activeClient.BaseURL(), m.activeClient.ChannelID(), uid}, "|")
+}
+
+// hydrateFromLocalCacheLocked loads cached conversations & messages at 0ms for instant cold start.
+func (m *AppModel) hydrateFromLocalCacheLocked() {
+	if m.localStore == nil || m.statePath == "memory" {
+		return
+	}
+	snap := m.localStore.SwitchScope(m.scopeKeyLocked())
+	if len(snap.Conversations) > 0 && len(m.Conversations) == 0 {
+		m.Conversations = snap.Conversations
+	}
+	if len(snap.Members) > 0 && len(m.Members) == 0 {
+		m.Members = snap.Members
+	}
+	if len(snap.Agents) > 0 && len(m.Agents) == 0 {
+		m.Agents = snap.Agents
+	}
+	if len(snap.WorkItems) > 0 && len(m.WorkItems) == 0 {
+		m.WorkItems = snap.WorkItems
+	}
+	if m.ActiveConvID != "" && len(m.Messages) == 0 {
+		if cached := m.localStore.GetMessages(m.ActiveConvID); len(cached) > 0 {
+			m.Messages = cached
+		}
+	}
 }
 
 // Bump triggers a UI refresh on the UI thread.
@@ -531,6 +611,14 @@ func (m *AppModel) saveStateLocked() {
 func (m *AppModel) Bootstrap() {
 	if m.officialClient.AccessToken() == "" {
 		return
+	}
+	// 0ms Local-First Cold Start: hydrate cached workspace immediately while network validates.
+	if m.SelfUser != nil && m.statePath != "memory" {
+		m.hydrateFromLocalCacheLocked()
+		if len(m.Conversations) > 0 {
+			m.Authenticated = true
+			m.bumpLocked()
+		}
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
@@ -955,7 +1043,11 @@ func (m *AppModel) RefreshMessagesSync(ctx context.Context, convID string) {
 			return
 		}
 		if err == nil {
-			m.Messages = msgs
+			if m.localStore != nil {
+				m.Messages = m.localStore.MergeMessages(convID, msgs, true)
+			} else {
+				m.Messages = msgs
+			}
 			if maxSeq > 0 {
 				for i := range m.Conversations {
 					if m.Conversations[i].ID == convID {
@@ -1013,6 +1105,13 @@ func (m *AppModel) SelectConversation(convID string) {
 	m.ActiveThreadRoot = nil
 	m.ThreadReplies = nil
 	m.ShellState.SelectSection("messages")
+	if m.localStore != nil {
+		if cached := m.localStore.GetMessages(convID); len(cached) > 0 {
+			m.Messages = cached
+		} else {
+			m.Messages = nil
+		}
+	}
 	if conv := m.ActiveConversation(); conv != nil {
 		m.GroupTitleInput.Set(conv.Title)
 	}
@@ -1393,9 +1492,10 @@ func (m *AppModel) ActiveTypingLabel() string {
 type AttachmentSummary struct {
 	Name string
 	Mime string
+	URL  string
 }
 
-// MessageAttachments extracts file/image attachment badges from msg.PayloadJSON["attachments"].
+// MessageAttachments extracts file/image attachment badges & media URLs from msg.PayloadJSON["attachments"].
 func MessageAttachments(msg protocol.MessageDto) []AttachmentSummary {
 	if msg.PayloadJSON == nil {
 		return nil
@@ -1405,9 +1505,12 @@ func MessageAttachments(msg protocol.MessageDto) []AttachmentSummary {
 		return nil
 	}
 	var list []struct {
-		FileName string `json:"file_name"`
-		Name     string `json:"name"`
-		MimeType string `json:"mime_type"`
+		ID          string `json:"id"`
+		FileName    string `json:"file_name"`
+		Name        string `json:"name"`
+		MimeType    string `json:"mime_type"`
+		URL         string `json:"url"`
+		DownloadURL string `json:"download_url"`
 	}
 	if json.Unmarshal(raw, &list) != nil {
 		return nil
@@ -1421,12 +1524,20 @@ func MessageAttachments(msg protocol.MessageDto) []AttachmentSummary {
 		if name == "" {
 			name = "附件"
 		}
-		out = append(out, AttachmentSummary{Name: name, Mime: a.MimeType})
+		u := strings.TrimSpace(a.URL)
+		if u == "" {
+			u = strings.TrimSpace(a.DownloadURL)
+		}
+		if u == "" && strings.TrimSpace(a.ID) != "" {
+			u = "/api/v1/attachments/" + strings.TrimSpace(a.ID) + "/content"
+		}
+		out = append(out, AttachmentSummary{Name: name, Mime: a.MimeType, URL: u})
 	}
 	return out
 }
 
-// SendMessageSync posts ComposerInput to the active conversation (supporting reply quote and inline edit).
+// SendMessageSync posts ComposerInput to the active conversation with 0ms optimistic
+// local-first rendering (and Outbox failed/retry reconciliation) plus reply quote & inline edit.
 func (m *AppModel) SendMessageSync(ctx context.Context) error {
 	convID := m.ActiveConvID
 	text := strings.TrimSpace(m.ComposerInput.Peek())
@@ -1437,11 +1548,45 @@ func (m *AppModel) SendMessageSync(ctx context.Context) error {
 	editing := m.EditingMessage
 	replyTo := m.ReplyToMessage
 
-	m.post(func() {
-		m.SendBusy = true
-		m.ErrorMessage = ""
-		m.bumpLocked()
-	})
+	var localID, clientMsgID string
+	if editing == nil {
+		now := time.Now().UnixMilli()
+		localID = fmt.Sprintf("local_%d", now)
+		clientMsgID = fmt.Sprintf("cmsg_%d", now)
+		senderID := ""
+		if m.SelfUser != nil {
+			senderID = m.SelfUser.ID
+		}
+		replyID := ""
+		if replyTo != nil {
+			replyID = replyTo.ID
+		}
+		outboxItem := core.OutboxItem{
+			LocalID:     localID,
+			ClientMsgID: clientMsgID,
+			ConvID:      convID,
+			SenderID:    senderID,
+			Body:        text,
+			ReplyToID:   replyID,
+			Status:      core.OutboxSending,
+			CreatedAt:   now,
+		}
+		m.post(func() {
+			m.ComposerInput.Set("")
+			m.ReplyToMessage = nil
+			m.ErrorMessage = ""
+			if m.localStore != nil {
+				m.Messages = m.localStore.EnqueueOutbox(outboxItem)
+			}
+			m.bumpTimelineLocked()
+		})
+	} else {
+		m.post(func() {
+			m.SendBusy = true
+			m.ErrorMessage = ""
+			m.bumpTimelineLocked()
+		})
+	}
 
 	var (
 		msg *protocol.MessageDto
@@ -1450,7 +1595,7 @@ func (m *AppModel) SendMessageSync(ctx context.Context) error {
 	if editing != nil {
 		msg, err = m.activeClient.EditMessage(ctx, convID, editing.ID, text)
 	} else {
-		opts := sdk.SendMessageOptions{BodyText: text}
+		opts := sdk.SendMessageOptions{BodyText: text, ClientMsgID: clientMsgID}
 		if replyTo != nil {
 			opts.ReplyToID = replyTo.ID
 		}
@@ -1459,6 +1604,10 @@ func (m *AppModel) SendMessageSync(ctx context.Context) error {
 	if err != nil {
 		m.post(func() {
 			m.SendBusy = false
+			if localID != "" && m.localStore != nil {
+				m.localStore.MarkOutboxFailed(localID, err.Error())
+				m.Messages = m.localStore.GetMessages(convID)
+			}
 			m.ErrorMessage = "发送失败: " + err.Error()
 			m.bumpLocked()
 		})
@@ -1471,11 +1620,80 @@ func (m *AppModel) SendMessageSync(ctx context.Context) error {
 		m.EditingMessage = nil
 		m.ErrorMessage = ""
 		if msg != nil {
-			m.upsertMessageLocked(*msg)
+			if localID != "" && m.localStore != nil {
+				m.Messages = m.localStore.AckOutbox(localID, *msg)
+			} else {
+				m.upsertMessageLocked(*msg)
+			}
 		}
 		m.bumpLocked()
 	})
 	return nil
+}
+
+// OutboxStatusFor returns the optimistic outbox record if msgID is a local pending/failed item.
+func (m *AppModel) OutboxStatusFor(msgID string) (core.OutboxItem, bool) {
+	if m.localStore == nil || !strings.HasPrefix(msgID, "local_") {
+		return core.OutboxItem{}, false
+	}
+	return m.localStore.FindOutbox(msgID)
+}
+
+// RetryOutboxMessageAsync retries a failed optimistic message in the background.
+func (m *AppModel) RetryOutboxMessageAsync(localID string) {
+	item, ok := m.OutboxStatusFor(localID)
+	if !ok {
+		return
+	}
+	item.Status = core.OutboxSending
+	item.Error = ""
+	if m.localStore != nil {
+		m.Messages = m.localStore.EnqueueOutbox(item)
+		m.bumpTimelineLocked()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
+		defer cancel()
+		opts := sdk.SendMessageOptions{
+			BodyText:    item.Body,
+			ReplyToID:   item.ReplyToID,
+			ClientMsgID: item.ClientMsgID,
+		}
+		msg, err := m.activeClient.SendMessageWithOptions(ctx, item.ConvID, opts)
+		if err != nil {
+			m.post(func() {
+				if m.localStore != nil {
+					m.localStore.MarkOutboxFailed(localID, err.Error())
+					if m.ActiveConvID == item.ConvID {
+						m.Messages = m.localStore.GetMessages(item.ConvID)
+					}
+				}
+				m.bumpTimelineLocked()
+			})
+			return
+		}
+		m.post(func() {
+			if msg != nil && m.localStore != nil {
+				timeline := m.localStore.AckOutbox(localID, *msg)
+				if m.ActiveConvID == item.ConvID {
+					m.Messages = timeline
+				}
+			}
+			m.bumpLocked()
+		})
+	}()
+}
+
+// DiscardOutboxMessage removes a failed optimistic message from the timeline.
+func (m *AppModel) DiscardOutboxMessage(localID string) {
+	if m.localStore == nil {
+		return
+	}
+	convID, timeline := m.localStore.DiscardOutbox(localID)
+	if m.ActiveConvID == convID {
+		m.Messages = timeline
+	}
+	m.bumpTimelineLocked()
 }
 
 // BeginReply selects a message to quote in the next outgoing reply.

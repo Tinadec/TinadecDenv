@@ -6,7 +6,9 @@ import {
   ChevronRight,
   ContactRound,
   House,
+  ImagePlus,
   Inbox,
+  Kanban,
   LogOut,
   Plus,
   Settings,
@@ -99,6 +101,57 @@ function setPresence(status: PresenceStatus): void {
 const homeSpace = computed(() => workspace.spaces.find((s) => s.kind === 'home') ?? null)
 const channelSpaces = computed(() => workspace.spaces.filter((s) => s.kind !== 'home'))
 
+// Discord / Feishu style right-click channel context menu (including direct Channel Icon upload)
+const channelMenuSpaceId = ref<string | null>(null)
+const channelMenuPos = ref<{ left: string; top: string }>({ left: '72px', top: '80px' })
+const channelMenuRef = ref<HTMLElement | null>(null)
+const channelAvatarInputRef = ref<HTMLInputElement | null>(null)
+const channelAvatarTargetId = ref<string | null>(null)
+
+const channelMenuSpace = computed(() =>
+  channelMenuSpaceId.value
+    ? channelSpaces.value.find((s) => s.id === channelMenuSpaceId.value) ?? null
+    : null,
+)
+
+function openChannelContextMenu(event: MouseEvent, spaceId: string): void {
+  event.preventDefault()
+  closeUserMenu(false)
+  const menuW = 200
+  const menuH = 170
+  const left = Math.max(8, Math.min(event.clientX, window.innerWidth - menuW - 8))
+  const top = Math.max(8, Math.min(event.clientY, window.innerHeight - menuH - 8))
+  channelMenuPos.value = { left: `${Math.round(left)}px`, top: `${Math.round(top)}px` }
+  channelMenuSpaceId.value = spaceId
+}
+
+function closeChannelMenu(): void {
+  channelMenuSpaceId.value = null
+}
+
+function triggerChannelAvatarUpload(spaceId: string): void {
+  closeChannelMenu()
+  if (workspace.activeSpaceId !== spaceId) {
+    workspace.selectSpace(spaceId)
+  }
+  channelAvatarTargetId.value = spaceId
+  channelAvatarInputRef.value?.click()
+}
+
+async function handleRailChannelAvatarSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  if (!file) return
+  try {
+    await workspace.uploadActiveChannelIcon(file, file.type)
+  } catch {
+    // Error handled in workspace store.
+  } finally {
+    channelAvatarTargetId.value = null
+  }
+}
+
 function spaceBadge(spaceId: string) {
   return spaceUnreadSummary(workspace.conversations, spaceId)
 }
@@ -175,8 +228,11 @@ function openJoinChannel(): void {
 
 // ---- Global listeners for dismiss ----
 function onPointerDownOutside(event: PointerEvent): void {
-  if (!userMenuOpen.value) return
   const target = event.target as Node | null
+  if (channelMenuSpaceId.value && (!target || !channelMenuRef.value?.contains(target))) {
+    closeChannelMenu()
+  }
+  if (!userMenuOpen.value) return
   if (!target) return
   if (userMenuTriggerRef.value?.contains(target) || userMenuPopoverRef.value?.contains(target)) {
     return
@@ -271,6 +327,7 @@ onBeforeUnmount(() => {
           :title="space.lastError ? `${space.name} (${space.lastError})` : space.name"
           :aria-label="space.name"
           @click="workspace.selectSpace(space.id)"
+          @contextmenu="openChannelContextMenu($event, space.id)"
         >
           <span class="rail-active-pill" aria-hidden="true" />
           <DenvAvatar
@@ -465,6 +522,64 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </Transition>
+    </Teleport>
+
+    <input
+      ref="channelAvatarInputRef"
+      type="file"
+      accept="image/png,image/jpeg,image/webp,image/gif"
+      style="display: none"
+      data-testid="rail-channel-avatar-input"
+      @change="handleRailChannelAvatarSelected"
+    />
+
+    <!-- Discord/Feishu Right-Click Channel Context Menu -->
+    <Teleport to="body">
+      <div
+        v-if="channelMenuSpace"
+        ref="channelMenuRef"
+        class="rail-channel-context-menu"
+        :style="channelMenuPos"
+        role="menu"
+        data-testid="rail-channel-context-menu"
+        @click.stop
+      >
+        <div class="rail-ctx-header">{{ channelMenuSpace.name }}</div>
+        <button
+          type="button"
+          role="menuitem"
+          class="user-menu-row"
+          data-testid="rail-ctx-change-avatar"
+          @click="triggerChannelAvatarUpload(channelMenuSpace.id)"
+        >
+          <span class="user-menu-row-left">
+            <ImagePlus class="ui-icon-sm" aria-hidden="true" />
+            <span>{{ copy('更换频道图标', 'Change channel icon') }}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="user-menu-row"
+          @click="workspace.selectSpace(channelMenuSpace.id); workspace.openChannelBoard(); closeChannelMenu()"
+        >
+          <span class="user-menu-row-left">
+            <Kanban class="ui-icon-sm" aria-hidden="true" />
+            <span>{{ copy('打开频道看板', 'Open channel board') }}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="user-menu-row"
+          @click="workspace.selectSpace(channelMenuSpace.id); workspace.openContactsHub(); closeChannelMenu()"
+        >
+          <span class="user-menu-row-left">
+            <ContactRound class="ui-icon-sm" aria-hidden="true" />
+            <span>{{ copy('频道成员与设置', 'Members & settings') }}</span>
+          </span>
+        </button>
+      </div>
     </Teleport>
   </nav>
 </template>
@@ -907,5 +1022,33 @@ onBeforeUnmount(() => {
 .rail-pop-leave-to {
   opacity: 0;
   transform: scale(0.96) translateY(4px);
+}
+
+.rail-channel-context-menu {
+  position: fixed;
+  z-index: 950;
+  width: 204px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, var(--border-card));
+  background: color-mix(in srgb, var(--bg-overlay, #ffffff) 97%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-panel, 0 10px 30px rgba(0, 0, 0, 0.2));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rail-ctx-header {
+  padding: 5px 8px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-card);
+  margin-bottom: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

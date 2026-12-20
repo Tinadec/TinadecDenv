@@ -11,12 +11,15 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  AlertCircle,
   Bot,
   Check,
+  Clock,
   Copy,
   CornerUpRight,
   FileText,
   Hash,
+  ListTodo,
   MessageSquarePlus,
   Monitor,
   Pencil,
@@ -25,6 +28,7 @@ import {
   PinOff,
   Plus,
   Quote,
+  RotateCcw,
   SmilePlus,
   Trash2,
   Video,
@@ -82,6 +86,9 @@ const props = withDefaults(defineProps<{
   canDelete?: boolean
   canPin?: boolean
   canReact?: boolean
+  canCreateTask?: boolean
+  deliveryStatus?: 'sending' | 'sent' | 'failed'
+  deliveryError?: string
   searchQuery?: string
   highlighted?: boolean
   animateEnter?: boolean
@@ -108,6 +115,9 @@ const props = withDefaults(defineProps<{
   canDelete: true,
   canPin: true,
   canReact: true,
+  canCreateTask: true,
+  deliveryStatus: 'sent',
+  deliveryError: '',
   searchQuery: '',
   highlighted: false,
   animateEnter: true,
@@ -126,6 +136,9 @@ const emit = defineEmits<{
   'edit-save': [payload: { message: MessageDto; body: string }]
   'edit-cancel': [message: MessageDto]
   delete: [message: MessageDto]
+  'create-task': [message: MessageDto]
+  retry: [message: MessageDto]
+  discard: [message: MessageDto]
   'jump-to-quote': [messageId: string]
   'open-media': [payload: {
     attachment: ChatMessageAttachment
@@ -145,6 +158,34 @@ const reactionPickerOpen = ref(false)
 const reactionTriggerRef = ref<HTMLButtonElement | null>(null)
 const reactionAddBtnRef = ref<HTMLButtonElement | null>(null)
 const reactionPlacement = ref<DropdownPlacement>({ position: 'fixed', left: '0px' })
+
+// Plan A Feishu/Slack/Discord right-click context menu
+const QUICK_BAR_EMOJIS = ['👍', '❤️', '🚀'] as const
+const CONTEXT_MENU_EMOJIS = ['👍', '❤️', '😂', '🎉', '🚀', '👀'] as const
+const contextMenuOpen = ref(false)
+const contextMenuPos = ref<{ left: string; top: string }>({ left: '0px', top: '0px' })
+const contextMenuRef = ref<HTMLElement | null>(null)
+
+function openContextMenu(event: MouseEvent): void {
+  if (!showQuickActions.value) return
+  event.preventDefault()
+  reactionPickerOpen.value = false
+  const menuW = 212
+  const menuH = 292
+  const left = Math.max(8, Math.min(event.clientX, window.innerWidth - menuW - 8))
+  const top = Math.max(8, Math.min(event.clientY, window.innerHeight - menuH - 8))
+  contextMenuPos.value = { left: `${Math.round(left)}px`, top: `${Math.round(top)}px` }
+  contextMenuOpen.value = true
+}
+
+function closeContextMenu(): void {
+  contextMenuOpen.value = false
+}
+
+function runContextAction(fn: () => void): void {
+  contextMenuOpen.value = false
+  fn()
+}
 
 const localEditing = ref(false)
 const editDraft = ref('')
@@ -380,8 +421,11 @@ function onSelectReaction(emoji: string): void {
 }
 
 function handleDocumentClick(event: MouseEvent): void {
-  if (!reactionPickerOpen.value) return
   const target = event.target as HTMLElement | null
+  if (contextMenuOpen.value && (!target || !contextMenuRef.value?.contains(target))) {
+    contextMenuOpen.value = false
+  }
+  if (!reactionPickerOpen.value) return
   if (!target) return
   if (
     target.closest('.denv-emoji-portal')
@@ -391,6 +435,12 @@ function handleDocumentClick(event: MouseEvent): void {
     return
   }
   reactionPickerOpen.value = false
+}
+
+function handleDocumentKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && contextMenuOpen.value) {
+    contextMenuOpen.value = false
+  }
 }
 
 async function copyMessageBody(): Promise<void> {
@@ -425,10 +475,12 @@ async function copyMessageBody(): Promise<void> {
 
 onMounted(() => {
   document.addEventListener('click', handleDocumentClick)
+  document.addEventListener('keydown', handleDocumentKeydown)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', handleDocumentClick)
+  document.removeEventListener('keydown', handleDocumentKeydown)
   if (copyTimer) clearTimeout(copyTimer)
 })
 </script>
@@ -461,6 +513,7 @@ onBeforeUnmount(() => {
     :data-align="align"
     :data-pinned="pinned ? 'true' : 'false'"
     :data-highlighted="highlighted ? 'true' : 'false'"
+    @contextmenu="openContextMenu"
   >
     <!-- System divider / notice -->
     <template v-if="isSystem">
@@ -511,6 +564,40 @@ onBeforeUnmount(() => {
           </span>
           <span v-if="isTopicRootAnchor" class="msg-anchor-badge">
             {{ isZh ? '话题主消息' : 'Topic root' }}
+          </span>
+          <span
+            v-if="deliveryStatus === 'sending'"
+            class="msg-delivery-pill is-sending"
+            data-testid="msg-delivery-sending"
+          >
+            <Clock :size="10" aria-hidden="true" />
+            <span>{{ isZh ? '发送中…' : 'Sending…' }}</span>
+          </span>
+          <span
+            v-else-if="deliveryStatus === 'failed'"
+            class="msg-delivery-pill is-failed"
+            :title="deliveryError || (isZh ? '发送失败' : 'Failed to send')"
+            data-testid="msg-delivery-failed"
+          >
+            <AlertCircle :size="10" aria-hidden="true" />
+            <span>{{ isZh ? '发送失败' : 'Failed' }}</span>
+            <button
+              type="button"
+              class="msg-delivery-inline-btn"
+              data-testid="msg-delivery-retry-btn"
+              @click.stop="emit('retry', message)"
+            >
+              <RotateCcw :size="10" aria-hidden="true" />
+              <span>{{ isZh ? '重试' : 'Retry' }}</span>
+            </button>
+            <button
+              type="button"
+              class="msg-delivery-inline-btn is-discard"
+              data-testid="msg-delivery-discard-btn"
+              @click.stop="emit('discard', message)"
+            >
+              <X :size="10" aria-hidden="true" />
+            </button>
           </span>
         </header>
 
@@ -804,28 +891,41 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- Hover quick-action toolbar -->
+      <!-- Hover quick-action toolbar (Feishu / Slack / Discord floating pill) -->
       <div
         v-if="showQuickActions"
         class="msg-quick-actions"
-        :class="{ 'is-picker-open': reactionPickerOpen }"
+        :class="{ 'is-picker-open': reactionPickerOpen || contextMenuOpen }"
         role="toolbar"
         :aria-label="isZh ? '消息操作' : 'Message actions'"
         data-testid="msg-quick-actions"
       >
-        <button
-          v-if="showReactAction"
-          ref="reactionTriggerRef"
-          type="button"
-          class="msg-action-btn"
-          :class="{ 'is-active': reactionPickerOpen }"
-          :title="isZh ? '表情回应' : 'React'"
-          :aria-label="isZh ? '表情回应' : 'React'"
-          data-testid="msg-action-react"
-          @click.stop="toggleReactionPicker(reactionTriggerRef)"
-        >
-          <SmilePlus :size="13" aria-hidden="true" />
-        </button>
+        <template v-if="showReactAction">
+          <button
+            v-for="emoji in QUICK_BAR_EMOJIS"
+            :key="emoji"
+            type="button"
+            class="msg-action-btn msg-action-emoji-btn"
+            :title="isZh ? `快速回应 ${emoji}` : `React ${emoji}`"
+            :aria-label="isZh ? `快速回应 ${emoji}` : `React ${emoji}`"
+            @click.stop="emit('react', { message, emoji })"
+          >
+            <span>{{ emoji }}</span>
+          </button>
+          <button
+            ref="reactionTriggerRef"
+            type="button"
+            class="msg-action-btn"
+            :class="{ 'is-active': reactionPickerOpen }"
+            :title="isZh ? '更多表情' : 'More reactions'"
+            :aria-label="isZh ? '更多表情' : 'More reactions'"
+            data-testid="msg-action-react"
+            @click.stop="toggleReactionPicker(reactionTriggerRef)"
+          >
+            <SmilePlus :size="13" aria-hidden="true" />
+          </button>
+          <span class="msg-action-sep" aria-hidden="true" />
+        </template>
 
         <button
           v-if="canReplyInTopic"
@@ -836,7 +936,7 @@ onBeforeUnmount(() => {
           @click.stop="emit('reply-in-topic', message)"
         >
           <MessageSquarePlus :size="13" aria-hidden="true" />
-          <span class="msg-action-label">{{ isZh ? '话题回复' : 'Topic' }}</span>
+          <span class="msg-action-label">{{ isZh ? '话题' : 'Thread' }}</span>
         </button>
 
         <button
@@ -848,6 +948,18 @@ onBeforeUnmount(() => {
           @click.stop="emitQuote"
         >
           <Quote :size="13" aria-hidden="true" />
+        </button>
+
+        <button
+          v-if="canCreateTask && !inTopicPanel"
+          type="button"
+          class="msg-action-btn"
+          :title="isZh ? '转为看板任务' : 'Turn into task'"
+          :aria-label="isZh ? '转为看板任务' : 'Turn into task'"
+          data-testid="msg-action-create-task"
+          @click.stop="emit('create-task', message)"
+        >
+          <ListTodo :size="13" aria-hidden="true" />
         </button>
 
         <button
@@ -901,6 +1013,95 @@ onBeforeUnmount(() => {
           <Trash2 :size="13" aria-hidden="true" />
         </button>
       </div>
+
+      <!-- Right-click Context Menu (Feishu / Discord / Slack) -->
+      <Teleport to="body">
+        <div
+          v-if="contextMenuOpen"
+          ref="contextMenuRef"
+          class="msg-context-menu"
+          :style="contextMenuPos"
+          role="menu"
+          data-testid="msg-context-menu"
+          @click.stop
+        >
+          <div v-if="showReactAction" class="msg-ctx-emoji-row">
+            <button
+              v-for="emoji in CONTEXT_MENU_EMOJIS"
+              :key="emoji"
+              type="button"
+              class="msg-ctx-emoji-btn"
+              @click="runContextAction(() => emit('react', { message, emoji }))"
+            >
+              {{ emoji }}
+            </button>
+          </div>
+          <div v-if="showReactAction" class="msg-ctx-sep" />
+          <button type="button" role="menuitem" class="msg-ctx-item" @click="runContextAction(emitQuote)">
+            <Quote :size="13" aria-hidden="true" />
+            <span>{{ isZh ? '引用回复' : 'Quote reply' }}</span>
+          </button>
+          <button
+            v-if="canReplyInTopic"
+            type="button"
+            role="menuitem"
+            class="msg-ctx-item"
+            @click="runContextAction(() => emit('reply-in-topic', message))"
+          >
+            <MessageSquarePlus :size="13" aria-hidden="true" />
+            <span>{{ isZh ? '在话题中回复' : 'Reply in thread' }}</span>
+          </button>
+          <button
+            v-if="canCreateTask && !inTopicPanel"
+            type="button"
+            role="menuitem"
+            class="msg-ctx-item"
+            data-testid="msg-ctx-create-task"
+            @click="runContextAction(() => emit('create-task', message))"
+          >
+            <ListTodo :size="13" aria-hidden="true" />
+            <span>{{ isZh ? '转为看板任务' : 'Turn into task' }}</span>
+          </button>
+          <button type="button" role="menuitem" class="msg-ctx-item" @click="runContextAction(() => { void copyMessageBody() })">
+            <Copy :size="13" aria-hidden="true" />
+            <span>{{ isZh ? '复制文本' : 'Copy text' }}</span>
+          </button>
+          <button
+            v-if="showPinAction"
+            type="button"
+            role="menuitem"
+            class="msg-ctx-item"
+            @click="runContextAction(() => emit('toggle-pin', message))"
+          >
+            <PinOff v-if="pinned" :size="13" aria-hidden="true" />
+            <Pin v-else :size="13" aria-hidden="true" />
+            <span>{{ pinned ? (isZh ? '取消置顶' : 'Unpin message') : (isZh ? '置顶消息' : 'Pin message') }}</span>
+          </button>
+          <template v-if="showEditAction || showDeleteAction">
+            <div class="msg-ctx-sep" />
+            <button
+              v-if="showEditAction"
+              type="button"
+              role="menuitem"
+              class="msg-ctx-item"
+              @click="runContextAction(beginEdit)"
+            >
+              <Pencil :size="13" aria-hidden="true" />
+              <span>{{ isZh ? '编辑消息' : 'Edit message' }}</span>
+            </button>
+            <button
+              v-if="showDeleteAction"
+              type="button"
+              role="menuitem"
+              class="msg-ctx-item is-danger"
+              @click="runContextAction(() => emit('delete', message))"
+            >
+              <Trash2 :size="13" aria-hidden="true" />
+              <span>{{ isZh ? '撤回 / 删除' : 'Delete / Recall' }}</span>
+            </button>
+          </template>
+        </div>
+      </Teleport>
 
       <DenvEmojiPicker
         :open="reactionPickerOpen"
@@ -1801,6 +2002,141 @@ onBeforeUnmount(() => {
 
 .msg-action-label {
   font-weight: 500;
+}
+
+.msg-action-emoji-btn {
+  padding: 0 4px;
+  font-size: 13px;
+}
+
+.msg-action-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--border-card, var(--border-muted));
+  flex-shrink: 0;
+}
+
+.msg-delivery-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.msg-delivery-pill.is-sending {
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--surface-raised) 80%, transparent);
+}
+
+.msg-delivery-pill.is-failed {
+  color: var(--accent-danger, #cf222e);
+  background: color-mix(in srgb, var(--accent-danger, #cf222e) 11%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-danger, #cf222e) 28%, transparent);
+}
+
+.msg-delivery-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  height: 15px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.msg-delivery-inline-btn:hover {
+  background: color-mix(in srgb, var(--accent-danger, #cf222e) 16%, transparent);
+}
+
+/* ── Right-click Context Menu ── */
+.msg-context-menu {
+  position: fixed;
+  z-index: 950;
+  width: 212px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, var(--border-card));
+  background: color-mix(in srgb, var(--bg-overlay, #ffffff) 97%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-panel, 0 10px 30px rgba(0, 0, 0, 0.2));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.msg-ctx-emoji-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 3px 4px;
+  gap: 2px;
+}
+
+.msg-ctx-emoji-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 14px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 110ms ease, transform 110ms ease;
+}
+
+.msg-ctx-emoji-btn:hover {
+  background: var(--surface-hover, var(--surface-raised));
+  transform: scale(1.1);
+}
+
+.msg-ctx-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--border-card, var(--border-muted));
+}
+
+.msg-ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.msg-ctx-item:hover {
+  background: var(--surface-hover, var(--surface-raised));
+}
+
+.msg-ctx-item.is-danger {
+  color: var(--accent-danger, #cf222e);
+}
+
+.msg-ctx-item.is-danger:hover {
+  background: color-mix(in srgb, var(--accent-danger, #cf222e) 12%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {

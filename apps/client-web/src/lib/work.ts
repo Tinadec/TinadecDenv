@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import type {
+  CreateWorkItemRequest,
   PatchWorkItemRequest,
   ScmWorkLinkDto,
   WorkItemDependencyDto,
@@ -96,6 +97,25 @@ export async function patchWorkItem(id: string, patch: PatchWorkItemRequest): Pr
     workItems.value[index] = previous
     workError.value = describe(err)
     recordError('work_patch_failed', workError.value)
+  }
+}
+
+export async function createWorkItem(req: CreateWorkItemRequest): Promise<WorkItemDto | null> {
+  if (!channelBearer.value) {
+    workError.value = null
+    return null
+  }
+  try {
+    const created = await adapter.rest.call<WorkItemDto, CreateWorkItemRequest>('WorkItemsCreate', {
+      body: req,
+    })
+    workItems.value = [created, ...workItems.value.filter((i) => i.id !== created.id)]
+    workError.value = null
+    return created
+  } catch (err: unknown) {
+    workError.value = describe(err)
+    recordError('work_create_failed', workError.value)
+    return null
   }
 }
 

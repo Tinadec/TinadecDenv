@@ -61,7 +61,8 @@ import {
   showTopBarServerAdminBadge,
   unsnoozeServerUpdate,
 } from '../lib/updateReminder'
-import { workItems } from '../lib/work'
+import { outboxPending } from '../lib/outbox'
+import { createWorkItem, workItems } from '../lib/work'
 import { useWorkspaceStore } from '../stores/workspace'
 import {
   DenvAvatar,
@@ -722,6 +723,67 @@ function onEditCancel(): void {
 
 function onDeleteMessage(message: MessageDto): void {
   workspace.deleteMessage(message.id)
+}
+
+const deliveryStatusByMsgId = computed<Record<string, { status: 'sending' | 'failed'; error?: string }>>(() => {
+  const map: Record<string, { status: 'sending' | 'failed'; error?: string }> = {}
+  const convId = workspace.activeConvId
+  for (const item of outboxPending.value) {
+    if (convId && item.conversation_id !== convId) continue
+    if (item.status === 'pending' || item.status === 'sending' || item.status === 'retry_wait') {
+      map[item.local_id] = { status: 'sending' }
+      map[item.client_msg_id] = { status: 'sending' }
+    } else if (item.status === 'permanent_failed') {
+      map[item.local_id] = { status: 'failed', error: item.last_error }
+      map[item.client_msg_id] = { status: 'failed', error: item.last_error }
+    }
+  }
+  for (const failed of workspace.failedActiveMessages) {
+    map[failed.messageId] = { status: 'failed', error: failed.error }
+  }
+  return map
+})
+
+const firstUnreadMessageId = computed<string | null>(() => {
+  const conv = workspace.activeConversation
+  if (!conv) return null
+  const readSeq = conv.read_seq ?? 0
+  if (readSeq <= 0 || (conv.last_seq ?? 0) <= readSeq) return null
+  const hit = workspace.activeMessages.find((m) => (m.seq ?? 0) > readSeq && m.sender_id !== workspace.selfUserId)
+  return hit?.id ?? null
+})
+
+const taskCreatedToast = ref<{ id: string; title: string } | null>(null)
+let taskCreatedTimer: ReturnType<typeof setTimeout> | null = null
+
+async function onCreateTaskFromMessage(message: MessageDto): Promise<void> {
+  const raw = (message.body_text ?? '').trim()
+  if (!raw || !workspace.activeConvId) return
+  const firstLine = raw.split(/\r?\n/)[0]?.trim() || raw
+  const title = firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine
+  const created = await createWorkItem({
+    title,
+    description_md: raw,
+    status: 'todo',
+    priority: 'medium',
+    source_conversation_id: workspace.activeConvId,
+    source_message_ids: [message.id],
+  })
+  if (created) {
+    taskCreatedToast.value = { id: created.id, title: created.title }
+    if (taskCreatedTimer) clearTimeout(taskCreatedTimer)
+    taskCreatedTimer = setTimeout(() => {
+      taskCreatedToast.value = null
+    }, 4500)
+  }
+}
+
+function onRetryInlineMessage(message: MessageDto): void {
+  workspace.retryFailedMessage(message.id)
+}
+
+function onDiscardInlineMessage(message: MessageDto): void {
+  workspace.discardFailedMessage(message.id)
 }
 
 function onJumpToMessage(messageId: string): void {
@@ -1435,6 +1497,8 @@ function handleFocusTopicTitle(title: string): void {
               :reactions-by-msg-id="workspace.reactionsByMsgId"
               :pinned-message-ids="workspace.pinnedMessageIds"
               :editing-message-id="workspace.editingMessageId"
+              :delivery-status-by-msg-id="deliveryStatusByMsgId"
+              :first-unread-message-id="firstUnreadMessageId"
               :search-query="activeSearchQuery"
               :highlight-message-id="activeHighlightMessageId"
               :active-topic-id="workspace.threadRootId"
@@ -1459,6 +1523,9 @@ function handleFocusTopicTitle(title: string): void {
               @edit-save="onEditSave"
               @edit-cancel="onEditCancel"
               @delete="onDeleteMessage"
+              @create-task="onCreateTaskFromMessage"
+              @retry="onRetryInlineMessage"
+              @discard="onDiscardInlineMessage"
               @jump-to-message="onJumpToMessage"
               @join-call="handleCallCardJoin"
               @open-meeting-note="handleCallCardOpenNote"
@@ -1530,6 +1597,33 @@ function handleFocusTopicTitle(title: string): void {
         </div>
 
         <!-- Live Typing Indicator Strip -->
+        <div
+          v-if="taskCreatedToast"
+          class="task-created-toast"
+          data-testid="task-created-toast"
+          role="status"
+        >
+          <Kanban :size="14" aria-hidden="true" />
+          <span class="task-created-toast-text">
+            {{ isZh ? `已转为看板任务：${taskCreatedToast.title}` : `Task created: ${taskCreatedToast.title}` }}
+          </span>
+          <button
+            type="button"
+            class="task-created-toast-btn"
+            @click="shell.setChannelStageMode('board'); taskCreatedToast = null"
+          >
+            {{ isZh ? '查看看板' : 'Open Board' }}
+          </button>
+          <button
+            type="button"
+            class="task-created-toast-close"
+            :aria-label="isZh ? '关闭提示' : 'Dismiss'"
+            @click="taskCreatedToast = null"
+          >
+            <X :size="12" aria-hidden="true" />
+          </button>
+        </div>
+
         <div
           v-if="typingBannerText"
           class="typing-indicator-bar"
@@ -2659,5 +2753,62 @@ function handleFocusTopicTitle(title: string): void {
     padding: 0 8px;
     font-size: 11.5px;
   }
+}
+
+.task-created-toast {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 14px 6px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-default, var(--border-card));
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.task-created-toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-created-toast-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default, var(--border-card));
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.task-created-toast-btn:hover {
+  background: var(--surface-hover);
+}
+
+.task-created-toast-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.task-created-toast-close:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
 }
 </style>

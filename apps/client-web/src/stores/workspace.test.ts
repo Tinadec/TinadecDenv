@@ -247,7 +247,7 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(workItems.value).toEqual([])
   })
 
-  it('defaults group conversations to compact and DM conversations to bubble with per-kind overrides', () => {
+  it('defaults both group and DM conversations to Plan A compact with per-kind overrides', () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
     expect(store.activeConversationStyleKind).toBe('group')
@@ -255,10 +255,10 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
 
     store.selectConversation('cnv_dm_1')
     expect(store.activeConversationStyleKind).toBe('dm')
-    expect(store.chatStyle).toBe('bubble')
+    expect(store.chatStyle).toBe('compact')
 
     store.toggleChatStyle()
-    expect(store.chatStyle).toBe('compact')
+    expect(store.chatStyle).toBe('bubble')
 
     store.selectConversation('cnv_group_1')
     expect(store.chatStyle).toBe('compact')
@@ -266,27 +266,27 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(store.chatStyle).toBe('bubble')
   })
 
-  it('defaults detailViewMode to focus, switches Focus <-> Drawer live, persists pref, and supports mirrored replies', async () => {
+  it('defaults detailViewMode to drawer, switches Drawer <-> Focus live, persists pref, and supports mirrored replies', async () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
     const { prefs } = usePrefs()
-    expect(prefs.value.detailViewMode).toBe('focus')
+    expect(prefs.value.detailViewMode).toBe('drawer')
 
     await store.openThread('msg_2')
-    expect(store.isTopicFocusMode).toBe(true)
-    expect(store.isTopicDrawerOpen).toBe(false)
-
-    store.dockTopicToDrawer()
-    await nextTick()
     expect(store.isTopicDrawerOpen).toBe(true)
     expect(store.isTopicFocusMode).toBe(false)
-    expect(prefs.value.detailViewMode).toBe('drawer')
 
     store.expandTopicToFocus()
     await nextTick()
     expect(store.isTopicFocusMode).toBe(true)
     expect(store.isTopicDrawerOpen).toBe(false)
     expect(prefs.value.detailViewMode).toBe('focus')
+
+    store.dockTopicToDrawer()
+    await nextTick()
+    expect(store.isTopicDrawerOpen).toBe(true)
+    expect(store.isTopicFocusMode).toBe(false)
+    expect(prefs.value.detailViewMode).toBe('drawer')
 
     const beforeMainCount = store.activeMessages.length
     store.sendThreadReply('msg_2', '同步到主对话的结论', { alsoSendToMain: true })
@@ -298,7 +298,7 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(store.mirroredTopicRefs[mirroredMsg.id]?.rootMessageId).toBe('msg_2')
   })
 
-  it('starts a new titled topic following detailViewMode (focus by default, drawer when configured)', () => {
+  it('starts a new titled topic following detailViewMode (drawer by default, focus when configured)', () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
     const { setPref } = usePrefs()
@@ -306,15 +306,15 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(created).not.toBeNull()
     expect(store.threadRootId).toBe(created!.id)
     expect(store.activeTopicTitle).toBe('发布检查清单')
-    expect(store.isTopicFocusMode).toBe(true)
-
-    setPref('detailViewMode', 'drawer')
-    const second = store.startNewTopic('侧边分栏话题', '在右侧并排分栏打开')
-    expect(second).not.toBeNull()
     expect(store.isTopicDrawerOpen).toBe(true)
+
+    setPref('detailViewMode', 'focus')
+    const second = store.startNewTopic('全屏专注话题', '在主区打开')
+    expect(second).not.toBeNull()
+    expect(store.isTopicFocusMode).toBe(true)
   })
 
-  it('opens Work Item detail in Focus Layer by default, toggles to Split Drawer with persistence, and preserves scroll/return view', async () => {
+  it('opens Work Item detail in Drawer by default, toggles to Focus Layer with persistence, and preserves scroll/return view', async () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
     const { prefs } = usePrefs()
@@ -323,20 +323,20 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(store.getSavedChatScrollTop('cnv_group_1')).toBe(420)
 
     store.openWorkItemDetail('wrk_test_1')
-    expect(store.isWorkItemFocusMode).toBe(true)
-    expect(store.isWorkItemDrawerOpen).toBe(false)
+    expect(store.isWorkItemDrawerOpen).toBe(true)
+    expect(store.isWorkItemFocusMode).toBe(false)
     expect(store.activeWorkItem?.id).toBe('wrk_test_1')
+
+    store.expandWorkItemToFocus()
+    await nextTick()
+    expect(store.isWorkItemFocusMode).toBe(true)
     expect(store.hasActiveFocusLayer).toBe(true)
+    expect(prefs.value.detailViewMode).toBe('focus')
 
     store.dockWorkItemToDrawer()
     await nextTick()
     expect(store.isWorkItemDrawerOpen).toBe(true)
     expect(prefs.value.detailViewMode).toBe('drawer')
-
-    store.expandWorkItemToFocus()
-    await nextTick()
-    expect(store.isWorkItemFocusMode).toBe(true)
-    expect(prefs.value.detailViewMode).toBe('focus')
 
     store.closeWorkItemDetail()
     expect(store.isWorkItemFocusMode).toBe(false)
