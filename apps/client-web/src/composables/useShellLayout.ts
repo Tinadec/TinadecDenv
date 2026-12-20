@@ -196,12 +196,19 @@ const rightWidth = ref<number>(initialLayout.rightWidth)
 const isResizing = ref<boolean>(false)
 const viewportWidth = ref<number>(readViewportWidth())
 
+export type MobileShellTab = 'messages' | 'board' | 'contacts' | 'me'
+export type ChannelStageMode = 'chat' | 'board'
+
 const quickSwitcherOpen = ref<boolean>(false)
 const inChatSearchOpen = ref<boolean>(false)
 const inChatSearchQuery = ref<string>('')
 const convMenuOpenId = ref<string | null>(null)
 const userMenuOpen = ref<boolean>(false)
 const activeDialogCount = ref<number>(0)
+const mobileTab = ref<MobileShellTab>('messages')
+const mobileChatEntered = ref<boolean>(false)
+const mobileChannelSheetOpen = ref<boolean>(false)
+const channelStageMode = ref<ChannelStageMode>('chat')
 
 let resizeListenerBound = false
 
@@ -399,12 +406,41 @@ export function useShellLayout() {
     }
   }
 
+  function selectMobileTab(tab: MobileShellTab): void {
+    mobileTab.value = tab
+    mobileChatEntered.value = false
+    mobileChannelSheetOpen.value = false
+  }
+
+  function enterMobileChat(): void {
+    mobileTab.value = 'messages'
+    mobileChatEntered.value = true
+    mobileChannelSheetOpen.value = false
+  }
+
+  function exitMobileChat(): void {
+    mobileChatEntered.value = false
+  }
+
+  function openMobileChannelSheet(): void {
+    mobileChannelSheetOpen.value = true
+  }
+
+  function closeMobileChannelSheet(): void {
+    mobileChannelSheetOpen.value = false
+  }
+
+  function setChannelStageMode(mode: ChannelStageMode): void {
+    channelStageMode.value = mode
+  }
+
   const hasOpenOverlay = computed(
     () =>
       quickSwitcherOpen.value ||
       activeDialogCount.value > 0 ||
       convMenuOpenId.value !== null ||
-      userMenuOpen.value,
+      userMenuOpen.value ||
+      mobileChannelSheetOpen.value,
   )
 
   return {
@@ -424,6 +460,10 @@ export function useShellLayout() {
     convMenuOpenId,
     userMenuOpen,
     activeDialogCount,
+    mobileTab,
+    mobileChatEntered,
+    mobileChannelSheetOpen,
+    channelStageMode,
     hasOpenOverlay,
     toggleLeftPanel,
     toggleRightPanel,
@@ -440,5 +480,11 @@ export function useShellLayout() {
     openInChatSearch,
     closeInChatSearch,
     toggleInChatSearch,
+    selectMobileTab,
+    enterMobileChat,
+    exitMobileChat,
+    openMobileChannelSheet,
+    closeMobileChannelSheet,
+    setChannelStageMode,
   }
 }

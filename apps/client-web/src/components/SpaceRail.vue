@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import {
   Check,
   ChevronRight,
+  ContactRound,
   House,
   Inbox,
   LogOut,
@@ -220,6 +221,19 @@ onBeforeUnmount(() => {
         >
           {{ unreadCount > 99 ? '99+' : unreadCount }}
         </span>
+      </button>
+
+      <button
+        type="button"
+        class="rail-button rail-space-btn ui-pressable"
+        data-testid="space-contacts"
+        :aria-current="workspace.mainView === 'members'"
+        :title="copy('通讯录与 AI 伙伴', 'Contacts & AI Companions')"
+        :aria-label="copy('通讯录与 AI 伙伴', 'Contacts & AI Companions')"
+        @click="workspace.openContactsHub"
+      >
+        <span class="rail-active-pill" aria-hidden="true" />
+        <ContactRound class="rail-icon" />
       </button>
 
       <button

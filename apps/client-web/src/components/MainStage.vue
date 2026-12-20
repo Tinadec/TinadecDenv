@@ -3,12 +3,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
+  ArrowLeft,
   Bell,
   BellOff,
   ChevronDown,
   ChevronUp,
   Clock,
   Hash,
+  Kanban,
   Lock,
   MessageSquare,
   MessageSquarePlus,
@@ -78,6 +80,7 @@ import {
 import ActionInboxView from './ActionInboxView.vue'
 import AutomationNodesView from './AutomationNodesView.vue'
 import CanvasWorkspaceView from './CanvasWorkspaceView.vue'
+import ChannelAgentBoard from './ChannelAgentBoard.vue'
 import ChannelMembersView from './ChannelMembersView.vue'
 import CompanionStreamBanner from './CompanionStreamBanner.vue'
 import ComposerDispatchCapsule, { type DirectDispatchSelection } from './ComposerDispatchCapsule.vue'
@@ -87,7 +90,11 @@ import AgentDispatchStatus from './AgentDispatchStatus.vue'
 import WorkCenterView from './WorkCenterView.vue'
 import WorkItemDetailPanel from './WorkItemDetailPanel.vue'
 import WorkThreadLivePanel from './WorkThreadLivePanel.vue'
-import { createConversationWorkThread } from '../lib/workThreads'
+import {
+  allWorkThreads,
+  createConversationWorkThread,
+  interactionGates,
+} from '../lib/workThreads'
 
 const emit = defineEmits<{
   (event: 'open-invite'): void
@@ -127,6 +134,37 @@ const composerRef = ref<InstanceType<typeof DenvComposer> | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
 
 const isZh = computed(() => locale.value.startsWith('zh'))
+
+const activeChannelBoardBadgeCount = computed(() => {
+  const convId = workspace.activeConvId
+  const runningThreads = allWorkThreads.value.filter(
+    (t) =>
+      !t.archived &&
+      (t.status === 'running' || t.status === 'active' || t.status === 'awaiting_gate') &&
+      (!convId || t.parent_conversation_id === convId),
+  ).length
+  const pendingReviewGates = interactionGates.value.filter(
+    (g) => g.decision === 'pending' && (!convId || g.conversation_id === convId),
+  ).length
+  return runningThreads + pendingReviewGates
+})
+
+watch(
+  () => workspace.activeConvId,
+  () => {
+    if (shell.channelStageMode.value !== 'chat') {
+      shell.setChannelStageMode('chat')
+    }
+  },
+)
+
+function handleBoardOpenThread(payload: { conversationId: string; threadId: string }): void {
+  shell.setChannelStageMode('chat')
+  workspace.openWorkThreadInChat(payload.conversationId, payload.threadId)
+  if (shell.isMobileViewport.value) {
+    shell.enterMobileChat()
+  }
+}
 
 const activeStageKey = computed(() => {
   if (workspace.isWorkItemFocusMode && workspace.activeWorkItemId) {
@@ -986,6 +1024,16 @@ function handleFocusTopicTitle(title: string): void {
             :data-chat-style="workspace.chatStyle"
           >
         <header class="stream-toolbar">
+          <button
+            v-if="shell.isMobileViewport.value"
+            type="button"
+            class="mobile-chat-back-btn ui-pressable"
+            data-testid="mobile-chat-back-btn"
+            :aria-label="isZh ? '返回会话列表' : 'Back to chats'"
+            @click="shell.exitMobileChat"
+          >
+            <ArrowLeft :size="18" aria-hidden="true" />
+          </button>
           <div class="stream-identity">
             <DenvAvatar
               v-if="workspace.activeConversation"
@@ -999,6 +1047,45 @@ function handleFocusTopicTitle(title: string): void {
             <div class="stream-title-group">
               <strong class="stream-title" :title="workspace.activeConversation?.title ?? ''">{{ workspace.activeConversation?.title ?? '' }}</strong>
             </div>
+          </div>
+
+          <div
+            class="stream-mode-switch"
+            role="tablist"
+            data-testid="channel-stage-mode-switch"
+            :aria-label="isZh ? '频道视图切换' : 'Channel view mode'"
+          >
+            <button
+              type="button"
+              role="tab"
+              class="stream-mode-pill"
+              :class="{ 'is-active': shell.channelStageMode.value === 'chat' }"
+              :aria-selected="shell.channelStageMode.value === 'chat'"
+              data-testid="channel-view-tab-chat"
+              @click="shell.setChannelStageMode('chat')"
+            >
+              <MessageSquare :size="12" aria-hidden="true" />
+              <span>{{ isZh ? '对话' : 'Chat' }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="stream-mode-pill"
+              :class="{ 'is-active': shell.channelStageMode.value === 'board' }"
+              :aria-selected="shell.channelStageMode.value === 'board'"
+              data-testid="channel-view-tab-board"
+              @click="shell.setChannelStageMode('board')"
+            >
+              <Kanban :size="12" aria-hidden="true" />
+              <span>{{ isZh ? '看板' : 'Board' }}</span>
+              <span
+                v-if="activeChannelBoardBadgeCount > 0"
+                class="stream-mode-badge"
+                data-testid="channel-board-live-badge"
+              >
+                {{ activeChannelBoardBadgeCount }}
+              </span>
+            </button>
           </div>
           <span class="shell-topbar-spacer" />
 
@@ -1323,6 +1410,14 @@ function handleFocusTopicTitle(title: string): void {
           </button>
         </div>
 
+        <ChannelAgentBoard
+          v-if="shell.channelStageMode.value === 'board'"
+          :conversation-id="workspace.activeConvId"
+          @open-thread="handleBoardOpenThread"
+          @switch-to-chat="shell.setChannelStageMode('chat')"
+        />
+
+        <template v-else>
         <Transition name="conv-stream" mode="out-in">
           <div
             :key="workspace.activeConvId || 'empty'"
@@ -1513,6 +1608,7 @@ function handleFocusTopicTitle(title: string): void {
             </template>
           </DenvComposer>
         </footer>
+        </template>
       </div>
 
           <div
@@ -1570,6 +1666,12 @@ function handleFocusTopicTitle(title: string): void {
             key="home"
             @open-join-channel="emit('open-join-channel')"
             @open-new-companion="emit('open-new-companion')"
+          />
+          <ChannelAgentBoard
+            v-else-if="workspace.mainView === 'board'"
+            key="board"
+            :standalone="true"
+            @open-thread="handleBoardOpenThread"
           />
           <WorkCenterView v-else-if="workspace.mainView === 'work'" key="work" />
           <CanvasWorkspaceView v-else-if="workspace.mainView === 'canvas'" key="canvas" />
@@ -2472,5 +2574,90 @@ function handleFocusTopicTitle(title: string): void {
   justify-content: center;
   gap: 8px;
   margin-top: 6px;
+}
+
+.mobile-chat-back-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin-right: 2px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mobile-chat-back-btn:hover {
+  background: var(--surface-hover);
+}
+
+.stream-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  margin-left: 8px;
+  border-radius: 9px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-section);
+  flex-shrink: 0;
+}
+
+.stream-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.stream-mode-pill:hover {
+  color: var(--text-primary);
+}
+
+.stream-mode-pill.is-active {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-card-subtle);
+}
+
+.stream-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-primary);
+  color: var(--bg-primary);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+@media (max-width: 768px) {
+  .stream-mode-switch {
+    margin-left: 4px;
+  }
+
+  .stream-mode-pill {
+    min-height: 32px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
 }
 </style>

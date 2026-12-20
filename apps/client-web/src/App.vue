@@ -60,6 +60,8 @@ import InspectorDrawer from './components/InspectorDrawer.vue'
 import InviteModal from './components/InviteModal.vue'
 import JoinChannelModal from './components/JoinChannelModal.vue'
 import MainStage from './components/MainStage.vue'
+import MobileBottomNav from './components/MobileBottomNav.vue'
+import MobileMeView from './components/MobileMeView.vue'
 import NewCompanionModal from './components/NewCompanionModal.vue'
 import OfficialHubPortal from './components/OfficialHubPortal.vue'
 import P2pTransferTray from './components/P2pTransferTray.vue'
@@ -121,6 +123,27 @@ const shellStyle = computed(() => ({
   '--conv-width': `${shell.effectiveLeftWidth.value}px`,
   '--inspector-width': `${shell.effectiveRightWidth.value}px`,
 }))
+
+const mobileViewMode = computed<'list' | 'stage'>(() => {
+  if (!shell.isMobileViewport.value) return 'stage'
+  return shell.mobileTab.value === 'messages' && !shell.mobileChatEntered.value ? 'list' : 'stage'
+})
+
+const showMobileMeView = computed(
+  () => shell.isMobileViewport.value && shell.mobileTab.value === 'me' && !shell.mobileChatEntered.value,
+)
+
+// On mobile, opening a DM from Contacts or jumping to a conversation from Action Inbox
+// automatically enters the full-screen chat view.
+watch(
+  () => [workspace.mainView, workspace.activeConvId] as const,
+  ([view, convId], [prevView, prevConvId]) => {
+    if (!shell.isMobileViewport.value) return
+    if (view === 'chat' && convId && (prevView !== 'chat' || (convId !== prevConvId && shell.mobileTab.value !== 'messages'))) {
+      shell.enterMobileChat()
+    }
+  },
+)
 
 // Global social & Office bridge modals
 const inviteModalOpen = ref(false)
@@ -652,6 +675,8 @@ onBeforeUnmount(() => {
       :data-left-collapsed="shell.leftCollapsed.value ? 'true' : 'false'"
       :data-right-collapsed="shell.rightCollapsed.value ? 'true' : 'false'"
       :data-resizing="shell.isResizing.value ? 'true' : 'false'"
+      :data-mobile-view="mobileViewMode"
+      :data-mobile-chat="shell.mobileChatEntered.value ? 'true' : 'false'"
       v-bind="panelAttrs"
     >
       <TopBar />
@@ -667,7 +692,18 @@ onBeforeUnmount(() => {
           @open-create-group="openCreateGroupShuttle()"
           @open-new-companion="openNewCompanionModal"
         />
+        <main
+          v-if="showMobileMeView"
+          class="region region-main-stage"
+          data-testid="mobile-me-stage"
+        >
+          <MobileMeView
+            @open-settings="openSettings"
+            @open-join-channel="openJoinChannelModal()"
+          />
+        </main>
         <MainStage
+          v-else
           @open-invite="openInviteModal"
           @open-create-group="openCreateGroupShuttle()"
           @open-add-members="openAddMembersShuttle()"
@@ -680,6 +716,7 @@ onBeforeUnmount(() => {
           @open-new-companion="openNewCompanionModal"
         />
       </div>
+      <MobileBottomNav @open-join-channel="openJoinChannelModal()" />
       <QuickSwitcherModal @open-settings="openSettings" />
       <BusinessCardIsland @add-to-group="handleAddToGroupFromCard" />
       <InviteModal :open="inviteModalOpen" @close="inviteModalOpen = false" />
@@ -870,5 +907,12 @@ onBeforeUnmount(() => {
 .official-portal-return-pill:hover {
   background: var(--bg-hover);
   border-color: var(--border-default);
+}
+
+@media (max-width: 768px) {
+  .shell-corner-dock {
+    right: 12px;
+    bottom: calc(68px + env(safe-area-inset-bottom));
+  }
 }
 </style>

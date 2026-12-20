@@ -137,7 +137,7 @@ import {
   loadSpaceCatalog,
 } from '../lib/workThreads'
 
-export type DenvMainView = 'chat' | 'work' | 'canvas' | 'automation' | 'members' | 'home' | 'inbox'
+export type DenvMainView = 'chat' | 'board' | 'work' | 'canvas' | 'automation' | 'members' | 'home' | 'inbox'
 export type TopicViewMode = 'closed' | DetailViewMode
 export type WorkItemDetailViewMode = 'closed' | DetailViewMode
 
@@ -1819,6 +1819,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     ])
   }
 
+  function openChannelBoard(): void {
+    mainView.value = 'board'
+    if (topicViewMode.value === 'focus') topicViewMode.value = 'drawer'
+    if (workItemViewMode.value === 'focus') {
+      activeWorkItemId.value = null
+      workItemViewMode.value = 'closed'
+    }
+    void Promise.all([
+      loadWorkViews(),
+      loadProjects(activeBackendSpaceId.value),
+      activeBackendSpaceId.value ? loadSpaceCatalog(activeBackendSpaceId.value) : Promise.resolve(),
+      activeConvId.value ? loadConversationWorkThreads(activeConvId.value) : Promise.resolve(),
+    ])
+  }
+
+  function openContactsHub(): void {
+    if (activeSpaceId.value === 'home') {
+      mainView.value = 'home'
+      void refreshGlobalDirectory()
+    } else {
+      openChannelMembers()
+    }
+  }
+
   function openActionInbox(): void {
     mainView.value = 'inbox'
     if (topicViewMode.value === 'focus') topicViewMode.value = 'drawer'
@@ -3274,6 +3298,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openAutomationView,
     openWorkThreadInChat,
     openChannelMembers,
+    openChannelBoard,
+    openContactsHub,
     openActionInbox,
     setConversationNotificationPref,
     applyReadAckSync,

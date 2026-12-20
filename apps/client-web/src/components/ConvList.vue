@@ -8,9 +8,12 @@ import {
   BellOff,
   Bot,
   CheckCheck,
+  ChevronDown,
   ChevronRight,
+  ContactRound,
   Cpu,
   Hash,
+  Kanban,
   LayoutDashboard,
   LayoutGrid,
   Link2,
@@ -55,12 +58,15 @@ import {
   groupConversations,
   type ConvGroupKey,
 } from '../lib/chrome'
+import { syncedCompanions } from '../lib/officeBridge'
 import {
   activeThreadsForConversation,
   activeWorkThreadId,
+  allWorkThreads,
   archiveConversationWorkThread,
   archivedThreadsForConversation,
   formatExecutorBadge,
+  interactionGates,
   loadConversationWorkThreads,
   unarchiveConversationWorkThread,
 } from '../lib/workThreads'
@@ -157,9 +163,25 @@ const groupedRows = computed<ConvGroupView[]>(() =>
   }),
 )
 
+const channelContactsCount = computed(
+  () => workspace.directoryMembers.length + syncedCompanions.value.length,
+)
+
+const channelBoardLiveCount = computed(() => {
+  const running = allWorkThreads.value.filter(
+    (t) => !t.archived && (t.status === 'running' || t.status === 'active' || t.status === 'awaiting_gate'),
+  ).length
+  const gates = interactionGates.value.filter((g) => g.decision === 'pending').length
+  return running + gates
+})
+
 function selectConv(conv: ConversationDto): void {
   workspace.markConversationRead(conv.id)
   workspace.selectConversation(conv.id)
+  shell.setChannelStageMode('chat')
+  if (shell.isMobileViewport.value) {
+    shell.enterMobileChat()
+  }
   if (conv.kind === 'group' || conv.kind === 'announcement') {
     void loadConversationWorkThreads(conv.id)
   }
@@ -202,6 +224,10 @@ function toggleArchivedSection(convId: string): void {
 
 function openWorkThread(convId: string, threadId: string): void {
   workspace.openWorkThreadInChat(convId, threadId)
+  shell.setChannelStageMode('chat')
+  if (shell.isMobileViewport.value) {
+    shell.enterMobileChat()
+  }
 }
 
 async function handleArchiveThread(convId: string, threadId: string): Promise<void> {
@@ -501,7 +527,17 @@ onBeforeUnmount(() => {
     />
     <div class="conv-list-inner">
       <div class="conv-header">
-        <span class="conv-header-title" :title="headerTitle">{{ headerTitle }}</span>
+        <button
+          v-if="shell.isMobileViewport.value"
+          type="button"
+          class="conv-mobile-channel-trigger ui-pressable"
+          data-testid="mobile-conv-channel-trigger"
+          @click="shell.openMobileChannelSheet"
+        >
+          <span class="conv-header-title" :title="headerTitle">{{ headerTitle }}</span>
+          <ChevronDown :size="15" aria-hidden="true" />
+        </button>
+        <span v-else class="conv-header-title" :title="headerTitle">{{ headerTitle }}</span>
         <!-- One create entry: new conversation, group, companion and invite
              all live behind this "+" instead of three icon buttons plus a
              nav row that was really an action. -->
@@ -639,17 +675,32 @@ onBeforeUnmount(() => {
         </button>
       </nav>
 
-      <button
-        v-if="workspace.activeSpaceId !== 'home'"
-        type="button"
-        class="conv-nav-entry ui-pressable"
-        :class="{ 'is-active': workspace.mainView === 'members' }"
-        data-testid="channel-members-entry"
-        @click="workspace.openChannelMembers"
-      >
-        <Users class="ui-icon-sm conv-nav-icon" aria-hidden="true" />
-        <span class="conv-nav-label">{{ copy('频道主页与通讯录', 'Channel Home & Contacts') }}</span>
-      </button>
+      <div v-if="workspace.activeSpaceId !== 'home'" class="conv-quick-shortcuts">
+        <button
+          type="button"
+          class="conv-nav-entry conv-nav-entry--prominent ui-pressable"
+          :class="{ 'is-active': workspace.mainView === 'members' }"
+          data-testid="channel-members-entry"
+          @click="workspace.openChannelMembers"
+        >
+          <ContactRound class="ui-icon-sm conv-nav-icon" aria-hidden="true" />
+          <span class="conv-nav-label">{{ copy('通讯录与 AI 伙伴', 'Contacts & AI') }}</span>
+          <span v-if="channelContactsCount > 0" class="conv-nav-pill">{{ channelContactsCount }}</span>
+        </button>
+        <button
+          type="button"
+          class="conv-nav-entry conv-nav-entry--prominent ui-pressable"
+          :class="{ 'is-active': workspace.mainView === 'board' }"
+          data-testid="channel-board-entry"
+          @click="workspace.openChannelBoard"
+        >
+          <Kanban class="ui-icon-sm conv-nav-icon" aria-hidden="true" />
+          <span class="conv-nav-label">{{ copy('频道 Agent 看板', 'Channel Board') }}</span>
+          <span v-if="channelBoardLiveCount > 0" class="conv-nav-pill conv-nav-pill--live">
+            {{ channelBoardLiveCount }}
+          </span>
+        </button>
+      </div>
 
       <div class="conv-groups-scroll">
         <section
@@ -2055,5 +2106,57 @@ onBeforeUnmount(() => {
 .conv-wt-action:hover {
   background: var(--surface-raised);
   color: var(--text-primary);
+}
+
+.conv-mobile-channel-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  border: 0;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.conv-mobile-channel-trigger:hover {
+  background: var(--surface-hover);
+}
+
+.conv-quick-shortcuts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.conv-nav-entry--prominent {
+  border: 1px solid var(--border-card);
+  background: var(--bg-primary);
+}
+
+.conv-nav-pill {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-section);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.conv-nav-pill--live {
+  background: var(--accent-primary);
+  color: var(--bg-primary);
+}
+
+@media (max-width: 768px) {
+  .conv-subnav-anchors,
+  .conv-quick-shortcuts {
+    display: none;
+  }
 }
 </style>
