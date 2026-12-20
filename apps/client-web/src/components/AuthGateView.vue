@@ -26,6 +26,7 @@ import {
 } from '@lucide/vue'
 import { BrandLogo, TinadecCalligraphy } from '@denv/tinadec-ui'
 import { UiButton, UiInput } from '@denv/tinadec-ui/ui'
+import OfficialLandingPage from './OfficialLandingPage.vue'
 import {
   buildRegistryEntryId,
   normalizeServerBaseUrl,
@@ -711,7 +712,15 @@ onMounted(() => {
 </script>
 
 <template>
+  <OfficialLandingPage
+    v-if="appGateState === 'auth' && isOfficialGitHubOnly && !pendingOfficialHandoff && !inDesktop"
+    :busy="busy"
+    :error="formError || bootError"
+    :server-url="officialHubUrl"
+    @login-github="redirectToOfficialGitHubLogin"
+  />
   <div
+    v-else
     class="auth-gate-shell"
     :class="{ 'is-desktop-shell': inDesktop }"
     data-testid="auth-gate-shell"
