@@ -28,7 +28,7 @@ import AboutSection from './settings/AboutSection.vue'
 import { resolveActiveAdminUrl } from '../lib/channelRegistry'
 import { session } from '../lib/client'
 import { loadRoles, roles } from '../lib/perm'
-import { currentBaseRole } from '../lib/sessionBoot'
+import { currentBaseRole, currentIsOpsAdmin, setupStatus } from '../lib/sessionBoot'
 import {
   clearSettingsFeedback,
   filterSettingsSections,
@@ -47,15 +47,25 @@ const { t } = useI18n()
 const emit = defineEmits<{ (event: 'close'): void }>()
 
 const workspace = useWorkspaceStore()
-const isAdmin = computed(() =>
-  hasAdminPermission({
+const isOfficialHubHost = computed(
+  () =>
+    setupStatus.value?.host_mode === 'official_cloud' ||
+    setupStatus.value?.host_mode === 'official',
+)
+const isAdmin = computed(() => {
+  if (isOfficialHubHost.value) {
+    return currentIsOpsAdmin.value
+  }
+  return hasAdminPermission({
     userId: session.userId,
     channels: workspace.channels,
     roleNames: [currentBaseRole.value, ...roles.value.map((role) => role.name)],
-  }),
-)
+  })
+})
 
-const adminConsoleHref = computed(() => resolveActiveAdminUrl())
+const adminConsoleHref = computed(() =>
+  isOfficialHubHost.value ? '/ops/' : resolveActiveAdminUrl(),
+)
 
 const { getPanelStyle, getPanelDataAttributes } = usePanelStyles()
 const panelStyle = computed(() => getPanelStyle())

@@ -184,13 +184,17 @@ function readStoredChannels(): JoinedChannelEntry[] {
       if (!item || typeof item !== 'object') continue
       const rec = item as Partial<JoinedChannelEntry>
       if (typeof rec.id !== 'string' || !rec.id) continue
+      const hostMode: ChannelHostMode = rec.hostMode === 'official' ? 'official' : 'selfhost'
+      const channelId = typeof rec.channelId === 'string' ? rec.channelId.trim() : ''
+      // Prune legacy phantom official-hub entries created before channel selection (empty channelId).
+      if (hostMode === 'official' && !channelId) continue
       result.push({
         id: rec.id,
         name: typeof rec.name === 'string' && rec.name.trim() ? rec.name : 'Tinadec Channel',
         description: typeof rec.description === 'string' ? rec.description : '',
-        hostMode: rec.hostMode === 'official' ? 'official' : 'selfhost',
+        hostMode,
         baseUrl: typeof rec.baseUrl === 'string' ? normalizeServerBaseUrl(rec.baseUrl) : '',
-        channelId: typeof rec.channelId === 'string' ? rec.channelId : '',
+        channelId,
         spaceId: typeof rec.spaceId === 'string' ? rec.spaceId : undefined,
         accessToken: typeof rec.accessToken === 'string' ? rec.accessToken : '',
         refreshToken: typeof rec.refreshToken === 'string' ? rec.refreshToken : '',

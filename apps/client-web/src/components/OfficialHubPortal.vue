@@ -3,11 +3,13 @@ import { computed, ref, watch, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Activity,
+  ArrowLeft,
   Award,
   Check,
   Cloud,
   Compass,
   DatabaseBackup,
+  ExternalLink,
   HardDrive,
   KeyRound,
   LogOut,
@@ -18,6 +20,7 @@ import {
   Package,
   RefreshCw,
   Server,
+  Settings,
   Shield,
   ShieldAlert,
   Sun,
@@ -57,6 +60,7 @@ interface NavGroup {
 
 const emit = defineEmits<{
   (e: 'logged-out'): void
+  (e: 'open-settings'): void
   (e: 'enter-workspace', payload: { id: string; name: string; description?: string }): void
 }>()
 
@@ -205,13 +209,24 @@ const NAV_GROUPS: readonly NavGroup[] = [
   },
 ]
 
+// Isolate Super Admin Console strictly to /ops/ (just like denv-selfhost isolates /admin/).
+// Normal users and admins visiting `/` see only the clean Developer Portal, with a dedicated
+// external link to `/ops/` when the current user has super-admin privileges.
+const isOpsRoute = computed(
+  () => typeof window !== 'undefined' && window.location.pathname.startsWith('/ops'),
+)
+
 const visibleNavGroups = computed(() =>
-  NAV_GROUPS.filter((g) => !g.isOps || currentIsOpsAdmin.value),
+  isOpsRoute.value
+    ? currentIsOpsAdmin.value
+      ? NAV_GROUPS.filter((g) => Boolean(g.isOps))
+      : []
+    : NAV_GROUPS.filter((g) => !g.isOps),
 )
 const allVisibleNavItems = computed(() => visibleNavGroups.value.flatMap((g) => g.items))
 
 function resolveInitialModule(): ActiveModuleKey {
-  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/ops') && currentIsOpsAdmin.value) {
+  if (isOpsRoute.value && currentIsOpsAdmin.value) {
     return 'ops-overview'
   }
   return 'cloud-workspaces'
@@ -224,7 +239,7 @@ const portalPanelsRef = ref<InstanceType<typeof OfficialPortalPanels> | null>(nu
 const opsPanelsRef = ref<InstanceType<typeof OfficialOpsPanels> | null>(null)
 
 watch(currentIsOpsAdmin, (isAdmin) => {
-  if (isAdmin && typeof window !== 'undefined' && window.location.pathname.startsWith('/ops') && !activeModule.value.startsWith('ops-')) {
+  if (isAdmin && isOpsRoute.value && !activeModule.value.startsWith('ops-')) {
     activeModule.value = 'ops-overview'
   }
   if (!isAdmin && activeModule.value.startsWith('ops-')) {
@@ -232,9 +247,12 @@ watch(currentIsOpsAdmin, (isAdmin) => {
   }
 })
 
-const isOpsModule = computed(() => activeModule.value.startsWith('ops-'))
+const isOpsModule = computed(() => isOpsRoute.value && activeModule.value.startsWith('ops-'))
 const currentNavItem = computed(
-  () => allVisibleNavItems.value.find((i) => i.key === activeModule.value) ?? allVisibleNavItems.value[0],
+  () =>
+    allVisibleNavItems.value.find((i) => i.key === activeModule.value) ??
+    allVisibleNavItems.value[0] ??
+    NAV_GROUPS[0].items[0],
 )
 
 const officialServerUrl = computed(() => {
@@ -317,8 +335,14 @@ async function handleSignOut(): Promise<void> {
               <TinadecCalligraphy :size="16" />
             </div>
             <div class="hub-brand-sub">
-              <span>{{ copy('官方开发者与运维控制台', 'Official Hub & Ops Console') }}</span>
-              <span v-if="currentIsOpsAdmin" class="hub-pill hub-pill--info">OPS</span>
+              <span>
+                {{
+                  isOpsRoute
+                    ? copy('官方超级管理员后台', 'Official Super Admin Console')
+                    : copy('官方开发者门户', 'Official Developer Portal')
+                }}
+              </span>
+              <span v-if="isOpsRoute && currentIsOpsAdmin" class="hub-pill hub-pill--info">OPS</span>
             </div>
           </div>
 
@@ -357,6 +381,39 @@ async function handleSignOut(): Promise<void> {
               </div>
               <Shield v-if="currentIsOpsAdmin" :size="14" style="color: var(--accent-info); flex-shrink: 0" aria-hidden="true" />
             </div>
+
+            <a
+              v-if="!isOpsRoute && currentIsOpsAdmin"
+              href="/ops/"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="hub-nav-item"
+              data-testid="official-open-ops-link"
+            >
+              <Shield :size="14" aria-hidden="true" />
+              <span style="flex: 1">{{ copy('超级管理员后台', 'Super Admin Console') }}</span>
+              <ExternalLink :size="12" aria-hidden="true" />
+            </a>
+
+            <a
+              v-if="isOpsRoute"
+              href="/"
+              class="hub-nav-item"
+              data-testid="official-back-to-portal-link"
+            >
+              <ArrowLeft :size="14" aria-hidden="true" />
+              <span>{{ copy('返回开发者门户', 'Back to Developer Portal') }}</span>
+            </a>
+
+            <button
+              type="button"
+              class="hub-nav-item"
+              data-testid="official-open-user-settings-btn"
+              @click="emit('open-settings')"
+            >
+              <Settings :size="14" aria-hidden="true" />
+              <span>{{ copy('个人设置', 'User Settings') }}</span>
+            </button>
 
             <UiButton variant="secondary" size="sm" data-testid="official-signout-btn" @click="handleSignOut">
               <LogOut :size="13" aria-hidden="true" />
@@ -425,8 +482,22 @@ async function handleSignOut(): Promise<void> {
         </header>
 
         <div class="hub-main-scroll">
+          <div
+            v-if="isOpsRoute && !currentIsOpsAdmin"
+            class="hub-card"
+            data-testid="official-ops-forbidden"
+          >
+            <h2 style="margin: 0 0 8px">{{ copy('需要平台超级管理员权限', 'Super Admin Privilege Required') }}</h2>
+            <p class="hub-muted" style="margin: 0 0 14px">
+              {{ copy('当前账号未在官方超级管理员白名单中，请返回开发者门户。', 'Your account does not have platform super admin privileges.') }}
+            </p>
+            <a href="/" class="hub-nav-item" style="display: inline-flex; width: auto">
+              <ArrowLeft :size="14" aria-hidden="true" />
+              <span>{{ copy('返回开发者门户', 'Return to Portal') }}</span>
+            </a>
+          </div>
           <OfficialOpsPanels
-            v-if="isOpsModule && currentIsOpsAdmin"
+            v-else-if="isOpsModule && currentIsOpsAdmin"
             ref="opsPanelsRef"
             :active-panel="activeModule as OpsPanelKey"
             :is-zh="isZh"

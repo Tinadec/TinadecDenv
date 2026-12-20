@@ -232,10 +232,21 @@ function parseWorkspaceHash(hash: string): string {
 
 const onSettings = ref(isSettingsHash(window.location.hash))
 const activeOfficialWorkspaceId = ref(parseWorkspaceHash(window.location.hash))
+const lastOfficialWorkspaceIdBeforeSettings = ref(activeOfficialWorkspaceId.value)
 
 function syncFromHash(): void {
-  onSettings.value = isSettingsHash(window.location.hash)
-  activeOfficialWorkspaceId.value = parseWorkspaceHash(window.location.hash)
+  const nextOnSettings = isSettingsHash(window.location.hash)
+  const nextWorkspaceId = parseWorkspaceHash(window.location.hash)
+  if (nextOnSettings && activeOfficialWorkspaceId.value) {
+    lastOfficialWorkspaceIdBeforeSettings.value = activeOfficialWorkspaceId.value
+  }
+  onSettings.value = nextOnSettings
+  if (!nextOnSettings) {
+    activeOfficialWorkspaceId.value = nextWorkspaceId
+    if (nextWorkspaceId) {
+      lastOfficialWorkspaceIdBeforeSettings.value = nextWorkspaceId
+    }
+  }
   const invite = readInviteFromUrl()
   if (invite) {
     if (appGateState.value === 'ready') {
@@ -250,12 +261,15 @@ function syncFromHash(): void {
 
 function openSettings(): void {
   shell.closeQuickSwitcher()
+  lastOfficialWorkspaceIdBeforeSettings.value = activeOfficialWorkspaceId.value
   window.location.hash = SETTINGS_HASH
 }
 
 function closeSettings(): void {
-  window.location.hash = activeOfficialWorkspaceId.value
-    ? `${WORKSPACE_HASH_PREFIX}${encodeURIComponent(activeOfficialWorkspaceId.value)}`
+  const restoreId = lastOfficialWorkspaceIdBeforeSettings.value
+  activeOfficialWorkspaceId.value = restoreId
+  window.location.hash = restoreId
+    ? `${WORKSPACE_HASH_PREFIX}${encodeURIComponent(restoreId)}`
     : ''
 }
 
@@ -546,15 +560,17 @@ onBeforeUnmount(() => {
     @authenticated="handleAuthenticated"
     @retry="runBoot"
   />
+  <Transition v-else-if="onSettings" name="settings-route" mode="out-in">
+    <SettingsPage @close="closeSettings" />
+  </Transition>
   <OfficialHubPortal
     v-else-if="showOfficialHubPortal"
     @enter-workspace="enterOfficialCloudWorkspace"
+    @open-settings="openSettings"
     @logged-out="runBoot"
   />
   <Transition v-else name="settings-route" mode="out-in">
-    <SettingsPage v-if="onSettings" @close="closeSettings" />
     <div
-      v-else
       class="shell-root"
       :class="{ 'is-resizing': shell.isResizing.value }"
       :style="shellStyle"

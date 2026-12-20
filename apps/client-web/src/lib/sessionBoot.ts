@@ -240,23 +240,25 @@ export function applyAuthenticatedUser(me: AuthMeResponse, baseUrl = '', hostMod
     ...(typeof meUser.status_text === 'string' ? { bio: meUser.status_text } : {}),
   })
 
-  // Ensure this authenticated server/channel is persisted in channelRegistry
+  // Ensure this authenticated server/channel is persisted in channelRegistry.
+  // On official_cloud hub logins without a bound channel_id, do NOT register a phantom channel entry!
   const token = session.accessToken ?? ''
   const refresh = session.refreshToken ?? ''
-  if (token) {
+  const resolvedChannelId = (me.channel_id || me.channel?.id || '').trim()
+  if (token && (hostMode === 'selfhost' || resolvedChannelId !== '')) {
     const channelName =
       me.channel?.name ||
       setupStatus.value?.channel_name ||
       setupStatus.value?.workspace_name ||
       'Tinadec Channel'
     const entry = upsertJoinedChannel({
-      id: buildRegistryEntryId(hostMode, baseUrl, me.channel_id || ''),
+      id: buildRegistryEntryId(hostMode, baseUrl, resolvedChannelId),
       name: channelName,
       description: me.channel?.description || setupStatus.value?.description || '',
       hostMode,
       baseUrl,
-      channelId: me.channel_id || me.channel?.id || '',
-      spaceId: setupStatus.value?.space_id || me.channel_id || '',
+      channelId: resolvedChannelId,
+      spaceId: setupStatus.value?.space_id || resolvedChannelId,
       accessToken: token,
       refreshToken: refresh,
       userId: me.user.id,
