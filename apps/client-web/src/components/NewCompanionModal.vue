@@ -29,7 +29,7 @@ import {
   generateOfficePairingCode,
   hasOnlineOfficeNode,
   loadOfficeBridgeState,
-  LOCAL_OFFICE_GATEWAY_URL,
+  resolveLocalOfficeGatewayUrl,
   officeBridgeError,
   oneClickBindLocalOffice,
   onlineOfficeNodes,
@@ -88,20 +88,33 @@ const generatedPairing = ref<PairingCodeDto | null>(null)
 const copiedPairing = ref(false)
 const bindError = ref('')
 const bindSuccess = ref('')
+let modalGeneration = 0
+const gatewayUrl = resolveLocalOfficeGatewayUrl()
+const pairingExpired = ref(false)
+watch(generatedPairing, (pair, _, onCleanup) => {
+  pairingExpired.value = false
+  if (!pair) return
+  const timer = setTimeout(() => { pairingExpired.value = true }, Math.max(0, pair.expires_at - Date.now()))
+  onCleanup(() => clearTimeout(timer))
+})
 
 async function runLocalDetect(): Promise<void> {
+  const generation = modalGeneration
   detectingLocal.value = true
   bindError.value = ''
   try {
-    localOffice.value = await discoverLocalOfficeGateway(LOCAL_OFFICE_GATEWAY_URL)
+    const discovery = await discoverLocalOfficeGateway(gatewayUrl)
+    if (generation !== modalGeneration) return
+    localOffice.value = discovery
     localDetectDone.value = true
   } finally {
-    detectingLocal.value = false
+    if (generation === modalGeneration) detectingLocal.value = false
   }
 }
 
 async function handleOneClickLocalBind(): Promise<void> {
   if (bindingLocal.value) return
+  const generation = modalGeneration
   bindingLocal.value = true
   bindError.value = ''
   bindSuccess.value = ''
@@ -109,44 +122,48 @@ async function handleOneClickLocalBind(): Promise<void> {
     const spaceId = workspace.activeBackendSpaceId
     await oneClickBindLocalOffice(
       spaceId,
-      localOffice.value?.gateway_url || LOCAL_OFFICE_GATEWAY_URL,
+      gatewayUrl,
       localOffice.value?.host_label || 'Local TinadecOffice',
     )
+    if (generation !== modalGeneration) return
     bindSuccess.value = copy('已成功绑定本地 TinadecOffice 节点！', 'Local TinadecOffice node bound!')
     if (onlineOfficeNodes.value[0]) {
       selectedNodeId.value = onlineOfficeNodes.value[0].node_id
     }
   } catch (err: unknown) {
-    bindError.value = err instanceof Error ? err.message : String(err)
+    if (generation === modalGeneration) bindError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    bindingLocal.value = false
+    if (generation === modalGeneration) bindingLocal.value = false
   }
 }
 
 async function handleGeneratePairingCode(): Promise<void> {
   if (pairingBusy.value) return
+  const generation = modalGeneration
   pairingBusy.value = true
   bindError.value = ''
   try {
     const spaceId = workspace.activeBackendSpaceId
-    generatedPairing.value = await generateOfficePairingCode(spaceId)
+    const pairing = await generateOfficePairingCode(spaceId)
+    if (generation === modalGeneration) generatedPairing.value = pairing
   } catch (err: unknown) {
-    bindError.value = err instanceof Error ? err.message : String(err)
+    if (generation === modalGeneration) bindError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    pairingBusy.value = false
+    if (generation === modalGeneration) pairingBusy.value = false
   }
 }
 
 async function copyPairingInfo(): Promise<void> {
   if (!generatedPairing.value) return
   try {
-    await navigator.clipboard.writeText(generatedPairing.value.code)
+    const { server_url, code } = generatedPairing.value
+    await navigator.clipboard.writeText(JSON.stringify({ server_url, code }))
     copiedPairing.value = true
     setTimeout(() => {
       copiedPairing.value = false
     }, 1800)
   } catch {
-    // Ignore clipboard error.
+    bindError.value = copy('无法访问剪贴板，请手动复制服务器地址和配对码。', 'Copy the server URL and code manually. Clipboard access was denied.')
   }
 }
 
@@ -161,6 +178,7 @@ async function handleCreateCompanion(): Promise<void> {
     createError.value = copy('请输入伙伴名称', 'Enter a companion name')
     return
   }
+  const generation = modalGeneration
   creating.value = true
   createError.value = ''
   try {
@@ -171,18 +189,25 @@ async function handleCreateCompanion(): Promise<void> {
       avatar: encodeVectorAvatar(selectedShape.value, selectedInk.value),
       recruitment_mode: recruitmentMode.value,
     })
+    if (generation !== modalGeneration) return
     emit('created', created)
     emit('close')
   } catch (err: unknown) {
-    createError.value = err instanceof Error ? err.message : String(err)
+    if (generation === modalGeneration) createError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    creating.value = false
+    if (generation === modalGeneration) creating.value = false
   }
 }
 
 watch(
-  () => props.open,
-  async (isOpen) => {
+  [() => props.open, () => workspace.activeBackendSpaceId],
+  async ([isOpen]) => {
+    const generation = ++modalGeneration
+    localDetectDone.value = detectingLocal.value = bindingLocal.value = pairingBusy.value = creating.value = false
+    generatedPairing.value = null
+    copiedPairing.value = false
+    selectedNodeId.value = ''
+    localOffice.value = null
     if (!isOpen) return
     createError.value = ''
     bindError.value = ''
@@ -191,6 +216,7 @@ watch(
     roleSummary.value = ''
     persona.value = ''
     await loadOfficeBridgeState(workspace.activeBackendSpaceId)
+    if (generation !== modalGeneration) return
     if (onlineOfficeNodes.value.length > 0) {
       selectedNodeId.value = onlineOfficeNodes.value[0]!.node_id
     } else {
@@ -389,7 +415,8 @@ watch(
 
             <!-- Pairing code: hero once generated, quiet row before that. -->
             <section class="comp-row-block comp-row-block--pairing" data-testid="office-pairing-code-card">
-              <template v-if="generatedPairing">
+              <template v-if="generatedPairing && !pairingExpired">
+                <p class="comp-row-hint">{{ generatedPairing.server_url }} / {{ copy('过期时间', 'Expires') }} {{ new Date(generatedPairing.expires_at).toLocaleTimeString() }}</p>
                 <div class="comp-pairing-hero" data-testid="office-pairing-result">
                   <code class="comp-pairing-code" data-testid="office-pairing-code-value">{{ generatedPairing.code }}</code>
                   <UiButton
@@ -407,15 +434,15 @@ watch(
                 <p class="comp-row-hint">
                   {{
                     copy(
-                      '在 TinadecOffice 的「伙伴模式 → 绑定 Denv 服务器」里粘贴即可完成桥接，全部伙伴自动同步上线。',
-                      'Paste it in TinadecOffice (Companion Mode → Bind Denv Server); every companion syncs online once bridged.',
+                      '复制后粘贴到 TinadecOffice「绑定 Denv 服务器」。内容包含服务器地址和一次性配对码，请勿分享。',
+                      'Paste into Bind Denv Server in TinadecOffice. The copied URL and one-time code are private.',
                     )
                   }}
                 </p>
               </template>
               <template v-else>
                 <div class="comp-row-head">
-                  <span class="comp-row-title">{{ copy('配对码绑定', 'Bind with a pairing code') }}</span>
+                  <span class="comp-row-title">{{ pairingExpired ? copy('配对码已过期', 'Pairing code expired') : copy('配对码绑定', 'Bind with a pairing code') }}</span>
                   <UiButton
                     type="button"
                     variant="default"
@@ -458,7 +485,7 @@ watch(
                   size="xs"
                   class="comp-inline-btn"
                   data-testid="one-click-bind-local-btn"
-                  :disabled="bindingLocal"
+                  :disabled="bindingLocal || !localOffice?.bridge_ready"
                   @click="handleOneClickLocalBind"
                 >
                   <Link2 :size="13" aria-hidden="true" />
@@ -468,6 +495,7 @@ watch(
               <p v-if="localOffice" class="comp-row-status comp-row-status--found" data-testid="local-office-found">
                 <span class="comp-found-dot" aria-hidden="true"></span>
                 <strong>{{ localOffice.host_label || 'Local TinadecOffice' }}</strong>
+                <span v-if="!localOffice.bridge_ready">{{ copy('桥接服务尚未就绪', 'Bridge not ready') }}</span>
                 <template v-if="localOffice.companion_count !== undefined">
                   {{ copy(`${localOffice.companion_count} 个本地伙伴`, `${localOffice.companion_count} companions`) }}
                 </template>
@@ -503,6 +531,9 @@ watch(
 }
 
 .comp-modal-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
   width: min(540px, 100%);
   max-height: 88vh;
   overflow-y: auto;

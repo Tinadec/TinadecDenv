@@ -77,6 +77,32 @@ func registerWorkRoutes(mux *http.ServeMux, s *Server) {
 		WriteJSON(w, http.StatusOK, dto)
 	}))
 
+	mux.HandleFunc("GET /api/v1/work/items/{id}/comments", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		items, err := s.workSvc.ListWorkItemComments(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"))
+		if err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+	}))
+
+	mux.HandleFunc("POST /api/v1/work/items/{id}/comments", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		var req struct {
+			ClientMsgID string `json:"client_msg_id"`
+			Body        string `json:"body"`
+		}
+		if err := decodeJSONBody(r, &req, 128<<10); err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		item, err := s.workSvc.AddWorkItemComment(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"), req.ClientMsgID, req.Body)
+		if err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		WriteJSON(w, http.StatusCreated, item)
+	}))
+
 	mux.HandleFunc("PATCH /api/v1/work/items/{id}", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		raw, err := readRawBody(r, 2<<20)
 		if err != nil {

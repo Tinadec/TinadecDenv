@@ -10,9 +10,13 @@ import {
   type RestCallOptions,
   type RestClient,
 } from '@denv/ui-core/adapter'
-import { activeChannelEntry, getActiveBaseUrl } from './channelRegistry'
+import type { AuthResponse, UserDto } from '@denv/ui-core/generated/contracts.gen'
+import { ApiRequestError, postAuthRefresh } from './realApi'
+import { activeChannelEntry, getActiveBaseUrl, joinedChannels, normalizeServerBaseUrl, syncChannelCredentials } from './channelRegistry'
 
 const ACCESS_TOKEN_KEY = 'denv_access_token'
+const SESSION_BASE_KEY = 'denv_session_base'
+const OFFICIAL_ACCOUNT_KEY = 'denv_official_account'
 const REFRESH_TOKEN_KEY = 'denv_refresh_token'
 const USER_ID_KEY = 'denv_user_id'
 const DEVICE_ID_KEY = 'denv_device_id'
@@ -65,19 +69,52 @@ export function deviceId(): string {
  */
 const accessTokenRef = ref<string | null>(read(ACCESS_TOKEN_KEY))
 const userIdRef = ref<string | null>(read(USER_ID_KEY))
+const refreshTokenRef = ref(read(REFRESH_TOKEN_KEY))
+const sessionBase = ref(read(SESSION_BASE_KEY) ?? getActiveBaseUrl())
+
+interface OfficialAccount {
+  baseUrl: string
+  accessToken: string
+  refreshToken: string
+  user: UserDto
+}
+
+function readOfficialAccount(): OfficialAccount | null {
+  try {
+    const saved = JSON.parse(read(OFFICIAL_ACCOUNT_KEY) ?? 'null') as OfficialAccount | null
+    return saved?.user?.id && saved.accessToken && typeof saved.baseUrl === 'string' ? saved : null
+  } catch {
+    return null
+  }
+}
+
+// Hub identity survives entering a self-hosted server, including accounts with no cloud workspace.
+export const officialAccount = ref<OfficialAccount | null>(readOfficialAccount())
+
+function saveOfficialAccount(account: OfficialAccount | null): void {
+  officialAccount.value = account
+  write(OFFICIAL_ACCOUNT_KEY, account ? JSON.stringify(account) : null)
+}
 
 export const session = {
   get accessToken(): string | null {
     return accessTokenRef.value
   },
   get refreshToken(): string | null {
-    return read(REFRESH_TOKEN_KEY)
+    return refreshTokenRef.value
+  },
+  get baseUrl(): string {
+    return sessionBase.value
+  },
+  rememberOfficial(user: UserDto): void {
+    if (!this.accessToken) return
+    saveOfficialAccount({ user, baseUrl: this.baseUrl, accessToken: this.accessToken, refreshToken: this.refreshToken ?? '' })
   },
   get userId(): string | null {
     return userIdRef.value ?? read(USER_ID_KEY)
   },
   get channelId(): string | null {
-    return read(CHANNEL_ID_KEY)
+    return read(CHANNEL_ID_KEY) || null
   },
   get channelTicket(): string | null {
     const ticket = read(TICKET_KEY)
@@ -87,12 +124,17 @@ export const session = {
     return ticket
   },
 
-  saveAuth(accessToken: string, refreshToken: string, userId: string): void {
+  saveAuth(accessToken: string, refreshToken: string, userId: string, baseUrl = getActiveBaseUrl()): void {
+    const base = normalizeServerBaseUrl(baseUrl)
+    if (this.userId !== userId || this.baseUrl !== base) this.saveChannelTicket('', '', 0)
+    write(SESSION_BASE_KEY, base)
     write(ACCESS_TOKEN_KEY, accessToken)
-    accessTokenRef.value = accessToken
     write(REFRESH_TOKEN_KEY, refreshToken)
     write(USER_ID_KEY, userId)
+    sessionBase.value = base
+    refreshTokenRef.value = refreshToken
     userIdRef.value = userId
+    accessTokenRef.value = accessToken
   },
 
   saveChannelTicket(channelId: string, ticket: string, expiresAt: number): void {
@@ -103,6 +145,7 @@ export const session = {
 
   clear(): void {
     for (const key of [
+      SESSION_BASE_KEY,
       ACCESS_TOKEN_KEY,
       REFRESH_TOKEN_KEY,
       USER_ID_KEY,
@@ -113,8 +156,80 @@ export const session = {
       write(key, null)
     }
     accessTokenRef.value = null
+    refreshTokenRef.value = null
     userIdRef.value = null
+    sessionBase.value = ''
+    saveOfficialAccount(null)
   },
+}
+
+interface Credential {
+  baseUrl: string
+  userId: string
+  accessToken: string
+  refreshToken: string
+}
+
+function credentialFor(baseUrl: string, token: string): Credential | undefined {
+  if (session.baseUrl === baseUrl && session.accessToken === token && session.userId && session.refreshToken) {
+    return { baseUrl, userId: session.userId, accessToken: token, refreshToken: session.refreshToken }
+  }
+  const hub = officialAccount.value
+  if (hub?.baseUrl === baseUrl && hub.accessToken === token && hub.refreshToken) {
+    return { baseUrl, userId: hub.user.id, accessToken: token, refreshToken: hub.refreshToken }
+  }
+  return joinedChannels.value.find((c) => c.baseUrl === baseUrl && c.accessToken === token && c.refreshToken)
+}
+
+// Refresh tokens rotate on first use; REST, WebSocket, SSE and background directories must share one exchange.
+const refreshing = new Map<string, Promise<AuthResponse>>()
+
+export function renewSession(credential: Credential): Promise<AuthResponse> {
+  const { baseUrl, userId, refreshToken } = credential
+  const key = `${baseUrl}\n${refreshToken}`
+  const pending = refreshing.get(key)
+  if (pending) return pending
+  const exchange = async () => {
+    const result = await postAuthRefresh(refreshToken, baseUrl)
+    if (result.user?.id !== userId || !result.access_token || !result.refresh_token) {
+      throw new ApiRequestError('Invalid session response', 401, 'invalid_session')
+    }
+    if (session.baseUrl === baseUrl && session.userId === userId && session.refreshToken === refreshToken) {
+      session.saveAuth(result.access_token, result.refresh_token, userId, baseUrl)
+    }
+    const hub = officialAccount.value
+    if (hub?.baseUrl === baseUrl && hub.user.id === userId && hub.refreshToken === refreshToken) {
+      saveOfficialAccount({ baseUrl, user: result.user, accessToken: result.access_token, refreshToken: result.refresh_token })
+    }
+    syncChannelCredentials(baseUrl, userId, result.access_token, result.refresh_token, refreshToken)
+    return result
+  }
+  const promise = exchange().finally(() => refreshing.delete(key))
+  refreshing.set(key, promise)
+  return promise
+}
+
+/** Replay once, only for a known credential of the original server and account. */
+export async function fetchWithSession(
+  input: RequestInfo | URL, init: RequestInit, baseUrl: string, token?: string | null,
+): Promise<Response> {
+  const owner = token ? credentialFor(baseUrl, token) : undefined
+  const response = await fetch(input, init)
+  if (response.status !== 401 || !owner || init.signal?.aborted) return response
+  const { userId, accessToken } = owner
+  const currentToken = () => {
+    if (session.baseUrl === baseUrl && session.userId === userId) return session.accessToken
+    const hub = officialAccount.value
+    if (hub?.baseUrl === baseUrl && hub.user.id === userId) return hub.accessToken
+    return joinedChannels.value.find((c) => c.baseUrl === baseUrl && c.userId === userId)?.accessToken
+  }
+  // A slow 401 can arrive after another request has already rotated this session.
+  if (currentToken() === accessToken) await renewSession(owner)
+  const next = currentToken()
+  if (!next || next === accessToken || init.signal?.aborted) return response
+  const headers = new Headers(init.headers)
+  headers.set('Authorization', `Bearer ${next}`)
+  return fetch(input, { ...init, headers })
 }
 
 function wsUrlForBase(explicitBase?: string): string {
@@ -297,12 +412,10 @@ function createDynamicBaseRestClient(getToken: () => string | null): RestClient 
           fetchImpl: (input, init) => {
             const cid =
               activeChannelEntry.value?.hostMode === 'official' ? activeChannelEntry.value.channelId : ''
-            if (!cid) return globalThis.fetch(input, init)
             const headers = new Headers(init?.headers)
-            if (!headers.has('X-Channel-Id')) {
-              headers.set('X-Channel-Id', cid)
-            }
-            return globalThis.fetch(input, { ...init, headers })
+            if (cid && !headers.has('X-Channel-Id')) headers.set('X-Channel-Id', cid)
+            const token = headers.get('Authorization')?.replace(/^Bearer /, '')
+            return fetchWithSession(input, { ...init, headers }, baseUrl, token)
           },
         })
         clientsByBaseUrl.set(baseUrl, client)
@@ -324,7 +437,7 @@ export function createAdapterForRuntime(b: DesktopBridge | null = desktopBridge(
     })
   }
   const raw = createPwaWasmWorkerAdapter({ getAccessToken: () => session.accessToken })
-  const dynamicRest = createDynamicBaseRestClient(() => session.accessToken)
+  const dynamicRest = createDynamicBaseRestClient(() => session.baseUrl === getActiveBaseUrl() ? session.accessToken : null)
   return {
     get kind() {
       return raw.kind

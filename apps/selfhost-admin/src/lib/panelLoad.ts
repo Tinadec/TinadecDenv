@@ -55,6 +55,28 @@ export async function settlePanelLoads<T extends readonly unknown[]>(tasks: {
   }
 }
 
+export interface LatestRequestGate {
+  begin: () => number
+  isLatest: (token: number) => boolean
+}
+
+/**
+ * Monotonic token gate for async UI selections/pagination. A response may only
+ * mutate state when its token is still the newest issued request.
+ */
+export function createLatestRequestGate(): LatestRequestGate {
+  let latest = 0
+  return {
+    begin(): number {
+      latest += 1
+      return latest
+    },
+    isLatest(token: number): boolean {
+      return token === latest
+    },
+  }
+}
+
 /**
  * Helper to determine whether an empty-state placeholder may be shown.
  * Empty states MUST ONLY appear after a genuine successful empty response,

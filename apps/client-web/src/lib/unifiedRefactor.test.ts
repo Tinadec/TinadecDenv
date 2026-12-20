@@ -17,14 +17,12 @@ import {
 } from './networkWizard'
 import {
   activeProjectId,
-  addWorkItemComment,
   allAutopilotRules,
   applyAgentConfig,
   assetsByProjectId,
   assistantDigestByProjectId,
   bootstrapProjectRepoWiki,
   cancelWorkItemWakeup,
-  commentsByWorkItemId,
   companionPolicies,
   compileAgentConfig,
   createPersistedProjectSquad,
@@ -159,6 +157,16 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
     expect(rt?.streamText).toContain('checkout.go')
     expect(rt?.artifacts).toHaveLength(1)
 
+    handleNodeBusRealtimeEvent('office.session_complete', {
+      thread_id: createdMode.thread.thread_id, dispatch_id: createdMode.dispatch_id, summary: 'Merged fix',
+      artifacts: [{ artifact_id: 'pr2', title: 'Final PR' }],
+    })
+    expect(threadRuntimeById.value[createdMode.thread.thread_id]?.streamText).toBe('Merged fix')
+    expect(threadRuntimeById.value[createdMode.thread.thread_id]?.artifacts[0]?.title).toBe('Final PR')
+    handleNodeBusRealtimeEvent('office.session_cancelled', { thread_id: createdCli.thread.thread_id })
+    expect(threadRuntimeById.value[createdCli.thread.thread_id]?.cancelled).toBe(true)
+    expect(activeThreadsForConversation('cnv_eng').find(t => t.thread_id === createdCli.thread.thread_id)?.status).not.toBe('running')
+
     // 1-click Archive moves thread out of active list into archived list
     const archived = await archiveConversationWorkThread('cnv_eng', createdMode.thread.thread_id)
     expect(archived?.archived).toBe(true)
@@ -215,6 +223,7 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
       'agent_question',
     ])
 
+    session.saveAuth('tok_gate', 'ref_gate', 'usr_me')
     for (const [idx, kind] of InteractionGateKindValues.entries()) {
       handleNodeBusRealtimeEvent(NodeBusFrame.InteractionGateRequested, {
         gate_id: `gat_${kind}`,
@@ -234,7 +243,6 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
     expect(gatesForConversation('cnv_eng', 'wth_1')).toHaveLength(7)
 
     // Verify authenticated REST POST sends nonce + idempotency_key to /api/v1/office-bridge/gates/{gateId}/decide
-    session.saveAuth('tok_gate', 'ref_gate', 'usr_me')
     let capturedBody: { nonce?: string; idempotency_key?: string } = {}
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -264,7 +272,7 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
     expect(interactionGates.value.find((g) => g.gate_id === 'gat_agent_question')?.decision).toBe('answered')
   })
 
-  it('manages first-class Projects, CNB (cnb.cool) & GitHub SCM bindings, Autopilot rules, Squads, and Issue @ comments', async () => {
+  it('manages first-class Projects, CNB (cnb.cool) & GitHub SCM bindings, Autopilot rules and Squads', async () => {
     const project = await createProject({
       space_id: 'spc_1',
       slug: 'tinadec-core',
@@ -308,15 +316,6 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
       ],
     })
     expect(projectSquadsByProjectId.value[project.id]?.[0]?.id).toBe(squad.id)
-
-    const comment = addWorkItemComment('wrk_1', {
-      authorId: 'usr_me',
-      authorName: 'Lead',
-      authorKind: 'human',
-      body: '@codex please fix failing tests',
-      dispatchedTarget: '@codex',
-    })
-    expect(commentsByWorkItemId.value['wrk_1']?.[0]?.id).toBe(comment.id)
   })
 
   it('configures goal-oriented Network Setup Wizard (Tailscale / Cloudflare / Dual) & workspace 4-anchor navigation', async () => {

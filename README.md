@@ -38,8 +38,8 @@ e2e-tests/              # Compliance, protocol, and Playwright E2E suites
 ### Prerequisites
 
 - [Bun](https://bun.sh/) `>= 1.2`
-- [Go](https://go.dev/) `>= 1.24`
-- [.NET SDK](https://dotnet.microsoft.com/) `11.0+` (for `denv-clientd` daemon)
+- [Go](https://go.dev/) `>= 1.27.4`
+- Node.js 22.12+ and Python 3 for the WebAssembly build. `build:web:standalone` provisions .NET 11 with `wasm-tools` in a user-local directory.
 
 ### Install & Build
 
@@ -50,8 +50,8 @@ bun install
 # 2. Verify protocol contracts
 bun scripts/gen-contracts.mjs --check
 
-# 3. Build Web PWA and Self-Host Admin UI
-bun run build:web
+# 3. Build the realtime worker, Web PWA and Self-Host Admin UI
+bun run build:web:standalone
 bun run build:admin
 
 # 4. Build self-hosted server binary

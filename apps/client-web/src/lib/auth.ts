@@ -5,7 +5,8 @@ import type {
   SetupActivateRequest,
   SetupActivateResponse,
 } from '@denv/ui-core/generated/contracts.gen'
-import { adapter, session, startAdapter } from './client'
+import { adapter, renewSession, session, startAdapter } from './client'
+import { clearChannelRegistry } from './channelRegistry'
 import { getActiveCacheScope } from './localCacheDb'
 import { stopOfficeBridgeEvents } from './officeBridge'
 import { stopOutboxAndPurgeScope } from './outbox'
@@ -13,7 +14,6 @@ import {
   getSetupStatus,
   postAuthLogin,
   postAuthLogout,
-  postAuthRefresh,
   type SetupStatusDto,
 } from './realApi'
 import { enterSignedOutGate } from './sessionBoot'
@@ -35,11 +35,9 @@ export async function login(identifier: string, password: string): Promise<AuthR
 }
 
 export async function refresh(): Promise<AuthResponse> {
-  const refreshToken = session.refreshToken
-  if (refreshToken === null) throw new Error('No refresh token stored')
-  const response = await postAuthRefresh(refreshToken)
-  session.saveAuth(response.access_token, response.refresh_token, response.user.id)
-  return response
+  const { refreshToken, accessToken, userId, baseUrl } = session
+  if (!refreshToken || !accessToken || !userId) throw new Error('No refresh token stored')
+  return renewSession({ refreshToken, accessToken, userId, baseUrl })
 }
 
 export async function issueChannelTicket(channelId: string): Promise<ChannelTicketResponse> {
@@ -60,13 +58,14 @@ export async function logout(): Promise<void> {
   const refreshToken = session.refreshToken
   const activeScope = getActiveCacheScope()
   try {
-    await postAuthLogout(refreshToken)
+    await postAuthLogout(refreshToken, session.baseUrl, session.accessToken)
   } catch {
     // Ignore logout network error; always clear local session.
   } finally {
     // Codex P0 #1: stop Outbox replay & atomically clear scoped IDB cache BEFORE wiping auth credentials.
     stopOfficeBridgeEvents()
     await stopOutboxAndPurgeScope(activeScope).catch(() => {})
+    clearChannelRegistry()
     session.clear()
     await adapter.stop().catch(() => {})
     enterSignedOutGate()

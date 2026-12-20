@@ -622,6 +622,26 @@ func (s *Store) ListWorkThreadsBySpace(ctx context.Context, spaceIDs []string, i
 	return out, rows.Err()
 }
 
+func (s *Store) beginWorkThreadRun(ctx context.Context, threadID string, nowMs int64) error {
+	res, err := s.db.ExecContext(ctx, s.q(`UPDATE office_bridge_work_threads SET status = 'running', updated_at = ?
+		WHERE thread_id = ? AND status NOT IN ('running', 'awaiting_gate')`), nowMs, threadID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return NewBridgeError(409, "work_thread_busy", "Work thread already has an active dispatch")
+	}
+	return err
+}
+
+func (s *Store) updateLiveThreadStatus(ctx context.Context, threadID string, status protocol.WorkThreadStatus, officeSessionID string, nowMs int64) error {
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE office_bridge_work_threads
+		SET status = COALESCE(NULLIF(?, ''), status), office_session_id = COALESCE(NULLIF(?, ''), office_session_id), updated_at = ?
+		WHERE thread_id = ? AND status IN ('running', 'awaiting_gate', 'active')`), status, officeSessionID, nowMs, threadID)
+	return err
+}
+
 func (s *Store) UpdateWorkThreadStatus(ctx context.Context, threadID, status, officeSessionID string, nowMs int64) error {
 	_, err := s.db.ExecContext(ctx, s.q(`
 		UPDATE office_bridge_work_threads

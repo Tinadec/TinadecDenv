@@ -567,6 +567,8 @@ watch(
       })
     } else if (nextLen > prevLen && isAwayFromBottom.value) {
       unreadBelowCount.value += nextLen - prevLen
+    } else if (nextLen > prevLen && !props.highlightMessageId) {
+      void scrollToBottom()
     } else if (nextLen <= 1) {
       unreadBelowCount.value = 0
       isAwayFromBottom.value = false
@@ -586,6 +588,8 @@ watch(
 
 onMounted(() => {
   prevMessageIds = props.messages.map((m) => m.id)
+  if (props.highlightMessageId) void scrollToMessage(props.highlightMessageId)
+  else if (prevMessageIds.length) void scrollToBottom()
   if (typeof ResizeObserver !== 'undefined') {
     rowResizeObserver = new ResizeObserver((entries) => {
       let changed = false

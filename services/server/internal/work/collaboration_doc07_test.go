@@ -12,8 +12,45 @@ import (
 	"tinadec.dev/denv/server/internal/work"
 )
 
-func doc07BoolPtr(v bool) *bool { return &v }
+func doc07BoolPtr(v bool) *bool    { return &v }
 func doc07Int64Ptr(v int64) *int64 { return &v }
+
+func TestWorkItemCommentDelivery(t *testing.T) {
+	ctx := context.Background()
+	st, _, svc, _, _, _, cid := setupWorkFixture(t)
+	const author = "usr_owner"
+	item, err := svc.CreateWorkItem(ctx, cid, author, protocol.CreateWorkItemRequest{Title: "Review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"  ", strings.Repeat("a", 16385)} {
+		if _, err := svc.AddWorkItemComment(ctx, cid, author, item.ID, "msg-1", body); err == nil {
+			t.Fatal("invalid comment accepted")
+		}
+	}
+	first, err := svc.AddWorkItemComment(ctx, cid, author, item.ID, "msg-1", "  final decision  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := work.NewService(work.ServiceConfig{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := second.AddWorkItemComment(ctx, cid, author, item.ID, "msg-1", "final decision")
+	if err != nil || retry != first {
+		t.Fatalf("retry did not return original comment: %+v, %v", retry, err)
+	}
+	if _, err := second.AddWorkItemComment(ctx, cid, author, item.ID, "msg-1", "different"); err == nil {
+		t.Fatal("same reference accepted for different content")
+	}
+	items, err := second.ListWorkItemComments(ctx, cid, author, item.ID)
+	if err != nil || len(items) != 1 || items[0].Body != "final decision" || items[0].AuthorID != author {
+		t.Fatalf("unexpected stored comments: %+v, %v", items, err)
+	}
+	if _, err := second.ListWorkItemComments(ctx, cid, "usr_not_a_member", item.ID); err == nil {
+		t.Fatal("non-member could read task comments")
+	}
+}
 
 func TestDoc07_TeamPM_And_HumanAICollab_FullLoop(t *testing.T) {
 	ctx := context.Background()

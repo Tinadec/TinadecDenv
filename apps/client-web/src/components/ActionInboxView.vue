@@ -18,6 +18,7 @@ import {
   type ActionInboxItemDto,
 } from '../lib/realApi'
 import { useWorkspaceStore } from '../stores/workspace'
+import { activeChannelEntryId, getActiveBaseUrl } from '../lib/channelRegistry'
 
 const emit = defineEmits<{
   'jump-message': [payload: { conversationId: string; messageId: string; seq?: number }]
@@ -42,6 +43,17 @@ const countsByCategory = ref<Record<ActionInboxCategory, number>>({
   tasks: 0,
 })
 
+let loadGeneration = 0
+
+function clearInboxState(): void {
+  loadGeneration += 1
+  loading.value = false
+  errorMsg.value = ''
+  items.value = []
+  unreadCount.value = 0
+  countsByCategory.value = { mentions: 0, replies: 0, approvals: 0, tasks: 0 }
+}
+
 const filterTabs = computed<Array<{ id: 'all' | ActionInboxCategory; label: string; count: number }>>(() => [
   { id: 'all', label: copy('全部', 'All'), count: unreadCount.value },
   { id: 'mentions', label: copy('@提及', 'Mentions'), count: countsByCategory.value.mentions },
@@ -51,6 +63,7 @@ const filterTabs = computed<Array<{ id: 'all' | ActionInboxCategory; label: stri
 ])
 
 async function loadInbox(): Promise<void> {
+  const generation = ++loadGeneration
   loading.value = true
   errorMsg.value = ''
   try {
@@ -59,6 +72,7 @@ async function loadInbox(): Promise<void> {
       unread_only: unreadOnly.value,
       limit: 40,
     })
+    if (generation !== loadGeneration) return
     items.value = res.items ?? []
     unreadCount.value = res.unread_count ?? 0
     if (res.counts_by_category) {
@@ -70,18 +84,21 @@ async function loadInbox(): Promise<void> {
       }
     }
   } catch (err: unknown) {
+    if (generation !== loadGeneration) return
     errorMsg.value = err instanceof Error ? err.message : String(err)
   } finally {
-    loading.value = false
+    if (generation === loadGeneration) loading.value = false
   }
 }
 
 async function markAllRead(): Promise<void> {
+  const generation = loadGeneration
   try {
     const res = await markInboxReadApi({
       mark_all: true,
       category: activeFilter.value === 'all' ? undefined : activeFilter.value,
     })
+    if (generation !== loadGeneration) return
     unreadCount.value = res.unread_count
     items.value = items.value.map((i) => ({ ...i, read: true }))
     if (activeFilter.value === 'all') {
@@ -90,14 +107,17 @@ async function markAllRead(): Promise<void> {
       countsByCategory.value = { ...countsByCategory.value, [activeFilter.value]: 0 }
     }
   } catch (err: unknown) {
+    if (generation !== loadGeneration) return
     errorMsg.value = err instanceof Error ? err.message : String(err)
   }
 }
 
 async function handleOpenItem(item: ActionInboxItemDto): Promise<void> {
   if (!item.read) {
+    const generation = loadGeneration
     void markInboxReadApi({ item_ids: [item.item_id] })
       .then((res) => {
+        if (generation !== loadGeneration) return
         unreadCount.value = res.unread_count
         items.value = items.value.map((row) =>
           row.item_id === item.item_id ? { ...row, read: true } : row,
@@ -138,6 +158,21 @@ function formatTime(ts: number): string {
 watch([activeFilter, unreadOnly], () => {
   void loadInbox()
 })
+
+watch(
+  [
+    activeChannelEntryId,
+    () => getActiveBaseUrl(),
+    () => workspace.activeBackendSpaceId,
+    () => workspace.activeSpaceId,
+    () => workspace.activeChannelId,
+  ],
+  () => {
+    clearInboxState()
+    void loadInbox()
+  },
+  { flush: 'sync' },
+)
 
 onMounted(() => {
   void loadInbox()

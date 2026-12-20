@@ -35,6 +35,7 @@
     "dev:web": "bun run --cwd apps/client-web dev",
     "dev:admin": "bun run --cwd apps/selfhost-admin dev",
     "build:web": "bun run --cwd apps/client-web build",
+    "build:web:standalone": "bun run bootstrap:dotnet && node services/client-core/TinadecDenv.WasmWorker/build-wasm.mjs && bun run build:web",
     "build:admin": "bun run --cwd apps/selfhost-admin build",
     "build:desktop": "bun run --cwd apps/client-desktop build",
     "build:server": "bun scripts/build-server.mjs",

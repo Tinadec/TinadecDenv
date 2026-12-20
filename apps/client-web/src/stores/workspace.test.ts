@@ -45,6 +45,8 @@ vi.mock('../lib/client', () => ({
     command: vi.fn(async () => ({})),
   },
   channelBearer: { value: false },
+  officialAccount: { value: null },
+  fetchWithSession: (input: RequestInfo | URL, init: RequestInit) => fetch(input, init),
   adapterStatus: { value: 'ready' },
   session: {
     userId: 'usr_test_self',

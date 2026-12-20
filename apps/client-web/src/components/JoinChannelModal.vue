@@ -27,7 +27,7 @@ import {
   upsertJoinedChannel,
   type ChannelHostMode,
 } from '../lib/channelRegistry'
-import { session } from '../lib/client'
+import { officialAccount } from '../lib/client'
 import {
   createOfficialChannel,
   getAuthMe,
@@ -98,13 +98,12 @@ const isOfficialHubHost = computed(
     setupStatus.value?.host_mode === 'official',
 )
 const isOfficialActive = computed(
-  () => isOfficialHubHost.value || activeChannelEntry.value?.hostMode === 'official',
+  () => Boolean(officialAccount.value) || activeChannelEntry.value?.hostMode === 'official',
 )
 const mixedContentLanUrl = ref('')
 const canUseOfficialOneClickJoin = computed(
   () =>
-    isOfficialHubHost.value &&
-    Boolean(session.accessToken) &&
+    Boolean(officialAccount.value) &&
     previewHostMode.value === 'selfhost' &&
     Boolean(resolvedServerUrl.value),
 )
@@ -466,8 +465,8 @@ async function handleJoinSubmit(): Promise<void> {
 async function handleOfficialSsoJoin(): Promise<void> {
   if (submitting.value || !canUseOfficialOneClickJoin.value) return
   const targetBaseUrl = resolvedServerUrl.value
-  const officialTok = session.accessToken
-  if (!targetBaseUrl || !officialTok) return
+  const hub = officialAccount.value
+  if (!targetBaseUrl || !hub) return
 
   submitting.value = true
   submitError.value = ''
@@ -480,7 +479,8 @@ async function handleOfficialSsoJoin(): Promise<void> {
         channel_id: invitePreview.value?.channel_id || serverPreview.value?.channel_id || undefined,
         invite_code: resolvedInviteCode.value || undefined,
       },
-      '',
+      hub.baseUrl,
+      hub.accessToken,
     )
     const ex = await postAuthOfficialExchange(
       {
@@ -530,28 +530,31 @@ async function handleCreateOfficialChannel(): Promise<void> {
   submitting.value = true
   submitError.value = ''
   try {
-    if (isOfficialHubHost.value && session.accessToken) {
+    const hub = officialAccount.value
+    if (hub) {
       const res = await postOfficialCloudWorkspace(
         {
           name,
           description: createDesc.value.trim() || undefined,
           default_chat_style: createStyle.value,
         },
-        { baseUrl: '', token: session.accessToken },
+        { baseUrl: hub.baseUrl, token: hub.accessToken },
       )
       const ch = res.channel
-      const user = currentAuthUser.value
+      const current = officialAccount.value
+      if (!current || current.user.id !== hub.user.id || current.baseUrl !== hub.baseUrl) return
+      const user = current.user
       const entry = upsertJoinedChannel({
-        id: buildRegistryEntryId('official', '', ch.id),
+        id: buildRegistryEntryId('official', current.baseUrl, ch.id),
         name: ch.name,
         description: ch.description ?? '',
         hostMode: 'official',
-        baseUrl: '',
+        baseUrl: current.baseUrl,
         channelId: ch.id,
         spaceId: ch.id,
-        accessToken: session.accessToken,
-        refreshToken: session.refreshToken ?? '',
-        userId: user?.id || session.userId || '',
+        accessToken: current.accessToken,
+        refreshToken: current.refreshToken,
+        userId: user.id,
         handle: user?.handle || '',
         displayName: user?.display_name || user?.handle || '',
         online: true,

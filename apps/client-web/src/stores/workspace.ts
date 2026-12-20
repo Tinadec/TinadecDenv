@@ -40,7 +40,7 @@ import {
   setActiveChannelEntry,
   updateChannelEntryStatus,
 } from '../lib/channelRegistry'
-import { adapter, channelBearer, deviceId, session, startAdapter, stopAdapter } from '../lib/client'
+import { adapter, channelBearer, deviceId, renewSession, session, startAdapter, stopAdapter } from '../lib/client'
 import { globalHumanMembers, refreshGlobalDirectory } from '../lib/globalDirectory'
 import {
   getActiveCacheScope,
@@ -55,6 +55,7 @@ import {
   type CacheScope,
 } from '../lib/localCacheDb'
 import {
+  clearOfficeBridgeState,
   loadOfficeBridgeState,
   setOfficeBridgeCallbacks,
   startOfficeBridgeEvents,
@@ -78,6 +79,7 @@ import {
   refreshOutbox,
   replayScopedOutbox,
   stopOutboxAndPurgeScope,
+  stopOutboxReplay,
   type JumpMessageResult,
 } from '../lib/outbox'
 import { usePrefs, type DetailViewMode } from '../lib/prefs'
@@ -101,7 +103,6 @@ import {
   patchConversation,
   patchMessage,
   pinMessage,
-  postAuthRefresh,
   postConversationMessage,
   postConversationReadAck,
   putConversationNotificationPref,
@@ -123,6 +124,8 @@ import {
 import {
   currentAuthUser,
   currentBaseRole,
+  currentAvatarLocked,
+  currentIsOpsAdmin,
   currentRoleTagIds,
   setupStatus,
 } from '../lib/sessionBoot'
@@ -281,7 +284,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const mainView = ref<DenvMainView>('chat')
   const convFilter = ref<string>('')
   const hydrating = ref(false)
-  const messagesLoading = ref(false)
+  const homeTab = ref<'today' | 'directory' | 'friends' | 'discovery'>('today')
+  const messageLoads = new Map<string, Promise<void>>()
+  const messageStates = ref<Record<string, 'loading' | 'loaded' | 'error'>>({})
+  const messagesLoading = computed(() => messageStates.value[activeConvId.value] === 'loading')
+  const messagesFailed = computed(() => messageStates.value[activeConvId.value] === 'error')
   const workspaceError = ref<string | null>(null)
   const hasMoreBeforeByConvId = ref<Record<string, boolean>>({})
   const loadingOlderByConvId = ref<Record<string, boolean>>({})
@@ -621,7 +628,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
   }
 
-  function mergeMessagesForConversation(convId: string, remoteItems: readonly MessageDto[]): void {
+  function mergeMessagesForConversation(convId: string, remoteItems: readonly MessageDto[], fromCache = false): void {
+    if (remoteItems.length === 0) return
     for (const message of remoteItems) reconcileMessageDelivery(message)
     const others = messages.value.filter((existing) => existing.conversation_id !== convId)
     const existingConv = messages.value.filter((existing) => existing.conversation_id === convId)
@@ -645,6 +653,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const mergedConv = mergeScopedMessages(existingConv, topLevelIncoming)
     messages.value = [...others, ...mergedConv]
 
+    if (fromCache) return
     const scope = currentScope()
     if (scope.userId && scope.channelId && convId) {
       void putScopedMessages({ ...scope, conversationId: convId }, remoteItems).catch((err) => {
@@ -653,35 +662,48 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  async function loadMessagesForConversation(convId: string): Promise<void> {
-    if (!convId || !session.accessToken) return
-    const scope = currentScope()
+  function loadMessagesForConversation(convId: string): Promise<void> {
+    if (!convId || !session.accessToken) return Promise.resolve()
+    const existing = messageLoads.get(convId)
+    if (existing) return existing
     const gen = switchGeneration
-    if (scope.userId && scope.channelId && !messages.value.some((m) => m.conversation_id === convId)) {
-      const cached = await getScopedMessages({ ...scope, conversationId: convId }).catch(() => [])
-      if (gen !== switchGeneration) return
-      if (cached.length > 0) mergeMessagesForConversation(convId, cached)
+    const scope = currentScope()
+    const cold = messageStates.value[convId] !== 'loaded'
+    if (cold) messageStates.value[convId] = 'loading'
+    // IndexedDB must neither delay the request nor overwrite a fresher page or live event.
+    if (cold && scope.userId && scope.channelId && !messages.value.some((m) => m.conversation_id === convId)) {
+      void getScopedMessages({ ...scope, conversationId: convId }).then((cached) => {
+        if (gen !== switchGeneration || messageStates.value[convId] === 'loaded' ||
+            messages.value.some((m) => m.conversation_id === convId)) return
+        mergeMessagesForConversation(convId, cached, true)
+      }).catch(() => {})
     }
-    messagesLoading.value = true
-    try {
-      const res = await listConversationMessages(convId, { limit: 100 })
+    const request = listConversationMessages(convId, { limit: 100 }).then((res) => {
       if (gen !== switchGeneration) return
       mergeMessagesForConversation(convId, res.items ?? [])
-      hasMoreBeforeByConvId.value = {
-        ...hasMoreBeforeByConvId.value,
-        [convId]: Boolean(res.has_more_before ?? res.has_more ?? (res.items?.length ?? 0) >= 100),
-      }
-    } catch (err: unknown) {
+      hasMoreBeforeByConvId.value[convId] = Boolean(res.has_more_before ?? res.has_more ?? (res.items?.length ?? 0) >= 100)
+      messageStates.value[convId] = 'loaded'
+    }).catch((err: unknown) => {
+      if (gen !== switchGeneration) return
+      messageStates.value[convId] = 'error'
       recordError('conv_messages_load_failed', err instanceof Error ? err.message : String(err))
-    } finally {
-      messagesLoading.value = false
-    }
+    }).finally(() => {
+      if (messageLoads.get(convId) === request) messageLoads.delete(convId)
+    })
+    messageLoads.set(convId, request)
+    return request
   }
 
   async function loadOlderMessages(convId = activeConvId.value): Promise<number> {
     if (!convId || !session.accessToken || loadingOlderByConvId.value[convId]) return 0
-    const convMsgs = messages.value.filter((m) => m.conversation_id === convId && !m.id.startsWith('local_'))
-    const oldestSeq = convMsgs.reduce((min, m) => Math.min(min, m.seq), Number.POSITIVE_INFINITY)
+    const gen = switchGeneration
+    // History pages include replies even though the main stream stores them separately.
+    let oldestSeq = Number.POSITIVE_INFINITY
+    function include(message: MessageDto) {
+      if (message.conversation_id === convId && !message.id.startsWith('local_')) oldestSeq = Math.min(oldestSeq, message.seq)
+    }
+    messages.value.forEach(include)
+    for (const replies of Object.values(localThreadReplies.value)) replies.forEach(include)
     if (!Number.isFinite(oldestSeq) || oldestSeq <= 1) {
       hasMoreBeforeByConvId.value = { ...hasMoreBeforeByConvId.value, [convId]: false }
       return 0
@@ -689,6 +711,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     loadingOlderByConvId.value = { ...loadingOlderByConvId.value, [convId]: true }
     try {
       const res = await listConversationMessages(convId, { before_seq: oldestSeq, limit: 60 })
+      if (gen !== switchGeneration) return 0
       const items = res.items ?? []
       if (items.length > 0) {
         mergeMessagesForConversation(convId, items)
@@ -702,7 +725,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       recordError('conv_older_messages_failed', err instanceof Error ? err.message : String(err))
       return 0
     } finally {
-      loadingOlderByConvId.value = { ...loadingOlderByConvId.value, [convId]: false }
+      if (gen === switchGeneration) loadingOlderByConvId.value[convId] = false
     }
   }
 
@@ -730,12 +753,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (items.length > CATCHUP_GAP_THRESHOLD || res.has_more_after) {
         const fresh = await listConversationMessages(convId, { limit: 100 })
         if (gen !== switchGeneration) return
-        const others = messages.value.filter((m) => m.conversation_id !== convId)
-        const latest = mergeScopedMessages([], fresh.items ?? [])
-        messages.value = [...others, ...latest]
-        if (scope.userId && scope.channelId) {
-          void putScopedMessages({ ...scope, conversationId: convId }, latest).catch(() => {})
-        }
+        const latest = fresh.items ?? []
+        messages.value = messages.value.filter((m) => m.conversation_id !== convId || m.id.startsWith('local_'))
+        mergeMessagesForConversation(convId, latest)
         hasMoreBeforeByConvId.value = {
           ...hasMoreBeforeByConvId.value,
           [convId]: Boolean(fresh.has_more_before ?? fresh.has_more ?? latest.length >= 100),
@@ -761,6 +781,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       mainView.value = 'chat'
     }
     const targetConv = convId || activeConvId.value
+    const gen = switchGeneration
     const currentMsgs = messages.value.filter((m) => m.conversation_id === targetConv)
     const localResult = classifyJumpResult(currentMsgs, messageId, targetSeq, false)
     if (localResult.state === 'loaded' || localResult.state === 'recalled_or_deleted') {
@@ -771,6 +792,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (targetSeq && targetSeq > 0 && session.accessToken) {
       try {
         const res = await listConversationMessages(targetConv, { around_seq: targetSeq, limit: 60 })
+        if (gen !== switchGeneration || activeConvId.value !== targetConv) return { state: 'server_gap', messageId }
         if (res.items?.length) {
           mergeMessagesForConversation(targetConv, res.items)
         }
@@ -792,7 +814,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
               : null
         return resolved
       } catch {
-        lastJumpNotice.value = '无法定位历史消息'
+        if (gen === switchGeneration && activeConvId.value === targetConv) lastJumpNotice.value = '无法定位历史消息'
         return { state: 'server_gap', messageId, seq: targetSeq }
       }
     }
@@ -828,6 +850,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       return detail
     } catch {
+      if (gen !== switchGeneration) return null
       try {
         const memRes = await listConversationMembers(convId)
         if (gen !== switchGeneration) return null
@@ -853,10 +876,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  let directoryRequest = 0
   async function refreshDirectory(q?: string): Promise<void> {
     if (!session.accessToken) return
+    const gen = switchGeneration
+    const request = ++directoryRequest
     try {
       const res = await listDirectoryMembers({ q })
+      if (gen !== switchGeneration || request !== directoryRequest) return
       directoryMembers.value = res.items ?? []
       directoryGroups.value = res.groups ?? []
       const nextNames = { ...principals.value }
@@ -887,6 +914,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function hydrateWorkspace(expectedGen?: number): Promise<void> {
     if (!session.accessToken) return
     const gen = expectedGen ?? ++switchGeneration
+    messageLoads.clear()
+    messageStates.value = {}
     hydrating.value = true
     workspaceError.value = null
     const entry = activeChannelEntry.value
@@ -914,12 +943,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       session.saveChannelTicket(entry.channelId, session.channelTicket ?? '', 0)
     }
     const targetBaseUrl = entry?.baseUrl ?? ''
-    // For Official Cloud workspaces, ALWAYS prefer the freshest Official Hub session.accessToken
-    // over a potentially stale cached entry.accessToken in localStorage.
-    const targetToken =
-      entry?.hostMode === 'official'
-        ? (session.accessToken || entry.accessToken)
-        : (entry?.accessToken || session.accessToken)
+    const targetToken = session.baseUrl === targetBaseUrl && (!entry || session.userId === entry.userId)
+      ? session.accessToken : entry?.accessToken
     try {
       const initialScope = getActiveCacheScope({
         serverOrigin: targetBaseUrl,
@@ -933,6 +958,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
       }
 
+      if (gen !== switchGeneration) return
       const [chanRes, convsRes, spacesRes, meRes] = await Promise.all([
         getPrimaryChannel({ baseUrl: targetBaseUrl, token: targetToken }),
         listConversations({ baseUrl: targetBaseUrl, token: targetToken }),
@@ -947,6 +973,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         currentAuthUser.value = meRes.user
         currentBaseRole.value = meRes.base_role || 'member'
         currentRoleTagIds.value = meRes.role_tag_ids ?? []
+        currentIsOpsAdmin.value = Boolean(meRes.is_ops_admin)
+        currentAvatarLocked.value = Boolean(meRes.avatar_locked)
         const meUser = meRes.user as typeof meRes.user & { status_text?: string }
         const { updateProfile } = useUserProfile()
         updateProfile({
@@ -1026,7 +1054,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const savedConv = safeStorageGet(ACTIVE_CONV_STORAGE_KEY)
       const activeEntrySpaceId = entry?.id || spaces.value.find((s) => s.kind !== 'home')?.id || 'home'
 
-      if (savedSpace === 'home') {
+      if (savedSpace === 'home' || !savedSpace) {
         activeSpaceId.value = 'home'
         mainView.value = 'home'
       } else {
@@ -1034,7 +1062,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         mainView.value = 'members'
       }
 
-      if (savedConv && conversations.value.some((c) => c.id === savedConv)) {
+      if (savedSpace === activeEntrySpaceId && savedConv && conversations.value.some((c) => c.id === savedConv)) {
         activeConvId.value = savedConv
       } else {
         activeConvId.value = ''
@@ -1072,11 +1100,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           syncPrincipalsFromCompanions(list)
         },
       })
-      startOfficeBridgeEvents(targetBaseUrl, targetToken)
+      const liveToken = session.accessToken ?? targetToken
+      if (!liveToken) return
+      startOfficeBridgeEvents(targetBaseUrl, liveToken)
       void startAdapter({
         baseUrl: targetBaseUrl,
         channelId: chanRes?.channel?.id || entry?.channelId || activeChannelId.value,
-        token: targetToken,
+        token: liveToken,
       })
     } catch (err: unknown) {
       if (gen !== switchGeneration) return
@@ -1093,26 +1123,51 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  function clearChannelState(): void {
+    messageLoads.clear()
+    messageStates.value = {}
+    hasMoreBeforeByConvId.value = {}
+    loadingOlderByConvId.value = {}
+    savedChatScrollTopByConv.value = {}
+    messageDeliveryById.value = {}
+    mirroredTopicRefs.value = {}
+    localThreadReplies.value = {}
+    typingUsersByConvId.value = {}
+    directoryGroups.value = []
+    principals.value = {}
+    principalAvatars.value = {}
+    channels.value = []
+    conversations.value = []
+    messages.value = []
+    directoryMembers.value = []
+    workerAgents.value = []
+    conversationMembersByConvId.value = {}
+    activeConvId.value = ''
+    hydratedEntryId.value = ''
+    currentIsOpsAdmin.value = false
+    currentAvatarLocked.value = false
+    closeThread()
+    closeWorkItemDetail(false)
+    quotedMessage.value = null
+    editingMessageId.value = null
+    clearOfficeBridgeState()
+  }
+
   async function switchChannelEntry(entryId: string): Promise<boolean> {
     const entry = findJoinedChannelById(entryId)
     if (!entry) return false
     const gen = ++switchGeneration
+    stopOfficeBridgeEvents()
+    // Switching is not logout: keep unsent messages and cached history under their original scope.
+    stopOutboxReplay()
+    const stopped = stopAdapter()
+    clearChannelState()
     setActiveChannelEntry(entry.id)
     activeSpaceId.value = entry.id
     safeStorageSet(ACTIVE_SPACE_STORAGE_KEY, entry.id)
     mainView.value = 'members'
-
-    // Swap active session credentials & restart real-time streams (SSE + WS worker) for this server
-    const prevScope = currentScope()
-    stopOfficeBridgeEvents()
-    await stopOutboxAndPurgeScope(prevScope).catch(() => {})
-    typingUsersByConvId.value = {}
-    await stopAdapter()
-    if (gen !== switchGeneration) return false
-
-    session.saveAuth(entry.accessToken, entry.refreshToken, entry.userId)
+    session.saveAuth(entry.accessToken, entry.refreshToken, entry.userId, entry.baseUrl)
     session.saveChannelTicket(entry.channelId || '', '', 0)
-    // Reset role immediately before target server's /auth/me returns (R4 P2-1: zero admin role bleed)
     currentBaseRole.value = 'member'
     currentRoleTagIds.value = []
     if (entry.userId) {
@@ -1125,22 +1180,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       } as unknown as typeof currentAuthUser.value
     }
 
-    // Clear per-channel state before hydrating the target server
     backendSpaceId.value = entry.spaceId && !isRegistrySpaceKey(entry.spaceId) ? entry.spaceId : ''
-    conversations.value = []
-    messages.value = []
-    directoryMembers.value = []
-    workerAgents.value = []
-    conversationMembersByConvId.value = {}
-    localThreadReplies.value = {}
-    activeConvId.value = ''
-    closeThread()
-    closeWorkItemDetail(false)
-    quotedMessage.value = null
-    editingMessageId.value = null
-
-    await hydrateWorkspace(gen)
+    await stopped
     if (gen !== switchGeneration) return false
+    await hydrateWorkspace(gen)
+    return gen === switchGeneration && hydratedEntryId.value === entryId && !workspaceError.value
+  }
+
+  async function enterWorkspace(entryId: string): Promise<boolean> {
+    if (entryId !== hydratedEntryId.value || entryId !== activeChannelEntry.value?.id) return switchChannelEntry(entryId)
+    if (mainView.value === 'home') mainView.value = 'members'
+    activeSpaceId.value = entryId
+    safeStorageSet(ACTIVE_SPACE_STORAGE_KEY, entryId)
     return true
   }
 
@@ -1155,23 +1206,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       typingCleanupTimer = null
     }
     void stopAdapter()
+    clearChannelState()
+    backendSpaceId.value = ''
     spaces.value = [{ id: 'home', name: 'Home', kind: 'home' }]
-    channels.value = []
-    conversations.value = []
-    messages.value = []
-    directoryMembers.value = []
-    workerAgents.value = []
-    directoryGroups.value = []
-    conversationMembersByConvId.value = {}
-    principals.value = {}
-    principalAvatars.value = {}
     activeSpaceId.value = 'home'
-    activeConvId.value = ''
-    mainView.value = 'chat'
-    closeThread()
-    closeWorkItemDetail(false)
-    quotedMessage.value = null
-    editingMessageId.value = null
+    homeTab.value = 'today'
+    mainView.value = 'home'
+    hydrating.value = false
   }
 
   async function createRealSpace(name: string, description = ''): Promise<DenvSpace> {
@@ -1326,8 +1367,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     // Multi-server DM routing: if triggered from Home Global Directory for a member
     // belonging to another joined channel server, switch to that server first!
-    if (targetChannelEntryId && targetChannelEntryId !== activeChannelEntryId.value) {
-      const switched = await switchChannelEntry(targetChannelEntryId)
+    if (targetChannelEntryId && targetChannelEntryId !== hydratedEntryId.value) {
+      const switched = await enterWorkspace(targetChannelEntryId)
       if (!switched) return null
     } else if (activeSpaceId.value === 'home' && activeChannelEntryId.value) {
       activeSpaceId.value = activeChannelEntryId.value
@@ -1339,7 +1380,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     // Check existing conversation first
     const existing = conversations.value.find(
       (c) =>
-        (c.kind === 'member_dm' && (c.id === member?.dm_conversation_id || c.title === title)) ||
+        (c.kind === 'member_dm' && (conversationMembersByConvId.value[c.id] ?? c.members)?.some(
+          (m) => (m.user_id || m.member_id) === userId,
+        )) ||
         (member?.dm_conversation_id && c.id === member.dm_conversation_id),
     )
     if (existing) {
@@ -1578,23 +1621,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     quotedMessage.value = null
     editingMessageId.value = null
     if (spaceId === 'home') {
-      if (joinedChannels.value.length > 0) {
-        syncSpacesFromRegistry()
-      }
+      if (joinedChannels.value.length > 0) syncSpacesFromRegistry()
+      homeTab.value = 'today'
       mainView.value = 'home'
-      const isOfficialHost =
-        setupStatus.value?.host_mode === 'official_cloud' ||
-        setupStatus.value?.host_mode === 'official'
-      if (isOfficialHost && !activeChannelEntry.value && session.accessToken) {
-        void startAdapter({
-          baseUrl: '',
-          channelId: 'official_home',
-          token: session.accessToken,
-        })
-      }
-      if (joinedChannels.value.length > 0) {
-        void refreshGlobalDirectory()
-      }
       return
     }
     // If selecting a multi-server joined channel that isn't currently hydrated, switch servers!
@@ -1614,6 +1643,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function selectConversation(convId: string): void {
+    if (convId === activeConvId.value && mainView.value === 'chat' && !hasActiveFocusLayer.value && !messagesFailed.value) return
     activeConvId.value = convId
     safeStorageSet(ACTIVE_CONV_STORAGE_KEY, convId)
     mainView.value = 'chat'
@@ -1634,6 +1664,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function openDirectory(): void {
     selectSpace('home')
+    homeTab.value = 'directory'
   }
 
   function togglePinConversation(convId: string): boolean {
@@ -1647,8 +1678,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function toggleMuteConversation(convId: string): boolean {
     const conv = conversations.value.find((c) => c.id === convId)
     if (!conv) return false
-    conv.muted = !conv.muted
-    conv.updated_at = Date.now()
+    void setConversationNotificationPref(convId, conv.muted ? 'all' : 'muted')
     return conv.muted
   }
 
@@ -1713,8 +1743,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function openAgentDm(agentId: string, targetChannelEntryId?: string): ConversationDto | null {
-    if (targetChannelEntryId && targetChannelEntryId !== activeChannelEntryId.value) {
-      void switchChannelEntry(targetChannelEntryId).then((ok) => {
+    if (targetChannelEntryId && targetChannelEntryId !== hydratedEntryId.value) {
+      void enterWorkspace(targetChannelEntryId).then((ok) => {
         if (ok) openAgentDm(agentId)
       })
       return null
@@ -1734,7 +1764,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             (m.member_kind === 'agent' || m.member_kind === 'companion') && m.member_id === agentId)),
     )
     if (existing) {
-      markConversationRead(existing.id)
       selectConversation(existing.id)
       return existing
     }
@@ -1865,14 +1894,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function openContactsHub(): void {
     if (activeSpaceId.value === 'home') {
+      homeTab.value = 'directory'
       mainView.value = 'home'
-      void refreshGlobalDirectory()
     } else {
       openChannelMembers()
     }
   }
 
   function openActionInbox(): void {
+    if (activeSpaceId.value === 'home') {
+      homeTab.value = 'today'
+      mainView.value = 'home'
+      return
+    }
     mainView.value = 'inbox'
     if (topicViewMode.value === 'focus') topicViewMode.value = 'drawer'
     if (workItemViewMode.value === 'focus') {
@@ -2037,7 +2071,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         thread.value = remote
       }
     } catch (err: unknown) {
-      if (!localRoot) {
+      if (!localRoot && threadRootId.value === messageId) {
         thread.value = null
         threadError.value = err instanceof Error ? err.message : String(err)
       }
@@ -2619,6 +2653,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function deliverOptimisticMessage(entry: MessageDeliveryState): Promise<boolean> {
+    const gen = switchGeneration
+    const scope = currentScope()
     const setDelivery = (status: MessageDeliveryStatus, error?: string) => {
       messageDeliveryById.value = {
         ...messageDeliveryById.value,
@@ -2647,6 +2683,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
               fileName: att.name,
               mimeType: att.mimeType || maybeFile.type || 'application/octet-stream',
             })
+            if (gen !== switchGeneration) return false
             const mediaUrl = uploaded.media_url
               ? resolveMediaAssetUrl(uploaded.media_url)
               : uploaded.external_url || att.url || att.previewUrl || null
@@ -2678,10 +2715,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         payload_json: finalPayloadJson,
       })
 
+      if (gen !== switchGeneration) return false
       const nextMap = { ...messageDeliveryById.value }
       delete nextMap[entry.messageId]
       messageDeliveryById.value = nextMap
-      void markOutboxAcked(entry.clientMsgId, entry.conversationId, currentScope())
+      void markOutboxAcked(entry.clientMsgId, entry.conversationId, scope)
 
       if (entry.threadRootId) {
         const cur = localThreadReplies.value[entry.threadRootId] ?? []
@@ -2731,6 +2769,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       return true
     } catch (err: unknown) {
+      if (gen !== switchGeneration) return false
       // A wire ACK/snapshot can win the race against a lost HTTP response.
       const acknowledged = [...messages.value, ...Object.values(localThreadReplies.value).flat()].some((message) =>
         !message.id.startsWith('local_') && message.conversation_id === entry.conversationId && message.client_msg_id === entry.clientMsgId,
@@ -3128,9 +3167,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (message.body_text) {
         conv.last_preview_text = `${principalName(message.sender_id)}: ${message.body_text}`
       }
-      if (conv.id === activeConvId.value) {
-        conv.read_seq = Math.max(conv.read_seq, message.seq)
-      }
     }
   }
 
@@ -3183,7 +3219,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           const result = await listConversations()
           if (gen !== switchGeneration || scopeKey !== buildScopePrefix(currentScope())) continue
           conversations.value = (result.items ?? []).filter((c) => !c.archived)
-          await putScopedConversations(scope, conversations.value)
+          void putScopedConversations(scope, conversations.value).catch((err) => {
+            recordError('conversation_cache_write_failed', err instanceof Error ? err.message : String(err))
+          })
           await Promise.all([
             convId ? catchUpConversationAfterSeq(convId) : Promise.resolve(),
             convId ? loadConversationDetails(convId) : Promise.resolve(),
@@ -3208,39 +3246,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function attemptWsAuthRecovery(): Promise<void> {
     if (wsAuthRefreshInFlight || Date.now() - lastWsAuthRefreshAt < 10_000) return
-    const entry = activeChannelEntry.value
-    const isOfficial = !entry || entry.hostMode === 'official'
-    const refreshTok = isOfficial ? session.refreshToken : (entry.refreshToken || session.refreshToken)
-    if (!refreshTok) return
+    const { baseUrl, userId, accessToken, refreshToken } = session
+    if (!userId || !accessToken || !refreshToken) return
+    const gen = switchGeneration
     wsAuthRefreshInFlight = true
     lastWsAuthRefreshAt = Date.now()
     try {
-      const targetBase = isOfficial ? '' : entry.baseUrl
-      const refreshed = await postAuthRefresh(refreshTok, targetBase)
-      if (refreshed?.access_token) {
-        if (isOfficial) {
-          session.saveAuth(refreshed.access_token, refreshed.refresh_token, refreshed.user?.id || session.userId || '')
-          for (const ch of joinedChannels.value) {
-            if (ch.hostMode === 'official') {
-              updateChannelEntryStatus(ch.id, {
-                accessToken: refreshed.access_token,
-                refreshToken: refreshed.refresh_token,
-              })
-            }
-          }
-        } else if (entry) {
-          updateChannelEntryStatus(entry.id, {
-            accessToken: refreshed.access_token,
-            refreshToken: refreshed.refresh_token,
-          })
-        }
-        await startAdapter({
-          baseUrl: targetBase,
-          channelId: activeChannelId.value || entry?.channelId || 'official_home',
-          token: refreshed.access_token,
-          forceRestart: true,
-        })
-      }
+      const refreshed = await renewSession({ baseUrl, userId, accessToken, refreshToken })
+      if (gen !== switchGeneration || session.accessToken !== refreshed.access_token) return
+      await startAdapter({
+        baseUrl,
+        channelId: hydratedEntryId.value ? activeChannelId.value : 'official_home',
+        token: refreshed.access_token,
+        forceRestart: true,
+      })
     } catch {
       // Leave auth_error state visible if refresh genuinely failed
     } finally {
@@ -3438,6 +3457,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     convFilter,
     hydrating,
     messagesLoading,
+    messagesFailed,
+    homeTab,
+    enterWorkspace,
     workspaceError,
     visibleConversations,
     activeConversation,

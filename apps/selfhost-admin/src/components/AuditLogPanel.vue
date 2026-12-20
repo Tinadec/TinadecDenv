@@ -20,7 +20,7 @@ import {
   UiSelectField,
 } from '@denv/tinadec-ui/ui'
 import { formatApiError, type AdminAuditLogItem } from '@/lib/api'
-import { shouldShowEmptyState } from '@/lib/panelLoad'
+import { createLatestRequestGate, shouldShowEmptyState } from '@/lib/panelLoad'
 import { useAdminSessionStore } from '@/stores/adminSession'
 
 const store = useAdminSessionStore()
@@ -40,6 +40,8 @@ const chainValid = ref(true)
 const chainCheckedCount = ref(0)
 const chainBrokenAtSeq = ref<number | null>(null)
 const expandedIds = ref<Record<string, boolean>>({})
+const loadedOffset = ref(0)
+const logsGate = createLatestRequestGate()
 
 // Filters
 const filterAction = ref('')
@@ -61,7 +63,7 @@ const resourceTypeOptions = [
   { value: 'link_unfurl', label: '链接预览 (link_unfurl)' },
 ] as const
 
-const currentPage = computed(() => Math.floor(offset.value / limit.value) + 1)
+const currentPage = computed(() => Math.floor(loadedOffset.value / limit.value) + 1)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / limit.value)))
 
 const showEmpty = computed(() =>
@@ -84,24 +86,28 @@ function buildFilters(forExport = false) {
 }
 
 async function loadLogs(): Promise<void> {
+  const token = logsGate.begin()
   loading.value = true
   feedbackError.value = null
   try {
     const res = await store.api.listAuditLogs(buildFilters(false))
+    if (!logsGate.isLatest(token)) return
     items.value = res.items ?? []
     total.value = res.total ?? items.value.length
     limit.value = res.limit || 50
     offset.value = res.offset ?? 0
+    loadedOffset.value = offset.value
     chainValid.value = res.chain_valid !== false
     chainCheckedCount.value = res.chain_checked_count ?? items.value.length
     chainBrokenAtSeq.value = res.chain_broken_at_seq ?? null
     loaded.value = true
     loadFailed.value = false
   } catch (err) {
+    if (!logsGate.isLatest(token)) return
     loadFailed.value = true
     feedbackError.value = `审计日志加载失败：${formatApiError(err)}`
   } finally {
-    loading.value = false
+    if (logsGate.isLatest(token)) loading.value = false
   }
 }
 

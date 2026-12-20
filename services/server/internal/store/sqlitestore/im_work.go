@@ -312,6 +312,16 @@ func (s *SQLiteStore) InsertMessageIdempotent(ctx context.Context, msg store.Mes
 			return mapSQLiteErr(err)
 		}
 
+		// A sender already caught up to the previous message must not gain
+		// an unread badge from their own send. Never skip an unread gap.
+		if msg.SenderKind == protocol.MessageSenderKindUser {
+			if _, err := tx.ExecContext(ctx, `UPDATE conversation_members SET read_seq = ?
+				WHERE conversation_id = ? AND member_kind = 'user' AND member_id = ? AND read_seq = ?`,
+				msg.Seq, msg.ConversationID, msg.SenderID, msg.Seq-1); err != nil {
+				return mapSQLiteErr(err)
+			}
+		}
+
 		for _, dispatch := range msg.Dispatches {
 			if _, err := tx.ExecContext(ctx, store.InsertDispatch, dispatch.Args(msg)...); err != nil {
 				return mapSQLiteErr(err)

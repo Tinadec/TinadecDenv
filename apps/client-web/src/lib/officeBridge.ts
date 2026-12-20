@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl, resolveShareOrigin } from './channelRegistry'
-import { session } from './client'
+import { fetchWithSession, session } from './client'
 import { handleNodeBusRealtimeEvent } from './workThreads'
 
 /**
@@ -254,18 +254,20 @@ async function apiJson<T>(
   init: RequestInit = {},
   target: { baseUrl?: string; token?: string | null; channelId?: string } = {},
 ): Promise<T> {
-  const url = resolveBridgeUrl(path, target.baseUrl)
-  const res = await fetch(url, {
+  const baseUrl = target.baseUrl === undefined ? getActiveBaseUrl() : normalizeServerBaseUrl(target.baseUrl)
+  const url = resolveBridgeUrl(path, baseUrl)
+  const token = target.token !== undefined ? target.token : baseUrl === session.baseUrl ? session.accessToken : null
+  const res = await fetchWithSession(url, {
     ...init,
     headers: authHeaders(
       {
         ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...(init.headers as Record<string, string> | undefined),
       },
-      target.token,
+      token,
       target.channelId,
     ),
-  })
+  }, baseUrl, token)
   const text = await res.text()
   let parsed: unknown = null
   try {
@@ -301,6 +303,21 @@ export function fetchOfficeCompanionsForServer(
   return apiJson<{ items?: SyncedCompanionDto[] }>(`/api/v1/office-bridge/companions${q}`, {}, { baseUrl, token, channelId })
 }
 
+let rosterGeneration = 0
+
+export function clearOfficeBridgeState(): void {
+  rosterGeneration++
+  officeNodes.value = []
+  syncedCompanions.value = []
+  officeBridgeLoaded.value = false
+  officeBridgeLoading.value = false
+  officeBridgeError.value = null
+  activeCompanionStreams.value = {}
+  workSessionBackflows.value = []
+  recruitmentCards.value = []
+  diffApprovalCards.value = []
+}
+
 /**
  * Loads bound Office nodes and synced companions.
  * NEVER swallows 401/403/500/network errors into empty arrays: on error,
@@ -308,12 +325,10 @@ export function fetchOfficeCompanionsForServer(
  */
 export async function loadOfficeBridgeState(spaceId?: string): Promise<void> {
   if (!session.accessToken) {
-    officeNodes.value = []
-    syncedCompanions.value = []
-    officeBridgeLoaded.value = false
-    officeBridgeError.value = null
+    clearOfficeBridgeState()
     return
   }
+  const generation = ++rosterGeneration
   officeBridgeLoading.value = true
   try {
     const safeSpaceId = sanitizeBackendSpaceId(spaceId)
@@ -324,15 +339,17 @@ export async function loadOfficeBridgeState(spaceId?: string): Promise<void> {
         `/api/v1/office-bridge/companions${q ? `${q}&include_offline=true` : '?include_offline=true'}`,
       ),
     ])
+    if (generation !== rosterGeneration) return
     officeNodes.value = nodesRes.items ?? []
     syncedCompanions.value = compsRes.items ?? []
     officeBridgeLoaded.value = true
     officeBridgeError.value = null
   } catch (err: unknown) {
+    if (generation !== rosterGeneration) return
     // Preserve last valid officeNodes / syncedCompanions on error!
     officeBridgeError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    officeBridgeLoading.value = false
+    if (generation === rosterGeneration) officeBridgeLoading.value = false
   }
 }
 
@@ -354,6 +371,7 @@ export async function createRemoteOfficeCompanion(
   nodeId: string,
   payload: CompanionCreateRequest,
 ): Promise<SyncedCompanionDto> {
+  const owner = activeChannelEntry.value?.id
   const res = await apiJson<{ companion?: SyncedCompanionDto } & Partial<SyncedCompanionDto>>(
     `/api/v1/office-bridge/nodes/${encodeURIComponent(nodeId)}/companions`,
     {
@@ -361,12 +379,12 @@ export async function createRemoteOfficeCompanion(
       body: JSON.stringify(payload),
     },
   )
+  if (owner !== activeChannelEntry.value?.id) throw new DOMException('Workspace changed', 'AbortError')
   const created = res.companion ?? (res as SyncedCompanionDto)
-  if (created?.companion_id) {
-    const idx = syncedCompanions.value.findIndex((c) => c.companion_id === created.companion_id)
-    if (idx >= 0) syncedCompanions.value[idx] = created
-    else syncedCompanions.value.unshift(created)
-  }
+  if (!created?.companion_id) throw new Error('Office returned an invalid companion')
+  const idx = syncedCompanions.value.findIndex((c) => c.companion_id === created.companion_id && c.node_id === created.node_id)
+  if (idx >= 0) syncedCompanions.value[idx] = created
+  else syncedCompanions.value.unshift(created)
   return created
 }
 
@@ -440,11 +458,17 @@ export async function discoverLocalOfficeGateway(
       signal: controller.signal,
     })
     if (!res.ok) return null
-    const data = (await res.json()) as LocalOfficeDiscoverDto
-    if (!data || data.service !== 'tinadec-office') return null
+    const data = await res.json() as LocalOfficeDiscoverDto & {
+      bridgeReady?: boolean; companionCount?: number; hostLabel?: string; bindingsCount?: number
+    }
+    if (data?.service !== 'tinadec-office') return null
     return {
       ...data,
-      gateway_url: data.gateway_url || cleanBase,
+      gateway_url: cleanBase,
+      host_label: data.host_label ?? data.hostLabel,
+      companion_count: data.companion_count ?? data.companionCount,
+      bindings_count: data.bindings_count ?? data.bindingsCount,
+      bridge_ready: data.bridge_ready ?? data.bridgeReady ?? false,
     }
   } catch {
     return null
@@ -462,8 +486,11 @@ export async function oneClickBindLocalOffice(
   gatewayUrl?: string,
   nodeName?: string,
 ): Promise<{ pairing: PairingCodeDto; binding: unknown }> {
+  const owner = activeChannelEntry.value?.id
+  const baseUrl = getActiveBaseUrl()
   const pairing = await generateOfficePairingCode(spaceId, nodeName)
-  const serverUrl = pairing.server_url || resolveShareOrigin(getActiveBaseUrl())
+  if (owner !== activeChannelEntry.value?.id) throw new DOMException('Workspace changed', 'AbortError')
+  const serverUrl = pairing.server_url || resolveShareOrigin(baseUrl)
   let cleanGateway = resolveLocalOfficeGatewayUrl(gatewayUrl)
   const host = getOfficeHostBridge()
   if (host && typeof host.requestPairingAuth === 'function') {
@@ -483,6 +510,7 @@ export async function oneClickBindLocalOffice(
       cleanGateway = handshake.gatewayUrl.trim().replace(/\/$/, '')
     }
   }
+  if (owner !== activeChannelEntry.value?.id) throw new DOMException('Workspace changed', 'AbortError')
   const res = await fetch(`${cleanGateway}/api/companions/denv-bridge/pair`, {
     method: 'POST',
     mode: 'cors',
@@ -505,8 +533,12 @@ export async function oneClickBindLocalOffice(
     const errObj = parsed as { message?: string; error?: string } | null
     throw new Error(errObj?.message || errObj?.error || `Office pair failed (${res.status})`)
   }
+  if (owner !== activeChannelEntry.value?.id) throw new DOMException('Workspace changed', 'AbortError')
+  const result = parsed as { binding?: unknown; node_id?: string; nodeId?: string; message?: string } | null
+  const binding = (result?.binding ?? result) as { node_id?: string; nodeId?: string } | null
+  if (!binding?.node_id && !binding?.nodeId) throw new Error(result?.message || 'Office returned an invalid binding')
   await loadOfficeBridgeState(spaceId)
-  return { pairing, binding: parsed }
+  return { pairing, binding }
 }
 
 export function upsertRecruitmentCard(card: RecruitmentCardDto): void {
@@ -983,11 +1015,11 @@ async function runAuthenticatedSseLoop(
   if (activeChannelEntry.value?.hostMode === 'official' && activeChannelEntry.value.channelId) {
     sseHeaders['X-Channel-Id'] = activeChannelEntry.value.channelId
   }
-  const response = await fetch(sseUrl, {
+  const response = await fetchWithSession(sseUrl, {
     method: 'GET',
     headers: sseHeaders,
     signal,
-  })
+  }, baseUrl, token)
 
   if (generation !== sseGeneration || signal.aborted) return
 
@@ -1051,7 +1083,9 @@ export function startOfficeBridgeEvents(explicitBaseUrl?: string, explicitToken?
       }
       sseReconnectTimer = setTimeout(() => {
         if (generation !== sseGeneration || !sseActive) return
-        startOfficeBridgeEvents(targetBaseUrl, targetToken)
+        if (targetBaseUrl === session.baseUrl && session.accessToken) {
+          startOfficeBridgeEvents(targetBaseUrl, session.accessToken)
+        }
       }, 4000)
     })
 }

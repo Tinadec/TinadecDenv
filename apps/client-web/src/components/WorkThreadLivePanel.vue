@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   Archive,
   ArchiveRestore,
@@ -16,14 +16,14 @@ import {
 } from '@lucide/vue'
 import { AgentToolTraceCard, MarkdownRender } from '@denv/chat-kit'
 import { UiButton, UiInput } from '@denv/tinadec-ui/ui'
-import { NodeBusFrame, WireChannel } from '@denv/ui-core/generated/contracts.gen'
-import { sendWireFrame } from '../lib/wireClient'
+import { requestJson } from '../lib/realApi'
 import {
   activeWorkThread,
   activeWorkThreadId,
   archiveConversationWorkThread,
   formatExecutorBadge,
   gatesForConversation,
+  handleNodeBusRealtimeEvent,
   threadRuntimeById,
   unarchiveConversationWorkThread,
 } from '../lib/workThreads'
@@ -44,7 +44,8 @@ const isZh = computed(() => props.locale.toLowerCase().startsWith('zh'))
 const copy = (zh: string, en: string) => (isZh.value ? zh : en)
 
 const steerInput = ref('')
-const busyArchive = ref(false)
+const busy = ref(false)
+const actionError = ref('')
 
 const thread = computed(() => {
   const current = activeWorkThread.value
@@ -75,40 +76,36 @@ function statusText(status: string): string {
   }
 }
 
-async function handleArchiveToggle(): Promise<void> {
-  if (!thread.value || busyArchive.value) return
-  busyArchive.value = true
-  try {
-    if (thread.value.archived) {
-      await unarchiveConversationWorkThread(thread.value.parent_conversation_id, thread.value.thread_id)
-    } else {
-      await archiveConversationWorkThread(thread.value.parent_conversation_id, thread.value.thread_id)
-    }
-  } finally {
-    busyArchive.value = false
-  }
-}
-
-async function handleSendSteer(): Promise<void> {
-  const guidance = steerInput.value.trim()
-  if (!thread.value || !guidance) return
+watch(() => thread.value?.thread_id, () => {
   steerInput.value = ''
-  await sendWireFrame(WireChannel.Exec, NodeBusFrame.SessionSteer, {
-    dispatch_id: runtime.value?.dispatchId ?? '',
-    thread_id: thread.value.thread_id,
-    office_session_id: thread.value.office_session_id ?? '',
-    guidance,
-  })
-}
+  actionError.value = ''
+  busy.value = false
+})
 
-async function handleCancelThread(): Promise<void> {
-  if (!thread.value) return
-  await sendWireFrame(WireChannel.Exec, NodeBusFrame.SessionCancel, {
-    dispatch_id: runtime.value?.dispatchId ?? '',
-    thread_id: thread.value.thread_id,
-    office_session_id: thread.value.office_session_id ?? '',
-    reason: 'user_cancelled',
-  })
+async function control(action: 'steer' | 'cancel' | 'archive'): Promise<void> {
+  const current = thread.value
+  const guidance = steerInput.value.trim()
+  if (!current || busy.value || (action === 'steer' && !guidance)) return
+  const { thread_id: id, parent_conversation_id: convId } = current
+  busy.value = true
+  actionError.value = ''
+  try {
+    if (action === 'archive') {
+      const change = current.archived ? unarchiveConversationWorkThread : archiveConversationWorkThread
+      await change(convId, id)
+    } else {
+      await requestJson(`/api/v1/conversations/${encodeURIComponent(convId)}/work-threads/${encodeURIComponent(id)}/${action}`, {
+        method: 'POST', body: action === 'steer' ? { guidance } : { reason: 'user_cancelled' },
+      })
+      if (thread.value?.thread_id !== id) return
+      if (action === 'steer' && steerInput.value.trim() === guidance) steerInput.value = ''
+      if (action === 'cancel') handleNodeBusRealtimeEvent('office.session_cancelled', { thread_id: id })
+    }
+  } catch (err) {
+    if (thread.value?.thread_id === id) actionError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (thread.value?.thread_id === id) busy.value = false
+  }
 }
 
 function closeThreadView(): void {
@@ -133,7 +130,7 @@ function closeThreadView(): void {
             <span>{{ formatExecutorBadge(thread) }}</span>
           </span>
           <strong class="wt-title">{{ thread.title }}</strong>
-          <span class="wt-meta-pill">{{ statusText(thread.status) }}</span>
+          <span class="wt-meta-pill">{{ runtime?.cancelled ? copy('已停止', 'Stopped') : statusText(thread.status) }}</span>
           <span v-if="thread.project_id" class="wt-meta-pill">{{ thread.project_id }}</span>
         </div>
 
@@ -141,9 +138,9 @@ function closeThreadView(): void {
           <UiButton
             variant="outline"
             size="xs"
-            :disabled="busyArchive"
+            :disabled="busy"
             :data-testid="`active-thread-archive-btn-${thread.thread_id}`"
-            @click="handleArchiveToggle"
+            @click="control('archive')"
           >
             <ArchiveRestore v-if="thread.archived" :size="12" aria-hidden="true" />
             <Archive v-else :size="12" aria-hidden="true" />
@@ -154,7 +151,7 @@ function closeThreadView(): void {
             variant="ghost"
             size="xs"
             data-testid="active-thread-cancel-btn"
-            @click="handleCancelThread"
+            :disabled="busy" @click="control('cancel')"
           >
             <XCircle :size="12" aria-hidden="true" />
             <span>{{ copy('停止', 'Stop') }}</span>
@@ -204,7 +201,7 @@ function closeThreadView(): void {
         :dispatch-id="runtime.dispatchId"
         :locale="locale"
         data-testid="work-thread-tool-trace"
-        @cancel="handleCancelThread"
+        @cancel="control('cancel')"
       />
 
       <!-- Streaming Delta Preview -->
@@ -226,12 +223,13 @@ function closeThreadView(): void {
       </div>
 
       <p v-if="runtime?.lastError" class="wt-error" role="alert">{{ runtime.lastError }}</p>
+      <p v-if="actionError" class="wt-error" role="alert">{{ actionError }}</p>
 
       <!-- Lossless Mid-Run Steer Input -->
       <form
         v-if="thread.status === 'running' || thread.status === 'active'"
         class="wt-steer-form"
-        @submit.prevent="handleSendSteer"
+        @submit.prevent="control('steer')"
       >
         <UiInput
           v-model="steerInput"
@@ -243,7 +241,7 @@ function closeThreadView(): void {
           type="submit"
           variant="outline"
           size="xs"
-          :disabled="!steerInput.trim()"
+          :disabled="busy || !steerInput.trim()"
           data-testid="work-thread-steer-btn"
         >
           <Send :size="12" aria-hidden="true" />

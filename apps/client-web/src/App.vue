@@ -124,6 +124,9 @@ async function acceptIncomingCall(): Promise<void> {
 // so the attributes only follow the material setting when the read is tracked.
 const panelAttrs = computed(() => getPanelDataAttributes())
 
+const showInspector = computed(() => workspace.isWorkItemDrawerOpen || workspace.isTopicDrawerOpen ||
+  (workspace.mainView === 'chat' && !!workspace.activeConversation && !workspace.hasActiveFocusLayer))
+
 const shellStyle = computed(() => ({
   '--conv-width': `${shell.effectiveLeftWidth.value}px`,
   '--inspector-width': `${shell.effectiveRightWidth.value}px`,
@@ -137,6 +140,13 @@ const mobileViewMode = computed<'list' | 'stage'>(() => {
 const showMobileMeView = computed(
   () => shell.isMobileViewport.value && shell.mobileTab.value === 'me' && !shell.mobileChatEntered.value,
 )
+
+watch([shell.isMobileViewport, () => workspace.mainView, () => workspace.homeTab], ([mobile, view, homeTab]) => {
+  if (!mobile) return
+  if (view === 'home') shell.selectMobileTab(homeTab === 'directory' ? 'contacts' : 'home')
+  else if (view === 'members') shell.selectMobileTab('contacts')
+  else if (view === 'board') shell.selectMobileTab('board')
+}, { immediate: true })
 
 // On mobile, opening a DM from Contacts or jumping to a conversation from Action Inbox
 // automatically enters the full-screen chat view.
@@ -334,18 +344,19 @@ const showOfficialHubPortal = computed(
 async function syncOfficialCloudWorkspacesToSidebar(): Promise<void> {
   if (!isOfficialHubHost.value || !authClientSession.accessToken) return
   try {
-    const res = await getOfficialMyChannels({ baseUrl: '', token: authClientSession.accessToken })
+    const baseUrl = authClientSession.baseUrl
+    const res = await getOfficialMyChannels({ baseUrl, token: authClientSession.accessToken })
     const user = currentAuthUser.value
     for (const ch of res.channels ?? []) {
       if (ch.host_mode !== 'official_cloud' && ch.host_mode !== 'official') continue
       if (ch.status === 'paused' || ch.status === 'suspended') continue
       upsertJoinedChannel({
-        id: buildRegistryEntryId('official', '', ch.id),
+        id: buildRegistryEntryId('official', baseUrl, ch.id),
         name: ch.name || ch.id,
         description: ch.description || '',
         avatarUrl: ch.avatar_url || '',
         hostMode: 'official',
-        baseUrl: '',
+        baseUrl,
         channelId: ch.id,
         spaceId: ch.id,
         accessToken: authClientSession.accessToken || '',
@@ -371,11 +382,11 @@ async function enterOfficialCloudWorkspace(payload: {
   if (!payload?.id) return
   const user = currentAuthUser.value
   const entry = upsertJoinedChannel({
-    id: buildRegistryEntryId('official', '', payload.id),
+    id: buildRegistryEntryId('official', authClientSession.baseUrl, payload.id),
     name: payload.name || payload.id,
     description: payload.description || '',
     hostMode: 'official',
-    baseUrl: '',
+    baseUrl: authClientSession.baseUrl,
     channelId: payload.id,
     spaceId: payload.id,
     accessToken: authClientSession.accessToken || '',
@@ -413,7 +424,7 @@ async function runBoot(): Promise<void> {
       await syncOfficialCloudWorkspacesToSidebar()
       const requestedWsId = activeOfficialWorkspaceId.value
       if (requestedWsId) {
-        const matched = joinedChannels.value.find((c) => c.channelId === requestedWsId)
+        const matched = joinedChannels.value.find((c) => c.hostMode === 'official' && c.baseUrl === authClientSession.baseUrl && c.channelId === requestedWsId)
         if (matched) {
           await workspace.switchChannelEntry(matched.id)
           void fetchStorageTransferPolicy(true)
@@ -426,7 +437,7 @@ async function runBoot(): Promise<void> {
       workspace.selectSpace('home')
       if (authClientSession.accessToken) {
         void startAdapter({
-          baseUrl: '',
+          baseUrl: authClientSession.baseUrl,
           channelId: 'official_home',
           token: authClientSession.accessToken,
         })
@@ -687,13 +698,13 @@ onBeforeUnmount(() => {
       :style="shellStyle"
       data-testid="shell-root"
       :data-left-collapsed="shell.leftCollapsed.value ? 'true' : 'false'"
-      :data-right-collapsed="shell.rightCollapsed.value ? 'true' : 'false'"
+      :data-right-collapsed="!showInspector || shell.rightCollapsed.value ? 'true' : 'false'"
       :data-resizing="shell.isResizing.value ? 'true' : 'false'"
       :data-mobile-view="mobileViewMode"
       :data-mobile-chat="shell.mobileChatEntered.value ? 'true' : 'false'"
       v-bind="panelAttrs"
     >
-      <TopBar />
+      <TopBar :show-inspector="showInspector" />
       <div class="shell-grid">
         <SpaceRail
           v-bind="panelAttrs"
@@ -725,6 +736,7 @@ onBeforeUnmount(() => {
           @open-join-channel="openJoinChannelModal()"
         />
         <InspectorDrawer
+          v-if="showInspector"
           v-bind="panelAttrs"
           @open-add-members="openAddMembersShuttle()"
           @open-new-companion="openNewCompanionModal"

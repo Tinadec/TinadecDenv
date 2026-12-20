@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   joinedChannels,
   updateChannelEntryStatus,
@@ -22,6 +22,7 @@ export interface AggregatedCompanion extends SyncedCompanionDto {
 }
 
 export interface ChannelDirectoryError {
+  requiresLogin?: boolean
   channelEntryId: string
   channelName: string
   message: string
@@ -36,6 +37,16 @@ export const globalDirectoryErrorList = computed(() =>
   Object.values(globalDirectoryErrors.value),
 )
 
+let directoryGeneration = 0
+
+watch(() => JSON.stringify(joinedChannels.value.map((entry) => [entry.id, entry.userId])), () => {
+  directoryGeneration++
+  globalHumanMembers.value = []
+  globalCompanions.value = []
+  globalDirectoryLoading.value = false
+  globalDirectoryErrors.value = {}
+}, { flush: 'sync' })
+
 /**
  * Fetches directory members and synced Office AI companions across ALL joined
  * channels/servers in parallel.
@@ -47,10 +58,12 @@ export const globalDirectoryErrorList = computed(() =>
 export async function refreshGlobalDirectory(
   channels: readonly JoinedChannelEntry[] = joinedChannels.value,
 ): Promise<void> {
+  const generation = ++directoryGeneration
   if (channels.length === 0) {
     globalHumanMembers.value = []
     globalCompanions.value = []
     globalDirectoryErrors.value = {}
+    globalDirectoryLoading.value = false
     return
   }
 
@@ -88,6 +101,8 @@ export async function refreshGlobalDirectory(
         fetchOfficeCompanionsForServer(ch.baseUrl, ch.accessToken, ch.spaceId, ch.channelId),
       ])
 
+      if (generation !== directoryGeneration) return
+      const requiresLogin = [membersRes, compsRes].some((res) => res.status === 'rejected' && res.reason?.status === 401)
       const errs: string[] = []
 
       if (membersRes.status === 'fulfilled') {
@@ -131,8 +146,9 @@ export async function refreshGlobalDirectory(
       }
 
       if (errs.length > 0) {
-        const msg = errs[0]!
+        const msg = requiresLogin ? 'Sign in again' : errs[0]!
         nextErrors[ch.id] = {
+          requiresLogin,
           channelEntryId: ch.id,
           channelName: ch.name,
           message: msg,
@@ -147,7 +163,8 @@ export async function refreshGlobalDirectory(
     }),
   )
 
-  const activeIds = new Set(channels.map((c) => c.id))
+  if (generation !== directoryGeneration) return
+  const activeIds = new Set(joinedChannels.value.map((c) => c.id))
   const flatHumans: AggregatedHumanMember[] = []
   const flatComps: AggregatedCompanion[] = []
   for (const ch of channels) {

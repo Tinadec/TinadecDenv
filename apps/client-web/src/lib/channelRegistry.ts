@@ -294,8 +294,32 @@ export function updateChannelEntryStatus(
 ): void {
   const idx = joinedChannels.value.findIndex((c) => c.id === entryId)
   if (idx < 0) return
+  const current = joinedChannels.value[idx]!
+  if (Object.keys(patch).every((key) => current[key as keyof typeof patch] === patch[key as keyof typeof patch])) return
   joinedChannels.value = joinedChannels.value.map((c, i) => (i === idx ? { ...c, ...patch } : c))
   persistChannels(joinedChannels.value)
+}
+
+/** A single sign-in may back several cloud workspaces. Persist rotations as one update. */
+export function syncChannelCredentials(
+  baseUrl: string,
+  userId: string,
+  accessToken: string,
+  refreshToken: string,
+  previousRefreshToken?: string,
+): void {
+  let changed = false
+  const next = joinedChannels.value.map((entry) => {
+    if (entry.baseUrl !== baseUrl || entry.userId !== userId ||
+        (previousRefreshToken !== undefined && entry.refreshToken !== previousRefreshToken) ||
+        (entry.accessToken === accessToken && entry.refreshToken === refreshToken)) return entry
+    changed = true
+    return { ...entry, accessToken, refreshToken }
+  })
+  if (changed) {
+    joinedChannels.value = next
+    persistChannels(next)
+  }
 }
 
 export function removeJoinedChannel(entryId: string): void {

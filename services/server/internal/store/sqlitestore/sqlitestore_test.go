@@ -374,6 +374,11 @@ func TestSQLiteMessagesSeqIdempotencyAndFTS5(t *testing.T) {
 		t.Fatalf("Duplicate InsertMessage unexpected: m=%+v dup=%v err=%v", m1Dup, dup2, err)
 	}
 
+	convAlice, err := st.GetConversation(ctx, chID, "cnv_general", "usr_alice")
+	if err != nil || convAlice.ReadSeq != m1.Seq || convAlice.LastSeq != m1.Seq {
+		t.Fatalf("sender acquired an unread message after send/replay: %+v err=%v", convAlice, err)
+	}
+
 	// Check mention_unread incremented for bob, then cleared by UpdateReadAck
 	convBob, err := st.GetConversation(ctx, chID, "cnv_general", "usr_bob")
 	if err != nil || convBob.MentionUnread != 1 {
@@ -419,6 +424,11 @@ func TestSQLiteMessagesSeqIdempotencyAndFTS5(t *testing.T) {
 	}, nil)
 	if err != nil {
 		t.Fatalf("InsertMessage 3 failed: %v", err)
+	}
+
+	convAlice, err = st.GetConversation(ctx, chID, "cnv_general", "usr_alice")
+	if err != nil || convAlice.ReadSeq != m1.Seq {
+		t.Fatalf("sender skipped an unread message: %+v err=%v", convAlice, err)
 	}
 
 	// FTS5 finds both msg1 & msg2 for "rocket"

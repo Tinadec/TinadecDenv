@@ -17,6 +17,7 @@ import { adapterStatus, desktopPlatform, isDesktopClient } from '../lib/client'
 import { outboxPending } from '../lib/outbox'
 
 const { t, locale } = useI18n()
+defineProps<{ showInspector: boolean }>()
 const shell = useShellLayout()
 
 const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
@@ -143,6 +144,7 @@ const quickSwitchLabel = computed(() =>
     </div>
 
     <button
+      v-if="showInspector"
       type="button"
       class="topbar-icon-btn ui-pressable"
       :class="{ 'is-active': !shell.rightCollapsed.value }"

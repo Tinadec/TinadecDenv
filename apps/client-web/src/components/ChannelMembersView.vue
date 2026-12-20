@@ -115,7 +115,6 @@ const channelRoomRows = computed(() => {
 })
 
 function openRoomConversation(convId: string): void {
-  workspace.markConversationRead(convId)
   workspace.selectConversation(convId)
 }
 
@@ -819,7 +818,7 @@ onMounted(() => {
   align-items: center;
   gap: 10px;
   padding: 7px 8px;
-  margin: 0 -8px;
+  min-width: 0;
   border-radius: 9px;
 }
 
@@ -901,8 +900,10 @@ onMounted(() => {
   flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
-  width: calc(100% + 16px);
-  margin: 6px -8px 0;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin-top: 6px;
   padding: 9px 8px;
   border-radius: 9px;
   border: 1px dashed var(--border-card);
@@ -930,11 +931,10 @@ onMounted(() => {
 }
 
 .cmv-ghost-sub {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .cmv-avatar-btn {

@@ -320,6 +320,15 @@ func (s *PGStore) InsertMessageIdempotent(ctx context.Context, msg store.Message
 		return protocol.MessageDto{}, false, mapPGErr(err)
 	}
 
+	// Advance over the sender's own message, never over an unread gap.
+	if msg.SenderKind == protocol.MessageSenderKindUser {
+		if _, err := tx.Exec(ctx, `UPDATE conversation_members SET read_seq = $1
+			WHERE conversation_id = $2 AND member_kind = 'user' AND member_id = $3 AND read_seq = $4`,
+			msg.Seq, msg.ConversationID, msg.SenderID, msg.Seq-1); err != nil {
+			return protocol.MessageDto{}, false, mapPGErr(err)
+		}
+	}
+
 	for _, dispatch := range msg.Dispatches {
 		if _, err := tx.Exec(ctx, store.InsertDispatch, dispatch.Args(msg)...); err != nil {
 			return protocol.MessageDto{}, false, mapPGErr(err)

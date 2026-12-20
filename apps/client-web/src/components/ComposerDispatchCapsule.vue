@@ -3,13 +3,16 @@ import { computed, ref, watch } from 'vue'
 import { Bot, Cpu, Sparkles, Terminal, X } from '@lucide/vue'
 import type { SessionExecutorKind } from '@denv/ui-core/generated/contracts.gen'
 import { UiSelectField } from '@denv/tinadec-ui/ui'
-import { officeNodes, syncedCompanions } from '../lib/officeBridge'
-import { projects } from '../lib/projects'
+import { syncedCompanions } from '../lib/officeBridge'
+import { useWorkspaceStore } from '../stores/workspace'
 import {
   catalogExternalAgents,
   catalogModes,
   catalogNodes,
   catalogWorkspaces,
+  loadSpaceCatalog,
+  spaceCatalog,
+  workThreadsError,
 } from '../lib/workThreads'
 
 export interface DirectDispatchSelection {
@@ -37,6 +40,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   'update:modelValue': [value: DirectDispatchSelection]
   'pick-companion': [companionName: string]
+  connect: []
 }>()
 
 const isZh = computed(() => props.locale.toLowerCase().startsWith('zh'))
@@ -45,108 +49,62 @@ const copy = (zh: string, en: string) => (isZh.value ? zh : en)
 const pickerOpen = ref(false)
 const tab = ref<'companion' | 'direct'>('direct')
 
-const DEFAULT_MODES = [
-  { slug: 'team', label: 'Team' },
-  { slug: 'solo', label: 'Solo' },
-  { slug: 'plan', label: 'Plan' },
-  { slug: 'spec', label: 'Spec' },
-  { slug: 'review', label: 'Review' },
-  { slug: 'correction', label: 'Correction' },
-  { slug: 'artex', label: 'ArtEx' },
-]
-
-const nodeOptions = computed(() => {
-  const fromCatalog = catalogNodes.value.map((n) => ({
-    value: n.node_id,
-    label: `${n.node_name} (${n.ring})`,
-  }))
-  if (fromCatalog.length > 0) return fromCatalog
-  const fromOffice = officeNodes.value.map((n) => ({
-    value: n.node_id,
-    label: n.node_name || n.node_id,
-  }))
-  if (fromOffice.length > 0) return fromOffice
-  return [{ value: 'node_local', label: copy('本机默认节点', 'Local default node') }]
-})
-
-const projectOptions = computed(() => {
-  const items: Array<{ value: string; label: string }> = []
-  const seen = new Set<string>()
-  for (const ws of catalogWorkspaces.value) {
-    if (seen.has(ws.project_id)) continue
-    seen.add(ws.project_id)
-    items.push({ value: ws.project_id, label: ws.name })
-  }
-  for (const prj of projects.value) {
-    if (seen.has(prj.id)) continue
-    seen.add(prj.id)
-    items.push({ value: prj.id, label: prj.name })
-  }
-  if (items.length === 0) {
-    items.push({ value: 'prj_default', label: copy('默认项目工作区', 'Default project workspace') })
-  }
-  return items
-})
-
-const modeOptions = computed(() => {
-  if (catalogModes.value.length > 0) {
-    return catalogModes.value.map((m) => ({
-      value: m.slug,
-      label: m.display_name || m.slug,
-    }))
-  }
-  return DEFAULT_MODES.map((m) => ({ value: m.slug, label: m.label }))
-})
-
-const externalCliOptions = computed(() => {
-  if (catalogExternalAgents.value.length > 0) {
-    return catalogExternalAgents.value.map((a) => ({
-      value: a.agent_id,
-      label: `${a.display_name}${a.version ? ` ${a.version}` : ''}`,
-    }))
-  }
-  return [
-    { value: 'claude_code', label: 'Claude Code CLI' },
-    { value: 'codex', label: 'Codex CLI' },
-    { value: 'opencode', label: 'OpenCode CLI' },
-  ]
-})
-
-watch(
-  [nodeOptions, projectOptions],
-  () => {
-    const cur = props.modelValue
-    let changed = false
-    const next = { ...cur }
-    if (!next.nodeId && nodeOptions.value[0]) {
-      next.nodeId = nodeOptions.value[0].value
-      changed = true
-    }
-    if (!next.projectId && projectOptions.value[0]) {
-      next.projectId = projectOptions.value[0].value
-      changed = true
-    }
-    if (changed) emit('update:modelValue', next)
-  },
-  { immediate: true },
-)
+const workspace = useWorkspaceStore()
+const loading = ref(false)
+const popover = ref<HTMLDialogElement>()
+const availableCompanions = computed(() => syncedCompanions.value.filter((c) => c.online && !c.paused && c.sync_enabled))
+const nodeOptions = computed(() => catalogNodes.value.filter((node) => node.online && !node.paused)
+  .map((node) => ({ value: node.node_id, label: node.node_name })))
+const projectOptions = computed(() => catalogWorkspaces.value
+  .filter((ws) => ws.node_id === props.modelValue.nodeId && ws.sync_enabled)
+  .map((ws) => ({ value: ws.project_id, label: ws.name })))
+const modeOptions = computed(() => catalogModes.value
+  .filter((mode) => mode.node_id === props.modelValue.nodeId)
+  .map((mode) => ({ value: mode.mode_version_id, label: mode.display_name || mode.slug, slug: mode.slug })))
+const externalCliOptions = computed(() => catalogExternalAgents.value
+  .filter((agent) => agent.node_id === props.modelValue.nodeId && agent.available)
+  .map((agent) => ({ value: agent.agent_id, label: agent.display_name })))
+const selectedMode = computed(() => modeOptions.value.find((mode) => mode.value === props.modelValue.modeVersionId))
+const ready = computed(() => spaceCatalog.value.space_id === workspace.activeBackendSpaceId &&
+  nodeOptions.value.some((node) => node.value === props.modelValue.nodeId) &&
+  projectOptions.value.some((ws) => ws.value === props.modelValue.projectId) &&
+  (props.modelValue.executorKind === 'external_cli'
+    ? externalCliOptions.value.some((agent) => agent.value === props.modelValue.externalAgentId)
+    : Boolean(selectedMode.value)))
 
 function update(patch: Partial<DirectDispatchSelection>): void {
-  emit('update:modelValue', {
-    ...props.modelValue,
-    ...patch,
-  })
+  emit('update:modelValue', { ...props.modelValue, enabled: false, ...patch })
 }
 
-function toggleDirectMode(): void {
-  if (!pickerOpen.value) {
-    pickerOpen.value = true
-    if (!props.modelValue.enabled) {
-      update({ enabled: true })
-    }
-  } else {
-    pickerOpen.value = false
+watch([nodeOptions, projectOptions, modeOptions, externalCliOptions, () => props.modelValue.nodeId], () => {
+  const current = props.modelValue
+  if (!pickerOpen.value && !current.enabled) return
+  const pick = (options: { value: string }[], id: string) => options.find((opt) => opt.value === id)?.value ?? options[0]?.value ?? ''
+  const nodeId = pick(nodeOptions.value, current.nodeId)
+  if (nodeId !== current.nodeId) return update({ nodeId })
+  const projectId = pick(projectOptions.value, current.projectId)
+  const modeVersionId = pick(modeOptions.value, current.modeVersionId)
+  const externalAgentId = pick(externalCliOptions.value, current.externalAgentId)
+  const modeSlug = modeOptions.value.find((m) => m.value === modeVersionId)?.slug ?? ''
+  if (projectId !== current.projectId || modeVersionId !== current.modeVersionId || modeSlug !== current.modeSlug || externalAgentId !== current.externalAgentId) {
+    update({ projectId, modeVersionId, modeSlug, externalAgentId })
   }
+})
+
+async function toggleDirectMode(): Promise<void> {
+  if (pickerOpen.value) return popover.value?.close()
+  pickerOpen.value = true
+  popover.value?.showModal()
+  const spaceId = workspace.activeBackendSpaceId
+  if (!spaceId) return
+  loading.value = true
+  try { await loadSpaceCatalog(spaceId) } finally { loading.value = false }
+}
+
+function confirmDispatch(): void {
+  if (!ready.value) return
+  update({ enabled: true })
+  popover.value?.close()
 }
 
 function clearDirectMode(): void {
@@ -156,7 +114,7 @@ function clearDirectMode(): void {
 
 function pickCompanion(name: string): void {
   update({ enabled: false })
-  pickerOpen.value = false
+  popover.value?.close()
   emit('pick-companion', name)
 }
 
@@ -168,8 +126,7 @@ const capsuleLabel = computed(() => {
     const cli = externalCliOptions.value.find((c) => c.value === props.modelValue.externalAgentId)
     return `${cli?.label ?? props.modelValue.externalAgentId}`
   }
-  const mode = modeOptions.value.find((m) => m.value === props.modelValue.modeSlug)
-  return `${mode?.label ?? props.modelValue.modeSlug}`
+  return selectedMode.value?.label ?? props.modelValue.modeSlug
 })
 </script>
 
@@ -200,18 +157,15 @@ const capsuleLabel = computed(() => {
       <X :size="11" aria-hidden="true" />
     </button>
 
-    <div
-      v-if="pickerOpen"
-      class="dispatch-popover"
-      data-testid="composer-dispatch-popover"
-    >
+    <dialog ref="popover" class="dispatch-popover" data-testid="composer-dispatch-popover"
+      :aria-label="copy('派发任务', 'Dispatch work')" @close="pickerOpen = false" @click.self="popover?.close()">
       <div class="dispatch-tabs" role="tablist">
         <button
           type="button"
           class="dispatch-tab"
           :class="{ 'is-active': tab === 'direct' }"
           data-testid="dispatch-tab-direct"
-          @click="tab = 'direct'; update({ enabled: true })"
+          @click="tab = 'direct'"
         >
           <Cpu :size="12" aria-hidden="true" />
           <span>{{ copy('节点直派 (工作子会话)', 'Direct Work Thread') }}</span>
@@ -228,14 +182,19 @@ const capsuleLabel = computed(() => {
         </button>
       </div>
 
-      <div v-if="tab === 'direct'" class="dispatch-form">
+      <p v-if="loading" role="status" class="dispatch-empty">{{ copy('正在查询节点…', 'Checking workers…') }}</p>
+      <div v-else-if="tab === 'direct' && (!nodeOptions.length || workThreadsError)" class="dispatch-empty">
+        <p>{{ workThreadsError || copy('当前没有在线执行节点', 'No workers online') }}</p>
+        <button type="button" class="dispatch-exec-btn" @click="popover?.close(); emit('connect')">{{ copy('连接 TinadecOffice', 'Connect TinadecOffice') }}</button>
+      </div>
+      <div v-else-if="tab === 'direct'" class="dispatch-form">
         <div class="dispatch-row">
           <span class="dispatch-label">{{ copy('目标节点', 'Node') }}</span>
           <UiSelectField
             :value="modelValue.nodeId"
             :options="nodeOptions"
             data-testid="dispatch-node-select"
-            @change="update({ nodeId: $event, enabled: true })"
+            @change="update({ nodeId: $event })"
           />
         </div>
 
@@ -245,7 +204,7 @@ const capsuleLabel = computed(() => {
             :value="modelValue.projectId"
             :options="projectOptions"
             data-testid="dispatch-project-select"
-            @change="update({ projectId: $event, enabled: true })"
+            @change="update({ projectId: $event })"
           />
         </div>
 
@@ -255,7 +214,7 @@ const capsuleLabel = computed(() => {
             class="dispatch-exec-btn"
             :class="{ 'is-active': modelValue.executorKind === 'tinadec_mode' }"
             data-testid="dispatch-exec-mode"
-            @click="update({ executorKind: 'tinadec_mode', enabled: true })"
+            @click="update({ executorKind: 'tinadec_mode' })"
           >
             {{ copy('内置模式', 'Tinadec Mode') }}
           </button>
@@ -264,7 +223,7 @@ const capsuleLabel = computed(() => {
             class="dispatch-exec-btn"
             :class="{ 'is-active': modelValue.executorKind === 'external_cli' }"
             data-testid="dispatch-exec-cli"
-            @click="update({ executorKind: 'external_cli', externalAgentId: modelValue.externalAgentId || externalCliOptions[0]?.value || 'claude_code', enabled: true })"
+            @click="update({ executorKind: 'external_cli' })"
           >
             {{ copy('本机外部 CLI', 'External CLI') }}
           </button>
@@ -273,27 +232,29 @@ const capsuleLabel = computed(() => {
         <div v-if="modelValue.executorKind === 'tinadec_mode'" class="dispatch-row">
           <span class="dispatch-label">{{ copy('工作模式', 'Mode') }}</span>
           <UiSelectField
-            :value="modelValue.modeSlug"
+            :value="modelValue.modeVersionId"
             :options="modeOptions"
             data-testid="dispatch-mode-select"
-            @change="update({ modeSlug: $event, enabled: true })"
+            @change="update({ modeVersionId: $event, modeSlug: modeOptions.find((m) => m.value === $event)?.slug || '' })"
           />
         </div>
 
         <div v-else class="dispatch-row">
           <span class="dispatch-label">{{ copy('外部 CLI', 'CLI Adapter') }}</span>
           <UiSelectField
-            :value="modelValue.externalAgentId || externalCliOptions[0]?.value || 'claude_code'"
+            :value="modelValue.externalAgentId"
             :options="externalCliOptions"
             data-testid="dispatch-cli-select"
-            @change="update({ externalAgentId: $event, enabled: true })"
+            @change="update({ externalAgentId: $event })"
           />
         </div>
+        <p v-if="!ready" class="dispatch-empty">{{ copy('请在此节点同步项目并启用相应的工作模式或 CLI。', 'Sync a project and enable a mode or CLI on this worker.') }}</p>
+        <button type="button" class="dispatch-exec-btn confirm" :disabled="!ready" @click="confirmDispatch">{{ copy('将下一条消息派发给此节点', 'Dispatch the next message here') }}</button>
       </div>
 
       <div v-else class="dispatch-companions">
         <button
-          v-for="comp in syncedCompanions"
+          v-for="comp in availableCompanions"
           :key="comp.companion_id"
           type="button"
           class="dispatch-companion-btn"
@@ -303,11 +264,12 @@ const capsuleLabel = computed(() => {
           <Bot :size="13" aria-hidden="true" />
           <span>@{{ comp.name }}</span>
         </button>
-        <p v-if="syncedCompanions.length === 0" class="dispatch-empty">
+        <p v-if="!availableCompanions.length" class="dispatch-empty">
           {{ copy('暂无在线 AI 伙伴，请先在自动化与节点中绑定 Office。', 'No synced companions yet. Bind an Office node in Automation & Nodes.') }}
         </p>
       </div>
-    </div>
+      <button type="button" class="dispatch-exec-btn" @click="popover?.close()">{{ copy('关闭', 'Close') }}</button>
+    </dialog>
   </div>
 </template>
 
@@ -354,12 +316,13 @@ const capsuleLabel = computed(() => {
   cursor: pointer;
 }
 
-.dispatch-popover {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + 8px);
-  z-index: 45;
-  width: 310px;
+.dispatch-popover::backdrop { background: rgb(0 0 0 / 25%); }
+.dispatch-popover[open] {
+  position: fixed;
+  margin: auto;
+  width: min(360px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  color: var(--text-primary);
   padding: 10px;
   border-radius: 12px;
   border: 1px solid var(--border-card);
@@ -369,6 +332,9 @@ const capsuleLabel = computed(() => {
   flex-direction: column;
   gap: 8px;
 }
+
+.dispatch-exec-btn.confirm { background: var(--accent-primary); color: white; min-height: 34px; }
+.dispatch-exec-btn:disabled { opacity: .5; cursor: not-allowed; }
 
 .dispatch-tabs,
 .dispatch-executor-switch {

@@ -237,6 +237,11 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 		t.Fatalf("unexpected dispatch payload: %+v", dispPayload)
 	}
 
+	followup := protocol.CreateWorkThreadRequest{NodeID: nodeID1, ProjectID: "prj_core", Text: "Run again"}
+	if _, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", createResp.Thread.ThreadID, followup); err == nil {
+		t.Fatal("concurrent run accepted for the same Office session")
+	}
+
 	// Stream delta + progress + artifact
 	sendTestWSFrame(t, ws1, FrameTypeSessionDelta, "d1", protocol.SessionDeltaPayload{
 		DispatchID:      createResp.DispatchID,
@@ -345,12 +350,21 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 	}
 	_ = readTestWSFrame(t, ws1, FrameTypeSessionSteer)
 
+	completed := make(chan struct{})
+	svc.SetWorkSessionHooks(WorkSessionHooks{OnSessionComplete: func(_ context.Context, _, _, _, _, _ string, _ []protocol.SessionArtifactPayload) {
+		close(completed)
+	}})
 	sendTestWSFrame(t, ws1, FrameTypeSessionComplete, "c1", protocol.SessionCompletePayload{
 		DispatchID:      createResp.DispatchID,
 		ThreadID:        createResp.Thread.ThreadID,
 		OfficeSessionID: "osess_1",
 		Summary:         "Fixed and tested.",
 	})
+	select {
+	case <-completed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Office completion not persisted")
+	}
 
 	archResp, err := svc.ArchiveWorkThread(ctx, "chn_1", "cnv_dev", createResp.Thread.ThreadID, "usr_owner", false, true)
 	if err != nil || !archResp.Thread.Archived {
@@ -369,6 +383,34 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 	unarchResp, err := svc.ArchiveWorkThread(ctx, "chn_1", "cnv_dev", createResp.Thread.ThreadID, "usr_owner", false, false)
 	if err != nil || unarchResp.Thread.Archived {
 		t.Fatalf("ArchiveWorkThread(false): err=%v archived=%v", err, unarchResp.Thread.Archived)
+	}
+
+	tid := createResp.Thread.ThreadID
+	if err := svc.CancelWorkThread(ctx, "chn_1", "cnv_dev", tid, "usr_owner", false, false, "late"); !errors.Is(err, ErrDispatchNotFound) {
+		t.Fatalf("late cancel: %v", err)
+	}
+	if err := svc.SteerWorkThread(ctx, "chn_1", "cnv_dev", tid, "usr_owner", false, "late"); !errors.Is(err, ErrDispatchNotFound) {
+		t.Fatalf("late steer: %v", err)
+	}
+	retry, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", tid, followup)
+	if err != nil || retry.DispatchID == createResp.DispatchID {
+		t.Fatalf("restart completed session: %+v %v", retry, err)
+	}
+	restart := readTestWSFrame(t, ws1, FrameTypeSessionDispatch)
+	var resumed protocol.SessionDispatchPayload
+	if err := json.Unmarshal(restart.Payload, &resumed); err != nil || resumed.ExternalAgentID == nil || *resumed.ExternalAgentID != extAgentID || resumed.OfficeSessionID == nil || *resumed.OfficeSessionID != "osess_1" {
+		t.Fatalf("restart lost its executor or session: %+v %v", resumed, err)
+	}
+	if err := svc.CancelWorkThread(ctx, "chn_1", "cnv_dev", tid, "usr_owner", false, false, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	_ = readTestWSFrame(t, ws1, FrameTypeSessionCancel)
+	if err := st.updateLiveThreadStatus(ctx, tid, protocol.WorkThreadStatusRunning, "stale", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := st.GetWorkThread(ctx, tid)
+	if err != nil || ended.Status != "completed" || ended.OfficeSessionID != "osess_1" {
+		t.Fatalf("late progress changed the stopped session: %+v %v", ended, err)
 	}
 
 	// 5. Remote tool invoke RPC + path traversal guard
@@ -426,4 +468,16 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 		SDPOrEndpoint: "192.168.1.20:49200",
 	})
 	_ = readTestWSFrame(t, ws1, FrameTypeP2PAnswer)
+
+	if _, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", tid, followup); err != nil {
+		t.Fatal(err)
+	}
+	_ = readTestWSFrame(t, ws1, FrameTypeSessionDispatch)
+	if _, err := svc.SetNodePaused(ctx, nodeID1, true); err != nil {
+		t.Fatal(err)
+	}
+	interrupted, err := st.GetWorkThread(ctx, tid)
+	if err != nil || interrupted.Status != "failed" || svc.findActiveDispatchForThread(tid) != "" {
+		t.Fatalf("paused worker left a running dispatch: %+v, %v", interrupted, err)
+	}
 }

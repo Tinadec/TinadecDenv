@@ -39,9 +39,10 @@ import {
 import { MarkdownRender } from '@denv/chat-kit'
 import { UiButton, UiInput, UiSelectField } from '@denv/tinadec-ui/ui'
 import {
-  addWorkItemComment,
+  createProjectKnowledgeCard,
+  projects,
+  loadProjects,
   cancelWorkItemWakeup,
-  commentsByWorkItemId,
   contextPackByWorkItemId,
   createWorkItemWakeup,
   invokeScopeLabel,
@@ -50,10 +51,13 @@ import {
   submitWorkItemAcceptance,
   wakeupsByWorkItemId,
 } from '../lib/projects'
-import { patchWorkItem, workScmLinks } from '../lib/work'
+import { patchWorkItem, workError, workItems, workScmLinks } from '../lib/work'
+import { requestJson } from '../lib/realApi'
+import { activeChannelEntryId } from '../lib/channelRegistry'
+import { syncedCompanions } from '../lib/officeBridge'
+import ComposerDispatchCapsule, { type DirectDispatchSelection } from './ComposerDispatchCapsule.vue'
 import {
   allWorkThreads,
-  catalogNodes,
   createConversationWorkThread,
 } from '../lib/workThreads'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -148,7 +152,54 @@ async function setStatus(status: WorkItemStatus): Promise<void> {
 }
 
 const commentDraft = ref('')
-const comments = computed(() => commentsByWorkItemId.value[props.item.id] ?? [])
+interface TaskComment { id: string; author_name: string; body: string; created_at: number }
+const comments = ref<TaskComment[]>([])
+const commentsLoading = ref(false)
+const commentError = ref('')
+const pendingComment = ref<{ client_msg_id: string; body: string }>()
+const savingComment = ref(false)
+const operation = ref<'dispatch' | 'knowledge' | null>(null)
+const notice = ref('')
+const targetProject = ref('')
+const projectOptions = computed(() => projects.value.map((p) => ({ value: p.id, label: p.name })))
+const conversationId = ref('')
+const conversationOptions = computed(() => workspace.conversations.filter((c) => !c.id.startsWith('dmc_')).map((c) => ({ value: c.id, label: c.title })))
+const worker = ref<DirectDispatchSelection>({ enabled: false, nodeId: '', projectId: '', executorKind: 'tinadec_mode', modeVersionId: '', modeSlug: '', externalAgentId: '' })
+const commentsUrl = computed(() => `/api/v1/work/items/${encodeURIComponent(props.item.id)}/comments`)
+let revision = 0
+
+async function loadComments(): Promise<void> {
+  const current = revision
+  commentsLoading.value = true
+  commentError.value = ''
+  try {
+    const result = await requestJson<{items: TaskComment[]}>(commentsUrl.value)
+    if (current === revision) comments.value = result.items
+  } catch (err) {
+    if (current === revision) commentError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (current === revision) commentsLoading.value = false
+  }
+}
+
+async function saveDecision(comment: TaskComment): Promise<void> {
+  if (!targetProject.value || operation.value) return
+  const current = revision
+  const item = props.item
+  operation.value = 'knowledge'
+  notice.value = ''
+  try {
+    await createProjectKnowledgeCard(targetProject.value, {
+      kind: 'decision', title: item.title, content_md: comment.body,
+      source_ref: `work:${item.id}/comments/${comment.id}`, auto_inject: false,
+    })
+    if (revision === current) notice.value = isZh.value ? '已保存到项目知识库' : 'Saved to project knowledge'
+  } catch (err) {
+    if (revision === current) notice.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (revision === current) operation.value = null
+  }
+}
 
 const linkedThread = computed(() => {
   if (!props.item.linked_thread_id) return null
@@ -160,27 +211,60 @@ function jumpToLinkedThread(): void {
   if (linkedThread.value) {
     workspace.openWorkThreadInChat(linkedThread.value.parent_conversation_id, linkedThread.value.thread_id)
     emit('close')
-  } else if (workspace.activeConvId) {
-    workspace.openWorkThreadInChat(workspace.activeConvId, props.item.linked_thread_id)
+  } else if (conversationId.value) {
+    workspace.openWorkThreadInChat(conversationId.value, props.item.linked_thread_id)
     emit('close')
   }
 }
 
-async function spawnWorkThreadForIssue(): Promise<void> {
-  const convId = workspace.activeConvId || workspace.conversations[0]?.id || 'cnv_default'
-  const nodeId = catalogNodes.value[0]?.node_id || 'node_local'
-  const res = await createConversationWorkThread(convId, {
-    title: props.item.title,
-    node_id: nodeId,
-    project_id: props.item.project_id || 'prj_default',
-    executor_kind: 'tinadec_mode',
-    mode_slug: 'team',
-    text: `Work on issue ${props.item.id}: ${props.item.title}`,
+const unlinkedThread = ref('')
+async function spawnWorkThreadForIssue(comment?: TaskComment): Promise<void> {
+  const target = worker.value
+  const convId = conversationId.value
+  if (operation.value || !convId || (!target.enabled && !unlinkedThread.value)) return
+  const current = revision
+  const item = props.item
+  const entry = activeChannelEntryId.value
+  notice.value = ''
+  operation.value = 'dispatch'
+  try {
+    if (!unlinkedThread.value) {
+      const text = comment?.body ?? item.description_md
+      const mention = /^@([^\s]+)\s/u.exec(text)?.[1]
+      const matches = mention ? syncedCompanions.value.filter((comp) => comp.name === mention && comp.node_id === target.nodeId && comp.online && !comp.paused && comp.sync_enabled) : []
+      if (mention && matches.length !== 1) throw new Error(isZh.value ? '请确认所选节点上有唯一同名的在线伙伴' : 'Select a worker with exactly one available companion of this name')
+      const res = await createConversationWorkThread(convId, {
+        title: item.title, node_id: target.nodeId, project_id: target.projectId,
+        root_message_id: convId === item.source_conversation_id ? item.source_message_ids?.[0] : undefined,
+        executor_kind: target.executorKind,
+        mode_version_id: target.executorKind === 'tinadec_mode' ? target.modeVersionId : undefined,
+        mode_slug: target.executorKind === 'tinadec_mode' ? target.modeSlug : undefined,
+        external_agent_id: target.executorKind === 'external_cli' ? target.externalAgentId : undefined,
+        actor_companion_id: matches[0]?.companion_id,
+        text: `${item.id}: ${item.title}\n${text}`.trim(),
+      })
+      if (entry !== activeChannelEntryId.value) return
+      if (current === revision) unlinkedThread.value = res.thread.thread_id
+      await linkThread(item, res.thread.thread_id)
+    } else await linkThread(item, unlinkedThread.value)
+    if (current !== revision) return
+    unlinkedThread.value = ''
+    notice.value = isZh.value ? '已派发，点击工作子会话查看进度' : 'Dispatched. Open the work thread for progress.'
+  } catch (err) {
+    if (revision === current) notice.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (revision === current) operation.value = null
+  }
+}
+
+async function linkThread(item: WorkItemDto, threadId: string): Promise<void> {
+  await patchWorkItem(item.id, {
+    linked_thread_id: threadId,
+    status: item.status === 'todo' || item.status === 'backlog' ? 'in_progress' : item.status,
   })
-  await patchWorkItem(props.item.id, {
-    linked_thread_id: res.thread.thread_id,
-    status: props.item.status === 'todo' || props.item.status === 'backlog' ? 'in_progress' : props.item.status,
-  })
+  if (workItems.value.find((w) => w.id === item.id)?.linked_thread_id !== threadId) {
+    throw new Error(workError.value || (isZh.value ? '已派发，但任务关联失败' : 'Dispatched, but linking to the task failed'))
+  }
 }
 
 const acceptanceNote = ref('')
@@ -217,12 +301,28 @@ const contextPackOpen = ref(false)
 const contextPack = computed(() => contextPackByWorkItemId.value[props.item.id] ?? null)
 
 watch(
-  () => props.item.id,
-  (id) => {
+  [() => props.item.id, activeChannelEntryId],
+  ([id]) => {
+    revision++
+    comments.value = []
+    commentDraft.value = ''
+    pendingComment.value = undefined
+    savingComment.value = false
+    unlinkedThread.value = ''
+    operation.value = null
+    notice.value = ''
+    worker.value.enabled = false
+    targetProject.value = props.item.project_id ?? ''
+    conversationId.value = conversationOptions.value.find((c) => c.value === props.item.source_conversation_id)?.value ?? ''
+    acceptanceNote.value = ''
     acceptanceNotice.value = ''
+    previewExpanded.value = false
+    editingPreviewUrl.value = false
     previewUrlDraft.value = props.item.preview_url ?? ''
     if (id) {
       void loadWorkItemWakeups(id)
+      void loadComments()
+      if (!projects.value.length) void loadProjects(workspace.activeBackendSpaceId)
     }
   },
   { immediate: true },
@@ -281,29 +381,22 @@ async function toggleContextPack(): Promise<void> {
 }
 
 async function submitComment(): Promise<void> {
-  const text = commentDraft.value.trim()
-  if (!text) return
-  commentDraft.value = ''
-  const mentionMatch = /@([\w.-]+)/.exec(text)
-  const dispatchedTarget = mentionMatch ? `@${mentionMatch[1]}` : undefined
-  addWorkItemComment(props.item.id, {
-    authorId: workspace.selfUserId || 'usr_self',
-    authorName: workspace.principalName(workspace.selfUserId) || 'You',
-    authorKind: 'human',
-    body: text,
-    dispatchedTarget,
-  })
-  if (mentionMatch) {
-    const convId = workspace.activeConvId || workspace.conversations[0]?.id || 'cnv_default'
-    const nodeId = catalogNodes.value[0]?.node_id || 'node_local'
-    await createConversationWorkThread(convId, {
-      title: `${props.item.title} (${dispatchedTarget})`,
-      node_id: nodeId,
-      project_id: props.item.project_id || 'prj_default',
-      executor_kind: 'tinadec_mode',
-      mode_slug: 'team',
-      text,
-    })
+  const body = commentDraft.value.trim()
+  if (!body || savingComment.value || commentsLoading.value) return
+  if (pendingComment.value?.body !== body) pendingComment.value = { client_msg_id: crypto.randomUUID(), body }
+  const current = revision
+  savingComment.value = true
+  commentError.value = ''
+  try {
+    const saved = await requestJson<TaskComment>(commentsUrl.value, { method: 'POST', body: pendingComment.value })
+    if (current !== revision) return
+    if (!comments.value.some((c) => c.id === saved.id)) comments.value.push(saved)
+    pendingComment.value = undefined
+    if (commentDraft.value.trim() === body) commentDraft.value = ''
+  } catch (err) {
+    if (current === revision) commentError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (current === revision) savingComment.value = false
   }
 }
 </script>
@@ -569,12 +662,21 @@ async function submitComment(): Promise<void> {
             />
           </div>
 
+          <div class="work-targets">
+            <UiSelectField v-if="!linkedThread" v-model="conversationId" :options="conversationOptions"
+              :disabled="Boolean(operation || unlinkedThread)" :placeholder="isZh ? '选择结果回传会话' : 'Conversation for results'" />
+            <ComposerDispatchCapsule v-if="!item.linked_thread_id && !unlinkedThread" v-model="worker" :locale="locale"
+              :disabled="Boolean(operation)" @pick-companion="commentDraft = `@${$event} ${commentDraft}`"
+              @connect="workspace.openAutomationView()" />
+          </div>
+          <p v-if="notice" role="status" class="work-detail-empty">{{ notice }}</p>
           <div class="work-thread-link-row" data-testid="work-detail-linked-thread">
             <UiButton
               v-if="item.linked_thread_id"
               variant="outline"
               size="xs"
               data-testid="work-detail-jump-thread-btn"
+              :disabled="!linkedThread && !conversationId"
               @click="jumpToLinkedThread"
             >
               <MessageSquare :size="12" aria-hidden="true" />
@@ -585,10 +687,11 @@ async function submitComment(): Promise<void> {
               variant="outline"
               size="xs"
               data-testid="work-detail-spawn-thread-btn"
-              @click="spawnWorkThreadForIssue"
+              :disabled="Boolean(operation) || !conversationId || (!worker.enabled && !unlinkedThread)"
+              @click="spawnWorkThreadForIssue()"
             >
               <Bot :size="12" aria-hidden="true" />
-              <span>{{ isZh ? '派发新工作子会话' : 'Dispatch Work Thread' }}</span>
+              <span>{{ unlinkedThread ? (isZh ? '重试关联已派发的会话' : 'Retry linking existing thread') : (isZh ? '派发新工作子会话' : 'Dispatch Work Thread') }}</span>
             </UiButton>
           </div>
         </section>
@@ -714,12 +817,15 @@ async function submitComment(): Promise<void> {
           </div>
         </section>
 
-        <!-- Human + AI Comment Stream with @ Dispatch -->
         <section class="work-detail-section" data-testid="work-detail-comment-stream">
           <h3 class="work-detail-section-title">
             <MessageSquare :size="12" aria-hidden="true" />
-            <span>{{ isZh ? '人机协作评论流 (@直接派活)' : 'Human & AI Comment Stream (@ Dispatch)' }}</span>
+            <span>{{ isZh ? '任务讨论' : 'Task discussion' }}</span>
+            <UiButton size="xs" variant="ghost" :disabled="commentsLoading || savingComment" @click="loadComments">{{ isZh ? '刷新' : 'Refresh' }}</UiButton>
           </h3>
+          <p v-if="commentError" role="alert">{{ commentError }}</p>
+          <UiSelectField v-if="projectOptions.length && comments.length" v-model="targetProject" :options="projectOptions"
+            :placeholder="isZh ? '选择保存决策的项目' : 'Choose project for decisions'" />
 
           <div v-if="comments.length > 0" class="work-comments-list">
             <div
@@ -730,15 +836,15 @@ async function submitComment(): Promise<void> {
             >
               <div class="work-comment-head">
                 <strong>{{ cmt.author_name }}</strong>
-                <span v-if="cmt.dispatched_target" class="work-meta-pill">
-                  {{ isZh ? `已派发 ${cmt.dispatched_target}` : `Dispatched ${cmt.dispatched_target}` }}
-                </span>
+                <time>{{ formatDate(cmt.created_at) }}</time>
               </div>
               <p class="work-comment-body">{{ cmt.body }}</p>
+              <UiButton v-if="targetProject" variant="ghost" size="xs" :disabled="Boolean(operation)" @click="saveDecision(cmt)">{{ isZh ? '保存为项目决策' : 'Save as decision' }}</UiButton>
+              <UiButton v-if="!item.linked_thread_id && worker.enabled && conversationId && !unlinkedThread" variant="ghost" size="xs" :disabled="Boolean(operation)" @click="spawnWorkThreadForIssue(cmt)">{{ isZh ? '按此评论派发' : 'Dispatch this comment' }}</UiButton>
             </div>
           </div>
           <p v-else class="work-detail-empty">
-            {{ isZh ? '暂无评论，输入 @伙伴 或反馈即可直接派发执行。' : 'No comments yet. Mention @companion to dispatch directly.' }}
+            {{ commentsLoading ? (isZh ? '加载中…' : 'Loading…') : (isZh ? '暂无评论' : 'No comments yet') }}
           </p>
 
           <form class="work-comment-form" @submit.prevent="submitComment">
@@ -746,13 +852,13 @@ async function submitComment(): Promise<void> {
               v-model="commentDraft"
               class="work-comment-input"
               data-testid="work-detail-comment-input"
-              :placeholder="isZh ? '输入评论，支持 @伙伴 直接派活…' : 'Write a comment or @companion to dispatch…'"
+              :placeholder="isZh ? '添加评论，派发前需单独确认' : 'Add a comment. Dispatch is a separate action.'"
             />
             <UiButton
               type="submit"
               variant="default"
               size="xs"
-              :disabled="!commentDraft.trim()"
+              :disabled="!commentDraft.trim() || commentsLoading || savingComment"
               data-testid="work-detail-comment-submit"
             >
               <Send :size="12" aria-hidden="true" />
@@ -766,6 +872,7 @@ async function submitComment(): Promise<void> {
 </template>
 
 <style scoped>
+.work-targets { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .work-detail-panel {
   display: flex;
   flex-direction: column;

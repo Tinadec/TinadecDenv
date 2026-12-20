@@ -112,16 +112,19 @@ jobs:
       - name: Install JS workspace dependencies
         run: bun install --frozen-lockfile
 
+      - name: Setup .NET for the embedded browser worker
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "11.0.100"
+
       - name: Build embedded UI dists for go:embed packages
         shell: bash
         run: |
           set -euo pipefail
+          dotnet workload install wasm-tools --skip-manifest-update
+          node services/client-core/TinadecDenv.WasmWorker/build-wasm.mjs
           bun run build:web
           bun run build:admin
-          if [[ ! -f services/server/internal/webui/dist/_framework/blazor.boot.json ]]; then
-            mkdir -p services/server/internal/webui/dist/_framework
-            printf '{"entryAssembly":"TinadecDenv.WasmWorker"}\n' > services/server/internal/webui/dist/_framework/blazor.boot.json
-          fi
 
       - name: Verify core server packages are present
         working-directory: services/server

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useDocumentVisibility } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
@@ -32,7 +33,7 @@ import type { MessageDto, WorkItemDto } from '@denv/ui-core/generated/contracts.
 import { UiButton, UiInput } from '@denv/tinadec-ui/ui'
 import { useShellLayout } from '../composables/useShellLayout'
 import { openBusinessCard } from '../lib/businessCard'
-import { getActiveBaseUrl } from '../lib/channelRegistry'
+import { activeChannelEntry, getActiveBaseUrl } from '../lib/channelRegistry'
 import { adapterStatus, session } from '../lib/client'
 import { syncedCompanions } from '../lib/officeBridge'
 import { inGrace, readonly } from '../lib/perm'
@@ -62,7 +63,8 @@ import {
   unsnoozeServerUpdate,
 } from '../lib/updateReminder'
 import { outboxPending } from '../lib/outbox'
-import { createWorkItem, workItems } from '../lib/work'
+import { createWorkItem, loadWorkViews, workError, workItems } from '../lib/work'
+import { markActivityRead, type HomeActivity } from '../lib/home'
 import { useWorkspaceStore } from '../stores/workspace'
 import {
   DenvAvatar,
@@ -112,6 +114,8 @@ const { prefs } = usePrefs()
 const { userProfile } = useUserProfile()
 
 const draft = ref('')
+const composerError = ref('')
+const dispatching = ref(false)
 const composingTopic = ref(false)
 const newTopicTitle = ref('')
 const directDispatch = ref<DirectDispatchSelection>({
@@ -120,7 +124,7 @@ const directDispatch = ref<DirectDispatchSelection>({
   projectId: '',
   executorKind: 'tinadec_mode',
   modeVersionId: '',
-  modeSlug: 'team',
+  modeSlug: '',
   externalAgentId: '',
 })
 
@@ -177,6 +181,21 @@ const activeStageKey = computed(() => {
   return workspace.mainView
 })
 
+// Selection alone is not a read: the mobile list, board and focus views can
+// all have an active conversation without showing its timeline.
+const visibility = useDocumentVisibility()
+watch(() => {
+  const conv = workspace.activeConversation
+  if (!conv || !streamRef.value || activeStageKey.value !== 'chat' || visibility.value !== 'visible' ||
+      shell.channelStageMode.value !== 'chat' || workspace.messagesFailed || workspace.messagesLoading ||
+      (shell.isMobileViewport.value && !shell.mobileChatEntered.value)) return
+  if (conv.read_seq >= conv.last_seq && !conv.mention_unread) return
+  if (!workspace.activeMessages.some((msg) => msg.seq >= conv.last_seq && !msg.id.startsWith('local_'))) return
+  return `${conv.id}:${conv.last_seq}`
+}, (visible) => {
+  if (visible) workspace.markConversationRead(workspace.activeConvId)
+}, { flush: 'post' })
+
 const workDetailReturnLabel = computed(() => {
   if (workspace.workItemReturnView === 'work') {
     return isZh.value ? '返回工作中心' : 'Back to Work Center'
@@ -229,7 +248,7 @@ watch(
 )
 
 const activeDraftKey = computed(() =>
-  workspace.activeConvId ? `conv:${workspace.activeConvId}` : null,
+  workspace.activeConvId ? `conv:${getActiveBaseUrl()}:${workspace.selfUserId}:${workspace.activeChannelId}:${workspace.activeConvId}` : null,
 )
 
 const conversationAvatarKind = computed<'user' | 'agent' | 'channel'>(() => {
@@ -267,6 +286,12 @@ function onMoreKeydown(event: KeyboardEvent): void {
 
 watch(() => workspace.activeConvId, () => {
   moreMenuOpen.value = false
+  composingTopic.value = false
+  composerError.value = ''
+  dispatching.value = false
+  directDispatch.value = { ...directDispatch.value, enabled: false }
+  taskCreatedToast.value = null
+  if (!composerRef.value) draft.value = ''
 })
 
 onMounted(() => {
@@ -277,6 +302,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('pointerdown', onMorePointerDown, true)
   window.removeEventListener('keydown', onMoreKeydown)
+  if (serverSearchTimer) clearTimeout(serverSearchTimer)
+  serverSearchAbort?.abort()
 })
 
 // Short enough to stay on one line at the narrowest stage width; the @ / and
@@ -396,6 +423,42 @@ async function handleJumpToServerSearchResult(item: ServerSearchResultItem): Pro
   }
 }
 
+async function connectWorker(entryId?: string): Promise<void> {
+  const id = entryId || activeChannelEntry.value?.id
+  if (!id) return emit('open-join-channel')
+  if (!await workspace.enterWorkspace(id)) return
+  workspace.openChannelMembers()
+  emit('open-new-companion')
+}
+
+async function openActivity(row: HomeActivity): Promise<void> {
+  if (!await workspace.enterWorkspace(row.entryId)) return
+  const { item, conversationId } = row
+  if (item?.work_item_id) {
+    if (!workItems.value.some((work) => work.id === item.work_item_id)) await loadWorkViews()
+    if (workspace.activeSpaceId !== row.entryId) return
+    if (!workItems.value.some((work) => work.id === item.work_item_id)) {
+      workspace.openWorkCenter()
+      return
+    }
+    workspace.openWorkItemDetail(item.work_item_id, 'focus')
+  } else if (conversationId && workspace.conversations.some((conv) => conv.id === conversationId)) {
+    shell.setChannelStageMode('chat')
+    if (item?.thread_id) workspace.openWorkThreadInChat(conversationId, item.thread_id)
+    else if (item?.message_id) {
+      const jump = await workspace.jumpToMessageWithAroundSeq(conversationId, item.message_id, item.message_seq)
+      if (workspace.activeSpaceId !== row.entryId || workspace.activeConvId !== conversationId || jump.state === 'server_gap') return
+      if (jump.state !== 'recalled_or_deleted') await handleInboxJump({ conversationId, messageId: item.message_id })
+    } else workspace.selectConversation(conversationId)
+  } else {
+    workspace.openActionInbox()
+    return
+  }
+  if (row.unread && item) {
+    try { await markActivityRead(row) } catch { workspace.workspaceError = isZh.value ? '未能标为已读' : 'Could not mark activity as read' }
+  }
+}
+
 async function handleInboxJump(payload: { conversationId: string; messageId: string; seq?: number }): Promise<void> {
   manualHighlightId.value = payload.messageId
   await nextTick()
@@ -410,8 +473,9 @@ const activeServerOrigin = computed(() => {
 
 async function handleLoadOlderMessages(): Promise<void> {
   const anchor = streamRef.value?.captureAnchor?.() ?? null
-  const added = await workspace.loadOlderMessages(workspace.activeConvId)
-  if (added > 0 && anchor) {
+  const convId = workspace.activeConvId
+  const added = await workspace.loadOlderMessages(convId)
+  if (added > 0 && anchor && convId === workspace.activeConvId) {
     await nextTick()
     streamRef.value?.restoreAnchor?.(anchor)
   }
@@ -632,22 +696,33 @@ function onSearchInputKeydown(event: KeyboardEvent): void {
 }
 
 // ---- Message Stream & Composer Handlers ----
-function handleMainSubmit(payload: DenvComposerSubmitPayload): void {
-  if (readonly.value) return
-  if (directDispatch.value.enabled && workspace.activeConvId && payload.body.trim()) {
+async function handleMainSubmit(payload: DenvComposerSubmitPayload): Promise<void> {
+  if (readonly.value || dispatching.value) return
+  composerError.value = ''
+  if (directDispatch.value.enabled && workspace.activeConvId) {
     const sel = directDispatch.value
-    void createConversationWorkThread(workspace.activeConvId, {
-      title: payload.body.trim().slice(0, 64),
-      node_id: sel.nodeId || 'node_local',
-      project_id: sel.projectId || 'prj_default',
-      executor_kind: sel.executorKind,
-      mode_version_id: sel.executorKind === 'tinadec_mode' ? sel.modeVersionId || undefined : undefined,
-      mode_slug: sel.executorKind === 'tinadec_mode' ? sel.modeSlug || 'team' : undefined,
-      external_agent_id: sel.executorKind === 'external_cli' ? sel.externalAgentId || 'claude_code' : undefined,
-      text: payload.body.trim(),
-    })
-    draft.value = ''
-    directDispatch.value = { ...sel, enabled: false }
+    const key = activeDraftKey.value
+    dispatching.value = true
+    try {
+      await createConversationWorkThread(workspace.activeConvId, {
+        title: payload.body.trim().slice(0, 64),
+        node_id: sel.nodeId,
+        project_id: sel.projectId,
+        executor_kind: sel.executorKind,
+        mode_version_id: sel.executorKind === 'tinadec_mode' ? sel.modeVersionId : undefined,
+        mode_slug: sel.executorKind === 'tinadec_mode' ? sel.modeSlug : undefined,
+        external_agent_id: sel.executorKind === 'external_cli' ? sel.externalAgentId : undefined,
+        text: payload.body.trim(),
+      })
+      if (key !== activeDraftKey.value) return
+      if (draft.value.trim() === payload.body) draft.value = ''
+      directDispatch.value = { ...sel, enabled: false }
+    } catch (err) {
+      if (key === activeDraftKey.value) composerError.value = err instanceof Error ? err.message : String(err)
+    } finally {
+      if (key === activeDraftKey.value) dispatching.value = false
+    }
+    return
   } else if (composingTopic.value) {
     workspace.startNewTopic(newTopicTitle.value, payload.body, payload.mentionedIds)
     draft.value = ''
@@ -761,6 +836,7 @@ async function onCreateTaskFromMessage(message: MessageDto): Promise<void> {
   if (!raw || !workspace.activeConvId) return
   const firstLine = raw.split(/\r?\n/)[0]?.trim() || raw
   const title = firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine
+  const source = activeDraftKey.value
   const created = await createWorkItem({
     title,
     description_md: raw,
@@ -769,6 +845,11 @@ async function onCreateTaskFromMessage(message: MessageDto): Promise<void> {
     source_conversation_id: workspace.activeConvId,
     source_message_ids: [message.id],
   })
+  if (source !== activeDraftKey.value) return
+  if (!created) {
+    composerError.value = workError.value || (isZh.value ? '创建任务失败' : 'Could not create task')
+    return
+  }
   if (created) {
     taskCreatedToast.value = { id: created.id, title: created.title }
     if (taskCreatedTimer) clearTimeout(taskCreatedTimer)
@@ -1253,6 +1334,10 @@ function handleFocusTopicTitle(title: string): void {
 
             <Transition name="stream-more-pop">
               <div v-if="moreMenuOpen" class="stream-more-menu" role="menu" data-testid="chat-more-menu">
+                <button type="button" role="menuitem" class="stream-more-item stream-more-item--compact" @click="runMore(() => shell.setChannelStageMode(shell.channelStageMode.value === 'chat' ? 'board' : 'chat'))">
+                  <Kanban :size="14" aria-hidden="true" />
+                  <span>{{ shell.channelStageMode.value === 'chat' ? (isZh ? '切换到看板' : 'Show board') : (isZh ? '返回对话' : 'Back to chat') }}</span>
+                </button>
                 <button type="button" role="menuitem" class="stream-more-item stream-more-item--narrow" @click="runMore(() => launchRtcCall('audio'))">
                   <Phone :size="14" aria-hidden="true" />
                   <span>{{ isZh ? '语音通话' : 'Voice call' }}</span>
@@ -1480,13 +1565,23 @@ function handleFocusTopicTitle(title: string): void {
         />
 
         <template v-else>
-        <Transition name="conv-stream" mode="out-in">
+        <Transition name="conv-stream">
           <div
             :key="workspace.activeConvId || 'empty'"
             class="stream-transition-wrap"
             @click="handleStreamAvatarClick"
           >
+            <div v-if="workspace.messagesFailed" class="history-error" role="alert">
+              <span>{{ isZh ? '消息同步失败' : 'Message sync failed' }}</span>
+              <UiButton variant="outline" size="xs" @click="workspace.loadMessagesForConversation(workspace.activeConvId)">
+                {{ isZh ? '重试' : 'Retry' }}
+              </UiButton>
+            </div>
+            <div v-if="!workspace.activeMessages.length && workspace.messagesLoading" class="history-loading" role="status" aria-busy="true">
+              <span>{{ isZh ? '正在加载消息…' : 'Loading messages…' }}</span>
+            </div>
             <DenvMessageStream
+              v-else-if="workspace.activeMessages.length || !workspace.messagesFailed"
               ref="streamRef"
               :messages="workspace.activeMessages"
               :layout="workspace.chatStyle"
@@ -1610,9 +1705,9 @@ function handleFocusTopicTitle(title: string): void {
           <button
             type="button"
             class="task-created-toast-btn"
-            @click="shell.setChannelStageMode('board'); taskCreatedToast = null"
+            @click="workspace.openWorkItemDetail(taskCreatedToast.id, 'focus'); taskCreatedToast = null"
           >
-            {{ isZh ? '查看看板' : 'Open Board' }}
+            {{ isZh ? '打开任务' : 'Open task' }}
           </button>
           <button
             type="button"
@@ -1636,20 +1731,22 @@ function handleFocusTopicTitle(title: string): void {
         </div>
 
         <footer class="main-composer-dock">
+          <p v-if="composerError" class="composer-error" role="alert">{{ composerError }}</p>
           <DenvComposer
             ref="composerRef"
             v-model="draft"
             :placeholder="composerPlaceholder"
             :disabled="readonly"
+            :busy="dispatching"
             :send-on-enter="prefs.sendOnEnter"
             :locale="locale"
             :mention-candidates="workspace.mentionCandidates"
             :mention-label="isZh ? '提及' : 'Mention'"
             :quoted-message="workspace.quotedMessage"
-            :attachments-enabled="true"
-            :voice-enabled="true"
+            :attachments-enabled="!directDispatch.enabled"
+            :voice-enabled="!directDispatch.enabled"
             :emoji-enabled="true"
-            :slash-commands-enabled="true"
+            :slash-commands-enabled="!directDispatch.enabled"
             :draft-key="activeDraftKey"
             :submit-label="t('shell.send')"
             input-test-id="composer-input"
@@ -1683,16 +1780,18 @@ function handleFocusTopicTitle(title: string): void {
 
             <template #toolbar-left>
               <ComposerDispatchCapsule
+                :key="activeDraftKey || ''"
                 v-model="directDispatch"
                 :locale="locale"
-                :disabled="readonly"
+                :disabled="readonly || dispatching || composingTopic || Boolean(workspace.quotedMessage)"
+                @connect="emit('open-new-companion')"
                 @pick-companion="handlePickFastCompanion"
               />
               <button
                 type="button"
                 class="composer-topic-trigger"
                 :class="{ 'is-active': composingTopic }"
-                :disabled="readonly"
+                :disabled="readonly || directDispatch.enabled"
                 data-testid="start-new-topic-btn"
                 @click="toggleNewTopicMode"
               >
@@ -1759,7 +1858,8 @@ function handleFocusTopicTitle(title: string): void {
             v-else-if="workspace.mainView === 'home'"
             key="home"
             @open-join-channel="emit('open-join-channel')"
-            @open-new-companion="emit('open-new-companion')"
+            @open-new-companion="connectWorker"
+            @open-activity="openActivity"
           />
           <ChannelAgentBoard
             v-else-if="workspace.mainView === 'board'"
@@ -1792,6 +1892,7 @@ function handleFocusTopicTitle(title: string): void {
 </template>
 
 <style scoped>
+.composer-error { color: var(--text-error); font-size: 13px; overflow-wrap: anywhere; padding: 4px 0; }
 .active-call-banner {
   flex: none;
   display: flex;
@@ -1931,6 +2032,31 @@ function handleFocusTopicTitle(title: string): void {
   display: flex;
   flex-direction: column;
 }
+
+.history-loading, .history-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 13px;
+  padding: 12px;
+}
+
+.history-loading {
+  flex: 1;
+  /* Fast cache hits need no visible intermediate state. */
+  animation: show-history-status 100ms ease-out 130ms backwards;
+}
+
+@keyframes show-history-status {
+  from { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .history-loading { animation: none; }
+}
+:global(:root[data-reduced-motion='true']) .history-loading { animation: none; }
 
 .stream-transition-wrap {
   flex: 1 1 auto;
@@ -2741,6 +2867,13 @@ function handleFocusTopicTitle(title: string): void {
   color: var(--bg-primary);
   font-size: 10px;
   font-weight: 700;
+}
+
+.stream-more-item--compact { display: none; }
+@container stream-head (max-width: 440px) {
+  .stream-mode-switch { display: none; }
+  .stream-more-item--compact { display: flex; }
+  .stream-server-update-badge span { display: none; }
 }
 
 @media (max-width: 768px) {

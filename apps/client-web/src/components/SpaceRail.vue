@@ -131,9 +131,6 @@ function closeChannelMenu(): void {
 
 function triggerChannelAvatarUpload(spaceId: string): void {
   closeChannelMenu()
-  if (workspace.activeSpaceId !== spaceId) {
-    workspace.selectSpace(spaceId)
-  }
   channelAvatarTargetId.value = spaceId
   channelAvatarInputRef.value?.click()
 }
@@ -144,6 +141,8 @@ async function handleRailChannelAvatarSelected(event: Event): Promise<void> {
   if (input) input.value = ''
   if (!file) return
   try {
+    const target = channelAvatarTargetId.value
+    if (!target || !await workspace.enterWorkspace(target)) return
     await workspace.uploadActiveChannelIcon(file, file.type)
   } catch {
     // Error handled in workspace store.
@@ -264,7 +263,7 @@ onBeforeUnmount(() => {
         type="button"
         class="rail-button rail-space-btn ui-pressable"
         data-testid="space-home"
-        :aria-current="workspace.activeSpaceId === homeSpace.id"
+        :aria-current="workspace.mainView === 'home' && workspace.homeTab !== 'directory'"
         :title="t('shell.home')"
         :aria-label="t('shell.home')"
         @click="workspace.selectSpace(homeSpace.id)"
@@ -284,7 +283,7 @@ onBeforeUnmount(() => {
         type="button"
         class="rail-button rail-space-btn ui-pressable"
         data-testid="space-contacts"
-        :aria-current="workspace.mainView === 'members'"
+        :aria-current="workspace.mainView === 'members' || (workspace.mainView === 'home' && workspace.homeTab === 'directory')"
         :title="copy('通讯录与 AI 伙伴', 'Contacts & AI Companions')"
         :aria-label="copy('通讯录与 AI 伙伴', 'Contacts & AI Companions')"
         @click="workspace.openContactsHub"

@@ -6,16 +6,16 @@ import {
   joinedChannels,
   normalizeServerBaseUrl,
   setActiveChannelEntry,
+  syncChannelCredentials,
   upsertJoinedChannel,
   type ChannelHostMode,
 } from './channelRegistry'
-import { isDesktopClient, session } from './client'
+import { isDesktopClient, officialAccount, session } from './client'
 import {
   ApiRequestError,
   getAuthMe,
   getSetupStatus,
   postAuthOfficialExchange,
-  postAuthRefresh,
   postOfficialWebHandoffExchange,
   postSetupOfficialBind,
   previewInvite,
@@ -245,6 +245,10 @@ export function applyAuthenticatedUser(me: AuthMeResponse, baseUrl = '', hostMod
   // On official_cloud hub logins without a bound channel_id, do NOT register a phantom channel entry!
   const token = session.accessToken ?? ''
   const refresh = session.refreshToken ?? ''
+  if (hostMode === 'official' && token) {
+    session.rememberOfficial(me.user)
+    syncChannelCredentials(baseUrl, me.user.id, token, refresh)
+  }
   const resolvedChannelId = (me.channel_id || me.channel?.id || '').trim()
   if (token && (hostMode === 'selfhost' || resolvedChannelId !== '')) {
     const channelName =
@@ -275,20 +279,10 @@ export function applyAuthenticatedUser(me: AuthMeResponse, baseUrl = '', hostMod
 }
 
 async function verifyOrRefreshSession(baseUrl = ''): Promise<AuthMeResponse | null> {
-  if (!session.accessToken) return null
+  if (!session.accessToken || session.baseUrl !== baseUrl) return null
   try {
     return await getAuthMe(session.accessToken, baseUrl)
   } catch (err: unknown) {
-    if (err instanceof ApiRequestError && err.status === 401 && session.refreshToken) {
-      try {
-        const refreshed = await postAuthRefresh(session.refreshToken, baseUrl)
-        session.saveAuth(refreshed.access_token, refreshed.refresh_token, refreshed.user.id)
-        return await getAuthMe(refreshed.access_token, baseUrl)
-      } catch {
-        session.clear()
-        return null
-      }
-    }
     if (err instanceof ApiRequestError && (err.status === 401 || err.status === 403)) {
       session.clear()
       return null
@@ -315,11 +309,12 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
 
     const desktop = isDesktopClient()
     const presetTarget = desktop ? '' : resolvePresetDefaultServerUrl()
-    const configuredTarget = normalizeServerBaseUrl(
-      inviteFromUrl
-        ? inviteFromUrl.serverUrl
-        : pendingConnectServerUrl.value || activeChannelEntry.value?.baseUrl || presetTarget || '',
-    )
+    const hub = officialAccount.value
+    const hubRoute = !desktop && (officialCallbackFromUrl?.intent === 'web_login' || officialHandoffFromUrl ||
+      (typeof window !== 'undefined' && /^\/(console|ops)(\/|$)/.test(window.location.pathname)))
+    const configuredTarget = normalizeServerBaseUrl(inviteFromUrl ? inviteFromUrl.serverUrl
+      : pendingConnectServerUrl.value || (hubRoute ? hub?.baseUrl ?? presetTarget
+        : session.accessToken ? session.baseUrl : activeChannelEntry.value?.baseUrl ?? presetTarget))
     if (!desktop && configuredTarget && !pendingConnectServerUrl.value) {
       pendingConnectServerUrl.value = configuredTarget
     }
@@ -331,17 +326,7 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
       return 'connect_server'
     }
 
-    const targetBaseUrl = configuredTarget
-
-    // If restoring a persisted external active channel with saved token, load its token into session first
-    if (!inviteFromUrl && activeChannelEntry.value?.accessToken && !session.accessToken) {
-      const active = activeChannelEntry.value
-      session.saveAuth(active.accessToken, active.refreshToken, active.userId)
-      if (active.channelId) {
-        session.saveChannelTicket(active.channelId, '', 0)
-      }
-    }
-
+    let targetBaseUrl = configuredTarget
     let status: SetupStatusDto
     try {
       status = await getSetupStatus({ baseUrl: targetBaseUrl })
@@ -358,13 +343,14 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
     } catch (err: unknown) {
       // In web-hosted mode, if a previously active external server is offline, try origin '' only as a silent fallback.
       // If origin '' also fails (e.g. static hosting on Vercel/Netlify/EdgeOne), preserve the original external error.
-      if (!desktop && targetBaseUrl !== '') {
+      if (!desktop && targetBaseUrl !== '' && !inviteFromUrl && !officialCallbackFromUrl) {
         try {
           const originStatus = await getSetupStatus({ baseUrl: '' })
           if (!originStatus || typeof originStatus.initialized !== 'boolean') {
             throw new Error('Origin is not a TinadecDenv backend')
           }
           status = originStatus
+          targetBaseUrl = ''
           setupStatus.value = status
           currentAvatarLocked.value = Boolean(status.avatar_locked)
           pendingConnectServerUrl.value = ''
@@ -387,6 +373,16 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
       }
     }
 
+    if (!inviteFromUrl && (!session.accessToken || session.baseUrl !== targetBaseUrl)) {
+      const active = activeChannelEntry.value
+      if (hub?.baseUrl === targetBaseUrl && (status.host_mode === 'official' || status.host_mode === 'official_cloud')) {
+        session.saveAuth(hub.accessToken, hub.refreshToken, hub.user.id, targetBaseUrl)
+      } else if (active?.baseUrl === targetBaseUrl && active.accessToken) {
+        session.saveAuth(active.accessToken, active.refreshToken, active.userId, targetBaseUrl)
+        session.saveChannelTicket(active.channelId, '', 0)
+      }
+    }
+
     // Handle one-time Official Hub callback (`?official_code=ohc_...`) returning to SelfHost or Official Web.
     if (officialCallbackFromUrl) {
       clearOfficialQueryParams()
@@ -397,7 +393,7 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
             targetBaseUrl,
           )
           if (webRes.access_token && webRes.refresh_token && webRes.user?.id) {
-            session.saveAuth(webRes.access_token, webRes.refresh_token, webRes.user.id)
+            session.saveAuth(webRes.access_token, webRes.refresh_token, webRes.user.id, targetBaseUrl)
           }
         } else if (officialCallbackFromUrl.intent === 'setup_bind' && !status.initialized) {
           const draft = consumePendingOfficialSetup()
@@ -410,13 +406,13 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
             },
             targetBaseUrl,
           )
-          session.saveAuth(bindRes.access_token, bindRes.refresh_token, bindRes.user.id)
+          session.saveAuth(bindRes.access_token, bindRes.refresh_token, bindRes.user.id, targetBaseUrl)
           if (bindRes.channel?.id) {
             session.saveChannelTicket(bindRes.channel.id, '', 0)
           }
           status = await getSetupStatus({ baseUrl: targetBaseUrl })
           setupStatus.value = status
-      currentAvatarLocked.value = Boolean(status.avatar_locked)
+          currentAvatarLocked.value = Boolean(status.avatar_locked)
         } else if (status.initialized) {
           const exRes = await postAuthOfficialExchange(
             {
@@ -432,7 +428,7 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
             return 'pending_approval'
           }
           if (exRes.access_token && exRes.refresh_token && exRes.user?.id) {
-            session.saveAuth(exRes.access_token, exRes.refresh_token, exRes.user.id)
+            session.saveAuth(exRes.access_token, exRes.refresh_token, exRes.user.id, targetBaseUrl)
             if (exRes.channel?.id) {
               session.saveChannelTicket(exRes.channel.id, '', 0)
             }
@@ -493,14 +489,10 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
       appGateState.value = 'ready'
       return 'ready'
     } catch (err: unknown) {
-      if (err instanceof ApiRequestError && err.isNetworkError) {
-        bootError.value = err.message
-        appGateState.value = desktop ? 'connect_server' : 'offline'
-        return appGateState.value
-      }
-      session.clear()
-      appGateState.value = 'auth'
-      return 'auth'
+      // A transient server/transport failure must not discard a valid refresh credential.
+      bootError.value = err instanceof Error ? err.message : String(err)
+      appGateState.value = desktop ? 'connect_server' : 'offline'
+      return appGateState.value
     }
   } catch (err: unknown) {
     // Unified outer exception boundary (B1): NEVER allow any TypeError or unexpected
@@ -519,5 +511,7 @@ export function enterSignedOutGate(): void {
   currentAuthUser.value = null
   currentBaseRole.value = 'member'
   currentRoleTagIds.value = []
+  currentIsOpsAdmin.value = false
+  currentAvatarLocked.value = false
   appGateState.value = isDesktopClient() && joinedChannels.value.length === 0 ? 'connect_server' : 'auth'
 }

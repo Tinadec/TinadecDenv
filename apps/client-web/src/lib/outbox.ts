@@ -23,7 +23,7 @@ import { recordError } from './probe'
  * - State machine: `pending -> sending -> acked / retry_wait / permanent_failed`
  * - Exponential backoff (`1s, 2s, 4s, 8s, 16s`, max 5 attempts); HTTP 4xx -> immediate `permanent_failed`.
  * - Atomic `stopOutboxAndPurgeScope(scope)` halts all in-flight/scheduled replays and wipes the
- *   current scope's IndexedDB cache + outbox BEFORE credentials are cleared on logout/switch.
+ *   current scope's IndexedDB cache + outbox before logout. Workspace changes only pause replay.
  */
 
 export const OUTBOX_MAX_ATTEMPTS = 5
@@ -144,6 +144,9 @@ export function stopOutboxReplay(): void {
   replayGeneration += 1
   clearReplayTimer()
   replayInFlight = false
+  activeScopeKey = ''
+  outboxPending.value = []
+  outboxGapReloadNotice.value = null
 }
 
 export async function refreshOutbox(explicitScope?: CacheScope): Promise<OutboxEntry[]> {
@@ -153,6 +156,7 @@ export async function refreshOutbox(explicitScope?: CacheScope): Promise<OutboxE
     return []
   }
   const prefix = buildScopePrefix(scope)
+  const generation = replayGeneration
   activeScopeKey = prefix
   try {
     const records = await listScopedOutboxRecords(scope, 'outbox')
@@ -160,7 +164,7 @@ export async function refreshOutbox(explicitScope?: CacheScope): Promise<OutboxE
       (r) => r.scopePrefix === prefix && r.status !== 'acked',
     )
     const entries = filtered.map(recordToEntry)
-    outboxPending.value = entries
+    if (generation === replayGeneration && prefix === activeScopeKey) outboxPending.value = entries
     return entries
   } catch (err: unknown) {
     recordError('outbox_list_failed', err instanceof Error ? err.message : String(err))
@@ -280,6 +284,7 @@ export async function replayScopedOutbox(
         updatedAt: Date.now(),
       }
       await putScopedOutboxRecord(sending)
+      if (gen !== replayGeneration || (activeScopeKey && activeScopeKey !== scopePrefix)) break
 
       let result: Awaited<ReturnType<OutboxSendExecutor>>
       try {
@@ -333,8 +338,8 @@ export async function replayScopedOutbox(
       }
     }
   } finally {
-    replayInFlight = false
     if (gen === replayGeneration) {
+      replayInFlight = false
       await refreshOutbox(scope)
       if (Number.isFinite(earliestNextRetry)) {
         const delay = Math.max(250, earliestNextRetry - Date.now())
@@ -352,13 +357,10 @@ export async function replayScopedOutbox(
 
 /**
  * Atomically halts all Outbox replay activity and purges all IndexedDB cache/outbox/drafts/cursors
- * for the given scope. MUST be called BEFORE clearing auth credentials on logout / account switch /
- * server switch so zero cross-account/cross-server residue remains!
+ * for the given scope before clearing credentials on logout.
  */
 export async function stopOutboxAndPurgeScope(scope?: CacheScope): Promise<void> {
   stopOutboxReplay()
-  outboxPending.value = []
-  outboxGapReloadNotice.value = null
   const target = scope ?? getActiveCacheScope()
   if (isValidScope(target)) {
     await clearScopeData(target)
