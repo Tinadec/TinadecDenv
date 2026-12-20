@@ -262,11 +262,13 @@ function syncFromHash(): void {
 function openSettings(): void {
   shell.closeQuickSwitcher()
   lastOfficialWorkspaceIdBeforeSettings.value = activeOfficialWorkspaceId.value
+  onSettings.value = true
   window.location.hash = SETTINGS_HASH
 }
 
 function closeSettings(): void {
   const restoreId = lastOfficialWorkspaceIdBeforeSettings.value
+  onSettings.value = false
   activeOfficialWorkspaceId.value = restoreId
   window.location.hash = restoreId
     ? `${WORKSPACE_HASH_PREFIX}${encodeURIComponent(restoreId)}`
@@ -560,17 +562,18 @@ onBeforeUnmount(() => {
     @authenticated="handleAuthenticated"
     @retry="runBoot"
   />
-  <Transition v-else-if="onSettings" name="settings-route" mode="out-in">
-    <SettingsPage @close="closeSettings" />
-  </Transition>
-  <OfficialHubPortal
-    v-else-if="showOfficialHubPortal"
-    @enter-workspace="enterOfficialCloudWorkspace"
-    @open-settings="openSettings"
-    @logged-out="runBoot"
-  />
   <Transition v-else name="settings-route" mode="out-in">
+    <SettingsPage v-if="onSettings" key="settings" @close="closeSettings" />
+    <OfficialHubPortal
+      v-else-if="showOfficialHubPortal"
+      key="official-portal"
+      @enter-workspace="enterOfficialCloudWorkspace"
+      @open-settings="openSettings"
+      @logged-out="runBoot"
+    />
     <div
+      v-else
+      key="workspace-shell"
       class="shell-root"
       :class="{ 'is-resizing': shell.isResizing.value }"
       :style="shellStyle"

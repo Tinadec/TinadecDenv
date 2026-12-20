@@ -206,6 +206,9 @@ function readStoredChannels(): JoinedChannelEntry[] {
         unreadCount: typeof rec.unreadCount === 'number' && Number.isFinite(rec.unreadCount) ? rec.unreadCount : 0,
       })
     }
+    if (result.length !== parsed.length) {
+      persistChannels(result)
+    }
     return result
   } catch {
     return []
