@@ -25,6 +25,7 @@ import {
   type SetupStatusDto,
 } from './realApi'
 import { useUserProfile } from './userProfile'
+import { resolvePresetDefaultServerUrl } from './serverPresets'
 
 export type AppGateState =
   | 'booting'
@@ -312,11 +313,15 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
     const officialCallbackFromUrl = readOfficialCallbackFromUrl()
 
     const desktop = isDesktopClient()
+    const presetTarget = desktop ? '' : resolvePresetDefaultServerUrl()
     const configuredTarget = normalizeServerBaseUrl(
       inviteFromUrl
         ? inviteFromUrl.serverUrl
-        : pendingConnectServerUrl.value || activeChannelEntry.value?.baseUrl || '',
+        : pendingConnectServerUrl.value || activeChannelEntry.value?.baseUrl || presetTarget || '',
     )
+    if (!desktop && configuredTarget && !pendingConnectServerUrl.value) {
+      pendingConnectServerUrl.value = configuredTarget
+    }
 
     // B1 Desktop cold-start rule: when running in standalone desktop mode with an
     // empty channelRegistry and no explicit target server, NEVER probe location.origin!
@@ -350,20 +355,26 @@ export async function bootstrapSession(onAuthenticated?: () => Promise<void>): P
       setupStatus.value = status
       currentAvatarLocked.value = Boolean(status.avatar_locked)
     } catch (err: unknown) {
-      // In web-hosted mode, if a previously active external server is offline, fall back to probing origin ''
+      // In web-hosted mode, if a previously active external server is offline, try origin '' only as a silent fallback.
+      // If origin '' also fails (e.g. static hosting on Vercel/Netlify/EdgeOne), preserve the original external error.
       if (!desktop && targetBaseUrl !== '') {
-        const originStatus = await getSetupStatus({ baseUrl: '' })
-        if (!originStatus || typeof originStatus.initialized !== 'boolean') {
-          throw new ApiRequestError(
-            'Invalid setup status payload received from origin.',
-            200,
-            'invalid_json_response',
-            false,
-          )
+        try {
+          const originStatus = await getSetupStatus({ baseUrl: '' })
+          if (!originStatus || typeof originStatus.initialized !== 'boolean') {
+            throw new Error('Origin is not a TinadecDenv backend')
+          }
+          status = originStatus
+          setupStatus.value = status
+          currentAvatarLocked.value = Boolean(status.avatar_locked)
+          pendingConnectServerUrl.value = ''
+        } catch {
+          bootError.value =
+            err instanceof Error
+              ? err.message
+              : 'Cannot reach TinadecDenv backend server.'
+          appGateState.value = 'offline'
+          return 'offline'
         }
-        status = originStatus
-        setupStatus.value = status
-      currentAvatarLocked.value = Boolean(status.avatar_locked)
       } else {
         bootError.value =
           err instanceof Error

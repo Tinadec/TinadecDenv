@@ -3,8 +3,14 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  Cloud,
+  Copy,
+  Globe,
   KeyRound,
   LogIn,
   RefreshCw,
@@ -15,6 +21,7 @@ import {
   Ticket,
   UserPlus,
   Users,
+  Wifi,
   WifiOff,
 } from '@lucide/vue'
 import { BrandLogo, TinadecCalligraphy } from '@denv/tinadec-ui'
@@ -54,6 +61,19 @@ import {
   savePendingOfficialSetup,
   setupStatus,
 } from '../lib/sessionBoot'
+import {
+  DEFAULT_LOCAL_DEBUG_URL,
+  buildCorsFixCommand,
+  buildServerPresetEntries,
+  clearSavedPresetServerUrl,
+  detectHostingPlatform,
+  getOfficialHubPresetUrl,
+  hostingPlatformLabel,
+  probeServerEndpoint,
+  readSavedPresetServerUrl,
+  savePresetServerUrl,
+  type ServerProbeResult,
+} from '../lib/serverPresets'
 
 const emit = defineEmits<{
   (event: 'authenticated'): void
@@ -195,21 +215,101 @@ function switchOfficialAccountForHandoff(): void {
   appGateState.value = 'auth'
 }
 
-// ---- Desktop Connect Server form (B1) ----
-const connectServerInput = ref(pendingConnectServerUrl.value || '')
+// ---- Connect Server & Guided Static-Web Onboarding ----
+const connectServerInput = ref(pendingConnectServerUrl.value || readSavedPresetServerUrl() || '')
 const connectError = ref('')
-const LOCAL_DEBUG_SERVER_URL = 'http://127.0.0.1:8090'
+const LOCAL_DEBUG_SERVER_URL = DEFAULT_LOCAL_DEBUG_URL
+const officialPresetUrl = computed(() => getOfficialHubPresetUrl())
+const hostingPlatform = computed(() => detectHostingPlatform())
+const hostingPlatformName = computed(() => hostingPlatformLabel(hostingPlatform.value))
+const presetEntries = computed(() => buildServerPresetEntries())
+const savedPresetUrl = ref(readSavedPresetServerUrl())
+const probingServer = ref(false)
+const probeResult = ref<ServerProbeResult | null>(null)
+const showDeployHints = ref(false)
+const copiedSnippetKey = ref<'cors' | 'vite' | ''>('')
+
+const corsEnvSnippet = computed(() => buildCorsFixCommand())
+const viteDefaultServerSnippet = computed(() => {
+  const candidate = normalizeServerBaseUrl(connectServerInput.value) || 'https://your-denv-server.example.com'
+  return `VITE_DEFAULT_SERVER_URL=${candidate}`
+})
+
+async function copyConfigSnippet(kind: 'cors' | 'vite', text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedSnippetKey.value = kind
+    setTimeout(() => {
+      if (copiedSnippetKey.value === kind) copiedSnippetKey.value = ''
+    }, 1800)
+  } catch {
+    copiedSnippetKey.value = ''
+  }
+}
+
+async function runServerProbe(overrideUrl?: string): Promise<void> {
+  const target = (overrideUrl ?? connectServerInput.value).trim()
+  connectError.value = ''
+  if (!target) {
+    probeResult.value = null
+    return
+  }
+  const parsed = parseJoinInput(target)
+  const probeUrl =
+    parsed.kind === 'invite_url'
+      ? parsed.serverUrl
+      : parsed.kind === 'server_url'
+        ? parsed.serverUrl
+        : target
+  probingServer.value = true
+  try {
+    const res = await probeServerEndpoint(probeUrl)
+    probeResult.value = res
+    if (!res.ok && res.errorKind === 'cors_or_network') {
+      showDeployHints.value = true
+    }
+  } finally {
+    probingServer.value = false
+  }
+}
+
+function selectPresetServer(url: string, autoProbe = true): void {
+  connectServerInput.value = url
+  connectError.value = ''
+  probeResult.value = null
+  if (autoProbe) {
+    void runServerProbe(url)
+  }
+}
 
 function fillLocalDebugServerUrl(): void {
   connectServerInput.value = LOCAL_DEBUG_SERVER_URL
   connectError.value = ''
+  probeResult.value = null
+}
+
+function fillOfficialHubServerUrl(): void {
+  connectServerInput.value = officialPresetUrl.value
+  connectError.value = ''
+  probeResult.value = null
+}
+
+function clearSavedServerAndRetryOrigin(): void {
+  clearSavedPresetServerUrl()
+  savedPresetUrl.value = ''
+  pendingConnectServerUrl.value = ''
+  connectServerInput.value = ''
+  probeResult.value = null
+  connectError.value = ''
+  emit('retry')
 }
 
 function backToConnectServer(): void {
   formError.value = ''
   connectError.value = ''
+  probeResult.value = null
   bootError.value = null
-  connectServerInput.value = activeServerBaseUrl.value || connectServerInput.value
+  connectServerInput.value = activeServerBaseUrl.value || readSavedPresetServerUrl() || connectServerInput.value
   appGateState.value = 'connect_server'
 }
 
@@ -235,6 +335,9 @@ function submitConnectServer(): void {
 
   const parsed = parseJoinInput(raw)
   if (parsed.kind === 'invite_url') {
+    if (!inDesktop.value) {
+      savedPresetUrl.value = savePresetServerUrl(parsed.serverUrl)
+    }
     pendingInviteCode.value = parsed.code
     pendingInviteServerUrl.value = parsed.serverUrl
     pendingConnectServerUrl.value = parsed.serverUrl
@@ -242,6 +345,9 @@ function submitConnectServer(): void {
     return
   }
   if (parsed.kind === 'server_url') {
+    if (!inDesktop.value) {
+      savedPresetUrl.value = savePresetServerUrl(parsed.serverUrl)
+    }
     pendingInviteCode.value = null
     pendingInvitePreview.value = null
     pendingInviteServerUrl.value = ''
@@ -251,8 +357,8 @@ function submitConnectServer(): void {
   }
   if (parsed.kind === 'invite_code') {
     connectError.value = copy(
-      '桌面端未绑定默认服务器，请粘贴包含服务器地址的完整成员邀请链接（如 https://your-host/#/invite/482910），或先输入服务器地址连接后再输入成员邀请码。',
-      'In standalone desktop mode, paste the full member invite URL including the server address (e.g. https://your-host/#/invite/482910), or connect to the server URL first.',
+      '当前未绑定默认服务器，请粘贴包含服务器地址的完整成员邀请链接（如 https://your-host/#/invite/482910），或先输入服务器地址连接后再输入成员邀请码。',
+      'No default server is bound yet. Paste the full member invite URL including the server address (e.g. https://your-host/#/invite/482910), or connect to a server URL first.',
     )
     return
   }
@@ -622,7 +728,7 @@ onMounted(() => {
           {{ setupStatus?.workspace_name || copy('TinadecDenv 实时人机协作空间', 'TinadecDenv Collaborative Workspace') }}
         </span>
         <div
-          v-if="inDesktop && activeServerBaseUrl && appGateState !== 'connect_server'"
+          v-if="activeServerBaseUrl && appGateState !== 'connect_server' && appGateState !== 'offline'"
           class="auth-server-banner"
         >
           <Server :size="12" aria-hidden="true" />
@@ -694,12 +800,55 @@ onMounted(() => {
             variant="outline"
             size="xs"
             class="auth-inline-btn"
+            data-testid="connect-official-preset-btn"
+            @click="fillOfficialHubServerUrl"
+          >
+            <Cloud :size="12" aria-hidden="true" />
+            <span>{{ copy('Tinadec 官方云中心', 'Tinadec Official Cloud') }}</span>
+          </UiButton>
+          <UiButton
+            type="button"
+            variant="outline"
+            size="xs"
+            class="auth-inline-btn"
             data-testid="connect-local-debug-btn"
             @click="fillLocalDebugServerUrl"
           >
             <Terminal :size="12" aria-hidden="true" />
             <span>{{ copy('填入本地调试地址 http://127.0.0.1:8090', 'Fill local debug http://127.0.0.1:8090') }}</span>
           </UiButton>
+          <UiButton
+            type="button"
+            variant="ghost"
+            size="xs"
+            class="auth-inline-btn"
+            data-testid="connect-probe-btn"
+            :disabled="!connectServerInput.trim() || probingServer"
+            @click="runServerProbe()"
+          >
+            <Wifi :size="12" aria-hidden="true" />
+            <span>{{ probingServer ? copy('检测中…', 'Testing…') : copy('检测连通性', 'Test connection') }}</span>
+          </UiButton>
+        </div>
+
+        <div
+          v-if="probeResult"
+          class="auth-probe-box"
+          :class="probeResult.ok ? 'auth-probe-box--ok' : 'auth-probe-box--warn'"
+          data-testid="connect-probe-result"
+        >
+          <div class="auth-probe-head">
+            <CheckCircle2 v-if="probeResult.ok" :size="14" aria-hidden="true" />
+            <AlertCircle v-else :size="14" aria-hidden="true" />
+            <span class="auth-probe-title">
+              {{
+                probeResult.ok
+                  ? copy(`服务已连通 (${probeResult.latencyMs}ms)`, `Connected (${probeResult.latencyMs}ms)`)
+                  : copy('未能连通目标后端', 'Could not reach target backend')
+              }}
+            </span>
+          </div>
+          <p class="auth-probe-desc">{{ probeResult.message }}</p>
         </div>
 
         <UiButton
@@ -713,34 +862,240 @@ onMounted(() => {
           <Server :size="14" aria-hidden="true" />
           <span>{{ copy('连接服务器', 'Connect to server') }}</span>
         </UiButton>
+
+        <button
+          v-if="!inDesktop && savedPresetUrl"
+          type="button"
+          class="auth-link-back"
+          data-testid="connect-clear-saved-btn"
+          @click="clearSavedServerAndRetryOrigin"
+        >
+          {{ copy('清除浏览器已保存的默认地址并尝试同源连接', 'Clear saved browser server and try same-origin') }}
+        </button>
       </form>
 
-      <!-- Offline / Backend Unreachable state -->
-      <div v-else-if="appGateState === 'offline'" class="auth-state-block" data-testid="gate-offline">
-        <div class="auth-offline-icon">
-          <WifiOff :size="22" aria-hidden="true" />
+      <!-- Offline / Guided First-Run Onboarding Wizard (Zero-Config Static Web Deployment) -->
+      <form
+        v-else-if="appGateState === 'offline'"
+        class="auth-form auth-onboarding-wizard"
+        data-testid="gate-offline"
+        @submit.prevent="submitConnectServer"
+      >
+        <div class="auth-onboarding-head">
+          <div class="auth-onboarding-badges">
+            <span class="auth-platform-pill" data-testid="offline-platform-badge">
+              <Globe :size="12" aria-hidden="true" />
+              <span>{{ hostingPlatformName }}</span>
+            </span>
+            <span class="auth-step-pill">
+              <WifiOff :size="11" aria-hidden="true" />
+              <span>{{ copy('首次连接配置引导', 'First-Run Setup Guide') }}</span>
+            </span>
+          </div>
+          <h1 class="auth-title">{{ copy('连接你的 TinadecDenv 后端', 'Connect your TinadecDenv backend') }}</h1>
+          <p class="auth-subtitle">
+            {{
+              copy(
+                '当前静态前端尚未绑定默认后端（无需提前填写密钥）。选择下方预设入口，或填入你的 denv-selfhost 地址即可立即开始使用。',
+                'This static frontend is not bound to a backend yet (no upfront secrets required). Pick a preset below or enter your denv-selfhost URL to get started immediately.',
+              )
+            }}
+          </p>
         </div>
-        <h1 class="auth-title">{{ copy('无法连接到后端服务', 'Backend server unreachable') }}</h1>
-        <p class="auth-subtitle">
-          {{
-            bootError ||
-            copy(
-              '请确认 denv-selfhost 正在运行且接口可访问。客户端不会使用模拟数据替代真实连接。',
-              'Ensure denv-selfhost is running and reachable. No mock workspace is loaded while offline.',
-            )
-          }}
-        </p>
-        <UiButton
-          variant="default"
-          size="sm"
-          class="auth-inline-btn"
-          data-testid="gate-retry-btn"
-          @click="emit('retry')"
+
+        <div v-if="connectError || bootError" class="auth-alert auth-alert--error" role="alert" data-testid="offline-boot-error">
+          <AlertCircle :size="14" aria-hidden="true" />
+          <span>{{ connectError || bootError }}</span>
+        </div>
+
+        <div class="auth-preset-section">
+          <div class="auth-section-caption">
+            <span>{{ copy('1. 选择预设入口', '1. Pick a preset entry') }}</span>
+          </div>
+          <div class="auth-preset-grid" data-testid="offline-preset-list">
+            <button
+              v-for="preset in presetEntries"
+              :key="preset.id"
+              type="button"
+              class="auth-preset-card"
+              :class="{ 'is-selected': normalizeServerBaseUrl(connectServerInput) === preset.url }"
+              :data-testid="`offline-preset-${preset.id}-btn`"
+              @click="selectPresetServer(preset.url, true)"
+            >
+              <div class="auth-preset-card-top">
+                <span class="auth-preset-card-title">
+                  <Cloud v-if="preset.id === 'official'" :size="13" aria-hidden="true" />
+                  <Terminal v-else-if="preset.id === 'local'" :size="13" aria-hidden="true" />
+                  <Server v-else :size="13" aria-hidden="true" />
+                  <span>{{ isZh ? preset.labelZh : preset.labelEn }}</span>
+                </span>
+                <span class="auth-preset-card-url">{{ preset.url }}</span>
+              </div>
+              <span class="auth-preset-card-desc">{{ isZh ? preset.descZh : preset.descEn }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="auth-field">
+          <label class="auth-label" for="offline-server-url">
+            {{ copy('2. 或输入自定义后端地址 / 成员邀请链接', '2. Or enter custom server URL or invite link') }}
+          </label>
+          <UiInput
+            id="offline-server-url"
+            v-model="connectServerInput"
+            data-testid="offline-server-input"
+            :placeholder="copy('https://denv.example.com 或 http://127.0.0.1:8090', 'https://denv.example.com or http://127.0.0.1:8090')"
+          />
+        </div>
+
+        <div
+          v-if="probeResult"
+          class="auth-probe-box"
+          :class="probeResult.ok ? 'auth-probe-box--ok' : 'auth-probe-box--warn'"
+          data-testid="offline-probe-result"
         >
-          <RefreshCw :size="14" aria-hidden="true" />
-          <span>{{ copy('重试连接', 'Retry connection') }}</span>
-        </UiButton>
-      </div>
+          <div class="auth-probe-head">
+            <CheckCircle2 v-if="probeResult.ok" :size="14" aria-hidden="true" />
+            <AlertCircle v-else :size="14" aria-hidden="true" />
+            <span class="auth-probe-title">
+              {{
+                probeResult.ok
+                  ? copy(`连通检测通过 (${probeResult.latencyMs}ms)`, `Reachable (${probeResult.latencyMs}ms)`)
+                  : probeResult.errorKind === 'cors_or_network'
+                    ? copy('网络不可达或后端未放行当前域名 CORS', 'Unreachable or CORS blocked for this origin')
+                    : copy('目标地址不是有效的 TinadecDenv 后端', 'Target is not a valid TinadecDenv backend')
+              }}
+            </span>
+          </div>
+          <p class="auth-probe-desc">
+            {{
+              probeResult.ok
+                ? probeResult.status?.initialized
+                  ? copy(
+                      `已识别实例「${probeResult.status.channel_name || probeResult.status.workspace_name || 'TinadecDenv'}」，点击下方「保存并连接」立即进入。`,
+                      `Detected "${probeResult.status.channel_name || probeResult.status.workspace_name || 'TinadecDenv'}". Click Save & Connect below to continue.`,
+                    )
+                  : copy(
+                      '已连通未初始化的 denv-selfhost 实例，点击「保存并连接」即可进入首次初始化向导。',
+                      'Connected to a fresh denv-selfhost instance. Click Save & Connect to run the setup wizard.',
+                    )
+                : probeResult.message
+            }}
+          </p>
+        </div>
+
+        <div class="auth-onboarding-actions">
+          <UiButton
+            type="button"
+            variant="outline"
+            size="sm"
+            class="auth-inline-btn"
+            data-testid="offline-probe-btn"
+            :disabled="!connectServerInput.trim() || probingServer"
+            @click="runServerProbe()"
+          >
+            <Wifi :size="14" aria-hidden="true" />
+            <span>{{ probingServer ? copy('检测中…', 'Testing…') : copy('检测连通性', 'Test connection') }}</span>
+          </UiButton>
+          <UiButton
+            type="submit"
+            variant="default"
+            size="sm"
+            class="auth-inline-btn auth-onboarding-connect-btn"
+            data-testid="offline-connect-btn"
+            :disabled="!connectServerInput.trim()"
+          >
+            <Server :size="14" aria-hidden="true" />
+            <span>{{ copy('保存并连接', 'Save & Connect') }}</span>
+          </UiButton>
+        </div>
+
+        <div class="auth-deploy-hints">
+          <button
+            type="button"
+            class="auth-hints-toggle"
+            data-testid="offline-deploy-hints-toggle"
+            @click="showDeployHints = !showDeployHints"
+          >
+            <span>{{ copy('开发者配置速查：后端 CORS 与平台环境变量', 'Developer quick config: backend CORS and platform env') }}</span>
+            <ChevronUp v-if="showDeployHints" :size="14" aria-hidden="true" />
+            <ChevronDown v-else :size="14" aria-hidden="true" />
+          </button>
+
+          <div v-if="showDeployHints" class="auth-hints-body" data-testid="offline-deploy-hints-body">
+            <div class="auth-hint-item">
+              <span class="auth-hint-label">
+                {{
+                  copy(
+                    '若连接自建 denv-selfhost，请在后端环境变量中放行当前前端域名：',
+                    'When connecting to self-hosted denv-selfhost, allow this frontend origin in backend env:',
+                  )
+                }}
+              </span>
+              <div class="auth-code-row">
+                <code class="auth-code-line">{{ corsEnvSnippet }}</code>
+                <button
+                  type="button"
+                  class="auth-copy-btn"
+                  data-testid="copy-cors-env-btn"
+                  @click="copyConfigSnippet('cors', corsEnvSnippet)"
+                >
+                  <Check v-if="copiedSnippetKey === 'cors'" :size="12" aria-hidden="true" />
+                  <Copy v-else :size="12" aria-hidden="true" />
+                  <span>{{ copiedSnippetKey === 'cors' ? copy('已复制', 'Copied') : copy('复制', 'Copy') }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="auth-hint-item">
+              <span class="auth-hint-label">
+                {{
+                  copy(
+                    '可选：在 Vercel / Netlify / EdgeOne 环境变量中固定默认后端（新访客免引导）：',
+                    'Optional: set default backend in Vercel / Netlify / EdgeOne env vars for all visitors:',
+                  )
+                }}
+              </span>
+              <div class="auth-code-row">
+                <code class="auth-code-line">{{ viteDefaultServerSnippet }}</code>
+                <button
+                  type="button"
+                  class="auth-copy-btn"
+                  data-testid="copy-vite-env-btn"
+                  @click="copyConfigSnippet('vite', viteDefaultServerSnippet)"
+                >
+                  <Check v-if="copiedSnippetKey === 'vite'" :size="12" aria-hidden="true" />
+                  <Copy v-else :size="12" aria-hidden="true" />
+                  <span>{{ copiedSnippetKey === 'vite' ? copy('已复制', 'Copied') : copy('复制', 'Copy') }}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="auth-offline-footer">
+          <UiButton
+            type="button"
+            variant="ghost"
+            size="xs"
+            class="auth-inline-btn"
+            data-testid="gate-retry-btn"
+            @click="emit('retry')"
+          >
+            <RefreshCw :size="12" aria-hidden="true" />
+            <span>{{ copy('重试当前连接', 'Retry connection') }}</span>
+          </UiButton>
+          <button
+            v-if="savedPresetUrl"
+            type="button"
+            class="auth-link-back"
+            data-testid="offline-clear-saved-btn"
+            @click="clearSavedServerAndRetryOrigin"
+          >
+            {{ copy('清除已保存地址', 'Reset saved URL') }}
+          </button>
+        </div>
+      </form>
 
       <!-- Pending Approval state -->
       <div v-else-if="appGateState === 'pending_approval'" class="auth-state-block" data-testid="gate-pending-approval">
@@ -2138,9 +2493,267 @@ onMounted(() => {
   gap: 6px;
 }
 
+.auth-onboarding-wizard {
+  gap: 12px;
+}
+
+.auth-onboarding-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auth-onboarding-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.auth-platform-pill,
+.auth-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--border-card);
+  background: var(--surface-section);
+  color: var(--text-secondary);
+}
+
+.auth-step-pill {
+  color: var(--text-muted);
+}
+
+.auth-preset-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auth-section-caption {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.auth-preset-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auth-preset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-section);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.auth-preset-card:hover {
+  background: var(--surface-hover);
+  border-color: var(--text-muted);
+}
+
+.auth-preset-card.is-selected {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 9%, var(--surface-section));
+}
+
+.auth-preset-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.auth-preset-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.auth-preset-card-url {
+  font-size: 11px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 55%;
+}
+
+.auth-preset-card-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.auth-probe-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border-card);
+  font-size: 12px;
+}
+
+.auth-probe-box--ok {
+  background: color-mix(in srgb, var(--accent-success) 11%, transparent);
+  border-color: color-mix(in srgb, var(--accent-success) 35%, var(--border-card));
+  color: var(--text-primary);
+}
+
+.auth-probe-box--warn {
+  background: color-mix(in srgb, var(--accent-warning) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent-warning) 35%, var(--border-card));
+  color: var(--text-primary);
+}
+
+.auth-probe-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.auth-probe-title {
+  font-size: 12px;
+}
+
+.auth-probe-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.auth-onboarding-actions {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+}
+
+.auth-onboarding-connect-btn {
+  width: 100%;
+}
+
+.auth-deploy-hints {
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  background: var(--surface-section);
+  overflow: hidden;
+}
+
+.auth-hints-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.auth-hints-toggle:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+
+.auth-hints-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 0 11px 10px;
+}
+
+.auth-hint-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auth-hint-label {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.auth-code-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-primary);
+}
+
+.auth-code-line {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  color: var(--text-primary);
+}
+
+.auth-copy-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-section);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.auth-copy-btn:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+
+.auth-offline-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 520px) {
   .auth-field-grid,
-  .auth-policy-pills {
+  .auth-policy-pills,
+  .auth-onboarding-actions {
     grid-template-columns: 1fr;
   }
 }
