@@ -1,6 +1,10 @@
 /**
  * Built-in DS-Bot-style vector SVG character silhouettes & curated theme ink palette for TinadecDenv.
  *
+ * Adapted from DS Bot (https://github.com/Fei-Craft/DS-Bot, https://dsbot.app)
+ * Copyright 2026 Fei2411 and the DS Bot contributors — Apache License, Version 2.0.
+ * See repository NOTICE file for full attribution details.
+ *
  * Pure, store-free module designed for promotion to `@denv/chat-kit`:
  * - Each character is a crisp 100x100 silhouette with eye cutouts punched via SVG mask
  *   so the surface behind the avatar shines through cleanly.

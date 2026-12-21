@@ -71,3 +71,7 @@ TinadecDenv 著作权归 **Lincube**（© 2026）所有，采用 **Apache Licens
 - **保留统一身份与官方鉴权架构**：自部署版本及衍生修改版本必须保留与 Tinadec 官方统一身份与鉴权服务端的连接及验签架构（内置 7 天离线宽限期；聊天正文、本地源码与工作区文件完全保存在您自己的服务器上）。
 - **禁止去品牌 / 白标化**：须保留 `Tinadec`、`TinadecDenv`、`Lincube` 等品牌与版权标识（可在组织内部并列展示您自己的团队名称与 Logo）。
 - **禁止未经授权的商业多租户与托管竞品服务**：免费自部署仅限个人或单一组织内部自用；如需企业纯离线/私有 IdP 部署、OEM 白标定制、商业多租户或对外托管服务，须另行联系 Lincube 获取书面商业授权。
+
+## 致谢
+
+- **[DS Bot](https://github.com/Fei-Craft/DS-Bot)**（`Copyright 2026 Fei2411 and the DS Bot contributors`，Apache-2.0）：TinadecDenv 内置的 AI 伙伴与机器人矢量 SVG 角色形象及配色方案（`packages/chat-kit/src/avatarCatalog.ts`、`DenvAvatar.vue`）改编自 DS Bot。完整第三方版权与许可声明请参阅 [NOTICE](./NOTICE)。

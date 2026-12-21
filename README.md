@@ -73,3 +73,7 @@ In plain terms:
 - **No Unauthorized Commercial Multi-Tenancy or Competing Hosted Services**: Free self-hosting is for personal or single-organization internal use only; operating a multi-tenant commercial service, SaaS/managed hosting competitor, or fragmented public account/relay network requires a separate written Commercial / Enterprise License.
 
 See [LICENSE](./LICENSE) for the full bilingual legal text (Simplified Chinese prevails in case of discrepancy).
+
+## Acknowledgments
+
+- **[DS Bot](https://github.com/Fei-Craft/DS-Bot)** (`Copyright 2026 Fei2411 and the DS Bot contributors`, Apache-2.0): Our built-in vector SVG character silhouettes and curated ink palette for AI agents and bots (`packages/chat-kit/src/avatarCatalog.ts`, `DenvAvatar.vue`) are adapted from DS Bot. See [NOTICE](./NOTICE) for full third-party attribution.
