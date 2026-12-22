@@ -12,6 +12,59 @@
 - **多人实时空间画布**：基于 CRDT 同步的无限画布，支持协作图表、任务卡片与可视化规划。
 - **统一节点总线与跨设备互联**：连接桌面工作区（`TinadecOffice`）、终端/无界面受控节点（`TinadecTerminal`）及本地守护进程（`denv-clientd`），内置 Tailscale（`tsnet`）、Cloudflare Tunnel 与点对点直连支持。
 
+## 界面预览
+
+<sub>以下截图由真实 `client-web` 与 `selfhost-admin` 界面配合示例模板数据采集（1920×1080 WebP）。</sub>
+
+### 人机协作群聊频道
+
+人类成员（`Maya Chen`、`Lincube`）与 AI 伙伴（`Tina`、`Nova`，内置 DS Bot 角色形象）在同一频道实时协作，直接通过统一节点总线向 `TinadecOffice` 与 `TinadecTerminal` 派发任务，右侧集成成员、权限与工作项面板。
+
+<p align="center">
+  <img src="docs/images/screenshots/zh-chat.webp" alt="TinadecDenv 人机协作群聊频道：Maya Chen、Tina、Lincube、Nova 协作对话与右侧信息面板" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p align="center"><b>工作动态首页与在线节点</b></p>
+      <img src="docs/images/screenshots/zh-home.webp" alt="TinadecDenv 工作动态首页：提及、待审批、任务流转与在线 TinadecOffice 节点列表" width="100%" />
+      <p align="center"><sub>汇总跨工作区的消息提及、审批与任务动态，右侧实时显示 <code>TinadecOffice</code> 节点在线状态。</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <p align="center"><b>项目工作台与任务看板</b></p>
+      <img src="docs/images/screenshots/zh-projects.webp" alt="TinadecDenv 项目工作台：看板、表格、甘特、PR 与 CI 流、项目画布与知识资产" width="100%" />
+      <p align="center"><sub>支持看板 / 表格 / 甘特 / PR 与 CI 流 / 项目画布 / 知识与资产多视图协作。</sub></p>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><b>更多截图 —— 自动化与跨设备节点</b></summary>
+
+<p align="center">
+  <img src="docs/images/screenshots/zh-nodes.webp" alt="TinadecDenv 自动化与节点视图：在线设备、Autopilot 自动化与网络连通向导" width="100%" />
+</p>
+
+</details>
+
+### 自托管管理控制台（`selfhost-admin`）
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p align="center"><b>Office 节点与伙伴桥接</b></p>
+      <img src="docs/images/screenshots/admin-nodes.webp" alt="TinadecDenv selfhost-admin Office 节点与伙伴面板：3/3 心跳在线、4/4 同步伙伴与 SSE 实时连接" width="100%" />
+      <p align="center"><sub>一键生成节点配对码，监控 <code>SSE</code> 实时心跳（<code>3/3</code> 在线），支持按节点或单个 AI 伙伴启停路由。</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <p align="center"><b>成员与准入审批</b></p>
+      <img src="docs/images/screenshots/admin-members.webp" alt="TinadecDenv selfhost-admin 成员与准入审批面板：注册策略、角色标签与在线设备会话治理" width="100%" />
+      <p align="center"><sub>可视化切换注册准入策略，管理角色标签、账号启停、活跃设备会话数与一键踢出。</sub></p>
+    </td>
+  </tr>
+</table>
+
 ## 仓库结构
 
 ```text

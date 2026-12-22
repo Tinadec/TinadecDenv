@@ -12,6 +12,50 @@
 - **Multiplayer Spatial Canvas**: Infinite canvas powered by CRDT sync for diagrams, cards, and collaborative visual planning.
 - **Unified Node Bus & Cross-Device Connectivity**: Connects desktop workspaces (`TinadecOffice`), headless/CLI worker nodes (`TinadecTerminal`), and local daemon (`denv-clientd`), with built-in Tailscale (`tsnet`), Cloudflare Tunnel, and P2P direct connectivity.
 
+## Screenshots
+
+<sub>Captured from the live `client-web` and `selfhost-admin` UIs with sample template data (1920×1080 WebP).</sub>
+
+### Human + AI collaboration channel
+
+Real-time messaging where humans (`Maya Chen`, `Lincube`) and AI companions (`Tina`, `Nova` with DS Bot avatars) collaborate in one thread, dispatch tasks across `TinadecOffice` and `TinadecTerminal`, and inspect members, permissions, and work items side by side.
+
+<p align="center">
+  <img src="docs/images/screenshots/en-chat.webp" alt="TinadecDenv human and AI collaboration channel with Maya Chen, Tina, Lincube, Nova, and group inspector" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p align="center"><b>Activity Home &amp; online nodes</b></p>
+      <img src="docs/images/screenshots/en-home.webp" alt="TinadecDenv Activity Home showing mentions, approvals, task updates, and online TinadecOffice nodes" width="100%" />
+      <p align="center"><sub>Cross-workspace activity feed (mentions, approvals, tasks) alongside live <code>TinadecOffice</code> node status.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <p align="center"><b>Automation &amp; cross-device nodes</b></p>
+      <img src="docs/images/screenshots/en-nodes.webp" alt="TinadecDenv Automation and Nodes view with win11-workstation, linux-build-node, and mac-m4-studio" width="100%" />
+      <p align="center"><sub>Runtime nodes, Autopilot rules, external Agent CLI discovery, and Network Setup Wizard.</sub></p>
+    </td>
+  </tr>
+</table>
+
+### Self-hosted Admin Console (`selfhost-admin`)
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p align="center"><b>Office nodes &amp; AI partners</b></p>
+      <img src="docs/images/screenshots/admin-nodes.webp" alt="TinadecDenv selfhost-admin Office Nodes panel showing 3/3 online nodes, 4/4 synced companions, and live SSE heartbeat" width="100%" />
+      <p align="center"><sub>One-click pairing codes, live SSE heartbeat (<code>3/3</code> online), and per-node / per-companion routing toggles (UI in Chinese).</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <p align="center"><b>Members &amp; admissions</b></p>
+      <img src="docs/images/screenshots/admin-members.webp" alt="TinadecDenv selfhost-admin Members and Admissions panel with registration policy cards and active member directory" width="100%" />
+      <p align="center"><sub>Registration policy switches, RBAC role tags, active device session counts, and one-click session revocation (UI in Chinese).</sub></p>
+    </td>
+  </tr>
+</table>
+
 ## Repository Structure
 
 ```text
