@@ -687,6 +687,93 @@ func (s *Service) RedeemPairingCodeWithIP(ctx context.Context, clientIP string, 
 	}, nil
 }
 
+// PairAuthorizedNode creates a dedicated Office node credential for an already-authenticated
+// Lincube/Official user (via Official-signed pair_ticket JWT) without requiring a manual pairing code.
+func (s *Service) PairAuthorizedNode(ctx context.Context, spaceID, ownerUserID string, req PairNodeRequest, baseURL string) (PairNodeResponse, error) {
+	spaceID = strings.TrimSpace(spaceID)
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	if spaceID == "" || ownerUserID == "" {
+		return PairNodeResponse{}, ErrInvalidPairingCode
+	}
+	nowMs := s.cfg.Clock()
+	nodeName := strings.TrimSpace(req.NodeName)
+	if nodeName == "" {
+		nodeName = "TinadecOffice Node"
+	}
+	hostLabel := strings.TrimSpace(req.HostLabel)
+	if hostLabel == "" {
+		hostLabel = nodeName
+	}
+
+	nodeID := "ofn_" + randomHex(12)
+	nodeToken := "oft_" + randomHex(32)
+	tokenHash := hashToken(nodeToken)
+	var tokenExpiresAt int64
+	if s.cfg.NodeTokenTTL > 0 {
+		tokenExpiresAt = nowMs + s.cfg.NodeTokenTTL.Milliseconds()
+	}
+
+	nodeRec := NodeRecord{
+		NodeID:          nodeID,
+		NodeName:        nodeName,
+		HostLabel:       hostLabel,
+		GatewayURL:      strings.TrimRight(strings.TrimSpace(req.GatewayURL), "/"),
+		TokenHash:       tokenHash,
+		SpaceID:         spaceID,
+		OwnerUserID:     ownerUserID,
+		NodeKind:        strings.TrimSpace(req.NodeKind),
+		OS:              strings.TrimSpace(req.OS),
+		Arch:            strings.TrimSpace(req.Arch),
+		ProtocolVersion: req.ProtocolVersion,
+		Capabilities:    req.Capabilities,
+		TokenCreatedAt:  nowMs,
+		TokenExpiresAt:  tokenExpiresAt,
+		RevokedAt:       0,
+		TokenGeneration: 1,
+		Paused:          false,
+		Version:         strings.TrimSpace(req.Version),
+		LastSeenAt:      nowMs,
+		CreatedAt:       nowMs,
+		UpdatedAt:       nowMs,
+	}
+	if err := s.cfg.Store.UpsertNode(ctx, nodeRec); err != nil {
+		return PairNodeResponse{}, err
+	}
+
+	spaceName := spaceID
+	if s.cfg.AppStore != nil {
+		if chID, err := s.cfg.Store.LookupSpaceChannelID(ctx, spaceID); err == nil {
+			if ch, chErr := s.cfg.AppStore.GetChannel(ctx, chID); chErr == nil && ch.Name != "" {
+				spaceName = ch.Name
+			}
+		}
+	}
+
+	serverURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if serverURL == "" {
+		serverURL = strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
+	}
+	wsURL := buildWSURL(serverURL)
+
+	s.publishSSE(spaceID, "office.node_status", map[string]any{
+		"node_id":   nodeID,
+		"node_name": nodeName,
+		"space_id":  spaceID,
+		"online":    false,
+		"paused":    false,
+		"paired":    true,
+	})
+
+	return PairNodeResponse{
+		NodeID:              nodeID,
+		NodeToken:           nodeToken,
+		SpaceID:             spaceID,
+		SpaceName:           spaceName,
+		WSURL:               wsURL,
+		HeartbeatIntervalMs: s.cfg.HeartbeatInterval.Milliseconds(),
+	}, nil
+}
+
 func (s *Service) checkPairRateAndLockout(ipKey, code string, nowMs int64) error {
 	s.pairMu.Lock()
 	defer s.pairMu.Unlock()

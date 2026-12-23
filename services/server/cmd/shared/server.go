@@ -403,6 +403,7 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []Ro
 	registerIntegrationsAdminRoutes(mux, s)
 	registerSocialAdminRoutes(mux, s)
 	registerOfficeBridgeRoutes(mux, s)
+	registerOfficeTicketPairRoutes(mux, s)
 	registerRtcNotesRoutes(mux, s)
 
 	mux.HandleFunc("POST /api/v1/ws/ticket", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cc ChannelContext) {
