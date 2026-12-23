@@ -24,7 +24,7 @@ import (
 // DefaultOfficialLicensePubkeyHex is the built-in Ed25519 public key used by denv-selfhost
 // to verify Official .denv-license files and SignedQuotaTokens when no override env var is set.
 // Override in dev/test builds with DENV_LICENSE_PUBKEY_HEX or DENV_LICENSE_PUBKEY_PEM.
-const DefaultOfficialLicensePubkeyHex = "8d3e495a1e6f4a81b4b22f0a5c8a2c7c3e9a1f24b7c8a9d1e0f23456789abcde"
+const DefaultOfficialLicensePubkeyHex = "ee9468309f4ee367621ef4a60c53f4d0006bac8a600a524cbdc0121c919e3a4d"
 
 // ProductionBuild is set to "true" at compile time via -ldflags in release builds.
 // When true, environment-variable or runtime overrides of the pinned Official Ed25519

@@ -222,6 +222,8 @@ func fetchOfficialDiscoveryPubkey(ctx context.Context, officialURL string) (ed25
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "TinadecDenv-Selfhost")
 	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
 	if err != nil {
 		return nil, err

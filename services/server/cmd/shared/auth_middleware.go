@@ -159,6 +159,8 @@ func (m *OfficialJWKSManager) Refresh(ctx context.Context, force bool) ([]auth.J
 	if err != nil {
 		return m.Keys(), err
 	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "TinadecDenv-Selfhost")
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
 		return m.Keys(), err

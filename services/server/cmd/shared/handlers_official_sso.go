@@ -123,6 +123,7 @@ func (s *Server) callOfficialHandoffExchange(ctx context.Context, officialURL st
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("User-Agent", "TinadecDenv-Selfhost")
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(httpReq)

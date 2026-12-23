@@ -732,6 +732,7 @@ func (g *Gate) fetchQuota(ctx context.Context, officialURL, channelSecret, chann
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "TinadecDenv-Selfhost")
 	req.Header.Set("X-Channel-Secret", channelSecret)
 
 	resp, err := g.cfg.HTTPClient.Do(req)
