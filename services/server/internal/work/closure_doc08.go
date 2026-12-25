@@ -30,6 +30,8 @@ type NodeDispatchRequest struct {
 	ActorCompanionID string
 	ActorUserID      string
 	PromptMD         string
+	// BeforeSend commits the run binding before a node can acknowledge it.
+	BeforeSend func(threadID, dispatchID string) error
 }
 
 // NodeDispatchResult captures the live WorkThread & bus dispatch ID returned by OfficeBridge.
@@ -42,6 +44,7 @@ type NodeDispatchResult struct {
 // NodeSessionDispatcher bridges work.Service to officebridge.Service without package import cycles.
 type NodeSessionDispatcher interface {
 	DispatchWorkSession(ctx context.Context, req NodeDispatchRequest) (NodeDispatchResult, error)
+	IsWorkSessionActive(dispatchID string) bool
 }
 
 // =============================================================================
@@ -184,86 +187,154 @@ func (s *Service) PumpDispatchQueue(ctx context.Context, channelID string) ([]Di
 		return nil, err
 	}
 
-	dispatched := make([]DispatchRecord, 0, len(queued))
+	var dispatched []DispatchRecord
 	for _, rec := range queued {
+		if err := ctx.Err(); err != nil {
+			return dispatched, err
+		}
 		proj, err := s.getProjectRaw(ctx, channelID, rec.ProjectID)
 		if err != nil {
 			continue
 		}
-		targetNode := s.SelectOnlineNodeForDispatch(ctx, channelID, proj.SpaceID, rec.NodeID, "")
-		if targetNode == "" {
-			continue
-		}
-
-		// Build pruned Context Pack prompt for the WorkItem (or fallback summary).
-		title := fmt.Sprintf("Project %s Dispatch", proj.Name)
-		prompt := fmt.Sprintf("Execute queued dispatch %s for project %s.", rec.DispatchID, proj.Name)
-		convID := "cnv_general"
-		actorUserID := "usr_system"
-		if rec.WorkItemID != "" {
-			if item, iErr := s.store.GetWorkItem(ctx, channelID, rec.WorkItemID); iErr == nil {
-				s.hydrateWorkItemDelivery(ctx, channelID, &item)
-				title = item.Title
-				actorUserID = item.CreatedBy
-				if item.SourceConversationID != nil && strings.TrimSpace(*item.SourceConversationID) != "" {
-					convID = strings.TrimSpace(*item.SourceConversationID)
-				}
-				prompt = s.buildPrunedContextPromptRaw(ctx, channelID, item, 6000)
-			}
-		}
-		if cfg, cErr := s.getProjectAssistantConfigRaw(ctx, channelID, proj.ID); cErr == nil && cfg.TargetConversationID != nil && *cfg.TargetConversationID != "" {
-			if convID == "cnv_general" {
-				convID = *cfg.TargetConversationID
-			}
-		}
-
-		// Claim -> worktree_ready -> dispatch live over Unified Node Bus -> running.
-		if _, err := s.TransitionDispatch(ctx, channelID, rec.DispatchID, TransitionDispatchRequest{
-			TargetStatus: protocol.DispatchLifecycleStatusClaimed,
-			NodeID:       targetNode,
-			LeaseOwner:   targetNode,
-		}); err != nil {
-			continue
-		}
-		if _, err := s.TransitionDispatch(ctx, channelID, rec.DispatchID, TransitionDispatchRequest{
-			TargetStatus: protocol.DispatchLifecycleStatusWorktreeReady,
-			NodeID:       targetNode,
-		}); err != nil {
-			continue
-		}
-
-		res, dErr := dispatcher.DispatchWorkSession(ctx, NodeDispatchRequest{
-			ChannelID:      channelID,
-			ConversationID: convID,
-			ProjectID:      proj.ID,
-			WorkItemID:     rec.WorkItemID,
-			ThreadID:       rec.ThreadID,
-			Title:          title,
-			NodeID:         targetNode,
-			ExecutorKind:   protocol.SessionExecutorKindTinadecMode,
-			ModeSlug:       rec.ModeSlug,
-			ActorUserID:    actorUserID,
-			PromptMD:       prompt,
-		})
-		if dErr != nil {
-			// Node went offline mid-flight -> gracefully requeue for next pump.
-			_, _ = s.TransitionDispatch(ctx, channelID, rec.DispatchID, TransitionDispatchRequest{
-				TargetStatus: protocol.DispatchLifecycleStatusBlocked,
-				ErrorMessage: dErr.Error(),
-			})
-			continue
-		}
-
-		runningRec, err := s.TransitionDispatch(ctx, channelID, rec.DispatchID, TransitionDispatchRequest{
-			TargetStatus: protocol.DispatchLifecycleStatusRunning,
-			NodeID:       res.NodeID,
-			ThreadID:     res.ThreadID,
-		})
-		if err == nil {
-			dispatched = append(dispatched, runningRec)
+		if current, sent := s.dispatchOne(ctx, rec, proj); sent {
+			dispatched = append(dispatched, current)
 		}
 	}
 	return dispatched, nil
+}
+
+// All paths, including immediate Wiki and squad requests, compete for the same
+// persisted claim. Never replace a missing caller with the work item's author.
+func (s *Service) dispatchOne(ctx context.Context, rec DispatchRecord, proj protocol.ProjectDto) (DispatchRecord, bool) {
+	dispatcher := s.getNodeSessionDispatcher()
+	if dispatcher == nil {
+		return rec, false
+	}
+	cid, input := rec.ChannelID, rec.input
+	if input.actorID != "" {
+		if _, _, err := s.requireNonGuestMember(ctx, cid, input.actorID); err != nil {
+			if errors.Is(err, ErrForbidden) {
+				blocked, err := s.transitionDispatch(ctx, rec, TransitionDispatchRequest{TargetStatus: protocol.DispatchLifecycleStatusBlocked, ErrorMessage: "dispatching member no longer eligible"})
+				if err == nil {
+					return blocked, false
+				}
+			}
+			return rec, false
+		}
+	}
+	// A resumed session belongs to its original node, not whichever node
+	// happens to be first in the available pool on the next scheduler tick.
+	requested := rec.NodeID
+	var pinned string
+	if rt := s.getRuntimeNodeSource(); rt != nil && rec.ThreadID != "" {
+		threads, err := rt.ListRuntimeActiveThreads(ctx, cid, proj.SpaceID)
+		if err != nil {
+			return rec, false
+		}
+		for _, thread := range threads {
+			if thread.ThreadID != rec.ThreadID {
+				continue
+			}
+			if thread.Status == "running" || thread.Status == "awaiting_gate" {
+				return rec, false
+			}
+			pinned, requested = thread.NodeID, thread.NodeID
+			break
+		}
+	}
+	target := s.SelectOnlineNodeForDispatch(ctx, cid, proj.SpaceID, requested, input.companionID)
+	if target == "" || (pinned != "" && target != pinned) {
+		return rec, false
+	}
+	claimed, err := s.transitionDispatch(ctx, rec, TransitionDispatchRequest{
+		TargetStatus: protocol.DispatchLifecycleStatusClaimed, NodeID: target, LeaseOwner: target,
+	})
+	if err != nil {
+		return rec, false
+	}
+	rec = claimed
+	fail := func(err error) (DispatchRecord, bool) {
+		blocked, updateErr := s.transitionDispatch(context.WithoutCancel(ctx), rec, TransitionDispatchRequest{
+			TargetStatus: protocol.DispatchLifecycleStatusBlocked, ErrorMessage: err.Error(),
+		})
+		if updateErr != nil {
+			return rec, false
+		}
+		return blocked, false
+	}
+	if rec.WorkItemID != "" {
+		var item protocol.WorkItemDto
+		if input.actorID != "" {
+			item, err = s.GetWorkItem(ctx, cid, input.actorID, rec.WorkItemID)
+		} else {
+			item, err = s.store.GetWorkItem(ctx, cid, rec.WorkItemID)
+			if err == nil {
+				s.hydrateWorkItemDelivery(ctx, cid, &item)
+			}
+		}
+		if err != nil {
+			return fail(err)
+		}
+		if pid := derefString(item.ProjectID); pid != "" && pid != proj.ID {
+			return fail(ErrForbidden)
+		}
+		if input.title == "" {
+			input.title = item.Title
+		}
+		if input.conversationID == "" && rec.ThreadID == "" {
+			input.conversationID = derefString(item.SourceConversationID)
+		}
+		if input.prompt == "" {
+			input.prompt = s.buildPrunedContextPromptRaw(ctx, cid, item, 6000)
+		} else {
+			input.prompt += "\n\n---\n" + s.buildPrunedContextPromptRaw(ctx, cid, item, 4500)
+		}
+	}
+	if input.title == "" {
+		input.title = fmt.Sprintf("Project %s Dispatch", proj.Name)
+	}
+	if input.prompt == "" {
+		input.prompt = fmt.Sprintf("Execute queued dispatch %s for project %s.", rec.DispatchID, proj.Name)
+	}
+	if input.conversationID == "" && rec.ThreadID == "" {
+		if cfg, err := s.getProjectAssistantConfigRaw(ctx, cid, proj.ID); err == nil {
+			input.conversationID = derefString(cfg.TargetConversationID)
+		}
+		if input.conversationID == "" {
+			input.conversationID = s.pickExecutionConversationID(ctx, cid, input.actorID, nil)
+		}
+	}
+	ready, err := s.transitionDispatch(ctx, rec, TransitionDispatchRequest{TargetStatus: protocol.DispatchLifecycleStatusWorktreeReady})
+	if err != nil {
+		return rec, false
+	}
+	rec = ready
+	var executor protocol.SessionExecutorKind
+	if rec.ModeSlug != "" {
+		executor = protocol.SessionExecutorKindTinadecMode
+	}
+	_, err = dispatcher.DispatchWorkSession(ctx, NodeDispatchRequest{
+		ChannelID: cid, ConversationID: input.conversationID, ProjectID: proj.ID,
+		WorkItemID: rec.WorkItemID, ThreadID: rec.ThreadID, Title: input.title, NodeID: target,
+		ExecutorKind: executor, ModeSlug: rec.ModeSlug,
+		ActorUserID: input.actorID, ActorCompanionID: input.companionID, PromptMD: input.prompt,
+		BeforeSend: func(threadID, runID string) error {
+			bound := rec
+			bound.runID = runID
+			running, err := s.transitionDispatch(ctx, bound, TransitionDispatchRequest{
+				TargetStatus: protocol.DispatchLifecycleStatusRunning, ThreadID: threadID, LeaseTTLMs: DefaultLeaseDurationMs,
+			})
+			if err == nil {
+				rec = running
+			}
+			return err
+		},
+	})
+	if err != nil {
+		return fail(err)
+	}
+	// Do not write running here: a fast worker may already have finished.
+	return rec, true
 }
 
 // buildPrunedContextPromptRaw assembles a relevance-pruned, character-budgeted Context Pack
@@ -318,10 +389,15 @@ func (s *Service) buildPrunedContextPromptRaw(ctx context.Context, channelID str
 // It automatically records PR / Preview / Spec / Canvas / Report deliverables in Project Assets
 // and backfills `pr_url` and `preview_url` directly onto the linked WorkItem.
 func (s *Service) OnNodeSessionArtifact(ctx context.Context, channelID, threadID, dispatchID string, art protocol.SessionArtifactPayload) {
-	rec, ok := s.findDispatchByThreadOrID(ctx, channelID, threadID, dispatchID)
+	rec, ok := s.runningDispatch(ctx, channelID, threadID, dispatchID)
 	if !ok {
 		return
 	}
+	s.recordDispatchArtifact(ctx, rec, art)
+}
+
+func (s *Service) recordDispatchArtifact(ctx context.Context, rec DispatchRecord, art protocol.SessionArtifactPayload) {
+	channelID, threadID := rec.ChannelID, rec.ThreadID
 	uri := strings.TrimSpace(art.URIOrBlobID)
 	if uri == "" {
 		return
@@ -378,28 +454,22 @@ func (s *Service) OnNodeSessionArtifact(ctx context.Context, channelID, threadID
 // It syncs final artifacts, transitions the linked Dispatch & WorkItem to `in_review`
 // (`acceptance_status = pending`), and distills a Living Memory card into project_knowledge_cards.
 func (s *Service) OnNodeSessionComplete(ctx context.Context, channelID, threadID, dispatchID, summary string, artifacts []protocol.SessionArtifactPayload) {
-	for _, art := range artifacts {
-		s.OnNodeSessionArtifact(ctx, channelID, threadID, dispatchID, art)
-	}
-	rec, ok := s.findDispatchByThreadOrID(ctx, channelID, threadID, dispatchID)
+	rec, ok := s.runningDispatch(ctx, channelID, threadID, dispatchID)
 	if !ok {
 		return
 	}
-	if rec.Status == protocol.DispatchLifecycleStatusRunning {
-		_, _ = s.TransitionDispatch(ctx, channelID, rec.DispatchID, TransitionDispatchRequest{
-			TargetStatus: protocol.DispatchLifecycleStatusInReview,
-			Evidence: &DispatchEvidence{
-				Summary: strings.TrimSpace(summary),
-			},
-		})
+	rec.Evidence.Summary = strings.TrimSpace(summary)
+	if _, err := s.transitionDispatch(ctx, rec, TransitionDispatchRequest{
+		TargetStatus: protocol.DispatchLifecycleStatusInReview, Evidence: &rec.Evidence,
+	}); err != nil {
+		return
+	}
+	for _, art := range artifacts {
+		s.recordDispatchArtifact(ctx, rec, art)
 	}
 	if rec.WorkItemID != "" {
 		st := protocol.WorkItemStatusInReview
 		_, _ = s.store.PatchWorkItem(ctx, channelID, rec.WorkItemID, store.WorkItemPatch{Status: &st}, s.clock())
-		acc := protocol.WorkItemAcceptanceStatusPending
-		_ = s.persistWorkItemDeliveryFields(ctx, channelID, rec.WorkItemID, WorkItemDeliveryPatch{
-			AcceptanceStatus: &acc,
-		})
 	}
 	// Auto-distill Living Memory card if summary is meaningful.
 	trimmed := strings.TrimSpace(summary)
@@ -448,34 +518,23 @@ func (s *Service) insertLivingMemoryRaw(ctx context.Context, channelID, projectI
 	return err
 }
 
-func (s *Service) findDispatchByThreadOrID(ctx context.Context, channelID, threadID, dispatchID string) (DispatchRecord, bool) {
-	if err := s.EnsureProjectSchema(ctx); err != nil {
+func (s *Service) runningDispatch(ctx context.Context, channelID, threadID, runID string) (DispatchRecord, bool) {
+	if runID == "" || threadID == "" || s.EnsureProjectSchema(ctx) != nil {
 		return DispatchRecord{}, false
 	}
 	h := s.projectDB()
 	if h == nil {
 		return DispatchRecord{}, false
 	}
-	if strings.TrimSpace(threadID) != "" {
-		row := h.db.QueryRowContext(ctx, h.q(`
-			SELECT dispatch_id, channel_id, project_id, work_item_id, thread_id, node_id, mode_slug, squad_id,
-			       worktree_path, git_branch, pr_url, ci_status, status, attempts, max_attempts,
-			       lease_owner, lease_expires_at, last_error, evidence_json, created_at, updated_at
-			FROM work_dispatch_queue
-			WHERE channel_id = ? AND thread_id = ?
-			ORDER BY CASE WHEN work_item_id <> '' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`),
-			channelID, strings.TrimSpace(threadID),
-		)
-		if rec, err := scanDispatchRecord(row); err == nil {
-			return rec, true
-		}
+	row := h.db.QueryRowContext(ctx, h.q(dispatchSelect+`channel_id = ? AND thread_id = ? AND run_id = ? AND status = 'running'`), channelID, threadID, runID)
+	rec, err := scanDispatchRecord(row)
+	return rec, err == nil
+}
+
+func (s *Service) OnNodeSessionFailed(ctx context.Context, channelID, threadID, runID, reason string) {
+	if rec, ok := s.runningDispatch(ctx, channelID, threadID, runID); ok {
+		_, _ = s.transitionDispatch(ctx, rec, TransitionDispatchRequest{TargetStatus: protocol.DispatchLifecycleStatusFailed, ErrorMessage: reason})
 	}
-	if strings.TrimSpace(dispatchID) != "" {
-		if rec, err := s.GetDispatch(ctx, channelID, dispatchID); err == nil {
-			return rec, true
-		}
-	}
-	return DispatchRecord{}, false
 }
 
 // BootstrapProjectRepoWiki dispatches an automated repository scan to an online node
@@ -507,55 +566,19 @@ func (s *Service) BootstrapProjectRepoWiki(ctx context.Context, channelID, actor
 		"Scan project **%s** (%s) and generate concise Repo Wiki knowledge cards covering: 1) Architecture & Directory Map, 2) Build/Test Commands, 3) Coding & Security Conventions.",
 		proj.Name, focus,
 	)
-	nodeID := derefString(req.NodeID)
 	rec, err := s.enqueueDispatchInternal(ctx, cid, EnqueueDispatchRequest{
-		ProjectID: proj.ID,
-		NodeID:    nodeID,
-		ModeSlug:  "plan",
+		ProjectID: proj.ID, NodeID: derefString(req.NodeID), ModeSlug: "plan",
+	}, dispatchInput{
+		actorID: actorID, conversationID: derefString(req.ConversationID),
+		title: fmt.Sprintf("Repo Wiki Scan: %s", proj.Name), prompt: prompt,
 	})
 	if err != nil {
 		return protocol.BootstrapRepoWikiResponse{}, err
 	}
-
-	var resp protocol.BootstrapRepoWikiResponse
-	resp.DispatchID = rec.DispatchID
-	if dispatcher := s.getNodeSessionDispatcher(); dispatcher != nil {
-		targetNode := s.SelectOnlineNodeForDispatch(ctx, cid, proj.SpaceID, nodeID, "")
-		if targetNode != "" {
-			convID := derefString(req.ConversationID)
-			if convID == "" {
-				convID = s.pickExecutionConversationID(ctx, cid, actorID, nil)
-			}
-			_, _ = s.TransitionDispatch(ctx, cid, rec.DispatchID, TransitionDispatchRequest{
-				TargetStatus: protocol.DispatchLifecycleStatusClaimed,
-				NodeID:       targetNode,
-				LeaseOwner:   targetNode,
-			})
-			_, _ = s.TransitionDispatch(ctx, cid, rec.DispatchID, TransitionDispatchRequest{
-				TargetStatus: protocol.DispatchLifecycleStatusWorktreeReady,
-				NodeID:       targetNode,
-			})
-			if live, err := dispatcher.DispatchWorkSession(ctx, NodeDispatchRequest{
-				ChannelID:      cid,
-				ConversationID: convID,
-				ProjectID:      proj.ID,
-				Title:          fmt.Sprintf("Repo Wiki Scan: %s", proj.Name),
-				NodeID:         targetNode,
-				ExecutorKind:   protocol.SessionExecutorKindTinadecMode,
-				ModeSlug:       "plan",
-				ActorUserID:    actorID,
-				PromptMD:       prompt,
-			}); err == nil {
-				_, _ = s.TransitionDispatch(ctx, cid, rec.DispatchID, TransitionDispatchRequest{
-					TargetStatus: protocol.DispatchLifecycleStatusRunning,
-					NodeID:       live.NodeID,
-					ThreadID:     live.ThreadID,
-				})
-				t := live.ThreadID
-				resp.ThreadID = &t
-				resp.DispatchedLive = true
-			}
-		}
+	live, sent := s.dispatchOne(ctx, rec, proj)
+	resp := protocol.BootstrapRepoWikiResponse{DispatchID: rec.DispatchID, DispatchedLive: sent}
+	if sent {
+		resp.ThreadID = &live.ThreadID
 	}
 	return resp, nil
 }
@@ -1187,86 +1210,37 @@ func (s *Service) TriggerProjectSquadDispatch(ctx context.Context, channelID, ac
 	}
 	workItemID := derefString(req.WorkItemID)
 	var existingThreadID string
-	var ctxSection string
 	if workItemID != "" {
-		if item, iErr := s.store.GetWorkItem(ctx, cid, workItemID); iErr == nil {
-			s.hydrateWorkItemDelivery(ctx, cid, &item)
-			existingThreadID = derefString(item.LinkedThreadID)
-			ctxSection = s.buildPrunedContextPromptRaw(ctx, cid, item, 4500)
+		item, err := s.GetWorkItem(ctx, cid, actorID, workItemID)
+		if err != nil {
+			return protocol.TriggerSquadDispatchResponse{}, err
 		}
+		if pid := derefString(item.ProjectID); pid != "" && pid != proj.ID {
+			return protocol.TriggerSquadDispatchResponse{}, ErrForbidden
+		}
+		existingThreadID = derefString(item.LinkedThreadID)
 	}
-
 	orchestrationPrompt := fmt.Sprintf(
 		"# Squad Dispatch: %s (%s)\n- Leader: %s\n- Members: %s\n- Invoke Scope: %s\n\n## Goal\n%s",
 		squad.Name, squad.RoleKind, squad.LeaderID, strings.Join(squad.MemberRefs, ", "), squad.InvokeScope, prompt,
 	)
-	if ctxSection != "" {
-		orchestrationPrompt += "\n\n---\n" + ctxSection
-	}
-
 	rec, err := s.enqueueDispatchInternal(ctx, cid, EnqueueDispatchRequest{
-		ProjectID:  proj.ID,
-		WorkItemID: workItemID,
-		ThreadID:   existingThreadID,
-		NodeID:     derefString(req.NodeID),
-		ModeSlug:   modeSlug,
-		SquadID:    squad.ID,
+		ProjectID: proj.ID, WorkItemID: workItemID, ThreadID: existingThreadID,
+		NodeID: derefString(req.NodeID), ModeSlug: modeSlug, SquadID: squad.ID,
+	}, dispatchInput{
+		actorID: actorID, conversationID: derefString(req.ConversationID), companionID: squad.LeaderID,
+		title: fmt.Sprintf("[%s] %s", squad.Name, truncateTitle(prompt, 48)), prompt: orchestrationPrompt,
 	})
 	if err != nil {
 		return protocol.TriggerSquadDispatchResponse{}, err
 	}
-
+	live, sent := s.dispatchOne(ctx, rec, proj)
 	resp := protocol.TriggerSquadDispatchResponse{
-		DispatchID: rec.DispatchID,
-		SquadID:    squad.ID,
-		LeaderID:   squad.LeaderID,
-		Status:     rec.Status,
+		DispatchID: rec.DispatchID, SquadID: squad.ID, LeaderID: squad.LeaderID,
+		Status: live.Status, DispatchedLive: sent,
 	}
-
-	if dispatcher := s.getNodeSessionDispatcher(); dispatcher != nil {
-		targetNode := s.SelectOnlineNodeForDispatch(ctx, cid, proj.SpaceID, derefString(req.NodeID), squad.LeaderID)
-		if targetNode != "" {
-			convID := derefString(req.ConversationID)
-			if convID == "" {
-				convID = s.pickExecutionConversationID(ctx, cid, actorID, nil)
-			}
-			_, _ = s.TransitionDispatch(ctx, cid, rec.DispatchID, TransitionDispatchRequest{
-				TargetStatus: protocol.DispatchLifecycleStatusClaimed,
-				NodeID:       targetNode,
-				LeaseOwner:   targetNode,
-			})
-			_, _ = s.TransitionDispatch(ctx, cid, rec.DispatchID, TransitionDispatchRequest{
-				TargetStatus: protocol.DispatchLifecycleStatusWorktreeReady,
-				NodeID:       targetNode,
-			})
-			live, lErr := dispatcher.DispatchWorkSession(ctx, NodeDispatchRequest{
-				ChannelID:        cid,
-				ConversationID:   convID,
-				ProjectID:        proj.ID,
-				WorkItemID:       workItemID,
-				ThreadID:         existingThreadID,
-				Title:            fmt.Sprintf("[%s] %s", squad.Name, truncateTitle(prompt, 48)),
-				NodeID:           targetNode,
-				ExecutorKind:     protocol.SessionExecutorKindTinadecMode,
-				ModeSlug:         modeSlug,
-				ActorCompanionID: squad.LeaderID,
-				ActorUserID:      actorID,
-				PromptMD:         orchestrationPrompt,
-			})
-			if lErr == nil {
-				_, _ = s.TransitionDispatch(ctx, cid, rec.DispatchID, TransitionDispatchRequest{
-					TargetStatus: protocol.DispatchLifecycleStatusRunning,
-					NodeID:       live.NodeID,
-					ThreadID:     live.ThreadID,
-				})
-				t := live.ThreadID
-				n := live.NodeID
-				resp.ThreadID = &t
-				resp.NodeID = &n
-				resp.Status = protocol.DispatchLifecycleStatusRunning
-				resp.DispatchedLive = true
-			}
-		}
+	if sent {
+		resp.ThreadID, resp.NodeID = &live.ThreadID, &live.NodeID
 	}
 	return resp, nil
 }

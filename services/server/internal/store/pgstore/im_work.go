@@ -608,6 +608,10 @@ func (s *PGStore) RecallMessage(ctx context.Context, channelID, msgID string, re
 	return s.GetMessageByID(ctx, channelID, msgID)
 }
 
+func (s *PGStore) ListMessageReactions(ctx context.Context, channelID string, ids []string) (store.MessageReactions, error) {
+	return store.ListMessageReactions(ctx, s.sqlDB, channelID, ids)
+}
+
 func (s *PGStore) ToggleMessageReaction(ctx context.Context, channelID, messageID, userID, emoji string, now int64) (protocol.ReactionToggleDto, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -615,12 +619,13 @@ func (s *PGStore) ToggleMessageReaction(ctx context.Context, channelID, messageI
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
+	// Serialize toggles on one message, including simultaneous first reactions.
 	var exists int
-	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE channel_id = $1 AND id = $2`, channelID, messageID).Scan(&exists); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT 1 FROM messages WHERE channel_id = $1 AND id = $2 AND recalled_at IS NULL FOR UPDATE`, channelID, messageID).Scan(&exists); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return protocol.ReactionToggleDto{}, store.ErrNotFound
+		}
 		return protocol.ReactionToggleDto{}, mapPGErr(err)
-	}
-	if exists == 0 {
-		return protocol.ReactionToggleDto{}, store.ErrNotFound
 	}
 
 	var has int
@@ -843,15 +848,24 @@ func (s *PGStore) GetThread(ctx context.Context, channelID, convID, rootMsgID st
 		replies = replies[:limit]
 	}
 
+	// Include tasks created from replies, even outside the requested page.
 	workRows, err := s.pool.Query(ctx, `
+		WITH thread_ids(id) AS (
+			SELECT $3::text UNION ALL SELECT id FROM messages
+			WHERE channel_id = $1 AND conversation_id = $2 AND thread_root_id = $3
+		)
 		SELECT id, channel_id, number, title, description_md, status, priority,
 		       assignee_kind, assignee_id, reviewer_user_id, milestone_id,
 		       start_at, due_at, progress_pct, board_order,
 		       source_conversation_id, source_message_id, source_message_ids_json,
 		       labels_json, created_by, created_at, updated_at
 		FROM work_items
-		WHERE channel_id = $1 AND source_conversation_id = $2
-		ORDER BY created_at ASC`, channelID, convID)
+		WHERE channel_id = $1 AND source_conversation_id = $2 AND (
+			source_message_id IN (SELECT id FROM thread_ids) OR EXISTS (
+				SELECT 1 FROM json_array_elements_text(source_message_ids_json::json) WHERE value IN (SELECT id FROM thread_ids)
+			)
+		)
+		ORDER BY created_at ASC`, channelID, convID, rootMsgID)
 	if err != nil {
 		return protocol.ThreadResponse{}, mapPGErr(err)
 	}
@@ -863,18 +877,7 @@ func (s *PGStore) GetThread(ctx context.Context, channelID, convID, rootMsgID st
 		if err != nil {
 			return protocol.ThreadResponse{}, err
 		}
-		matched := w.SourceMessageID != nil && *w.SourceMessageID == rootMsgID
-		if !matched {
-			for _, id := range w.SourceMessageIDs {
-				if id == rootMsgID {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched {
-			linked = append(linked, w.ToDto())
-		}
+		linked = append(linked, w.ToDto())
 	}
 	if err := workRows.Err(); err != nil {
 		return protocol.ThreadResponse{}, err

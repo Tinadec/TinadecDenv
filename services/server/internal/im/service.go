@@ -892,7 +892,7 @@ func (s *Service) ListMessages(ctx context.Context, channelID, actorID, convID s
 	}
 	page, err := s.store.ListMessages(ctx, cid, convID, afterSeq, beforeSeq, limit)
 	if err == nil {
-		err = s.attachDispatches(ctx, cid, page.Items)
+		err = s.attachMessageDetails(ctx, cid, page.Items)
 	}
 	return page, err
 }
@@ -926,7 +926,7 @@ func (s *Service) ListMessagesAroundSeq(ctx context.Context, channelID, actorID,
 	}
 	page, err := s.store.ListMessagesAroundSeq(ctx, cid, convID, aroundSeq, limit)
 	if err == nil {
-		err = s.attachDispatches(ctx, cid, page.Items)
+		err = s.attachMessageDetails(ctx, cid, page.Items)
 	}
 	return page, err
 }
@@ -1084,6 +1084,8 @@ func (s *Service) SendMessage(
 	}
 
 	payloadJSON := cloneRawMap(input.PayloadJSON)
+	// Reactions are maintained by the authenticated toggle endpoint.
+	delete(payloadJSON, "reactions")
 	if len(input.Attachments) > 0 {
 		for _, attID := range input.Attachments {
 			att, err := s.store.GetAttachmentByID(ctx, cid, attID)
@@ -1445,6 +1447,9 @@ func (s *Service) ToggleReaction(ctx context.Context, channelID, actorID, msgID,
 		return protocol.ReactionToggleDto{}, ErrForbidden
 	}
 
+	if msg.RecalledAt != nil {
+		return protocol.ReactionToggleDto{}, ErrConflict
+	}
 	res, err := s.store.ToggleMessageReaction(ctx, cid, msgID, actorID, em, s.clock())
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1717,7 +1722,7 @@ func (s *Service) GetThread(ctx context.Context, channelID, actorID, convID, roo
 	thread.LinkedWorkItems = nonNilSlice(filteredWork)
 	thread.Replies = nonNilSlice(thread.Replies)
 	messages := append([]protocol.MessageDto{thread.RootMessage}, thread.Replies...)
-	err = s.attachDispatches(ctx, cid, messages)
+	err = s.attachMessageDetails(ctx, cid, messages)
 	thread.RootMessage, thread.Replies = messages[0], messages[1:]
 	return thread, err
 }

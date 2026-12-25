@@ -141,7 +141,8 @@ public sealed class OutboxStateMachine
     {
         ArgumentNullException.ThrowIfNull(ack);
         if (!_requestIdToLocalId.TryGetValue(requestId, out var localId) ||
-            !_entriesByLocalId.TryGetValue(localId, out var entry))
+            !_entriesByLocalId.TryGetValue(localId, out var entry) ||
+            !string.Equals(entry.ConversationId, ack.ConversationId, StringComparison.Ordinal))
         {
             return null;
         }

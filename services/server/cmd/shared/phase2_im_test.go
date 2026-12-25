@@ -185,6 +185,41 @@ func TestPhase2AroundSeqClientMsgIDConflictNotificationPrefAndInbox(t *testing.T
 		t.Fatalf("unexpected inbox counts: %+v", inboxResp)
 	}
 
+	// A cursor must not repeat or skip a row even when both timestamps are identical.
+	var first, second im.InboxResponse
+	st, page, _ := doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/inbox?limit=1&unread_only=true", ownerTok, nil, nil)
+	if st != http.StatusOK || json.Unmarshal(page, &first) != nil || len(first.Items) != 1 || first.NextCursor == "" {
+		t.Fatalf("expected an unread page with a cursor: %d %s", st, page)
+	}
+	st, page, _ = doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/inbox?limit=1&unread_only=true&cursor="+first.NextCursor, ownerTok, nil, nil)
+	if st != http.StatusOK || json.Unmarshal(page, &second) != nil || len(second.Items) != 1 || first.Items[0].ItemID == second.Items[0].ItemID {
+		t.Fatalf("unexpected second page: %d %s", st, page)
+	}
+	for _, item := range []im.InboxItemDto{first.Items[0], second.Items[0]} {
+		if item.ConversationID != convID || (item.MessageID != mentionMsg.ID || item.MessageSeq != mentionMsg.Seq) &&
+			(item.MessageID != replyMsg.ID || item.MessageSeq != replyMsg.Seq) {
+			t.Fatalf("missing message target: %+v", item)
+		}
+	}
+	st, invalid, _ := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/inbox/read", ownerTok, nil, map[string]any{
+		"mark_all": true, "category": "tasks", "item_ids": []string{"mention:" + mentionMsg.ID},
+	})
+	if st != http.StatusBadRequest {
+		t.Fatalf("ambiguous category and item selection should be rejected: %d %s", st, invalid)
+	}
+	st, bulk, _ := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/inbox/read", ownerTok, nil, map[string]any{
+		"mark_all": true, "category": "replies",
+	})
+	if st != http.StatusOK || !strings.Contains(string(bulk), `"marked_count":1`) {
+		t.Fatalf("category read failed: %d %s", st, bulk)
+	}
+	var remaining im.InboxResponse
+	st, page, _ = doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/inbox?filter=replies&unread_only=true", ownerTok, nil, nil)
+	if st != http.StatusOK || json.Unmarshal(page, &remaining) != nil || len(remaining.Items) != 0 ||
+		remaining.CountsByCategory["mentions"] != 1 || remaining.UnreadCount != inboxResp.UnreadCount-1 {
+		t.Fatalf("category read changed unrelated counts: %d %s", st, page)
+	}
+
 	// Idempotent mark read
 	itemID := "mention:" + mentionMsg.ID
 	st, mr1, _ := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/inbox/read", ownerTok, nil, map[string]any{

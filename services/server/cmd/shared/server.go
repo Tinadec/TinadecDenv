@@ -52,41 +52,41 @@ type ServerConfig struct {
 
 // Server holds the wired HTTP handler, WebSocket Hub, domain services, and background task starters.
 type Server struct {
-	serviceName string
-	mode        protocol.HostMode
-	store       store.Store
-	gate        license.LicenseGate
-	authProv    auth.AuthProvider
-	builtInAuth *auth.BuiltInAuthProvider
-	oidcMu      sync.RWMutex
-	oidcProv    *auth.ExternalOIDCProvider
-	staticOIDC  []auth.OIDCProviderConfig
-	blobStore   *blobstore.Manager
-	imSvc       *im.Service
-	hubSvc      *im.HubService
-	permSvc     *perm.Service
-	workSvc     *work.Service
-	hub         *gateway.Hub
-	authMW      *authMiddlewareSet
-	jwksMgr     *OfficialJWKSManager
-	mux         *http.ServeMux
-	handler     http.Handler
-	clock          func() int64
-	dataDir             string
-	issuerURL           string
-	officialURL         string
-	enforceOfficialAuth bool
-	officialAuthMode    string
-	startedAt           int64
-	licensePrivKey      ed25519.PrivateKey
-	licenseKeyID   string
+	serviceName          string
+	mode                 protocol.HostMode
+	store                store.Store
+	gate                 license.LicenseGate
+	authProv             auth.AuthProvider
+	builtInAuth          *auth.BuiltInAuthProvider
+	oidcMu               sync.RWMutex
+	oidcProv             *auth.ExternalOIDCProvider
+	staticOIDC           []auth.OIDCProviderConfig
+	blobStore            *blobstore.Manager
+	imSvc                *im.Service
+	hubSvc               *im.HubService
+	permSvc              *perm.Service
+	workSvc              *work.Service
+	hub                  *gateway.Hub
+	authMW               *authMiddlewareSet
+	jwksMgr              *OfficialJWKSManager
+	mux                  *http.ServeMux
+	handler              http.Handler
+	clock                func() int64
+	dataDir              string
+	issuerURL            string
+	officialURL          string
+	enforceOfficialAuth  bool
+	officialAuthMode     string
+	startedAt            int64
+	licensePrivKey       ed25519.PrivateKey
+	licenseKeyID         string
 	originPatterns       []string
 	mediaTokenSecret     []byte
 	allowLoopbackRemotes bool
 	onStart              []func(context.Context)
-	onClose     []func() error
-	closeOnce   sync.Once
-	closeErr    error
+	onClose              []func() error
+	closeOnce            sync.Once
+	closeErr             error
 }
 
 func (s *Server) pgPool() *pgxpool.Pool {
@@ -274,24 +274,24 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	}
 
 	srv := &Server{
-		serviceName:    cfg.ServiceName,
-		mode:           cfg.Mode,
-		store:          cfg.Store,
-		gate:           cfg.Gate,
-		authProv:         authProv,
-		builtInAuth:      builtInAuth,
-		oidcProv:         oidcProv,
-		staticOIDC:       append(([]auth.OIDCProviderConfig)(nil), oidcCfgs...),
-		blobStore:        blobMgr,
-		imSvc:            imSvc,
-		hubSvc:         hubSvc,
-		permSvc:        permSvc,
-		workSvc:        workSvc,
-		hub:            hub,
-		authMW:         authMW,
-		jwksMgr:        jwksMgr,
-		mux:            http.NewServeMux(),
-		clock:          cfg.Clock,
+		serviceName:         cfg.ServiceName,
+		mode:                cfg.Mode,
+		store:               cfg.Store,
+		gate:                cfg.Gate,
+		authProv:            authProv,
+		builtInAuth:         builtInAuth,
+		oidcProv:            oidcProv,
+		staticOIDC:          append(([]auth.OIDCProviderConfig)(nil), oidcCfgs...),
+		blobStore:           blobMgr,
+		imSvc:               imSvc,
+		hubSvc:              hubSvc,
+		permSvc:             permSvc,
+		workSvc:             workSvc,
+		hub:                 hub,
+		authMW:              authMW,
+		jwksMgr:             jwksMgr,
+		mux:                 http.NewServeMux(),
+		clock:               cfg.Clock,
 		dataDir:             cfg.DataDir,
 		issuerURL:           cfg.IssuerURL,
 		officialURL:         strings.TrimRight(strings.TrimSpace(cfg.OfficialURL), "/"),
@@ -299,11 +299,11 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		officialAuthMode:    strings.TrimSpace(cfg.OfficialAuthMode),
 		startedAt:           cfg.Clock(),
 		licensePrivKey:      cfg.LicensePrivateKey,
-		licenseKeyID:   licKid,
-		originPatterns:   append(([]string)(nil), cfg.OriginPatterns...),
-		mediaTokenSecret: mediaTokSecret,
-		onStart:          append(([]func(context.Context))(nil), cfg.Extensions.OnStart...),
-		onClose:        append(([]func() error)(nil), cfg.Extensions.OnClose...),
+		licenseKeyID:        licKid,
+		originPatterns:      append(([]string)(nil), cfg.OriginPatterns...),
+		mediaTokenSecret:    mediaTokSecret,
+		onStart:             append(([]func(context.Context))(nil), cfg.Extensions.OnStart...),
+		onClose:             append(([]func() error)(nil), cfg.Extensions.OnClose...),
 	}
 
 	srv.initSecurityGovernance(ctx)
@@ -328,6 +328,7 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		workSvc.SetRuntimeNodeSource(officeRuntimeAdapter{ob: obSvc})
 		workSvc.SetNodeSessionDispatcher(officeNodeDispatcherAdapter{ob: obSvc})
 		obSvc.SetWorkSessionHooks(officebridge.WorkSessionHooks{
+			OnSessionFailed: workSvc.OnNodeSessionFailed,
 			OnNodeOnline: func(oCtx context.Context, channelID, _, _ string) {
 				_, _ = workSvc.PumpDispatchQueue(oCtx, channelID)
 			},

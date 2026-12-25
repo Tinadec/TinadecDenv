@@ -295,6 +295,47 @@ func TestWork_StrictDecoders_Views_Milestones_DAGCycle(t *testing.T) {
 	}
 }
 
+func TestWorkItemFromThreadReply(t *testing.T) {
+	ctx := context.Background()
+	_, chat, svc, _, _, _, cid := setupWorkFixture(t)
+	const conv, user = "cnv_general", "usr_owner"
+	send := func(text string, root *string) protocol.MessageDto {
+		t.Helper()
+		msg, _, err := chat.SendMessage(ctx, cid, conv, user, protocol.MessageSenderKindUser, im.SendMessageInput{
+			ClientMsgID: text, BodyText: text, ThreadRootID: root,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return msg
+	}
+	root := send("root", nil)
+	other := send("other", nil)
+	reply := send("reply", &root.ID)
+	item, err := svc.CreateWorkItem(ctx, cid, user, protocol.CreateWorkItemRequest{
+		Title: "Follow up", SourceConversationID: strPtr(conv), SourceMessageIds: []string{reply.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fetch only the card. The source reply is on an earlier page.
+	thread, err := chat.GetThread(ctx, cid, user, conv, root.ID, &reply.Seq, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(thread.Replies) != 1 || thread.Replies[0].Kind != protocol.MessageKindWorkCard ||
+		thread.Replies[0].ReplyToID == nil || *thread.Replies[0].ReplyToID != reply.ID {
+		t.Fatalf("missing work card replying to the selected message: %+v", thread.Replies)
+	}
+	if len(thread.LinkedWorkItems) != 1 || thread.LinkedWorkItems[0].ID != item.ID {
+		t.Fatalf("missing linked item: %+v", thread.LinkedWorkItems)
+	}
+	unrelated, err := chat.GetThread(ctx, cid, user, conv, other.ID, nil, 10)
+	if err != nil || len(unrelated.LinkedWorkItems) != 0 {
+		t.Fatalf("unrelated thread: %+v, err=%v", unrelated.LinkedWorkItems, err)
+	}
+}
+
 func TestWork_3ChatToTaskPaths_And_A2ALeaseApprovalsOutboxSweeper(t *testing.T) {
 	ctx := context.Background()
 	st, imSvc, workSvc, bcast, hooks, nowMs, chID := setupWorkFixture(t)

@@ -239,7 +239,7 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 	}
 
 	followup := protocol.CreateWorkThreadRequest{NodeID: nodeID1, ProjectID: "prj_core", Text: "Run again"}
-	if _, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", createResp.Thread.ThreadID, followup); err == nil {
+	if _, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", createResp.Thread.ThreadID, followup, nil); err == nil {
 		t.Fatal("concurrent run accepted for the same Office session")
 	}
 
@@ -393,9 +393,31 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 	if err := svc.SteerWorkThread(ctx, "chn_1", "cnv_dev", tid, "usr_owner", false, "late"); !errors.Is(err, ErrDispatchNotFound) {
 		t.Fatalf("late steer: %v", err)
 	}
-	retry, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", tid, followup)
+	invalid := protocol.SessionExecutorKind("unsupported")
+	bad := followup
+	bad.ExecutorKind = &invalid
+	if _, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", tid, bad, nil); err == nil {
+		t.Fatal("invalid executor silently resumed the previous agent")
+	}
+	stops := make(chan string, 8)
+	svc.SetWorkSessionHooks(WorkSessionHooks{OnSessionFailed: func(_ context.Context, _, threadID, runID, reason string) {
+		if threadID == tid {
+			stops <- runID + ":" + reason
+		}
+	}})
+	var bound string
+	retry, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", tid, followup, func(threadID, runID string) error {
+		if threadID != tid {
+			return errors.New("bound wrong thread")
+		}
+		bound = runID
+		return nil
+	})
 	if err != nil || retry.DispatchID == createResp.DispatchID {
 		t.Fatalf("restart completed session: %+v %v", retry, err)
+	}
+	if bound != retry.DispatchID || !svc.IsWorkSessionActive(bound) {
+		t.Fatalf("missing run binding: %s", bound)
 	}
 	restart := readTestWSFrame(t, ws1, FrameTypeSessionDispatch)
 	var resumed protocol.SessionDispatchPayload
@@ -406,6 +428,14 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 		t.Fatal(err)
 	}
 	_ = readTestWSFrame(t, ws1, FrameTypeSessionCancel)
+	select {
+	case stop := <-stops:
+		if stop != bound+":cancelled" || svc.IsWorkSessionActive(bound) {
+			t.Fatalf("unexpected stopped run: %q", stop)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no cancellation hook")
+	}
 	if err := st.updateLiveThreadStatus(ctx, tid, protocol.WorkThreadStatusRunning, "stale", time.Now().UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
@@ -429,6 +459,9 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 		invEnv := readTestWSFrame(t, ws2, FrameTypeToolRemoteInvoke)
 		var inv protocol.ToolRemoteInvokePayload
 		_ = json.Unmarshal(invEnv.Payload, &inv)
+		if derefStrPtr(inv.CallerRole) != "member" {
+			t.Errorf("unverified tool caller role: %v", inv.CallerRole)
+		}
 		preview := "ok: 42 lines"
 		sendTestWSFrame(t, ws2, FrameTypeToolRemoteResult, inv.CallID, protocol.ToolRemoteResultPayload{
 			CallID:  inv.CallID,
@@ -446,6 +479,38 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 	})
 	if err != nil || !toolRes.Ok || toolRes.Preview == nil || *toolRes.Preview != "ok: 42 lines" {
 		t.Fatalf("InvokeRemoteTool failed: err=%v res=%+v", err, toolRes)
+	}
+
+	// A mode chosen by slug must survive a retry, but the role belongs to the current actor.
+	modeThread, err := svc.CreateWorkThreadAndDispatch(ctx, "chn_1", "cnv_dev", "usr_member", false, protocol.CreateWorkThreadRequest{
+		NodeID: nodeID1, ProjectID: "prj_core", Text: "Plan a release", ModeSlug: stringPtr(" team "),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modeThreadID := modeThread.Thread.ThreadID
+	for i, expect := range []struct{ role, slug string }{{"member", "team"}, {"owner", "team"}, {"owner", "review"}, {"owner", "review"}} {
+		if i > 0 {
+			req := followup
+			if i == 2 {
+				req.ModeSlug = stringPtr("review")
+			}
+			res, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", modeThreadID, req, nil)
+			if err != nil || derefStrPtr(res.Thread.ModeSlug) != expect.slug {
+				t.Fatalf("resume %d: %+v, %v", i, res.Thread, err)
+			}
+		}
+		var run protocol.SessionDispatchPayload
+		if err := json.Unmarshal(readTestWSFrame(t, ws1, FrameTypeSessionDispatch).Payload, &run); err != nil {
+			t.Fatal(err)
+		}
+		if derefStrPtr(run.ModeSlug) != expect.slug || run.ModeVersionID != nil || derefStrPtr(run.CallerRole) != expect.role {
+			t.Fatalf("dispatch %d: got slug %q role %q", i, derefStrPtr(run.ModeSlug), derefStrPtr(run.CallerRole))
+		}
+		if err := svc.CancelWorkThread(ctx, "chn_1", "cnv_dev", modeThreadID, "usr_owner", true, false, "stop"); err != nil {
+			t.Fatal(err)
+		}
+		_ = readTestWSFrame(t, ws1, FrameTypeSessionCancel)
 	}
 
 	// 6. P2P offer/answer/ice signaling bridged through netbridge.P2pSignalingBroker
@@ -471,12 +536,21 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 	})
 	_ = readTestWSFrame(t, ws1, FrameTypeP2PAnswer)
 
-	if _, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", tid, followup); err != nil {
+	lost, err := svc.DispatchWorkThreadSession(ctx, "chn_1", "cnv_dev", "usr_owner", tid, followup, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	_ = readTestWSFrame(t, ws1, FrameTypeSessionDispatch)
 	if _, err := svc.SetNodePaused(ctx, nodeID1, true); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case stop := <-stops:
+		if stop != lost.DispatchID+":office node disconnected" {
+			t.Fatalf("wrong interrupted run: %q", stop)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no disconnect hook")
 	}
 	interrupted, err := st.GetWorkThread(ctx, tid)
 	if err != nil || interrupted.Status != "failed" || svc.findActiveDispatchForThread(tid) != "" {

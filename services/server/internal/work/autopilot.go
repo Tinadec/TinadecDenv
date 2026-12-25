@@ -28,10 +28,10 @@ type AutopilotEvent struct {
 
 // AutopilotTriggerResult records a rule match and the enqueued DispatchRecord.
 type AutopilotTriggerResult struct {
-	RuleID     string         `json:"rule_id"`
-	RuleName   string         `json:"rule_name"`
-	ProjectID  string         `json:"project_id"`
-	Dispatch   DispatchRecord `json:"dispatch"`
+	RuleID    string         `json:"rule_id"`
+	RuleName  string         `json:"rule_name"`
+	ProjectID string         `json:"project_id"`
+	Dispatch  DispatchRecord `json:"dispatch"`
 }
 
 // EvaluateAutopilotRules evaluates all enabled rules matching evt.Kind (`cron | scm_issue | scm_pr_comment | scm_ci_failed`)
@@ -131,7 +131,7 @@ func (s *Service) EvaluateAutopilotRules(ctx context.Context, evt AutopilotEvent
 			NodeID:     derefStrOrEmpty(cand.dto.TargetNodeID),
 			ModeSlug:   cand.dto.TargetModeSlug,
 			SquadID:    derefStrOrEmpty(cand.dto.TargetSquadID),
-		})
+		}, dispatchInput{})
 		if err != nil {
 			continue
 		}

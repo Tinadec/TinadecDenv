@@ -154,7 +154,7 @@ func (s *Service) replayMessage(ctx context.Context, dto protocol.MessageDto, ki
 	return dto, true, nil
 }
 
-func (s *Service) attachDispatches(ctx context.Context, channelID string, messages []protocol.MessageDto) error {
+func (s *Service) attachMessageDetails(ctx context.Context, channelID string, messages []protocol.MessageDto) error {
 	index := make(map[string]int, len(messages))
 	ids := make([]string, 0, len(messages))
 	for i, msg := range messages {
@@ -170,6 +170,23 @@ func (s *Service) attachDispatches(ctx context.Context, channelID string, messag
 	for _, d := range items {
 		msg := &messages[index[d.MessageID]]
 		msg.Dispatches = append(msg.Dispatches, d)
+	}
+	reactions, err := s.store.ListMessageReactions(ctx, channelID, ids)
+	if err != nil {
+		return err
+	}
+	for i := range messages {
+		msg := &messages[i]
+		delete(msg.PayloadJSON, "reactions")
+		if users := reactions[msg.ID]; len(users) > 0 {
+			if msg.PayloadJSON == nil {
+				msg.PayloadJSON = make(map[string]json.RawMessage)
+			}
+			msg.PayloadJSON["reactions"], err = json.Marshal(users)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

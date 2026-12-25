@@ -76,21 +76,16 @@ type activeWorkSession struct {
 	channelID       string
 	conversationID  string
 	nodeID          string
-	projectID       string
 	officeSessionID string
-	executorKind    protocol.SessionExecutorKind
-	modeVersionID   string
-	externalAgentID string
-	createdByUserID string
 	accumulated     strings.Builder
 	artifacts       []protocol.SessionArtifactPayload
-	createdAt       int64
 }
 
 // WorkSessionHooks connects Unified Node Bus session/node events to the Work Center closure loops (Doc 08).
 type WorkSessionHooks struct {
 	OnNodeOnline      func(ctx context.Context, channelID, spaceID, nodeID string)
 	OnSessionArtifact func(ctx context.Context, channelID, spaceID, threadID, dispatchID string, artifact protocol.SessionArtifactPayload)
+	OnSessionFailed   func(ctx context.Context, channelID, threadID, dispatchID, reason string)
 	OnSessionComplete func(ctx context.Context, channelID, spaceID, threadID, dispatchID, summary string, artifacts []protocol.SessionArtifactPayload)
 }
 
@@ -391,302 +386,172 @@ func dispatchCallerRole(node NodeRecord, actorUserID string) *string {
 	return &role
 }
 
-func (s *Service) CreateWorkThreadAndDispatch(
-	ctx context.Context,
-	channelID, convID, actorUserID string,
-	isGuest bool,
-	req protocol.CreateWorkThreadRequest,
-) (protocol.CreateWorkThreadResponse, error) {
-	permModeReq := ""
-	if req.PermissionMode != nil {
-		permModeReq = *req.PermissionMode
+func (s *Service) CreateWorkThreadAndDispatch(ctx context.Context, channelID, convID, actorUserID string, isGuest bool, req protocol.CreateWorkThreadRequest) (protocol.CreateWorkThreadResponse, error) {
+	if isGuest {
+		return protocol.CreateWorkThreadResponse{}, ErrGuestAccessDenied
 	}
-	effectivePermMode, err := ResolveTrustFirstPermissionMode(permModeReq, isGuest)
-	if err != nil {
-		return protocol.CreateWorkThreadResponse{}, err
-	}
-
-	nodeID := strings.TrimSpace(req.NodeID)
-	projectID := strings.TrimSpace(req.ProjectID)
-	text := strings.TrimSpace(req.Text)
-	if nodeID == "" || projectID == "" || text == "" {
-		return protocol.CreateWorkThreadResponse{}, NewBridgeError(http.StatusBadRequest, "validation_error", "node_id, project_id, and text are required")
-	}
-	// Guard project_id against traversal sequences if used as a workspace reference.
-	if strings.Contains(projectID, "..") || strings.ContainsAny(projectID, `/\`) {
-		return protocol.CreateWorkThreadResponse{}, ErrInvalidFilePath
-	}
-
-	spaceID, err := s.resolveConversationSpaceID(ctx, channelID, convID)
-	if err != nil {
-		return protocol.CreateWorkThreadResponse{}, err
-	}
-	if err := s.validateConversationInSpace(ctx, channelID, spaceID, convID); err != nil {
-		return protocol.CreateWorkThreadResponse{}, err
-	}
-
-	node, err := s.cfg.Store.GetNode(ctx, nodeID)
-	if err != nil {
-		return protocol.CreateWorkThreadResponse{}, err
-	}
-	if node.SpaceID != spaceID {
-		// Allow channel default space nodes if node belongs to channel.
-		if err := s.cfg.Store.ValidateSpaceBelongsToChannel(ctx, channelID, node.SpaceID); err != nil {
-			return protocol.CreateWorkThreadResponse{}, ErrForbidden
-		}
-	}
-	if node.RevokedAt > 0 {
-		return protocol.CreateWorkThreadResponse{}, ErrNodeRevoked
-	}
-	if node.Paused {
-		return protocol.CreateWorkThreadResponse{}, ErrNodePaused
-	}
-	nc, online := s.getNodeConn(nodeID)
-	if !online || nc == nil {
-		return protocol.CreateWorkThreadResponse{}, ErrNodeOffline
-	}
-
-	execKind := protocol.SessionExecutorKindTinadecMode
-	if req.ExecutorKind != nil && strings.TrimSpace(string(*req.ExecutorKind)) != "" {
-		if !req.ExecutorKind.Valid() {
-			return protocol.CreateWorkThreadResponse{}, NewBridgeError(http.StatusBadRequest, "validation_error", "invalid executor_kind")
-		}
-		execKind = *req.ExecutorKind
-	}
-	var modeVersionID, modeSlug, externalAgentID, actorCompID, rootMsgID string
-	if req.ModeVersionID != nil {
-		modeVersionID = strings.TrimSpace(*req.ModeVersionID)
-	}
-	if req.ModeSlug != nil {
-		modeSlug = strings.TrimSpace(*req.ModeSlug)
-	}
-	if req.ExternalAgentID != nil {
-		externalAgentID = strings.TrimSpace(*req.ExternalAgentID)
-	}
-	if req.ActorCompanionID != nil {
-		actorCompID = strings.TrimSpace(*req.ActorCompanionID)
-	}
-	if req.RootMessageID != nil {
-		rootMsgID = strings.TrimSpace(*req.RootMessageID)
-	}
-	if execKind == protocol.SessionExecutorKindExternalCli && externalAgentID == "" {
-		return protocol.CreateWorkThreadResponse{}, NewBridgeError(http.StatusBadRequest, "validation_error", "external_agent_id is required when executor_kind is external_cli")
-	}
-
-	title := ""
-	if req.Title != nil {
-		title = strings.TrimSpace(*req.Title)
-	}
-	if title == "" {
-		title, _ = SanitizePlainTextBounded(text, 80, 1)
-		if title == "" {
-			title = "Work Session"
-		}
-	}
-
-	nowMs := s.cfg.Clock()
-	threadID := protocol.NewID(protocol.IdPrefixWorkThread)
-	dispatchID := "wdisp_" + randomHex(12)
-	bindingKey := fmt.Sprintf("%s:%s:%s", nodeID, projectID, threadID)
-
-	rec := WorkThreadRecord{
-		ThreadID:             threadID,
-		SpaceID:              node.SpaceID,
-		ParentConversationID: convID,
-		RootMessageID:        rootMsgID,
-		Title:                title,
-		NodeID:               nodeID,
-		ProjectID:            projectID,
-		ExecutorKind:         string(execKind),
-		ModeVersionID:        modeVersionID,
-		ModeSlug:             modeSlug,
-		ExternalAgentID:      externalAgentID,
-		ActorCompanionID:     actorCompID,
-		Status:               string(protocol.WorkThreadStatusRunning),
-		Archived:             false,
-		CreatedByUserID:      strings.TrimSpace(actorUserID),
-		CreatedAt:            nowMs,
-		UpdatedAt:            nowMs,
-	}
-	if err := s.cfg.Store.CreateWorkThread(ctx, rec); err != nil {
-		return protocol.CreateWorkThreadResponse{}, err
-	}
-
-	s.workSessMu.Lock()
-	s.workSessions[dispatchID] = &activeWorkSession{
-		conn:            nc,
-		dispatchID:      dispatchID,
-		threadID:        threadID,
-		spaceID:         node.SpaceID,
-		channelID:       channelID,
-		conversationID:  convID,
-		nodeID:          nodeID,
-		projectID:       projectID,
-		executorKind:    execKind,
-		modeVersionID:   modeVersionID,
-		externalAgentID: externalAgentID,
-		createdByUserID: strings.TrimSpace(actorUserID),
-		createdAt:       nowMs,
-	}
-	s.workSessMu.Unlock()
-
-	payload := protocol.SessionDispatchPayload{
-		DispatchID:       dispatchID,
-		BindingKey:       &bindingKey,
-		ThreadID:         threadID,
-		ConversationID:   convID,
-		ProjectID:        projectID,
-		ExecutorKind:     execKind,
-		CallerRole:       dispatchCallerRole(node, actorUserID),
-		ActorCompanionID: req.ActorCompanionID,
-		PermissionMode:   effectivePermMode,
-		Text:             text,
-		Attachments:      req.Attachments,
-	}
-	if err := s.sendFrame(nc, FrameTypeSessionDispatch, dispatchID, payload); err != nil {
-		s.workSessMu.Lock()
-		delete(s.workSessions, dispatchID)
-		s.workSessMu.Unlock()
-		_ = s.cfg.Store.UpdateWorkThreadStatus(ctx, threadID, string(protocol.WorkThreadStatusFailed), "", s.cfg.Clock())
-		return protocol.CreateWorkThreadResponse{}, err
-	}
-
-	dto := rec.ToDto()
-	s.publishSSETagged(node.SpaceID, convID, dispatchID, "office.work_thread_created", map[string]any{
-		"thread":      dto,
-		"dispatch_id": dispatchID,
-	})
-	return protocol.CreateWorkThreadResponse{
-		Thread:     dto,
-		DispatchID: dispatchID,
-	}, nil
+	return s.DispatchWorkThreadSession(ctx, channelID, convID, actorUserID, "", req, nil)
 }
 
-// DispatchWorkThreadSession pushes a session.dispatch frame onto an existing WorkThread (preserving
-// office_session_id continuity for Acceptance re-runs / Wakeups) or creates a new WorkThread when empty.
-func (s *Service) DispatchWorkThreadSession(
-	ctx context.Context,
-	channelID, convID, actorUserID, existingThreadID string,
-	req protocol.CreateWorkThreadRequest,
-) (protocol.CreateWorkThreadResponse, error) {
-	tid := strings.TrimSpace(existingThreadID)
-	if tid == "" {
-		return s.CreateWorkThreadAndDispatch(ctx, channelID, convID, actorUserID, false, req)
+// A run uses one normalized executor configuration for storage, delivery and SSE.
+// A new selector replaces the old pair; an omitted selector resumes it unchanged.
+func (rec *WorkThreadRecord) configureRun(req protocol.CreateWorkThreadRequest) error {
+	kind := protocol.SessionExecutorKind(rec.ExecutorKind)
+	if kind == "" {
+		kind = protocol.SessionExecutorKindTinadecMode
 	}
-	existing, err := s.cfg.Store.GetWorkThread(ctx, tid)
+	if req.ExecutorKind != nil {
+		kind = *req.ExecutorKind
+	}
+	if !kind.Valid() {
+		return NewBridgeError(http.StatusBadRequest, "validation_error", "invalid executor_kind")
+	}
+	rec.ExecutorKind = string(kind)
+	if req.ActorCompanionID != nil {
+		rec.ActorCompanionID = derefStrPtr(req.ActorCompanionID)
+	}
+	if kind == protocol.SessionExecutorKindExternalCli {
+		rec.ModeVersionID, rec.ModeSlug = "", ""
+		if req.ExternalAgentID != nil {
+			rec.ExternalAgentID = derefStrPtr(req.ExternalAgentID)
+		}
+		if rec.ExternalAgentID == "" {
+			return NewBridgeError(http.StatusBadRequest, "validation_error", "external_agent_id is required when executor_kind is external_cli")
+		}
+	} else {
+		rec.ExternalAgentID = ""
+		version, slug := derefStrPtr(req.ModeVersionID), derefStrPtr(req.ModeSlug)
+		if version != "" || slug != "" {
+			rec.ModeVersionID, rec.ModeSlug = version, slug
+		}
+	}
+	return nil
+}
+
+// DispatchWorkThreadSession creates or resumes a thread. Queued runs bind their
+// dispatch ID before the worker can answer, including a synchronous completion.
+func (s *Service) DispatchWorkThreadSession(ctx context.Context, channelID, convID, actorUserID, existingThreadID string, req protocol.CreateWorkThreadRequest, beforeSend func(threadID, dispatchID string) error) (protocol.CreateWorkThreadResponse, error) {
+	var empty protocol.CreateWorkThreadResponse
+	text := strings.TrimSpace(req.Text)
+	perm, err := ResolveTrustFirstPermissionMode(derefStrPtr(req.PermissionMode), false)
 	if err != nil {
-		return protocol.CreateWorkThreadResponse{}, err
+		return empty, err
 	}
-	if convID != "" && strings.TrimSpace(convID) != existing.ParentConversationID {
-		return protocol.CreateWorkThreadResponse{}, ErrWorkThreadNotFound
+	tid := strings.TrimSpace(existingThreadID)
+	convID = strings.TrimSpace(convID)
+	nodeID, projectID := strings.TrimSpace(req.NodeID), strings.TrimSpace(req.ProjectID)
+	var rec WorkThreadRecord
+	if tid != "" {
+		rec, err = s.cfg.Store.GetWorkThread(ctx, tid)
+		if err != nil {
+			return empty, err
+		}
+		if convID != "" && convID != rec.ParentConversationID {
+			return empty, ErrWorkThreadNotFound
+		}
+		if err := s.cfg.Store.ValidateSpaceBelongsToChannel(ctx, channelID, rec.SpaceID); err != nil {
+			return empty, err
+		}
+		if (nodeID != "" && nodeID != rec.NodeID) || (projectID != "" && projectID != rec.ProjectID) {
+			return empty, ErrValidation
+		}
+		nodeID, projectID, convID = rec.NodeID, rec.ProjectID, rec.ParentConversationID
 	}
-	if err := s.cfg.Store.ValidateSpaceBelongsToChannel(ctx, channelID, existing.SpaceID); err != nil {
-		return protocol.CreateWorkThreadResponse{}, err
+	if nodeID == "" || projectID == "" || text == "" {
+		return empty, NewBridgeError(http.StatusBadRequest, "validation_error", "node_id, project_id, and text are required")
 	}
-	// A retained Office session belongs to its original worker and project.
-	nodeID := existing.NodeID
-	if (req.NodeID != "" && strings.TrimSpace(req.NodeID) != nodeID) ||
-		(req.ProjectID != "" && strings.TrimSpace(req.ProjectID) != existing.ProjectID) || strings.TrimSpace(req.Text) == "" {
-		return protocol.CreateWorkThreadResponse{}, ErrValidation
+	if strings.Contains(projectID, "..") || strings.ContainsAny(projectID, `/\`) {
+		return empty, ErrInvalidFilePath
+	}
+	if err := rec.configureRun(req); err != nil {
+		return empty, err
+	}
+	node, err := s.cfg.Store.GetNode(ctx, nodeID)
+	if err != nil {
+		return empty, err
+	}
+	if tid == "" {
+		spaceID, err := s.resolveConversationSpaceID(ctx, channelID, convID)
+		if err != nil {
+			return empty, err
+		}
+		if err := s.validateConversationInSpace(ctx, channelID, spaceID, convID); err != nil {
+			return empty, err
+		}
+		if node.SpaceID != spaceID && s.cfg.Store.ValidateSpaceBelongsToChannel(ctx, channelID, node.SpaceID) != nil {
+			return empty, ErrForbidden
+		}
+		rec.ThreadID = protocol.NewID(protocol.IdPrefixWorkThread)
+		rec.NodeID, rec.ProjectID, rec.SpaceID = nodeID, projectID, node.SpaceID
+		rec.ParentConversationID, rec.RootMessageID = convID, derefStrPtr(req.RootMessageID)
+		rec.CreatedByUserID = strings.TrimSpace(actorUserID)
+		rec.Title = derefStrPtr(req.Title)
+		if rec.Title == "" {
+			rec.Title, _ = SanitizePlainTextBounded(text, 80, 1)
+			if rec.Title == "" {
+				rec.Title = "Work Session"
+			}
+		}
+	} else if node.SpaceID != rec.SpaceID {
+		return empty, ErrForbidden
+	}
+	if node.RevokedAt > 0 {
+		return empty, ErrNodeRevoked
+	}
+	if node.Paused {
+		return empty, ErrNodePaused
 	}
 	nc, online := s.getNodeConn(nodeID)
 	if !online || nc == nil {
-		return protocol.CreateWorkThreadResponse{}, ErrNodeOffline
+		return empty, ErrNodeOffline
 	}
-	execKind := protocol.SessionExecutorKindTinadecMode
-	if req.ExecutorKind != nil && req.ExecutorKind.Valid() {
-		execKind = *req.ExecutorKind
-	} else if existing.ExecutorKind != "" {
-		execKind = protocol.SessionExecutorKind(existing.ExecutorKind)
-	}
-	permModeReq := ""
-	if req.PermissionMode != nil {
-		permModeReq = *req.PermissionMode
-	}
-	effectivePermMode, err := ResolveTrustFirstPermissionMode(permModeReq, false)
-	if err != nil {
-		return protocol.CreateWorkThreadResponse{}, err
-	}
-	nowMs := s.cfg.Clock()
-	dispatchID := "wdisp_" + randomHex(12)
-	bindingKey := fmt.Sprintf("%s:%s:%s", nodeID, existing.ProjectID, existing.ThreadID)
-	var officeSessPtr *string
-	if strings.TrimSpace(existing.OfficeSessionID) != "" {
-		v := strings.TrimSpace(existing.OfficeSessionID)
-		officeSessPtr = &v
-	}
-	modeVerID, modeSlug := derefStrPtr(req.ModeVersionID), derefStrPtr(req.ModeSlug)
-	if modeVerID == "" && modeSlug == "" {
-		modeVerID, modeSlug = existing.ModeVersionID, existing.ModeSlug
-	}
-	extAgentID := ""
-	if req.ExternalAgentID != nil {
-		extAgentID = strings.TrimSpace(*req.ExternalAgentID)
+	previousUpdate := rec.UpdatedAt
+	rec.Status, rec.UpdatedAt = string(protocol.WorkThreadStatusRunning), s.cfg.Clock()
+	event := "office.work_thread_started"
+	if tid == "" {
+		event = "office.work_thread_created"
+		rec.CreatedAt = rec.UpdatedAt
+		err = s.cfg.Store.CreateWorkThread(ctx, rec)
 	} else {
-		extAgentID = existing.ExternalAgentID
+		err = s.cfg.Store.beginWorkThreadRun(ctx, rec, previousUpdate)
 	}
-	if execKind == protocol.SessionExecutorKindExternalCli && extAgentID == "" {
-		return protocol.CreateWorkThreadResponse{}, ErrValidation
+	if err != nil {
+		return empty, err
 	}
-	if err := s.cfg.Store.beginWorkThreadRun(ctx, tid, nowMs); err != nil {
-		return protocol.CreateWorkThreadResponse{}, err
-	}
-
-	s.workSessMu.Lock()
-	s.workSessions[dispatchID] = &activeWorkSession{
-		conn:            nc,
-		dispatchID:      dispatchID,
-		threadID:        existing.ThreadID,
-		spaceID:         existing.SpaceID,
-		channelID:       channelID,
-		conversationID:  existing.ParentConversationID,
-		nodeID:          nodeID,
-		projectID:       existing.ProjectID,
-		officeSessionID: existing.OfficeSessionID,
-		executorKind:    execKind,
-		modeVersionID:   modeVerID,
-		externalAgentID: extAgentID,
-		createdByUserID: strings.TrimSpace(actorUserID),
-		createdAt:       nowMs,
-	}
-	s.workSessMu.Unlock()
-
+	dispatchID := "wdisp_" + randomHex(12)
+	dto := rec.ToDto()
+	binding := nodeID + ":" + projectID + ":" + rec.ThreadID
 	payload := protocol.SessionDispatchPayload{
-		DispatchID:       dispatchID,
-		BindingKey:       &bindingKey,
-		ThreadID:         existing.ThreadID,
-		ConversationID:   existing.ParentConversationID,
-		ProjectID:        existing.ProjectID,
-		ExecutorKind:     execKind,
-		OfficeSessionID:  officeSessPtr,
-		CallerRole:       dispatchCallerRole(node, actorUserID),
-		ActorCompanionID: req.ActorCompanionID,
-		PermissionMode:   effectivePermMode,
-		Text:             strings.TrimSpace(req.Text),
-		Attachments:      req.Attachments,
+		DispatchID: dispatchID, BindingKey: &binding, ThreadID: rec.ThreadID,
+		ConversationID: convID, ProjectID: projectID, OfficeSessionID: dto.OfficeSessionID,
+		ExecutorKind: *dto.ExecutorKind, ModeVersionID: dto.ModeVersionID, ModeSlug: dto.ModeSlug,
+		ExternalAgentID: dto.ExternalAgentID, ActorCompanionID: dto.ActorCompanionID,
+		CallerRole: dispatchCallerRole(node, actorUserID), PermissionMode: perm,
+		Text: text, Attachments: req.Attachments,
 	}
-	if execKind == protocol.SessionExecutorKindExternalCli {
-		payload.ExternalAgentID = &extAgentID
-	} else if modeVerID != "" {
-		payload.ModeVersionID = &modeVerID
+	if beforeSend != nil {
+		err = beforeSend(rec.ThreadID, dispatchID)
 	}
-	if err := s.sendFrame(nc, FrameTypeSessionDispatch, dispatchID, payload); err != nil {
+	if err == nil {
 		s.workSessMu.Lock()
-		delete(s.workSessions, dispatchID)
-		s.workSessMu.Unlock()
-		if updateErr := s.cfg.Store.UpdateWorkThreadStatus(context.WithoutCancel(ctx), tid, string(protocol.WorkThreadStatusFailed), "", s.cfg.Clock()); updateErr != nil {
-			return protocol.CreateWorkThreadResponse{}, fmt.Errorf("send dispatch: %w; persist failure: %w", err, updateErr)
+		s.workSessions[dispatchID] = &activeWorkSession{
+			conn: nc, dispatchID: dispatchID, threadID: rec.ThreadID, spaceID: node.SpaceID,
+			channelID: channelID, conversationID: convID, nodeID: nodeID, officeSessionID: rec.OfficeSessionID,
 		}
-		return protocol.CreateWorkThreadResponse{}, err
+		err = s.sendFrame(nc, FrameTypeSessionDispatch, dispatchID, payload)
+		if err != nil {
+			delete(s.workSessions, dispatchID)
+		}
+		s.workSessMu.Unlock()
 	}
-	dto := existing.ToDto()
-	dto.Status = protocol.WorkThreadStatusRunning
-	dto.UpdatedAt = nowMs
-	s.publishSSETagged(existing.SpaceID, existing.ParentConversationID, dispatchID, "office.work_thread_started", map[string]any{"thread": dto})
-	return protocol.CreateWorkThreadResponse{
-		Thread:     dto,
-		DispatchID: dispatchID,
-	}, nil
+	if err != nil {
+		if persistErr := s.cfg.Store.UpdateWorkThreadStatus(context.WithoutCancel(ctx), rec.ThreadID, string(protocol.WorkThreadStatusFailed), "", s.cfg.Clock()); persistErr != nil {
+			return empty, fmt.Errorf("dispatch: %w; persist failure: %w", err, persistErr)
+		}
+		return empty, err
+	}
+	s.publishSSETagged(node.SpaceID, convID, dispatchID, event, map[string]any{"thread": dto, "dispatch_id": dispatchID})
+	return protocol.CreateWorkThreadResponse{Thread: dto, DispatchID: dispatchID}, nil
 }
 
 func (s *Service) ArchiveWorkThread(
@@ -798,8 +663,10 @@ func (s *Service) CancelWorkThread(ctx context.Context, channelID, convID, threa
 		s.workSessMu.Unlock()
 		return err
 	}
+	ws := s.workSessions[dispatchID]
 	delete(s.workSessions, dispatchID)
 	s.workSessMu.Unlock()
+	s.notifyRunStopped(ctx, ws, "cancelled")
 	if nc, online := s.getNodeConn(thread.NodeID); online {
 		var reasonPtr *string
 		if trimmed := strings.TrimSpace(reason); trimmed != "" {
@@ -818,6 +685,18 @@ func (s *Service) CancelWorkThread(ctx context.Context, channelID, convID, threa
 		"reason":      reason,
 	})
 	return nil
+}
+
+func (s *Service) IsWorkSessionActive(dispatchID string) bool {
+	s.workSessMu.Lock()
+	defer s.workSessMu.Unlock()
+	return s.workSessions[dispatchID] != nil
+}
+
+func (s *Service) notifyRunStopped(ctx context.Context, ws *activeWorkSession, reason string) {
+	if failed := s.getWorkSessionHooks().OnSessionFailed; failed != nil {
+		failed(context.WithoutCancel(ctx), ws.channelID, ws.threadID, ws.dispatchID, reason)
+	}
 }
 
 func (s *Service) findActiveDispatchForThread(threadID string) string {
@@ -848,6 +727,7 @@ func (s *Service) failWorkSessionsForConn(nc *nodeConn) {
 	s.workSessMu.Unlock()
 	for _, ws := range lost {
 		_ = s.cfg.Store.UpdateWorkThreadStatus(context.Background(), ws.threadID, string(protocol.WorkThreadStatusFailed), ws.officeSessionID, s.cfg.Clock())
+		s.notifyRunStopped(context.Background(), ws, "office node disconnected")
 		s.publishSSETagged(ws.spaceID, ws.conversationID, ws.dispatchID, "office.session_error", protocol.SessionErrorPayload{
 			DispatchID: ws.dispatchID, ThreadID: ws.threadID, Code: "office_node_offline", Message: "TinadecOffice disconnected before the run finished.",
 		})
@@ -1034,7 +914,8 @@ func (s *Service) handleSessionError(ctx context.Context, nc *nodeConn, p protoc
 	if p.OfficeSessionID != nil && strings.TrimSpace(*p.OfficeSessionID) != "" {
 		officeSessID = strings.TrimSpace(*p.OfficeSessionID)
 	}
-	_ = s.cfg.Store.UpdateWorkThreadStatus(ctx, ws.threadID, string(protocol.WorkThreadStatusFailed), officeSessID, s.cfg.Clock())
+	_ = s.cfg.Store.UpdateWorkThreadStatus(context.WithoutCancel(ctx), ws.threadID, string(protocol.WorkThreadStatusFailed), officeSessID, s.cfg.Clock())
+	s.notifyRunStopped(ctx, ws, p.Message)
 	p.ThreadID = ws.threadID
 	s.publishSSETagged(ws.spaceID, ws.conversationID, p.DispatchID, "office.session_error", p)
 }

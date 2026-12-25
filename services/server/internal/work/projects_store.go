@@ -35,10 +35,12 @@ type WorkItemDeliveryFields struct {
 	InvokeScope      string
 }
 
-var workItemDeliveryColumns = []struct {
+type schemaColumn struct {
 	Name string
 	Def  string
-}{
+}
+
+var workItemDeliveryColumns = []schemaColumn{
 	{Name: "project_id", Def: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "issue_kind", Def: "TEXT NOT NULL DEFAULT 'task'"},
 	{Name: "parent_id", Def: "TEXT NOT NULL DEFAULT ''"},
@@ -53,15 +55,34 @@ var workItemDeliveryColumns = []struct {
 	{Name: "external_tracker_key", Def: "TEXT NOT NULL DEFAULT ''"},
 }
 
-var projectDoc07Columns = []struct {
-	Name string
-	Def  string
-}{
+var projectDoc07Columns = []schemaColumn{
 	{Name: "governance_mode", Def: "TEXT NOT NULL DEFAULT 'lightweight'"},
 	{Name: "require_spec_review", Def: "INTEGER NOT NULL DEFAULT 0"},
 	{Name: "department_id", Def: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "permission_scheme_id", Def: "TEXT NOT NULL DEFAULT ''"},
 }
+
+// Dispatch inputs are server-owned, not fields clients can supply in a transition.
+var dispatchColumns = []schemaColumn{
+	{"actor_user_id", "TEXT NOT NULL DEFAULT ''"},
+	{"conversation_id", "TEXT NOT NULL DEFAULT ''"},
+	{"actor_companion_id", "TEXT NOT NULL DEFAULT ''"},
+	{"title", "TEXT NOT NULL DEFAULT ''"},
+	{"prompt_md", "TEXT NOT NULL DEFAULT ''"},
+	{"run_id", "TEXT NOT NULL DEFAULT ''"},
+	{"revision", "BIGINT NOT NULL DEFAULT 0"},
+}
+
+var projectMigrations = []struct {
+	table   string
+	columns []schemaColumn
+}{
+	{"projects", projectDoc07Columns},
+	{"work_items", workItemDeliveryColumns},
+	{"work_dispatch_queue", dispatchColumns},
+}
+
+const dispatchRunIndex = `CREATE UNIQUE INDEX IF NOT EXISTS idx_work_dispatch_run ON work_dispatch_queue(channel_id, run_id) WHERE run_id <> '';`
 
 var projectSchemaTables = []string{
 	`CREATE TABLE IF NOT EXISTS work_item_comments (
@@ -257,14 +278,14 @@ var projectSchemaTables = []string{
 // BuildPGProjectSchemaSQL returns the idempotent PostgreSQL DDL statements for Projects,
 // SCM Bindings, Autopilot Rules, Dispatch Queue, Doc 07 Collaboration tables, and work_items columns.
 func BuildPGProjectSchemaSQL() []string {
-	stmts := make([]string, 0, len(projectSchemaTables)+len(workItemDeliveryColumns)+len(projectDoc07Columns)+2)
+	stmts := make([]string, 0, len(projectSchemaTables)+len(workItemDeliveryColumns)+len(projectDoc07Columns)+len(dispatchColumns)+3)
 	stmts = append(stmts, projectSchemaTables...)
-	for _, col := range projectDoc07Columns {
-		stmts = append(stmts, fmt.Sprintf("ALTER TABLE projects ADD COLUMN IF NOT EXISTS %s %s;", col.Name, col.Def))
+	for _, migration := range projectMigrations {
+		for _, col := range migration.columns {
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s;", migration.table, col.Name, col.Def))
+		}
 	}
-	for _, col := range workItemDeliveryColumns {
-		stmts = append(stmts, fmt.Sprintf("ALTER TABLE work_items ADD COLUMN IF NOT EXISTS %s %s;", col.Name, col.Def))
-	}
+	stmts = append(stmts, dispatchRunIndex)
 	stmts = append(stmts, `CREATE INDEX IF NOT EXISTS idx_work_items_project ON work_items(channel_id, project_id);`)
 	stmts = append(stmts, `CREATE INDEX IF NOT EXISTS idx_work_items_parent ON work_items(channel_id, parent_id);`)
 	return stmts
@@ -335,61 +356,53 @@ func (s *Service) EnsureProjectSchema(ctx context.Context) error {
 				return
 			}
 		}
-		// Add work_items delivery columns idempotently on SQLite.
-		existing := make(map[string]bool)
-		rows, err := h.db.QueryContext(ctx, `PRAGMA table_info(work_items)`)
-		if err == nil {
+		for _, migration := range projectMigrations {
+			rows, err := h.db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, migration.table)
+			if err != nil {
+				s.schemaErr = err
+				return
+			}
+			existing := make(map[string]bool)
 			for rows.Next() {
-				var cid int
-				var name, colType string
-				var notNull, pk int
-				var dflt sql.NullString
-				if rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil {
-					existing[strings.ToLower(strings.TrimSpace(name))] = true
+				var name string
+				if err := rows.Scan(&name); err != nil {
+					rows.Close()
+					s.schemaErr = err
+					return
 				}
+				existing[strings.ToLower(name)] = true
 			}
 			rows.Close()
-			if len(existing) > 0 {
-				for _, col := range workItemDeliveryColumns {
-					if existing[col.Name] {
-						continue
-					}
-					stmt := fmt.Sprintf("ALTER TABLE work_items ADD COLUMN %s %s;", col.Name, col.Def)
-					if _, err := h.db.ExecContext(ctx, stmt); err != nil {
-						s.schemaErr = fmt.Errorf("work: alter work_items.%s: %w", col.Name, err)
-						return
-					}
-				}
-				_, _ = h.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_work_items_project ON work_items(channel_id, project_id);`)
-				_, _ = h.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_work_items_parent ON work_items(channel_id, parent_id);`)
+			if err := rows.Err(); err != nil {
+				s.schemaErr = err
+				return
 			}
-		}
-		// Add Doc 07 columns onto projects idempotently on SQLite for existing DBs.
-		projCols := make(map[string]bool)
-		if pRows, err := h.db.QueryContext(ctx, `PRAGMA table_info(projects)`); err == nil {
-			for pRows.Next() {
-				var cid int
-				var name, colType string
-				var notNull, pk int
-				var dflt sql.NullString
-				if pRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil {
-					projCols[strings.ToLower(strings.TrimSpace(name))] = true
+			if len(existing) == 0 {
+				continue
+			}
+			for _, col := range migration.columns {
+				if existing[col.Name] {
+					continue
+				}
+				stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", migration.table, col.Name, col.Def)
+				if _, err := h.db.ExecContext(ctx, stmt); err != nil {
+					s.schemaErr = fmt.Errorf("work: alter %s.%s: %w", migration.table, col.Name, err)
+					return
 				}
 			}
-			pRows.Close()
-			if len(projCols) > 0 {
-				for _, col := range projectDoc07Columns {
-					if projCols[col.Name] {
-						continue
-					}
-					stmt := fmt.Sprintf("ALTER TABLE projects ADD COLUMN %s %s;", col.Name, col.Def)
+			if migration.table == "work_items" {
+				for _, stmt := range []string{
+					`CREATE INDEX IF NOT EXISTS idx_work_items_project ON work_items(channel_id, project_id)`,
+					`CREATE INDEX IF NOT EXISTS idx_work_items_parent ON work_items(channel_id, parent_id)`,
+				} {
 					if _, err := h.db.ExecContext(ctx, stmt); err != nil {
-						s.schemaErr = fmt.Errorf("work: alter projects.%s: %w", col.Name, err)
+						s.schemaErr = err
 						return
 					}
 				}
 			}
 		}
+		_, s.schemaErr = h.db.ExecContext(ctx, dispatchRunIndex)
 	})
 	return s.schemaErr
 }

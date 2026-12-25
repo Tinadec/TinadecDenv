@@ -169,7 +169,7 @@ func (s *Service) runWorkflowTransitionHooks(ctx context.Context, channelID, act
 						WorkItemID: item.ID,
 						ThreadID:   derefString(item.LinkedThreadID),
 						ModeSlug:   proj.DefaultModeSlug,
-					})
+					}, dispatchInput{actorID: actorID})
 				}
 			}
 		}
@@ -286,23 +286,16 @@ func (s *Service) SubmitWorkItemAcceptance(ctx context.Context, channelID, actor
 			autoRerun = *req.AutoRerunOnReject
 		}
 		if autoRerun && updated.ProjectID != nil && strings.TrimSpace(*updated.ProjectID) != "" {
-			rec, err := s.enqueueDispatchInternal(ctx, cid, EnqueueDispatchRequest{
-				ProjectID:  *updated.ProjectID,
-				WorkItemID: updated.ID,
-				ThreadID:   derefString(updated.LinkedThreadID),
-			})
+			rec, err := s.prepareDispatch(ctx, cid, EnqueueDispatchRequest{
+				ProjectID: *updated.ProjectID, WorkItemID: updated.ID, ThreadID: derefString(updated.LinkedThreadID),
+			}, dispatchInput{actorID: actorID, prompt: derefString(req.CommentMD)})
 			if err == nil {
-				did := rec.DispatchID
-				resp.RerunDispatchID = &did
-				// Preserve git_branch continuity on the newly queued dispatch when present.
-				if updated.GitBranch != nil && strings.TrimSpace(*updated.GitBranch) != "" {
-					h := s.projectDB()
-					if h != nil {
-						_, _ = h.db.ExecContext(ctx, h.q(`UPDATE work_dispatch_queue SET git_branch = ? WHERE channel_id = ? AND dispatch_id = ?`),
-							strings.TrimSpace(*updated.GitBranch), cid, rec.DispatchID)
-					}
+				rec.GitBranch = derefString(updated.GitBranch)
+				h := s.projectDB()
+				if err := h.insertDispatch(ctx, h.db, rec); err == nil {
+					resp.RerunDispatchID = &rec.DispatchID
+					_, _ = s.PumpDispatchQueue(ctx, cid)
 				}
-				_, _ = s.PumpDispatchQueue(ctx, cid)
 			}
 		}
 	}
@@ -592,45 +585,64 @@ func (s *Service) fireWakeupList(ctx context.Context, channelID string, wakeups 
 	}
 	fired := make([]protocol.WorkItemWakeupDto, 0, len(wakeups))
 	for _, w := range wakeups {
-		var dispatchID string
-		if w.ProjectID != nil && strings.TrimSpace(*w.ProjectID) != "" {
-			var threadID string
-			if item, err := s.store.GetWorkItem(ctx, channelID, w.WorkItemID); err == nil {
-				s.hydrateWorkItemDelivery(ctx, channelID, &item)
-				threadID = derefString(item.LinkedThreadID)
+		var rec DispatchRecord
+		if projectID := derefString(w.ProjectID); projectID != "" {
+			item, err := s.store.GetWorkItem(ctx, channelID, w.WorkItemID)
+			if err != nil {
+				return fired, err
 			}
-			rec, err := s.enqueueDispatchInternal(ctx, channelID, EnqueueDispatchRequest{
-				ProjectID:  *w.ProjectID,
-				WorkItemID: w.WorkItemID,
-				ThreadID:   threadID,
-				NodeID:     derefString(w.TargetNodeID),
-				ModeSlug:   w.TargetModeSlug,
-			})
-			if err == nil {
-				dispatchID = rec.DispatchID
+			s.hydrateWorkItemDelivery(ctx, channelID, &item)
+			rec, err = s.prepareDispatch(ctx, channelID, EnqueueDispatchRequest{
+				ProjectID: projectID, WorkItemID: w.WorkItemID, ThreadID: derefString(item.LinkedThreadID),
+				NodeID: derefString(w.TargetNodeID), ModeSlug: w.TargetModeSlug,
+			}, dispatchInput{actorID: w.CreatedByUserID, prompt: w.PromptMD})
+			if err != nil {
+				return fired, err
 			}
 		}
-		_, err := h.db.ExecContext(ctx, h.q(`
-			UPDATE work_item_wakeups
-			SET status = ?, fired_dispatch_id = ?, fired_at = ?
-			WHERE channel_id = ? AND id = ? AND status = 'pending'`),
-			string(protocol.WakeupStatusFired), dispatchID, nowMs, channelID, w.ID,
-		)
-		if err == nil {
-			w.Status = protocol.WakeupStatusFired
-			if dispatchID != "" {
-				d := dispatchID
-				w.FiredDispatchID = &d
-			}
-			ts := nowMs
-			w.FiredAt = &ts
-			fired = append(fired, w)
+		won, err := h.fireWakeup(ctx, channelID, w.ID, nowMs, rec)
+		if err != nil {
+			return fired, err
 		}
+		if !won {
+			continue
+		}
+		w.Status, w.FiredAt = protocol.WakeupStatusFired, &nowMs
+		if rec.DispatchID != "" {
+			w.FiredDispatchID = &rec.DispatchID
+		}
+		fired = append(fired, w)
 	}
 	if len(fired) > 0 {
 		_, _ = s.PumpDispatchQueue(ctx, channelID)
 	}
 	return fired, nil
+}
+
+// Only the transaction that consumed the pending wakeup can enqueue it.
+func (h *workDBHandle) fireWakeup(ctx context.Context, channelID, wakeupID string, nowMs int64, rec DispatchRecord) (bool, error) {
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, h.q(`UPDATE work_item_wakeups
+		SET status = ?, fired_dispatch_id = ?, fired_at = ?
+		WHERE channel_id = ? AND id = ? AND status = 'pending'`),
+		string(protocol.WakeupStatusFired), rec.DispatchID, nowMs, channelID, wakeupID)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed == 0 {
+		return false, err
+	}
+	if rec.DispatchID != "" {
+		if err := h.insertDispatch(ctx, tx, rec); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
 }
 
 func (s *Service) getWorkItemWakeupRaw(ctx context.Context, channelID, itemID, wakeupID string) (protocol.WorkItemWakeupDto, error) {

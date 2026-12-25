@@ -33,19 +33,19 @@ type ServiceConfig struct {
 // cycle protection, the 3 Chat-to-Task paths, first-class Projects/DispatchQueue/Autopilot/Runtime,
 // and A2A task execution lease/approval state machines.
 type Service struct {
-	store        store.Store
-	gate         license.LicenseGate
-	eval         *perm.Evaluator
-	wiringMu     sync.RWMutex
-	im           IMBridge
-	hooks        DomainHooks
+	store          store.Store
+	gate           license.LicenseGate
+	eval           *perm.Evaluator
+	wiringMu       sync.RWMutex
+	im             IMBridge
+	hooks          DomainHooks
 	broadcaster    ExecBroadcaster
 	runtimeNodes   RuntimeNodeSource
 	nodeDispatcher NodeSessionDispatcher
 	repoValidator  RepoValidatorFunc
 	threadArchiver WorkThreadArchiverFunc
 	trackerReg     *IssueTrackerRegistry
-	clock         func() int64
+	clock          func() int64
 
 	approvalsMu   sync.RWMutex
 	execApprovals map[string][]string
@@ -372,6 +372,7 @@ func (s *Service) CreateWorkItem(ctx context.Context, channelID, actorID string,
 	// Validate Path 2 (Message-to-Task) provenance
 	srcMsgIDs := store.NormalizeStringsSet(req.SourceMessageIds)
 	var srcConvID *string
+	var sourceThreadRoot *string
 	if req.SourceConversationID != nil && strings.TrimSpace(*req.SourceConversationID) != "" {
 		v := strings.TrimSpace(*req.SourceConversationID)
 		srcConvID = &v
@@ -387,14 +388,15 @@ func (s *Service) CreateWorkItem(ctx context.Context, channelID, actorID string,
 			}
 			return protocol.WorkItemDto{}, err
 		}
-		canRead, err := s.eval.CanReadConversation(ctx, cid, actorID, conv)
+		// Linking a conversation also posts a system work card there.
+		canPost, err := s.eval.CanWriteConversation(ctx, cid, actorID, conv)
 		if err != nil {
 			return protocol.WorkItemDto{}, err
 		}
-		if !canRead {
+		if !canPost {
 			return protocol.WorkItemDto{}, ErrForbidden
 		}
-		for _, mid := range srcMsgIDs {
+		for i, mid := range srcMsgIDs {
 			m, err := s.store.GetMessageByID(ctx, cid, mid)
 			if err != nil {
 				if errors.Is(err, store.ErrNotFound) {
@@ -404,6 +406,9 @@ func (s *Service) CreateWorkItem(ctx context.Context, channelID, actorID string,
 			}
 			if m.ConversationID != *srcConvID {
 				return protocol.WorkItemDto{}, newWorkError(ErrValidation.HTTPStatus, ErrValidation.Code, "source_message_id does not belong to source_conversation_id", nil)
+			}
+			if i == 0 {
+				sourceThreadRoot = m.ThreadRootID
 			}
 		}
 	}
@@ -547,13 +552,10 @@ func (s *Service) CreateWorkItem(ctx context.Context, channelID, actorID string,
 		if rawStatus, err := json.Marshal(dto.Status); err == nil {
 			payloadMap["status"] = rawStatus
 		}
-		var threadRoot, replyTo *string
-		if len(srcMsgIDs) > 0 {
-			anchor := srcMsgIDs[0]
-			threadRoot = &anchor
-			replyTo = &anchor
+		if sourceThreadRoot == nil || *sourceThreadRoot == "" {
+			sourceThreadRoot = srcMsgFirst
 		}
-		_, _ = imBridge.PostSystemOrAgentMessage(ctx, SystemMessageParamsForWorkCard(cid, *srcConvID, actorID, dto.Title, threadRoot, replyTo, payloadMap))
+		_, _ = imBridge.PostSystemOrAgentMessage(ctx, SystemMessageParamsForWorkCard(cid, *srcConvID, actorID, dto.Title, sourceThreadRoot, srcMsgFirst, payloadMap))
 	}
 
 	// Auto-dispatch execution when assigned to an active Agent

@@ -132,7 +132,7 @@ func (s *Service) ListInbox(ctx context.Context, channelID, actorID string, q In
 	}
 	unreadTotal := 0
 
-	filtered := make([]InboxItemDto, 0, len(allItems))
+	filtered := allItems[:0]
 	for i := range allItems {
 		if readTs, ok := readMap[allItems[i].ItemID]; ok {
 			allItems[i].Read = true
@@ -201,30 +201,46 @@ func (s *Service) MarkInboxRead(ctx context.Context, channelID, actorID string, 
 	}
 	isAdmin := member.BaseRole == protocol.BaseRoleOwner || member.BaseRole == protocol.BaseRoleAdmin
 
-	targets := store.NormalizeStringsSet(itemIDs)
-	if markAll {
-		cat := strings.ToLower(strings.TrimSpace(category))
-		allItems, err := s.collectUnifiedInboxItems(ctx, cid, actorID, member, member.Handle, isAdmin)
-		if err != nil {
-			return 0, 0, err
-		}
-		for _, it := range allItems {
-			if cat != "" && cat != "all" && it.Category != cat {
-				continue
-			}
+	cat := strings.ToLower(strings.TrimSpace(category))
+	switch cat {
+	case "", "all", "mentions", "replies", "approvals", "tasks":
+	default:
+		return 0, 0, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid inbox category", nil)
+	}
+	requested := store.NormalizeStringsSet(itemIDs)
+	if (markAll && len(requested) > 0) || (!markAll && (len(requested) == 0 || cat != "")) {
+		return 0, 0, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "provide item_ids or mark_all with an optional category", nil)
+	}
+	items, err := s.collectUnifiedInboxItems(ctx, cid, actorID, member, member.Handle, isAdmin)
+	if err != nil {
+		return 0, 0, err
+	}
+	wanted := make(map[string]bool, len(requested))
+	for _, id := range requested {
+		wanted[id] = true
+	}
+	// Only mark currently visible items. A dismissed item must not pre-read a future assignment.
+	var targets []string
+	for _, it := range items {
+		if wanted[it.ItemID] || (markAll && (cat == "" || cat == "all" || it.Category == cat)) {
 			targets = append(targets, it.ItemID)
 		}
 	}
-
 	marked, err := s.store.MarkInboxItemsRead(ctx, cid, actorID, targets, s.clock())
 	if err != nil {
 		return 0, 0, err
 	}
-	summary, err := s.ListInbox(ctx, cid, actorID, InboxQuery{Limit: 1})
+	read, err := s.store.ListReadInboxItemIDs(ctx, cid, actorID)
 	if err != nil {
-		return marked, 0, nil
+		return marked, 0, err
 	}
-	return marked, summary.UnreadCount, nil
+	unread := 0
+	for _, it := range items {
+		if _, ok := read[it.ItemID]; !ok {
+			unread++
+		}
+	}
+	return marked, unread, nil
 }
 
 func (s *Service) collectUnifiedInboxItems(ctx context.Context, cid, actorID string, member store.ChannelMemberRecord, actorHandle string, isAdmin bool) ([]InboxItemDto, error) {
@@ -238,7 +254,7 @@ func (s *Service) collectUnifiedInboxItems(ctx context.Context, cid, actorID str
 		return nil, err
 	}
 
-	archivedConvs, archivedSpaces, convSpaces := s.loadSQLiteArchivedAndSpaceMaps(ctx, cid)
+	archivedConvs, archivedSpaces, convSpaces := s.loadArchivedAndSpaceMaps(ctx, cid)
 
 	allowedConvs := make(map[string]protocol.ConversationDto, len(visConvs))
 	allowedConvIDs := make([]string, 0, len(visConvs))
@@ -281,7 +297,10 @@ func (s *Service) collectUnifiedInboxItems(ctx context.Context, cid, actorID str
 	// 2. Mentions & Thread/Direct Replies from readable, non-muted conversations (excluding recalled messages!)
 	if len(allowedConvIDs) > 0 {
 		msgs, err := s.queryRecentMessagesForInbox(ctx, cid, allowedConvIDs, actorID)
-		if err == nil {
+		if err != nil {
+			return nil, err
+		}
+		if len(msgs) > 0 {
 			handleLower := strings.ToLower(strings.TrimSpace(actorHandle))
 			for _, m := range msgs {
 				conv := allowedConvs[m.ConversationID]
@@ -407,16 +426,26 @@ func messageMentionsUser(m protocol.MessageDto, userID, handleLower string) bool
 	return false
 }
 
-func (s *Service) loadSQLiteArchivedAndSpaceMaps(ctx context.Context, cid string) (archivedConvs map[string]bool, archivedSpaces map[string]bool, convSpaces map[string]string) {
+// Both SQL drivers support numbered $1 parameters. Use the same visibility rules for both.
+func (s *Service) inboxDB() *sql.DB {
+	if sq, ok := s.store.(interface{ DB() *sql.DB }); ok {
+		return sq.DB()
+	}
+	if pg, ok := s.store.(interface{ SocialSQLDB() *sql.DB }); ok {
+		return pg.SocialSQLDB()
+	}
+	return nil
+}
+
+func (s *Service) loadArchivedAndSpaceMaps(ctx context.Context, cid string) (archivedConvs map[string]bool, archivedSpaces map[string]bool, convSpaces map[string]string) {
 	archivedConvs = make(map[string]bool)
 	archivedSpaces = make(map[string]bool)
 	convSpaces = make(map[string]string)
-	sq, ok := s.store.(interface{ DB() *sql.DB })
-	if !ok || sq.DB() == nil {
+	db := s.inboxDB()
+	if db == nil {
 		return archivedConvs, archivedSpaces, convSpaces
 	}
-	db := sq.DB()
-	if rows, err := db.QueryContext(ctx, `SELECT id, COALESCE(space_id, ''), COALESCE(archived, 0) FROM conversations WHERE channel_id = ?`, cid); err == nil {
+	if rows, err := db.QueryContext(ctx, `SELECT id, COALESCE(space_id, ''), COALESCE(archived, 0) FROM conversations WHERE channel_id = $1`, cid); err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var id, spID string
@@ -431,7 +460,7 @@ func (s *Service) loadSQLiteArchivedAndSpaceMaps(ctx context.Context, cid string
 			}
 		}
 	}
-	if rows, err := db.QueryContext(ctx, `SELECT id FROM spaces WHERE channel_id = ? AND archived != 0`, cid); err == nil {
+	if rows, err := db.QueryContext(ctx, `SELECT id FROM spaces WHERE channel_id = $1 AND archived != 0`, cid); err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var spID string
@@ -560,44 +589,30 @@ func (s *Service) queryPendingApprovalsForInbox(
 	out := []InboxItemDto{}
 	nowMs := s.clock()
 
-	checkEligible := func(eligibleJSON string) bool {
-		if isAdmin {
-			return true
-		}
-		var ids []string
-		if json.Unmarshal([]byte(eligibleJSON), &ids) == nil {
-			for _, id := range ids {
-				if id == actorID {
-					return true
-				}
-			}
-		}
-		return false
-	}
-
-	if sq, ok := s.store.(interface{ DB() *sql.DB }); ok && sq.DB() != nil {
-		db := sq.DB()
-		// 1. Tool / Execution approval requests
+	if db := s.inboxDB(); db != nil {
+		// Use the same approver ACL as DecideApproval. The card can be a topic reply.
 		if rows, err := db.QueryContext(ctx, `
-			SELECT id, conversation_id, tool_name, risk_level, eligible_approvers_json, created_at
-			FROM approval_requests
-			WHERE channel_id = ? AND status = 'pending'
-			ORDER BY created_at DESC LIMIT 100`, cid); err == nil {
+			SELECT a.id, a.conversation_id, a.tool_name, a.risk_level, a.eligible_approvers_json,
+			       a.created_at, m.id, m.seq
+			FROM approval_requests a
+			JOIN messages m ON m.id = a.card_message_id AND m.channel_id = a.channel_id AND m.conversation_id = a.conversation_id
+			WHERE a.channel_id = $1 AND a.status = 'pending' AND m.recalled_at IS NULL
+			ORDER BY a.created_at DESC, a.id DESC`, cid); err == nil {
 			defer rows.Close()
 			for rows.Next() {
-				var id, convID, toolName, risk, eligJSON string
-				var createdAt int64
-				if rows.Scan(&id, &convID, &toolName, &risk, &eligJSON, &createdAt) != nil {
-					continue
-				}
-				if !checkEligible(eligJSON) {
+				var id, convID, toolName, risk, eligJSON, messageID string
+				var createdAt, seq int64
+				if rows.Scan(&id, &convID, &toolName, &risk, &eligJSON, &createdAt, &messageID, &seq) != nil {
 					continue
 				}
 				conv, ok := allowedConvs[convID]
-				if convID != "" && !ok {
+				var eligible []string
+				if !ok || json.Unmarshal([]byte(eligJSON), &eligible) != nil || !s.eval.CanApproveExecution(actorID, eligible, nil) {
 					continue
 				}
 				out = append(out, InboxItemDto{
+					MessageID:         messageID,
+					MessageSeq:        seq,
 					ItemID:            "approval:" + id,
 					SourceType:        "approval",
 					SourceID:          id,
@@ -618,8 +633,8 @@ func (s *Service) queryPendingApprovalsForInbox(
 		if rows, err := db.QueryContext(ctx, `
 			SELECT approval_id, space_id, conversation_id, file_path, risk_level, summary, created_at
 			FROM office_diff_approvals
-			WHERE channel_id = ? AND decision = 'pending' AND expires_at > ?
-			ORDER BY created_at DESC LIMIT 100`, cid, nowMs); err == nil {
+			WHERE channel_id = $1 AND decision = 'pending' AND expires_at > $2
+			ORDER BY created_at DESC, approval_id DESC`, cid, nowMs); err == nil {
 			defer rows.Close()
 			for rows.Next() {
 				var apID, spID, convID, filePath, risk, summary string
@@ -679,7 +694,7 @@ func (s *Service) queryPendingApprovalsForInbox(
 					if rows.Scan(&gateID, &spID, &convID, &threadID, &gateKind, &title, &summary, &createdAt) != nil {
 						continue
 					}
-					if !spaceSet[spID] || archivedSpaces[spID] {
+					if archivedSpaces[spID] {
 						continue
 					}
 					conv, ok := allowedConvs[convID]
@@ -715,8 +730,8 @@ func (s *Service) queryPendingApprovalsForInbox(
 			if rows, err := db.QueryContext(ctx, `
 				SELECT id, space_id, display_name, handle, note, created_at
 				FROM member_admissions
-				WHERE channel_id = ? AND status = 'pending'
-				ORDER BY created_at DESC LIMIT 50`, cid); err == nil {
+				WHERE channel_id = $1 AND status = 'pending'
+				ORDER BY created_at DESC, id DESC`, cid); err == nil {
 				defer rows.Close()
 				for rows.Next() {
 					var id, spID, dn, handle, note string
@@ -738,134 +753,6 @@ func (s *Service) queryPendingApprovalsForInbox(
 						Title:      "Join request from " + dn + " (@" + handle + ")",
 						Preview:    store.PreviewText(note, 160),
 						CreatedAt:  createdAt,
-					})
-				}
-			}
-		}
-		return out
-	}
-
-	if pg, ok := s.store.(interface{ Pool() *pgxpool.Pool }); ok && pg.Pool() != nil {
-		pool := pg.Pool()
-		if rows, err := pool.Query(ctx, `
-			SELECT id, conversation_id, tool_name, risk_level, eligible_approvers_json, created_at
-			FROM approval_requests
-			WHERE channel_id = $1 AND status = 'pending'
-			ORDER BY created_at DESC LIMIT 100`, cid); err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var id, convID, toolName, risk, eligJSON string
-				var createdAt int64
-				if rows.Scan(&id, &convID, &toolName, &risk, &eligJSON, &createdAt) != nil {
-					continue
-				}
-				if !checkEligible(eligJSON) {
-					continue
-				}
-				conv, ok := allowedConvs[convID]
-				if convID != "" && !ok {
-					continue
-				}
-				out = append(out, InboxItemDto{
-					ItemID:            "approval:" + id,
-					SourceType:        "approval",
-					SourceID:          id,
-					Category:          "approvals",
-					ChannelID:         cid,
-					ConversationID:    convID,
-					ConversationTitle: conv.Title,
-					ApprovalID:        id,
-					Title:             "Approval required: " + toolName,
-					Preview:           "Risk level: " + risk,
-					CreatedAt:         createdAt,
-				})
-			}
-		}
-		if rows, err := pool.Query(ctx, `
-			SELECT approval_id, space_id, conversation_id, file_path, risk_level, summary, created_at
-			FROM office_diff_approvals
-			WHERE channel_id = $1 AND decision = 'pending' AND expires_at > $2
-			ORDER BY created_at DESC LIMIT 100`, cid, nowMs); err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var apID, spID, convID, filePath, risk, summary string
-				var createdAt int64
-				if rows.Scan(&apID, &spID, &convID, &filePath, &risk, &summary, &createdAt) != nil {
-					continue
-				}
-				conv, ok := allowedConvs[convID]
-				if convID != "" && !ok {
-					continue
-				}
-				preview := summary
-				if preview == "" {
-					preview = filePath + " (" + risk + ")"
-				}
-				out = append(out, InboxItemDto{
-					ItemID:            "diff_approval:" + apID,
-					SourceType:        "diff_approval",
-					SourceID:          apID,
-					Category:          "approvals",
-					ChannelID:         cid,
-					SpaceID:           spID,
-					ConversationID:    convID,
-					ConversationTitle: conv.Title,
-					ApprovalID:        apID,
-					Title:             "Diff approval: " + filePath,
-					Preview:           store.PreviewText(preview, 160),
-					CreatedAt:         createdAt,
-				})
-			}
-		}
-		if !isGuest {
-			spaceSet := map[string]bool{cid: true}
-			if spRows, spErr := pool.Query(ctx, `SELECT id FROM spaces WHERE channel_id = $1`, cid); spErr == nil {
-				for spRows.Next() {
-					var sid string
-					if spRows.Scan(&sid) == nil && sid != "" {
-						spaceSet[sid] = true
-					}
-				}
-				spRows.Close()
-			}
-			if rows, err := pool.Query(ctx, `
-				SELECT gate_id, space_id, conversation_id, thread_id, gate_kind, title, summary, created_at
-				FROM office_interaction_gates
-				WHERE decision = 'pending' AND expires_at > $1
-				ORDER BY created_at DESC LIMIT 100`, nowMs); err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var gateID, spID, convID, threadID, gateKind, title, summary string
-					var createdAt int64
-					if rows.Scan(&gateID, &spID, &convID, &threadID, &gateKind, &title, &summary, &createdAt) != nil {
-						continue
-					}
-					if !spaceSet[spID] || archivedSpaces[spID] {
-						continue
-					}
-					conv, ok := allowedConvs[convID]
-					if convID != "" && !ok {
-						continue
-					}
-					preview := summary
-					if preview == "" {
-						preview = gateKind
-					}
-					out = append(out, InboxItemDto{
-						ItemID:            "interaction_gate:" + gateID,
-						SourceType:        "interaction_gate",
-						SourceID:          gateID,
-						Category:          "approvals",
-						ChannelID:         cid,
-						SpaceID:           spID,
-						ConversationID:    convID,
-						ConversationTitle: conv.Title,
-						ThreadID:          threadID,
-						GateKind:          gateKind,
-						ApprovalID:        gateID,
-						Title:             title,
-						Preview:           store.PreviewText(preview, 160),
-						CreatedAt:         createdAt,
 					})
 				}
 			}

@@ -2,12 +2,43 @@ package shared
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 
 	"tinadec.dev/denv/server/internal/perm"
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/work"
 )
+
+func workProjectID(item *protocol.WorkItemDto) string {
+	if item.ProjectID != nil {
+		return *item.ProjectID
+	}
+	return ""
+}
+
+// Reading a comment or mutating a task must never bypass its visibility policy.
+func (s *Server) workItemForAction(w http.ResponseWriter, r *http.Request, cctx ChannelContext, action string) (protocol.WorkItemDto, bool) {
+	item, err := s.workSvc.GetWorkItem(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"))
+	if err != nil {
+		WriteProblemDetails(w, r, err)
+		return protocol.WorkItemDto{}, false
+	}
+	req := perm.PolicyRequest{
+		ResourceKind: "work_item", ResourceID: item.ID, Action: "issue.read",
+		ParentKind: "project", ParentID: workProjectID(&item),
+	}
+	if !s.enforcePolicy(w, r, cctx, req) {
+		return protocol.WorkItemDto{}, false
+	}
+	if action != req.Action {
+		req.Action = action
+		if !s.enforcePolicy(w, r, cctx, req) {
+			return protocol.WorkItemDto{}, false
+		}
+	}
+	return item, true
+}
 
 func registerWorkRoutes(mux *http.ServeMux, s *Server) {
 	mux.HandleFunc("GET /api/v1/work/views/query", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
@@ -47,19 +78,23 @@ func registerWorkRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if len(resp.Items) > 0 {
-			filtered := make([]protocol.WorkItemDto, 0, len(resp.Items))
-			for _, it := range resp.Items {
-				parentID := ""
-				if it.ProjectID != nil {
-					parentID = *it.ProjectID
-				}
-				if s.canAccessResource(r.Context(), cctx.ChannelID, cctx.Principal.UserID, "work_item", it.ID, "issue.read", "project", parentID) {
-					filtered = append(filtered, it)
-				}
-			}
-			resp.Items = filtered
+		var visible map[string]bool
+		if len(resp.Dependencies) > 0 || len(resp.SCMLinks) > 0 {
+			visible = make(map[string]bool, len(resp.Items))
 		}
+		resp.Items = slices.DeleteFunc(resp.Items, func(it protocol.WorkItemDto) bool {
+			allowed := s.canAccessResource(r.Context(), cctx.ChannelID, cctx.Principal.UserID, "work_item", it.ID, "issue.read", "project", workProjectID(&it))
+			if allowed && visible != nil {
+				visible[it.ID] = true
+			}
+			return !allowed
+		})
+		resp.Dependencies = slices.DeleteFunc(resp.Dependencies, func(d protocol.WorkItemDependencyDto) bool {
+			return !visible[d.PredecessorID] || !visible[d.SuccessorID]
+		})
+		resp.SCMLinks = slices.DeleteFunc(resp.SCMLinks, func(link protocol.ScmWorkLinkDto) bool {
+			return !visible[link.WorkItemID]
+		})
 		WriteJSON(w, http.StatusOK, resp)
 	}))
 
@@ -83,28 +118,15 @@ func registerWorkRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("GET /api/v1/work/items/{id}", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
-		dto, err := s.workSvc.GetWorkItem(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"))
-		if err != nil {
-			WriteProblemDetails(w, r, err)
-			return
+		if item, ok := s.workItemForAction(w, r, cctx, "issue.read"); ok {
+			WriteJSON(w, http.StatusOK, item)
 		}
-		parentID := ""
-		if dto.ProjectID != nil {
-			parentID = *dto.ProjectID
-		}
-		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{
-			ResourceKind: "work_item",
-			ResourceID:   dto.ID,
-			Action:       "issue.read",
-			ParentKind:   "project",
-			ParentID:     parentID,
-		}) {
-			return
-		}
-		WriteJSON(w, http.StatusOK, dto)
 	}))
 
 	mux.HandleFunc("GET /api/v1/work/items/{id}/comments", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		if _, ok := s.workItemForAction(w, r, cctx, "issue.read"); !ok {
+			return
+		}
 		items, err := s.workSvc.ListWorkItemComments(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"))
 		if err != nil {
 			WriteProblemDetails(w, r, err)
@@ -120,6 +142,9 @@ func registerWorkRoutes(mux *http.ServeMux, s *Server) {
 		}
 		if err := decodeJSONBody(r, &req, 128<<10); err != nil {
 			WriteProblemDetails(w, r, err)
+			return
+		}
+		if _, ok := s.workItemForAction(w, r, cctx, "issue.comment"); !ok {
 			return
 		}
 		item, err := s.workSvc.AddWorkItemComment(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"), req.ClientMsgID, req.Body)
@@ -141,55 +166,53 @@ func registerWorkRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		existing, getErr := s.workSvc.GetWorkItem(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"))
-		if getErr == nil {
-			projID := ""
-			if existing.ProjectID != nil {
-				projID = *existing.ProjectID
+		existing, ok := s.workItemForAction(w, r, cctx, "issue.write")
+		if !ok {
+			return
+		}
+		projID := workProjectID(&existing)
+		if req.Status != nil && *req.Status != existing.Status {
+			presentFields := []string{}
+			if req.Title != nil || existing.Title != "" {
+				presentFields = append(presentFields, "title")
 			}
-			if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{
-				ResourceKind: "work_item",
-				ResourceID:   existing.ID,
-				Action:       "issue.write",
-				ParentKind:   "project",
-				ParentID:     projID,
-			}) {
+			assignee := existing.AssigneeID
+			if req.AssigneeID != nil {
+				assignee = req.AssigneeID
+			}
+			if assignee != nil && strings.TrimSpace(*assignee) != "" {
+				presentFields = append(presentFields, "assignee_id")
+			}
+			if req.Priority != nil || existing.Priority != "" {
+				presentFields = append(presentFields, "priority")
+			}
+			if req.DueAt != nil || existing.DueAt != nil {
+				presentFields = append(presentFields, "due_at")
+			}
+			dec := s.permSvc.CheckWorkflowTransition(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, string(existing.Status), string(*req.Status), presentFields)
+			if !dec.Allowed {
+				WriteProblem(w, http.StatusForbidden, dec.ReasonCode, dec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": dec})
 				return
 			}
-			if req.Status != nil && *req.Status != existing.Status {
-				presentFields := []string{}
-				if req.Title != nil || existing.Title != "" {
-					presentFields = append(presentFields, "title")
-				}
-				if req.AssigneeID != nil || (existing.AssigneeID != nil && *existing.AssigneeID != "") {
-					presentFields = append(presentFields, "assignee_id")
-				}
-				if req.Priority != nil || existing.Priority != "" {
-					presentFields = append(presentFields, "priority")
-				}
-				tDec := s.permSvc.CheckWorkflowTransition(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, string(existing.Status), string(*req.Status), presentFields)
-				if !tDec.Allowed {
-					WriteProblem(w, http.StatusForbidden, tDec.ReasonCode, tDec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": tDec})
-					return
-				}
+			if dec.RequiresApproval {
+				WriteProblem(w, http.StatusForbidden, "workflow_approval_required", "This transition requires approval.", GetRequestID(r.Context()), map[string]any{"decision": dec})
+				return
 			}
-			if req.Priority != nil {
-				if fDec := s.permSvc.CheckFieldEditAllowed(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, "priority"); !fDec.Allowed {
-					WriteProblem(w, http.StatusForbidden, fDec.ReasonCode, fDec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": fDec})
-					return
-				}
+		}
+		for _, field := range []struct {
+			name   string
+			edited bool
+		}{
+			{"priority", req.Priority != nil},
+			{"assignee_id", req.AssigneeID != nil || req.AssigneeKind != nil},
+			{"due_at", req.DueAt != nil},
+		} {
+			if !field.edited {
+				continue
 			}
-			if req.AssigneeID != nil {
-				if fDec := s.permSvc.CheckFieldEditAllowed(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, "assignee_id"); !fDec.Allowed {
-					WriteProblem(w, http.StatusForbidden, fDec.ReasonCode, fDec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": fDec})
-					return
-				}
-			}
-			if req.DueAt != nil {
-				if fDec := s.permSvc.CheckFieldEditAllowed(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, "due_at"); !fDec.Allowed {
-					WriteProblem(w, http.StatusForbidden, fDec.ReasonCode, fDec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": fDec})
-					return
-				}
+			if dec := s.permSvc.CheckFieldEditAllowed(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, field.name); !dec.Allowed {
+				WriteProblem(w, http.StatusForbidden, dec.ReasonCode, dec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": dec})
+				return
 			}
 		}
 		dto, err := s.workSvc.PatchWorkItem(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"), req)

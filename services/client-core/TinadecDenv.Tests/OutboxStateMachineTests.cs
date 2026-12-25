@@ -51,6 +51,16 @@ public sealed class OutboxStateMachineTests
             MessageId = "msg_stale_request", ConversationId = "cnv_1", Seq = 1, CreatedAt = 2_001,
         }, 2_001));
 
+        // A response for another conversation must not complete this outbox entry.
+        Assert.Null(outbox.OnAckSuccess(replays[0].Entry.LastRequestId, new ImSendAckPayload
+        {
+            MessageId = "msg_wrong_conversation",
+            ConversationId = "cnv_other",
+            Seq = 10,
+            CreatedAt = 2_050,
+        }, nowMs: 2_050));
+        Assert.Equal(OutboxState.Sending, outbox.GetByLocalId(replays[0].Entry.LocalId)!.State);
+
         // Server returns deduplicated ACK
         var sent = outbox.OnAckSuccess(replays[0].Entry.LastRequestId, new ImSendAckPayload
         {

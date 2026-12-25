@@ -997,6 +997,23 @@ func TestChannelIM_InvitesConversationsMessagesSearchAttachments(t *testing.T) {
 	if err != nil || len(ownerThread.Replies) != 1 || len(ownerThread.LinkedWorkItems) != 1 {
 		t.Fatalf("owner thread mismatch: %+v err=%v", ownerThread, err)
 	}
+	page, err := svc.ListMessagesAroundSeq(ctx, chID, "usr_owner", "cnv_general", m1.Seq, 10)
+	if err != nil || len(page.Items) == 0 {
+		t.Fatalf("load reaction context: %+v, %v", page, err)
+	}
+	for _, root := range []protocol.MessageDto{ownerThread.RootMessage, page.Items[0]} {
+		var reactions map[string][]string
+		if json.Unmarshal(root.PayloadJSON["reactions"], &reactions) != nil || len(reactions) != 1 || len(reactions["👍"]) != 1 || reactions["👍"][0] != "usr_owner" {
+			t.Fatalf("persisted reaction missing from %s: %s", root.ID, root.PayloadJSON["reactions"])
+		}
+	}
+	if _, err := svc.ToggleReaction(ctx, chID, "usr_owner", m1.ID, "👍"); err != nil {
+		t.Fatal(err)
+	}
+	page, err = svc.ListMessages(ctx, chID, "usr_owner", "cnv_general", nil, nil, 10)
+	if err != nil || len(page.Items) == 0 || page.Items[0].PayloadJSON["reactions"] != nil {
+		t.Fatalf("last reaction was not removed: %+v, %v", page, err)
+	}
 	guestThread, err := svc.GetThread(ctx, chID, "usr_g1", "cnv_general", m1.ID, nil, 50)
 	if err != nil || len(guestThread.Replies) != 1 || len(guestThread.LinkedWorkItems) != 0 {
 		t.Fatalf("guest thread must filter unwhitelisted linked work items, got %+v err=%v", guestThread, err)

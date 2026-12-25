@@ -19,9 +19,24 @@ type DispatchEvidence struct {
 	CIStatus     string `json:"ci_status,omitempty"`
 }
 
+// Persist the initiating identity and the actual instruction, never the task
+// author's credentials. Empty actor means an automatic or pre-migration job.
+type dispatchInput struct {
+	actorID, conversationID, companionID, title, prompt string
+}
+
+const dispatchSelect = `SELECT dispatch_id, channel_id, project_id, work_item_id, thread_id, node_id, mode_slug, squad_id,
+	worktree_path, git_branch, pr_url, ci_status, status, attempts, max_attempts,
+	lease_owner, lease_expires_at, last_error, evidence_json, created_at, updated_at,
+	actor_user_id, conversation_id, actor_companion_id, title, prompt_md, run_id, revision
+	FROM work_dispatch_queue WHERE `
+
 // DispatchRecord represents one item in the explicit Project Dispatch Queue lifecycle:
 // queued -> claimed -> worktree_ready -> running -> in_review -> done | blocked | failed.
 type DispatchRecord struct {
+	input          dispatchInput
+	runID          string
+	revision       int64
 	DispatchID     string                           `json:"dispatch_id"`
 	ChannelID      string                           `json:"channel_id"`
 	ProjectID      string                           `json:"project_id"`
@@ -119,10 +134,22 @@ func (s *Service) EnqueueDispatch(ctx context.Context, channelID, actorID string
 	if err != nil {
 		return DispatchRecord{}, err
 	}
-	return s.enqueueDispatchInternal(ctx, cid, req)
+	return s.enqueueDispatchInternal(ctx, cid, req, dispatchInput{actorID: actorID})
 }
 
-func (s *Service) enqueueDispatchInternal(ctx context.Context, channelID string, req EnqueueDispatchRequest) (DispatchRecord, error) {
+func (s *Service) enqueueDispatchInternal(ctx context.Context, channelID string, req EnqueueDispatchRequest, input dispatchInput) (DispatchRecord, error) {
+	rec, err := s.prepareDispatch(ctx, channelID, req, input)
+	if err != nil {
+		return DispatchRecord{}, err
+	}
+	h := s.projectDB()
+	if err := h.insertDispatch(ctx, h.db, rec); err != nil {
+		return DispatchRecord{}, err
+	}
+	return rec, nil
+}
+
+func (s *Service) prepareDispatch(ctx context.Context, channelID string, req EnqueueDispatchRequest, input dispatchInput) (DispatchRecord, error) {
 	if err := s.EnsureProjectSchema(ctx); err != nil {
 		return DispatchRecord{}, err
 	}
@@ -131,7 +158,9 @@ func (s *Service) enqueueDispatchInternal(ctx context.Context, channelID string,
 		return DispatchRecord{}, err
 	}
 	modeSlug := strings.TrimSpace(req.ModeSlug)
-	if modeSlug == "" {
+	// An unspecified mode on a follow-up inherits the thread's executor,
+	// including its external CLI or pinned mode version.
+	if modeSlug == "" && strings.TrimSpace(req.ThreadID) == "" {
 		modeSlug = proj.DefaultModeSlug
 		if modeSlug == "" {
 			modeSlug = "team"
@@ -147,6 +176,7 @@ func (s *Service) enqueueDispatchInternal(ctx context.Context, channelID string,
 	}
 	nowMs := s.clock()
 	rec := DispatchRecord{
+		input:       input,
 		DispatchID:  protocol.NewID("dsp_"),
 		ChannelID:   channelID,
 		ProjectID:   proj.ID,
@@ -161,20 +191,21 @@ func (s *Service) enqueueDispatchInternal(ctx context.Context, channelID string,
 		CreatedAt:   nowMs,
 		UpdatedAt:   nowMs,
 	}
-	h := s.projectDB()
-	_, err = h.db.ExecContext(ctx, h.q(`
+	return rec, nil
+}
+
+func (h *workDBHandle) insertDispatch(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, rec DispatchRecord) error {
+	_, err := db.ExecContext(ctx, h.q(`
 		INSERT INTO work_dispatch_queue (
 			dispatch_id, channel_id, project_id, work_item_id, thread_id, node_id, mode_slug, squad_id,
-			worktree_path, git_branch, pr_url, ci_status, status, attempts, max_attempts,
-			lease_owner, lease_expires_at, last_error, evidence_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', ?, 0, ?, '', 0, '', '{}', ?, ?)`),
+			status, max_attempts, created_at, updated_at, actor_user_id, conversation_id, actor_companion_id, title, prompt_md, git_branch
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		rec.DispatchID, rec.ChannelID, rec.ProjectID, rec.WorkItemID, rec.ThreadID, rec.NodeID, rec.ModeSlug, rec.SquadID,
-		string(rec.Status), rec.MaxAttempts, rec.CreatedAt, rec.UpdatedAt,
-	)
-	if err != nil {
-		return DispatchRecord{}, err
-	}
-	return rec, nil
+		string(rec.Status), rec.MaxAttempts, rec.CreatedAt, rec.UpdatedAt, rec.input.actorID, rec.input.conversationID,
+		rec.input.companionID, rec.input.title, rec.input.prompt, rec.GitBranch)
+	return err
 }
 
 func (s *Service) GetDispatch(ctx context.Context, channelID, dispatchID string) (DispatchRecord, error) {
@@ -185,11 +216,7 @@ func (s *Service) GetDispatch(ctx context.Context, channelID, dispatchID string)
 	if h == nil {
 		return DispatchRecord{}, ErrNotFound
 	}
-	row := h.db.QueryRowContext(ctx, h.q(`
-		SELECT dispatch_id, channel_id, project_id, work_item_id, thread_id, node_id, mode_slug, squad_id,
-		       worktree_path, git_branch, pr_url, ci_status, status, attempts, max_attempts,
-		       lease_owner, lease_expires_at, last_error, evidence_json, created_at, updated_at
-		FROM work_dispatch_queue WHERE channel_id = ? AND dispatch_id = ?`),
+	row := h.db.QueryRowContext(ctx, h.q(dispatchSelect+`channel_id = ? AND dispatch_id = ?`),
 		channelID, strings.TrimSpace(dispatchID),
 	)
 	rec, err := scanDispatchRecord(row)
@@ -227,10 +254,7 @@ func (s *Service) listDispatchesRaw(ctx context.Context, channelID, projectID st
 		conds = append(conds, "status = ?")
 		args = append(args, string(*statusFilter))
 	}
-	q := `SELECT dispatch_id, channel_id, project_id, work_item_id, thread_id, node_id, mode_slug, squad_id,
-		       worktree_path, git_branch, pr_url, ci_status, status, attempts, max_attempts,
-		       lease_owner, lease_expires_at, last_error, evidence_json, created_at, updated_at
-		FROM work_dispatch_queue WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY updated_at DESC, created_at DESC`
+	q := dispatchSelect + strings.Join(conds, " AND ") + ` ORDER BY updated_at DESC, created_at DESC`
 	rows, err := h.db.QueryContext(ctx, h.q(q), args...)
 	if err != nil {
 		return nil, err
@@ -258,7 +282,14 @@ func (s *Service) TransitionDispatch(ctx context.Context, channelID, dispatchID 
 	if err != nil {
 		return DispatchRecord{}, err
 	}
-	if !IsValidDispatchTransition(cur.Status, req.TargetStatus) {
+	return s.transitionDispatch(ctx, cur, req)
+}
+
+// Apply the transition to the snapshot the caller actually selected. Concurrent
+// pumps, sweeps and node callbacks cannot overwrite another attempt.
+func (s *Service) transitionDispatch(ctx context.Context, cur DispatchRecord, req TransitionDispatchRequest) (DispatchRecord, error) {
+	channelID := cur.ChannelID
+	if !IsValidDispatchTransition(cur.Status, req.TargetStatus) || (req.TargetStatus == protocol.DispatchLifecycleStatusClaimed && cur.Status != protocol.DispatchLifecycleStatusQueued) {
 		return DispatchRecord{}, ErrConflict
 	}
 
@@ -315,21 +346,33 @@ func (s *Service) TransitionDispatch(ctx context.Context, channelID, dispatchID 
 	}
 	cur.Status = req.TargetStatus
 	cur.UpdatedAt = nowMs
+	switch cur.Status {
+	case protocol.DispatchLifecycleStatusClaimed, protocol.DispatchLifecycleStatusWorktreeReady, protocol.DispatchLifecycleStatusRunning:
+	default:
+		cur.LeaseOwner, cur.LeaseExpiresAt, cur.runID = "", 0, ""
+	}
 
 	evBytes, _ := json.Marshal(cur.Evidence)
 	h := s.projectDB()
-	_, err = h.db.ExecContext(ctx, h.q(`
+	result, err := h.db.ExecContext(ctx, h.q(`
 		UPDATE work_dispatch_queue
 		SET thread_id = ?, node_id = ?, worktree_path = ?, git_branch = ?, pr_url = ?, ci_status = ?,
-		    status = ?, attempts = ?, lease_owner = ?, lease_expires_at = ?, last_error = ?, evidence_json = ?, updated_at = ?
-		WHERE channel_id = ? AND dispatch_id = ?`),
+		    status = ?, attempts = ?, lease_owner = ?, lease_expires_at = ?, last_error = ?, evidence_json = ?, updated_at = ?,
+		    actor_user_id = ?, run_id = ?, revision = revision + 1
+		WHERE channel_id = ? AND dispatch_id = ? AND revision = ?`),
 		cur.ThreadID, cur.NodeID, cur.WorktreePath, cur.GitBranch, cur.PRURL, cur.CIStatus,
 		string(cur.Status), cur.Attempts, cur.LeaseOwner, cur.LeaseExpiresAt, cur.LastError, string(evBytes), cur.UpdatedAt,
-		channelID, cur.DispatchID,
+		cur.input.actorID, cur.runID, channelID, cur.DispatchID, cur.revision,
 	)
 	if err != nil {
 		return DispatchRecord{}, err
 	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return DispatchRecord{}, err
+	} else if changed == 0 {
+		return DispatchRecord{}, ErrConflict
+	}
+	cur.revision++
 
 	// Sync structured delivery fields back onto the linked WorkItem.
 	if cur.WorkItemID != "" {
@@ -373,9 +416,15 @@ func (s *Service) RetryDispatch(ctx context.Context, channelID, actorID, dispatc
 	if err != nil {
 		return DispatchRecord{}, err
 	}
-	return s.TransitionDispatch(ctx, cid, dispatchID, TransitionDispatchRequest{
-		TargetStatus: protocol.DispatchLifecycleStatusQueued,
-	})
+	rec, err := s.GetDispatch(ctx, cid, dispatchID)
+	if err != nil {
+		return DispatchRecord{}, err
+	}
+	if rec.Status != protocol.DispatchLifecycleStatusBlocked && rec.Status != protocol.DispatchLifecycleStatusFailed {
+		return DispatchRecord{}, ErrConflict
+	}
+	rec.input.actorID = actorID
+	return s.transitionDispatch(ctx, rec, TransitionDispatchRequest{TargetStatus: protocol.DispatchLifecycleStatusQueued})
 }
 
 // SweepExpiredDispatches checks claimed/worktree_ready/running items whose lease expired:
@@ -389,12 +438,8 @@ func (s *Service) SweepExpiredDispatches(ctx context.Context, channelID string) 
 		return nil, nil
 	}
 	nowMs := s.clock()
-	rows, err := h.db.QueryContext(ctx, h.q(`
-		SELECT dispatch_id, channel_id, project_id, work_item_id, thread_id, node_id, mode_slug, squad_id,
-		       worktree_path, git_branch, pr_url, ci_status, status, attempts, max_attempts,
-		       lease_owner, lease_expires_at, last_error, evidence_json, created_at, updated_at
-		FROM work_dispatch_queue
-		WHERE channel_id = ? AND status IN ('claimed', 'worktree_ready', 'running') AND lease_expires_at > 0 AND lease_expires_at <= ?`),
+	rows, err := h.db.QueryContext(ctx, h.q(dispatchSelect+`
+		channel_id = ? AND status IN ('claimed', 'worktree_ready', 'running') AND lease_expires_at > 0 AND lease_expires_at <= ?`),
 		channelID, nowMs,
 	)
 	if err != nil {
@@ -402,34 +447,56 @@ func (s *Service) SweepExpiredDispatches(ctx context.Context, channelID string) 
 	}
 	var expired []DispatchRecord
 	for rows.Next() {
-		if rec, err := scanDispatchRecord(rows); err == nil {
-			expired = append(expired, rec)
+		rec, err := scanDispatchRecord(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
 		}
+		expired = append(expired, rec)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
+	dispatcher := s.getNodeSessionDispatcher()
 	var transitioned []DispatchRecord
 	for _, rec := range expired {
+		if rec.runID != "" && dispatcher != nil && dispatcher.IsWorkSessionActive(rec.runID) {
+			// A long generation or an open gate is not an abandoned lease.
+			_, err := h.db.ExecContext(ctx, h.q(`UPDATE work_dispatch_queue SET lease_expires_at = ?
+				WHERE channel_id = ? AND dispatch_id = ? AND revision = ? AND run_id = ?`),
+				nowMs+DefaultLeaseDurationMs, channelID, rec.DispatchID, rec.revision, rec.runID)
+			if err != nil {
+				return transitioned, err
+			}
+			continue
+		}
 		nextStatus := protocol.DispatchLifecycleStatusBlocked
 		errMsg := "node lease expired after max attempts"
 		if rec.Attempts < rec.MaxAttempts {
 			nextStatus = protocol.DispatchLifecycleStatusQueued
 			errMsg = "node lease expired; requeued automatically"
 		}
-		_, err := h.db.ExecContext(ctx, h.q(`
+		result, err := h.db.ExecContext(ctx, h.q(`
 			UPDATE work_dispatch_queue
-			SET status = ?, lease_owner = '', lease_expires_at = 0, last_error = ?, updated_at = ?
-			WHERE channel_id = ? AND dispatch_id = ?`),
-			string(nextStatus), errMsg, nowMs, channelID, rec.DispatchID,
-		)
-		if err == nil {
-			rec.Status = nextStatus
-			rec.LeaseOwner = ""
-			rec.LeaseExpiresAt = 0
-			rec.LastError = errMsg
-			rec.UpdatedAt = nowMs
-			transitioned = append(transitioned, rec)
+			SET status = ?, lease_owner = '', lease_expires_at = 0, run_id = '', last_error = ?, updated_at = ?, revision = revision + 1
+			WHERE channel_id = ? AND dispatch_id = ? AND revision = ? AND lease_expires_at = ?`),
+			string(nextStatus), errMsg, nowMs, channelID, rec.DispatchID, rec.revision, rec.LeaseExpiresAt)
+		if err != nil {
+			return transitioned, err
 		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return transitioned, err
+		}
+		if changed == 0 {
+			continue
+		}
+		rec.Status, rec.LeaseOwner, rec.LeaseExpiresAt, rec.runID = nextStatus, "", 0, ""
+		rec.LastError, rec.UpdatedAt = errMsg, nowMs
+		rec.revision++
+		transitioned = append(transitioned, rec)
 	}
 	return transitioned, nil
 }
@@ -442,6 +509,7 @@ func scanDispatchRecord(sc sqlRowScanner) (DispatchRecord, error) {
 		&r.ModeSlug, &r.SquadID, &r.WorktreePath, &r.GitBranch, &r.PRURL, &r.CIStatus,
 		&st, &r.Attempts, &r.MaxAttempts, &r.LeaseOwner, &r.LeaseExpiresAt, &r.LastError,
 		&evJSON, &r.CreatedAt, &r.UpdatedAt,
+		&r.input.actorID, &r.input.conversationID, &r.input.companionID, &r.input.title, &r.input.prompt, &r.runID, &r.revision,
 	)
 	if err != nil {
 		return DispatchRecord{}, err

@@ -99,6 +99,7 @@ type IMStore interface {
 	UpdateMessagePayload(ctx context.Context, channelID, msgID string, payloadJSON map[string]json.RawMessage) (protocol.MessageDto, error)
 	RecallMessage(ctx context.Context, channelID, msgID string, recalledAt int64) (protocol.MessageDto, error)
 	ToggleMessageReaction(ctx context.Context, channelID, messageID, userID, emoji string, now int64) (protocol.ReactionToggleDto, error)
+	ListMessageReactions(ctx context.Context, channelID string, messageIDs []string) (MessageReactions, error)
 	UpdateReadAck(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID string, readSeq int64) error
 	SetConversationNotificationPref(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID, pref string, now int64) error
 	GetConversationNotificationPref(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID string) (string, error)

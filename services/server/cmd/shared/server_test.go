@@ -24,6 +24,7 @@ import (
 	"tinadec.dev/denv/server/cmd/shared"
 	"tinadec.dev/denv/server/internal/auth"
 	"tinadec.dev/denv/server/internal/gateway"
+	"tinadec.dev/denv/server/internal/im"
 	"tinadec.dev/denv/server/internal/license"
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/store/sqlitestore"
@@ -601,6 +602,27 @@ func TestSelfhostEndToEndRouterWSWebUIAndM3Hooks(t *testing.T) {
 	_ = protocol.DecodeEnvelopeData(aprAckEnv, &aprOut)
 	if aprOut.ApprovalID == nil || *aprOut.ApprovalID == "" {
 		t.Fatalf("expected ApprovalID in ACK: %+v", aprOut)
+	}
+
+	// The inbox must point to the actual approval card, not simply its conversation.
+	status, body, _ = doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/inbox?filter=approvals", ownerTok, nil, nil)
+	var pendingApprovals im.InboxResponse
+	if status != http.StatusOK || json.Unmarshal(body, &pendingApprovals) != nil {
+		t.Fatalf("list pending approvals: %d %s", status, body)
+	}
+	foundApproval := false
+	for _, item := range pendingApprovals.Items {
+		if item.SourceType != "approval" || item.SourceID != *aprOut.ApprovalID {
+			continue
+		}
+		if aprOut.CardMessageID == nil || item.MessageID != *aprOut.CardMessageID ||
+			item.MessageSeq <= 0 || item.ConversationID != assignPayload.ConversationID {
+			t.Fatalf("approval does not point to its card: %+v", item)
+		}
+		foundApproval = true
+	}
+	if !foundApproval {
+		t.Fatalf("pending approval missing from inbox: %s", body)
 	}
 
 	// REST POST /api/v1/exec/approvals/{id}/decision without idempotency_key synthesizes idem_*

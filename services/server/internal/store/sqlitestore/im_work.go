@@ -611,11 +611,15 @@ func (s *SQLiteStore) RecallMessage(ctx context.Context, channelID, msgID string
 	return s.GetMessageByID(ctx, channelID, msgID)
 }
 
+func (s *SQLiteStore) ListMessageReactions(ctx context.Context, channelID string, ids []string) (store.MessageReactions, error) {
+	return store.ListMessageReactions(ctx, s.db, channelID, ids)
+}
+
 func (s *SQLiteStore) ToggleMessageReaction(ctx context.Context, channelID, messageID, userID, emoji string, now int64) (protocol.ReactionToggleDto, error) {
 	var out protocol.ReactionToggleDto
 	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
 		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE channel_id = ? AND id = ?`, channelID, messageID).Scan(&exists); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE channel_id = ? AND id = ? AND recalled_at IS NULL`, channelID, messageID).Scan(&exists); err != nil {
 			return mapSQLiteErr(err)
 		}
 		if exists == 0 {
@@ -837,16 +841,24 @@ func (s *SQLiteStore) GetThread(ctx context.Context, channelID, convID, rootMsgI
 		replies = replies[:limit]
 	}
 
-	// Linked work items
+	// Include tasks created from replies, even outside the requested page.
 	workRows, err := s.db.QueryContext(ctx, `
+		WITH thread_ids(id) AS (
+			SELECT ?3 UNION ALL SELECT id FROM messages
+			WHERE channel_id = ?1 AND conversation_id = ?2 AND thread_root_id = ?3
+		)
 		SELECT id, channel_id, number, title, description_md, status, priority,
 		       assignee_kind, assignee_id, reviewer_user_id, milestone_id,
 		       start_at, due_at, progress_pct, board_order,
 		       source_conversation_id, source_message_id, source_message_ids_json,
 		       labels_json, created_by, created_at, updated_at
 		FROM work_items
-		WHERE channel_id = ? AND source_conversation_id = ?
-		ORDER BY created_at ASC`, channelID, convID)
+		WHERE channel_id = ?1 AND source_conversation_id = ?2 AND (
+			source_message_id IN (SELECT id FROM thread_ids) OR EXISTS (
+				SELECT 1 FROM json_each(source_message_ids_json) WHERE value IN (SELECT id FROM thread_ids)
+			)
+		)
+		ORDER BY created_at ASC`, channelID, convID, rootMsgID)
 	if err != nil {
 		return protocol.ThreadResponse{}, mapSQLiteErr(err)
 	}
@@ -858,18 +870,7 @@ func (s *SQLiteStore) GetThread(ctx context.Context, channelID, convID, rootMsgI
 		if err != nil {
 			return protocol.ThreadResponse{}, err
 		}
-		matched := w.SourceMessageID != nil && *w.SourceMessageID == rootMsgID
-		if !matched {
-			for _, id := range w.SourceMessageIDs {
-				if id == rootMsgID {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched {
-			linked = append(linked, w.ToDto())
-		}
+		linked = append(linked, w.ToDto())
 	}
 	if err := workRows.Err(); err != nil {
 		return protocol.ThreadResponse{}, err

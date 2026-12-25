@@ -622,9 +622,11 @@ func (s *Store) ListWorkThreadsBySpace(ctx context.Context, spaceIDs []string, i
 	return out, rows.Err()
 }
 
-func (s *Store) beginWorkThreadRun(ctx context.Context, threadID string, nowMs int64) error {
-	res, err := s.db.ExecContext(ctx, s.q(`UPDATE office_bridge_work_threads SET status = 'running', updated_at = ?
-		WHERE thread_id = ? AND status NOT IN ('running', 'awaiting_gate')`), nowMs, threadID)
+func (s *Store) beginWorkThreadRun(ctx context.Context, rec WorkThreadRecord, previousUpdate int64) error {
+	res, err := s.db.ExecContext(ctx, s.q(`UPDATE office_bridge_work_threads
+		SET status = 'running', updated_at = ?, executor_kind = ?, mode_version_id = ?, mode_slug = ?, external_agent_id = ?, actor_companion_id = ?
+		WHERE thread_id = ? AND updated_at = ? AND archived = 0 AND status NOT IN ('running', 'awaiting_gate')`),
+		rec.UpdatedAt, rec.ExecutorKind, rec.ModeVersionID, rec.ModeSlug, rec.ExternalAgentID, rec.ActorCompanionID, rec.ThreadID, previousUpdate)
 	if err != nil {
 		return err
 	}

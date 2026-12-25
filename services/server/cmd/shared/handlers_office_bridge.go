@@ -1055,19 +1055,19 @@ type officeNodeDispatcherAdapter struct {
 	ob *officebridge.Service
 }
 
+func (a officeNodeDispatcherAdapter) IsWorkSessionActive(id string) bool {
+	return a.ob.IsWorkSessionActive(id)
+}
+
 func (a officeNodeDispatcherAdapter) DispatchWorkSession(ctx context.Context, req work.NodeDispatchRequest) (work.NodeDispatchResult, error) {
 	if a.ob == nil {
 		return work.NodeDispatchResult{}, fmt.Errorf("officebridge unavailable")
 	}
-	execKind := req.ExecutorKind
-	if !execKind.Valid() {
-		execKind = protocol.SessionExecutorKindTinadecMode
-	}
 	createReq := protocol.CreateWorkThreadRequest{
-		NodeID:       req.NodeID,
-		ProjectID:    req.ProjectID,
-		ExecutorKind: &execKind,
-		Text:         req.PromptMD,
+		NodeID: req.NodeID, ProjectID: req.ProjectID, Text: req.PromptMD,
+	}
+	if req.ExecutorKind != "" {
+		createReq.ExecutorKind = &req.ExecutorKind
 	}
 	if strings.TrimSpace(req.Title) != "" {
 		t := strings.TrimSpace(req.Title)
@@ -1085,7 +1085,7 @@ func (a officeNodeDispatcherAdapter) DispatchWorkSession(ctx context.Context, re
 		c := strings.TrimSpace(req.ActorCompanionID)
 		createReq.ActorCompanionID = &c
 	}
-	res, err := a.ob.DispatchWorkThreadSession(ctx, req.ChannelID, req.ConversationID, req.ActorUserID, req.ThreadID, createReq)
+	res, err := a.ob.DispatchWorkThreadSession(ctx, req.ChannelID, req.ConversationID, req.ActorUserID, req.ThreadID, createReq, req.BeforeSend)
 	if err != nil {
 		return work.NodeDispatchResult{}, err
 	}
