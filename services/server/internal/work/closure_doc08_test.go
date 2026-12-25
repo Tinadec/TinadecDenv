@@ -23,10 +23,10 @@ type recordingNodeDispatcher struct {
 	onSend   func(work.NodeDispatchRequest, string, string)
 }
 
-func (r *recordingNodeDispatcher) IsWorkSessionActive(id string) bool {
+func (r *recordingNodeDispatcher) IsWorkSessionActive(_ context.Context, threadID, id string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return id != "" && id == r.activeID
+	return r.activeID != "" && (id == "" || id == r.activeID), nil
 }
 
 func (r *recordingNodeDispatcher) DispatchWorkSession(_ context.Context, req work.NodeDispatchRequest) (work.NodeDispatchResult, error) {
@@ -342,6 +342,46 @@ func (n competingNodes) ListRuntimeNodes(ctx context.Context, _, _ string) ([]wo
 		return nil, ctx.Err()
 	case <-n.start:
 		return n.nodes, nil
+	}
+}
+
+func TestDispatchExpiredRunRespectsRetryLimitAndNewRun(t *testing.T) {
+	ctx := context.Background()
+	_, _, svc, _, _, clock, cid := setupWorkFixture(t)
+	const owner = "usr_owner"
+	proj, err := svc.CreateProject(ctx, cid, owner, protocol.CreateProjectRequest{SpaceID: cid, Slug: "recovery", Name: "Recovery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &recordingNodeDispatcher{}
+	svc.SetNodeSessionDispatcher(d)
+	svc.SetRuntimeNodeSource(multiNodeRuntime{nodes: []work.RuntimeNodeSummary{{NodeID: "node", Online: true}}})
+	rec, err := svc.EnqueueDispatch(ctx, cid, owner, work.EnqueueDispatchRequest{ProjectID: proj.ID, MaxAttempts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := svc.PumpDispatchQueue(ctx, cid)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("initial dispatch: %+v %v", first, err)
+	}
+	d.activeID = ""
+	clock.Add(work.DefaultLeaseDurationMs)
+	expired, err := svc.SweepExpiredDispatches(ctx, cid)
+	if err != nil || len(expired) != 1 || expired[0].Status != protocol.DispatchLifecycleStatusBlocked {
+		t.Fatalf("exhausted job not blocked: %+v %v", expired, err)
+	}
+	if _, err := svc.RetryDispatch(ctx, cid, owner, rec.DispatchID); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := svc.PumpDispatchQueue(ctx, cid)
+	if err != nil || len(retry) != 1 || retry[0].ThreadID != first[0].ThreadID || retry[0].Attempts != 2 {
+		t.Fatalf("manual retry: %+v %v", retry, err)
+	}
+	svc.OnNodeSessionComplete(ctx, cid, first[0].ThreadID, d.runs[0], "obsolete", nil)
+	svc.OnNodeSessionFailed(ctx, cid, first[0].ThreadID, d.runs[0], "obsolete")
+	got, err := svc.GetDispatch(ctx, cid, rec.DispatchID)
+	if err != nil || got.Status != protocol.DispatchLifecycleStatusRunning || got.Evidence.Summary != "" {
+		t.Fatalf("old run ended the retry: %+v %v", got, err)
 	}
 }
 

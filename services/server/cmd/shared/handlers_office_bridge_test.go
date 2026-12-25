@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/store"
 	"tinadec.dev/denv/server/internal/store/sqlitestore"
+	"tinadec.dev/denv/server/internal/work"
 )
 
 type unsupportedDummyStore struct{ store.Store }
@@ -210,6 +212,125 @@ func newSelfhostOfficeBridgeTestEnv(t *testing.T) (*httptest.Server, *Server, st
 		t.Fatalf("decode setup/init: %v", err)
 	}
 	return ts, srv, initResp.AccessToken, initResp.Channel.ID, st
+}
+
+func TestOfficeBridgeDispatchRestartRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_, _, _, cid, db := newSelfhostOfficeBridgeTestEnv(t)
+	channel, err := db.GetChannel(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conv string
+	if err := db.DB().QueryRowContext(ctx, `SELECT id FROM conversations WHERE channel_id = ? LIMIT 1`, cid).Scan(&conv); err != nil {
+		t.Fatal(err)
+	}
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixMilli())
+	instance := func() (*work.Service, *officebridge.Service) {
+		t.Helper()
+		st, err := officebridge.NewStoreFromDB(ctx, db.DB())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ob, err := officebridge.NewService(officebridge.Config{Store: st, Clock: clock.Load})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ob.Close() })
+		w, err := work.NewService(work.ServiceConfig{Store: db, Clock: clock.Load, RuntimeNodes: officeRuntimeAdapter{ob: ob}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.SetNodeSessionDispatcher(officeNodeDispatcherAdapter{ob: ob})
+		ob.SetWorkSessionHooks(officebridge.WorkSessionHooks{OnSessionFailed: w.OnNodeSessionFailed})
+		return w, ob
+	}
+	first, owner := instance()
+	pair, err := owner.PairAuthorizedNode(ctx, cid, channel.OwnerUserID, officebridge.PairNodeRequest{NodeName: "restart"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connect := func(ob *officebridge.Service) *websocket.Conn {
+		t.Helper()
+		ts := httptest.NewServer(http.HandlerFunc(ob.ServeNodeWS))
+		t.Cleanup(ts.Close)
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"?node_id="+pair.NodeID, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + pair.NodeToken}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ws.Close(websocket.StatusNormalClosure, "done") })
+		if _, _, err := ws.Read(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return ws
+	}
+	readRun := func(ws *websocket.Conn) protocol.SessionDispatchPayload {
+		t.Helper()
+		_, raw, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env officebridge.WireEnvelope
+		var run protocol.SessionDispatchPayload
+		if json.Unmarshal(raw, &env) != nil || env.Type != officebridge.FrameTypeSessionDispatch || json.Unmarshal(env.Payload, &run) != nil || run.DispatchID == "" {
+			t.Fatalf("expected session.dispatch, got %s", raw)
+		}
+		return run
+	}
+	ws := connect(owner)
+	p, err := first.CreateProject(ctx, cid, channel.OwnerUserID, protocol.CreateProjectRequest{SpaceID: cid, Slug: "restart", Name: "Restart"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := first.BootstrapProjectRepoWiki(ctx, cid, channel.OwnerUserID, p.ID, protocol.BootstrapRepoWikiRequest{ConversationID: &conv})
+	if err != nil || !job.DispatchedLive {
+		t.Fatalf("initial dispatch: %+v %v", job, err)
+	}
+	old := readRun(ws)
+	restarted, peer := instance()
+	clock.Add(work.DefaultLeaseDurationMs)
+	if live, err := owner.IsWorkSessionActive(ctx, old.ThreadID, old.DispatchID); err != nil || !live {
+		t.Fatalf("owner did not renew: %v %v", live, err)
+	}
+	if changed, err := restarted.SweepExpiredDispatches(ctx, cid); err != nil || len(changed) != 0 {
+		t.Fatalf("peer stole live lease: %+v %v", changed, err)
+	}
+	// Stop advancing the old owner. Its late shutdown must not affect the retry.
+	clock.Add(work.DefaultLeaseDurationMs + 1)
+	restarted.RunSchedulerTick(ctx)
+	queued, err := restarted.GetDispatch(ctx, cid, job.DispatchID)
+	if err != nil || queued.Status != protocol.DispatchLifecycleStatusQueued || queued.Attempts != 1 {
+		t.Fatalf("offline retry: %+v %v", queued, err)
+	}
+	newWS := connect(peer)
+	sent, err := restarted.PumpDispatchQueue(ctx, cid)
+	if err != nil || len(sent) != 1 || sent[0].DispatchID != job.DispatchID || sent[0].Attempts != 2 {
+		t.Fatalf("restart failed to dispatch: %+v %v", sent, err)
+	}
+	next := readRun(newWS)
+	if next.ThreadID != old.ThreadID || next.DispatchID == old.DispatchID || next.Text != old.Text {
+		t.Fatalf("retry lost its binding: %+v vs %+v", next, old)
+	}
+	if err := ws.Close(websocket.StatusNormalClosure, "late disconnect"); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := peer.IsWorkSessionActive(ctx, next.ThreadID, next.DispatchID); err != nil || !live {
+		t.Fatalf("old shutdown cleared new run: %v %v", live, err)
+	}
+	if err := peer.CancelWorkThread(ctx, cid, conv, next.ThreadID, channel.OwnerUserID, false, false, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := restarted.GetDispatch(ctx, cid, job.DispatchID)
+	if err != nil || ended.Status != protocol.DispatchLifecycleStatusFailed || ended.LastError != "cancelled" {
+		t.Fatalf("new run callback lost: %+v %v", ended, err)
+	}
 }
 
 func TestOfficeBridgeHandlers_OriginPatterns_And_AdminRevokeDisconnect(t *testing.T) {

@@ -409,6 +409,9 @@ func (s *Service) Start(ctx context.Context) {
 				return
 			case <-ticker.C:
 				s.SweepStaleNodes(sweepCtx)
+				if err := s.sweepWorkSessions(sweepCtx); err != nil && sweepCtx.Err() == nil {
+					log.Printf("sweep Office work sessions: %v", err)
+				}
 				s.sweepDispatches(sweepCtx)
 			}
 		}

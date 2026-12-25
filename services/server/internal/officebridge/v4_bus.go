@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -69,6 +70,7 @@ func ValidatePayloadWorkspacePaths(payload map[string]json.RawMessage) error {
 }
 
 type activeWorkSession struct {
+	leaseExpiresAt  int64
 	conn            *nodeConn
 	dispatchID      string
 	threadID        string
@@ -505,8 +507,15 @@ func (s *Service) DispatchWorkThreadSession(ctx context.Context, channelID, conv
 	if !online || nc == nil {
 		return empty, ErrNodeOffline
 	}
+	if tid != "" && !rec.Archived {
+		if err := s.reconcileWorkRun(ctx, &rec); err != nil {
+			return empty, err
+		}
+	}
 	previousUpdate := rec.UpdatedAt
 	rec.Status, rec.UpdatedAt = string(protocol.WorkThreadStatusRunning), s.cfg.Clock()
+	dispatchID := "wdisp_" + randomHex(12)
+	rec.runID, rec.runLeaseExpiresAt = dispatchID, rec.UpdatedAt+workRunLeaseMs
 	event := "office.work_thread_started"
 	if tid == "" {
 		event = "office.work_thread_created"
@@ -518,7 +527,6 @@ func (s *Service) DispatchWorkThreadSession(ctx context.Context, channelID, conv
 	if err != nil {
 		return empty, err
 	}
-	dispatchID := "wdisp_" + randomHex(12)
 	dto := rec.ToDto()
 	binding := nodeID + ":" + projectID + ":" + rec.ThreadID
 	payload := protocol.SessionDispatchPayload{
@@ -534,18 +542,22 @@ func (s *Service) DispatchWorkThreadSession(ctx context.Context, channelID, conv
 	}
 	if err == nil {
 		s.workSessMu.Lock()
-		s.workSessions[dispatchID] = &activeWorkSession{
+		ws := &activeWorkSession{
 			conn: nc, dispatchID: dispatchID, threadID: rec.ThreadID, spaceID: node.SpaceID,
 			channelID: channelID, conversationID: convID, nodeID: nodeID, officeSessionID: rec.OfficeSessionID,
+			leaseExpiresAt: rec.runLeaseExpiresAt,
 		}
-		err = s.sendFrame(nc, FrameTypeSessionDispatch, dispatchID, payload)
-		if err != nil {
-			delete(s.workSessions, dispatchID)
+		// The connection or our reservation may have changed during beforeSend.
+		if err = s.renewWorkSessionLocked(ctx, ws, s.cfg.Clock()); err == nil {
+			err = s.sendFrame(nc, FrameTypeSessionDispatch, dispatchID, payload)
+			if err == nil {
+				s.workSessions[dispatchID] = ws
+			}
 		}
 		s.workSessMu.Unlock()
 	}
 	if err != nil {
-		if persistErr := s.cfg.Store.UpdateWorkThreadStatus(context.WithoutCancel(ctx), rec.ThreadID, string(protocol.WorkThreadStatusFailed), "", s.cfg.Clock()); persistErr != nil {
+		if persistErr := s.cfg.Store.finishWorkRun(context.WithoutCancel(ctx), rec.ThreadID, dispatchID, protocol.WorkThreadStatusFailed, "", s.cfg.Clock(), false); persistErr != nil {
 			return empty, fmt.Errorf("dispatch: %w; persist failure: %w", err, persistErr)
 		}
 		return empty, err
@@ -620,8 +632,11 @@ func (s *Service) SteerWorkThread(ctx context.Context, channelID, convID, thread
 	if !online {
 		return ErrNodeOffline
 	}
-	dispatchID := s.findActiveDispatchForThread(thread.ThreadID)
-	if dispatchID == "" {
+	dispatchID := thread.runID
+	s.workSessMu.Lock()
+	_, ok := s.lookupBoundWorkSessionLocked(ctx, nc, dispatchID, thread.ThreadID)
+	s.workSessMu.Unlock()
+	if !ok {
 		return ErrDispatchNotFound
 	}
 	return s.sendFrame(nc, FrameTypeSessionSteer, dispatchID, protocol.SessionSteerPayload{
@@ -654,20 +669,20 @@ func (s *Service) CancelWorkThread(ctx context.Context, channelID, convID, threa
 	// Completion and cancellation compete for the same dispatch. Only its owner may
 	// publish a terminal event; a late cancel must not turn a failure into success.
 	s.workSessMu.Lock()
-	dispatchID := s.activeDispatchLocked(thread.ThreadID)
-	if dispatchID == "" {
+	dispatchID := thread.runID
+	ws := s.workSessions[dispatchID]
+	if ws == nil || ws.threadID != thread.ThreadID {
 		s.workSessMu.Unlock()
 		return ErrDispatchNotFound
 	}
-	if err := s.cfg.Store.UpdateWorkThreadStatus(ctx, thread.ThreadID, string(protocol.WorkThreadStatusCompleted), thread.OfficeSessionID, s.cfg.Clock()); err != nil {
+	if err := s.cfg.Store.finishWorkRun(ctx, thread.ThreadID, dispatchID, protocol.WorkThreadStatusCompleted, ws.officeSessionID, s.cfg.Clock(), false); err != nil {
 		s.workSessMu.Unlock()
 		return err
 	}
-	ws := s.workSessions[dispatchID]
 	delete(s.workSessions, dispatchID)
 	s.workSessMu.Unlock()
 	s.notifyRunStopped(ctx, ws, "cancelled")
-	if nc, online := s.getNodeConn(thread.NodeID); online {
+	if nc, online := s.getNodeConn(thread.NodeID); online && nc == ws.conn {
 		var reasonPtr *string
 		if trimmed := strings.TrimSpace(reason); trimmed != "" {
 			reasonPtr = &trimmed
@@ -687,31 +702,90 @@ func (s *Service) CancelWorkThread(ctx context.Context, channelID, convID, threa
 	return nil
 }
 
-func (s *Service) IsWorkSessionActive(dispatchID string) bool {
+// IsWorkSessionActive checks the shared lease, not just this server's sockets.
+// An empty dispatchID asks whether any run currently owns the thread.
+func (s *Service) IsWorkSessionActive(ctx context.Context, threadID, dispatchID string) (bool, error) {
+	rec, err := s.cfg.Store.GetWorkThread(ctx, threadID)
+	if errors.Is(err, ErrWorkThreadNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if dispatchID != "" && rec.runID != "" && rec.runID != dispatchID {
+		return false, nil
+	}
+	err = s.reconcileWorkRun(ctx, &rec)
+	if errors.Is(err, ErrDispatchNotFound) {
+		// Another instance won the renewal/expiry race. Observe that result
+		// instead of treating a different run as this queue attempt's owner.
+		rec, err = s.cfg.Store.GetWorkThread(ctx, threadID)
+	}
+	if err != nil {
+		return false, err
+	}
+	return (rec.Status == "running" || rec.Status == "awaiting_gate") &&
+		(dispatchID == "" || rec.runID == "" || rec.runID == dispatchID), nil
+}
+
+func (s *Service) reconcileWorkRun(ctx context.Context, rec *WorkThreadRecord) error {
+	now := s.cfg.Clock()
+	if (rec.Status != "running" && rec.Status != "awaiting_gate") || rec.runLeaseExpiresAt > now ||
+		(rec.runLeaseExpiresAt == 0 && rec.UpdatedAt > now-workRunLeaseMs) {
+		return nil
+	}
 	s.workSessMu.Lock()
-	defer s.workSessMu.Unlock()
-	return s.workSessions[dispatchID] != nil
+	ws := s.workSessions[rec.runID]
+	if ws != nil {
+		err := s.renewWorkSessionLocked(ctx, ws, now)
+		s.workSessMu.Unlock()
+		return err
+	}
+	s.workSessMu.Unlock()
+	if err := s.cfg.Store.finishWorkRun(ctx, rec.ThreadID, rec.runID, protocol.WorkThreadStatusFailed, "", now, true); err != nil {
+		return err
+	}
+	rec.Status, rec.UpdatedAt = string(protocol.WorkThreadStatusFailed), now
+	return nil
+}
+
+// Only the server holding the original connection may extend the lease. Keep
+// quiet generations and approval waits alive without changing UI timestamps.
+func (s *Service) renewWorkSessionLocked(ctx context.Context, ws *activeWorkSession, now int64) error {
+	if nc, _ := s.getNodeConn(ws.nodeID); nc != ws.conn {
+		return ErrNodeOffline
+	}
+	if ws.leaseExpiresAt > now+workRunLeaseMs/2 {
+		return nil
+	}
+	if err := s.cfg.Store.renewWorkRun(ctx, ws.threadID, ws.dispatchID, now+workRunLeaseMs); err != nil {
+		if errors.Is(err, ErrDispatchNotFound) {
+			delete(s.workSessions, ws.dispatchID)
+		}
+		return err
+	}
+	ws.leaseExpiresAt = now + workRunLeaseMs
+	return nil
+}
+
+func (s *Service) sweepWorkSessions(ctx context.Context) error {
+	now := s.cfg.Clock()
+	s.workSessMu.Lock()
+	for _, ws := range s.workSessions {
+		err := s.renewWorkSessionLocked(ctx, ws, now)
+		if err != nil && !errors.Is(err, ErrDispatchNotFound) && !errors.Is(err, ErrNodeOffline) {
+			s.workSessMu.Unlock()
+			return err
+		}
+	}
+	s.workSessMu.Unlock()
+	return s.cfg.Store.expireWorkRuns(ctx, now)
 }
 
 func (s *Service) notifyRunStopped(ctx context.Context, ws *activeWorkSession, reason string) {
 	if failed := s.getWorkSessionHooks().OnSessionFailed; failed != nil {
 		failed(context.WithoutCancel(ctx), ws.channelID, ws.threadID, ws.dispatchID, reason)
 	}
-}
-
-func (s *Service) findActiveDispatchForThread(threadID string) string {
-	s.workSessMu.Lock()
-	defer s.workSessMu.Unlock()
-	return s.activeDispatchLocked(threadID)
-}
-
-func (s *Service) activeDispatchLocked(threadID string) string {
-	for id, ws := range s.workSessions {
-		if ws.threadID == threadID {
-			return id
-		}
-	}
-	return ""
 }
 
 // The replacement connection may have started new runs before the old one finishes closing.
@@ -726,7 +800,9 @@ func (s *Service) failWorkSessionsForConn(nc *nodeConn) {
 	}
 	s.workSessMu.Unlock()
 	for _, ws := range lost {
-		_ = s.cfg.Store.UpdateWorkThreadStatus(context.Background(), ws.threadID, string(protocol.WorkThreadStatusFailed), ws.officeSessionID, s.cfg.Clock())
+		if err := s.cfg.Store.finishWorkRun(context.Background(), ws.threadID, ws.dispatchID, protocol.WorkThreadStatusFailed, ws.officeSessionID, s.cfg.Clock(), false); err != nil {
+			continue
+		}
 		s.notifyRunStopped(context.Background(), ws, "office node disconnected")
 		s.publishSSETagged(ws.spaceID, ws.conversationID, ws.dispatchID, "office.session_error", protocol.SessionErrorPayload{
 			DispatchID: ws.dispatchID, ThreadID: ws.threadID, Code: "office_node_offline", Message: "TinadecOffice disconnected before the run finished.",
@@ -734,7 +810,7 @@ func (s *Service) failWorkSessionsForConn(nc *nodeConn) {
 	}
 }
 
-func (s *Service) lookupBoundWorkSessionLocked(nc *nodeConn, dispatchID, threadID string) (*activeWorkSession, bool) {
+func (s *Service) lookupBoundWorkSessionLocked(ctx context.Context, nc *nodeConn, dispatchID, threadID string) (*activeWorkSession, bool) {
 	if dispatchID != "" {
 		ws, ok := s.workSessions[dispatchID]
 		if !ok || ws == nil || ws.conn != nc || ws.nodeID != nc.nodeID || ws.spaceID != nc.spaceID {
@@ -743,7 +819,7 @@ func (s *Service) lookupBoundWorkSessionLocked(nc *nodeConn, dispatchID, threadI
 		if threadID != "" && ws.threadID != threadID {
 			return nil, false
 		}
-		return ws, true
+		return ws, s.renewWorkSessionLocked(ctx, ws, s.cfg.Clock()) == nil
 	}
 	return nil, false
 }
@@ -752,7 +828,7 @@ func (s *Service) lookupBoundWorkSessionLocked(nc *nodeConn, dispatchID, threadI
 
 func (s *Service) handleSessionDelta(ctx context.Context, nc *nodeConn, p protocol.SessionDeltaPayload) {
 	s.workSessMu.Lock()
-	ws, ok := s.lookupBoundWorkSessionLocked(nc, p.DispatchID, p.ThreadID)
+	ws, ok := s.lookupBoundWorkSessionLocked(ctx, nc, p.DispatchID, p.ThreadID)
 	if ok {
 		ws.accumulated.WriteString(p.Delta)
 		if p.OfficeSessionID != "" && ws.officeSessionID == "" {
@@ -765,7 +841,9 @@ func (s *Service) handleSessionDelta(ctx context.Context, nc *nodeConn, p protoc
 		return
 	}
 	if p.OfficeSessionID != "" {
-		_ = s.cfg.Store.updateLiveThreadStatus(ctx, ws.threadID, "", p.OfficeSessionID, s.cfg.Clock())
+		if err := s.cfg.Store.updateLiveThreadStatus(ctx, ws.threadID, ws.dispatchID, "", p.OfficeSessionID, s.cfg.Clock()); err != nil {
+			return
+		}
 	}
 	s.publishSSETagged(ws.spaceID, ws.conversationID, p.DispatchID, "office.session_delta", p)
 }
@@ -775,7 +853,7 @@ func (s *Service) handleSessionProgress(ctx context.Context, nc *nodeConn, p pro
 		return
 	}
 	s.workSessMu.Lock()
-	ws, ok := s.lookupBoundWorkSessionLocked(nc, p.DispatchID, p.ThreadID)
+	ws, ok := s.lookupBoundWorkSessionLocked(ctx, nc, p.DispatchID, p.ThreadID)
 	if ok {
 		p.ThreadID = ws.threadID
 	}
@@ -791,7 +869,7 @@ func (s *Service) handleSessionArtifact(ctx context.Context, nc *nodeConn, p pro
 		return
 	}
 	s.workSessMu.Lock()
-	ws, ok := s.lookupBoundWorkSessionLocked(nc, p.DispatchID, p.ThreadID)
+	ws, ok := s.lookupBoundWorkSessionLocked(ctx, nc, p.DispatchID, p.ThreadID)
 	if ok {
 		p.ThreadID = ws.threadID
 		ws.artifacts = append(ws.artifacts, p)
@@ -814,7 +892,7 @@ func (s *Service) handleSessionArtifact(ctx context.Context, nc *nodeConn, p pro
 
 func (s *Service) handleSessionComplete(ctx context.Context, nc *nodeConn, p protocol.SessionCompletePayload) {
 	s.workSessMu.Lock()
-	ws, ok := s.lookupBoundWorkSessionLocked(nc, p.DispatchID, p.ThreadID)
+	ws, ok := s.lookupBoundWorkSessionLocked(ctx, nc, p.DispatchID, p.ThreadID)
 	if ok {
 		delete(s.workSessions, p.DispatchID)
 	}
@@ -828,7 +906,10 @@ func (s *Service) handleSessionComplete(ctx context.Context, nc *nodeConn, p pro
 	if officeSessID == "" {
 		officeSessID = ws.officeSessionID
 	}
-	_ = s.cfg.Store.UpdateWorkThreadStatus(ctx, ws.threadID, string(protocol.WorkThreadStatusCompleted), officeSessID, nowMs)
+	ctx = context.WithoutCancel(ctx)
+	if err := s.cfg.Store.finishWorkRun(ctx, ws.threadID, ws.dispatchID, protocol.WorkThreadStatusCompleted, officeSessID, nowMs, false); err != nil {
+		return
+	}
 
 	summary := strings.TrimSpace(p.Summary)
 	if summary == "" {
@@ -902,7 +983,7 @@ func (s *Service) handleSessionComplete(ctx context.Context, nc *nodeConn, p pro
 
 func (s *Service) handleSessionError(ctx context.Context, nc *nodeConn, p protocol.SessionErrorPayload) {
 	s.workSessMu.Lock()
-	ws, ok := s.lookupBoundWorkSessionLocked(nc, p.DispatchID, p.ThreadID)
+	ws, ok := s.lookupBoundWorkSessionLocked(ctx, nc, p.DispatchID, p.ThreadID)
 	if ok {
 		delete(s.workSessions, p.DispatchID)
 	}
@@ -914,7 +995,9 @@ func (s *Service) handleSessionError(ctx context.Context, nc *nodeConn, p protoc
 	if p.OfficeSessionID != nil && strings.TrimSpace(*p.OfficeSessionID) != "" {
 		officeSessID = strings.TrimSpace(*p.OfficeSessionID)
 	}
-	_ = s.cfg.Store.UpdateWorkThreadStatus(context.WithoutCancel(ctx), ws.threadID, string(protocol.WorkThreadStatusFailed), officeSessID, s.cfg.Clock())
+	if err := s.cfg.Store.finishWorkRun(context.WithoutCancel(ctx), ws.threadID, ws.dispatchID, protocol.WorkThreadStatusFailed, officeSessID, s.cfg.Clock(), false); err != nil {
+		return
+	}
 	s.notifyRunStopped(ctx, ws, p.Message)
 	p.ThreadID = ws.threadID
 	s.publishSSETagged(ws.spaceID, ws.conversationID, p.DispatchID, "office.session_error", p)
@@ -936,7 +1019,7 @@ func (s *Service) handleInteractionGateRequested(ctx context.Context, nc *nodeCo
 
 	// Bind authoritatively to either an active v4 work session OR legacy companion activeDispatch.
 	s.workSessMu.Lock()
-	if ws, ok := s.lookupBoundWorkSessionLocked(nc, p.DispatchID, derefStrPtr(p.ThreadID)); ok {
+	if ws, ok := s.lookupBoundWorkSessionLocked(ctx, nc, p.DispatchID, derefStrPtr(p.ThreadID)); ok {
 		spaceID = ws.spaceID
 		convID = ws.conversationID
 		threadID = ws.threadID
@@ -1021,9 +1104,6 @@ func (s *Service) handleInteractionGateRequested(ctx context.Context, nc *nodeCo
 			dto = existing.ToDto()
 		}
 	}
-	if threadID != "" && inserted {
-		_ = s.cfg.Store.updateLiveThreadStatus(ctx, threadID, protocol.WorkThreadStatusAwaitingGate, officeSessID, nowMs)
-	}
 	s.publishSSETagged(spaceID, convID, p.DispatchID, "office.interaction_gate_requested", dto)
 }
 
@@ -1098,6 +1178,28 @@ func (s *Service) DecideInteractionGate(
 		return protocol.DecideInteractionGateResponse{}, ErrGateNonceMismatch
 	}
 
+	// A reconnected node may have the same ID but no knowledge of this gate.
+	// Reconcile an abandoned run even before the next sweep, and only send an
+	// approval on the socket that requested it. Replays need no live socket.
+	var gateConn *nodeConn
+	if existing.Decision == "pending" && existing.ExpiresAt > s.cfg.Clock() && existing.ThreadID != "" && existing.DispatchID != "" {
+		active, err := s.IsWorkSessionActive(ctx, existing.ThreadID, existing.DispatchID)
+		if err != nil {
+			return protocol.DecideInteractionGateResponse{}, err
+		}
+		if !active {
+			return protocol.DecideInteractionGateResponse{}, ErrGateExpired
+		}
+		s.workSessMu.Lock()
+		if ws := s.workSessions[existing.DispatchID]; ws != nil && ws.threadID == existing.ThreadID {
+			gateConn = ws.conn
+		}
+		s.workSessMu.Unlock()
+		if nc, _ := s.getNodeConn(existing.NodeID); gateConn == nil || gateConn != nc {
+			return protocol.DecideInteractionGateResponse{}, ErrNodeOffline
+		}
+	}
+
 	decPayloadBytes, _ := json.Marshal(req.DecisionPayload)
 	if len(decPayloadBytes) == 0 || string(decPayloadBytes) == "null" {
 		decPayloadBytes = []byte("{}")
@@ -1132,8 +1234,16 @@ func (s *Service) DecideInteractionGate(
 		return protocol.DecideInteractionGateResponse{}, ErrGateAlreadyDecided
 	}
 
+	if updated.ThreadID != "" {
+		if err := s.cfg.Store.updateLiveThreadStatus(ctx, updated.ThreadID, updated.DispatchID, protocol.WorkThreadStatusRunning, updated.OfficeSessionID, nowMs); err != nil {
+			if errors.Is(err, ErrDispatchNotFound) {
+				return protocol.DecideInteractionGateResponse{}, ErrGateExpired
+			}
+			return protocol.DecideInteractionGateResponse{}, err
+		}
+	}
 	notified := false
-	if nc, online := s.getNodeConn(updated.NodeID); online {
+	if nc, online := s.getNodeConn(updated.NodeID); online && (gateConn == nil || gateConn == nc) {
 		if sendErr := s.sendFrame(nc, FrameTypeInteractionGateDecided, updated.GateID, protocol.InteractionGateDecidedPayload{
 			GateID:          updated.GateID,
 			Nonce:           updated.Nonce,
@@ -1145,10 +1255,6 @@ func (s *Service) DecideInteractionGate(
 		}); sendErr == nil {
 			notified = true
 		}
-	}
-
-	if updated.ThreadID != "" && (updated.DispatchID == "" || s.findActiveDispatchForThread(updated.ThreadID) == updated.DispatchID) {
-		_ = s.cfg.Store.updateLiveThreadStatus(ctx, updated.ThreadID, protocol.WorkThreadStatusRunning, updated.OfficeSessionID, nowMs)
 	}
 
 	dto := updated.ToDto()

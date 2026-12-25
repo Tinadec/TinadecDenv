@@ -44,7 +44,8 @@ type NodeDispatchResult struct {
 // NodeSessionDispatcher bridges work.Service to officebridge.Service without package import cycles.
 type NodeSessionDispatcher interface {
 	DispatchWorkSession(ctx context.Context, req NodeDispatchRequest) (NodeDispatchResult, error)
-	IsWorkSessionActive(dispatchID string) bool
+	// Empty dispatchID checks for any owner; a queue lease checks its exact attempt.
+	IsWorkSessionActive(ctx context.Context, threadID, dispatchID string) (bool, error)
 }
 
 // =============================================================================
@@ -236,7 +237,10 @@ func (s *Service) dispatchOne(ctx context.Context, rec DispatchRecord, proj prot
 				continue
 			}
 			if thread.Status == "running" || thread.Status == "awaiting_gate" {
-				return rec, false
+				busy, err := dispatcher.IsWorkSessionActive(ctx, rec.ThreadID, "")
+				if err != nil || busy {
+					return rec, false
+				}
 			}
 			pinned, requested = thread.NodeID, thread.NodeID
 			break

@@ -19,6 +19,13 @@ var nodeV4Columns = []nodeColumnMigration{
 	{Name: "tools_hand_json", SQLiteDef: "TEXT NOT NULL DEFAULT '[]'", PostgresDef: "TEXT NOT NULL DEFAULT '[]'"},
 }
 
+var threadRunColumns = []nodeColumnMigration{
+	{Name: "run_id", SQLiteDef: "TEXT NOT NULL DEFAULT ''", PostgresDef: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "run_lease_expires_at", SQLiteDef: "BIGINT NOT NULL DEFAULT 0", PostgresDef: "BIGINT NOT NULL DEFAULT 0"},
+}
+
+const threadLeaseIndex = `CREATE INDEX IF NOT EXISTS idx_ob_thread_lease ON office_bridge_work_threads(run_lease_expires_at) WHERE status IN ('running', 'awaiting_gate');`
+
 var bridgeV4Tables = []string{
 	`CREATE TABLE IF NOT EXISTS office_bridge_node_workspaces (
 		node_id TEXT NOT NULL,
@@ -101,16 +108,20 @@ var bridgeV4Tables = []string{
 		decided_at BIGINT NOT NULL DEFAULT 0
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_ob_gates_space_decision ON office_interaction_gates(space_id, decision, expires_at);`,
+	`CREATE INDEX IF NOT EXISTS idx_ob_gates_pending_thread ON office_interaction_gates(thread_id) WHERE decision = 'pending';`,
 }
 
 // BuildPGNodeBusV4MigrationSQL returns the idempotent PostgreSQL DDL statements for schema v4.
 func BuildPGNodeBusV4MigrationSQL() []string {
-	stmts := make([]string, 0, len(nodeV4Columns)+len(bridgeV4Tables))
+	stmts := make([]string, 0, len(nodeV4Columns)+len(bridgeV4Tables)+len(threadRunColumns)+1)
 	for _, col := range nodeV4Columns {
 		stmts = append(stmts, fmt.Sprintf("ALTER TABLE office_bridge_nodes ADD COLUMN IF NOT EXISTS %s %s;", col.Name, col.PostgresDef))
 	}
 	stmts = append(stmts, bridgeV4Tables...)
-	return stmts
+	for _, col := range threadRunColumns {
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE office_bridge_work_threads ADD COLUMN IF NOT EXISTS %s %s;", col.Name, col.PostgresDef))
+	}
+	return append(stmts, threadLeaseIndex)
 }
 
 func (s *Store) migrateNodeV4(ctx context.Context) error {
@@ -123,8 +134,24 @@ func (s *Store) migrateNodeV4(ctx context.Context) error {
 		return nil
 	}
 
+	if err := s.addV4Columns(ctx, "office_bridge_nodes", nodeV4Columns); err != nil {
+		return err
+	}
+	for _, stmt := range bridgeV4Tables {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	if err := s.addV4Columns(ctx, "office_bridge_work_threads", threadRunColumns); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, threadLeaseIndex)
+	return err
+}
+
+func (s *Store) addV4Columns(ctx context.Context, table string, columns []nodeColumnMigration) error {
 	existing := make(map[string]bool)
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(office_bridge_nodes)`)
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return err
 	}
@@ -145,21 +172,16 @@ func (s *Store) migrateNodeV4(ctx context.Context) error {
 	}
 	rows.Close()
 
-	for _, col := range nodeV4Columns {
+	for _, col := range columns {
 		if existing[col.Name] {
 			continue
 		}
-		stmt := fmt.Sprintf("ALTER TABLE office_bridge_nodes ADD COLUMN %s %s;", col.Name, col.SQLiteDef)
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, col.Name, col.SQLiteDef)
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
 
-	for _, stmt := range bridgeV4Tables {
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -442,6 +464,8 @@ func (s *Store) ListNodeExternalAgents(ctx context.Context, spaceID, nodeID stri
 // --- Collapsible & Archivable Work Threads (Schema v4) ---
 
 type WorkThreadRecord struct {
+	runID                string
+	runLeaseExpiresAt    int64
 	ThreadID             string
 	SpaceID              string
 	ParentConversationID string
@@ -509,7 +533,7 @@ func (r WorkThreadRecord) ToDto() protocol.WorkThreadDto {
 	return dto
 }
 
-const workThreadSelectCols = `thread_id, space_id, parent_conversation_id, root_message_id, title, node_id, project_id, office_session_id, executor_kind, mode_version_id, mode_slug, external_agent_id, actor_companion_id, status, archived, archived_at, created_by_user_id, created_at, updated_at`
+const workThreadSelectCols = `thread_id, space_id, parent_conversation_id, root_message_id, title, node_id, project_id, office_session_id, executor_kind, mode_version_id, mode_slug, external_agent_id, actor_companion_id, status, archived, archived_at, created_by_user_id, created_at, updated_at, run_id, run_lease_expires_at`
 
 func scanWorkThread(sc rowScanner) (WorkThreadRecord, error) {
 	var r WorkThreadRecord
@@ -519,6 +543,7 @@ func scanWorkThread(sc rowScanner) (WorkThreadRecord, error) {
 		&r.NodeID, &r.ProjectID, &r.OfficeSessionID, &r.ExecutorKind,
 		&r.ModeVersionID, &r.ModeSlug, &r.ExternalAgentID, &r.ActorCompanionID,
 		&r.Status, &arch, &r.ArchivedAt, &r.CreatedByUserID, &r.CreatedAt, &r.UpdatedAt,
+		&r.runID, &r.runLeaseExpiresAt,
 	)
 	if err != nil {
 		return WorkThreadRecord{}, err
@@ -543,12 +568,13 @@ func (s *Store) CreateWorkThread(ctx context.Context, rec WorkThreadRecord) erro
 			thread_id, space_id, parent_conversation_id, root_message_id, title,
 			node_id, project_id, office_session_id, executor_kind,
 			mode_version_id, mode_slug, external_agent_id, actor_companion_id,
-			status, archived, archived_at, created_by_user_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+			status, archived, archived_at, created_by_user_id, created_at, updated_at, run_id, run_lease_expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		rec.ThreadID, rec.SpaceID, rec.ParentConversationID, rec.RootMessageID, rec.Title,
 		rec.NodeID, rec.ProjectID, rec.OfficeSessionID, rec.ExecutorKind,
 		rec.ModeVersionID, rec.ModeSlug, rec.ExternalAgentID, rec.ActorCompanionID,
 		rec.Status, arch, rec.ArchivedAt, rec.CreatedByUserID, rec.CreatedAt, rec.UpdatedAt,
+		rec.runID, rec.runLeaseExpiresAt,
 	)
 	return err
 }
@@ -624,9 +650,11 @@ func (s *Store) ListWorkThreadsBySpace(ctx context.Context, spaceIDs []string, i
 
 func (s *Store) beginWorkThreadRun(ctx context.Context, rec WorkThreadRecord, previousUpdate int64) error {
 	res, err := s.db.ExecContext(ctx, s.q(`UPDATE office_bridge_work_threads
-		SET status = 'running', updated_at = ?, executor_kind = ?, mode_version_id = ?, mode_slug = ?, external_agent_id = ?, actor_companion_id = ?
+		SET status = 'running', updated_at = ?, executor_kind = ?, mode_version_id = ?, mode_slug = ?, external_agent_id = ?, actor_companion_id = ?,
+		    run_id = ?, run_lease_expires_at = ?
 		WHERE thread_id = ? AND updated_at = ? AND archived = 0 AND status NOT IN ('running', 'awaiting_gate')`),
-		rec.UpdatedAt, rec.ExecutorKind, rec.ModeVersionID, rec.ModeSlug, rec.ExternalAgentID, rec.ActorCompanionID, rec.ThreadID, previousUpdate)
+		rec.UpdatedAt, rec.ExecutorKind, rec.ModeVersionID, rec.ModeSlug, rec.ExternalAgentID, rec.ActorCompanionID,
+		rec.runID, rec.runLeaseExpiresAt, rec.ThreadID, previousUpdate)
 	if err != nil {
 		return err
 	}
@@ -637,23 +665,87 @@ func (s *Store) beginWorkThreadRun(ctx context.Context, rec WorkThreadRecord, pr
 	return err
 }
 
-func (s *Store) updateLiveThreadStatus(ctx context.Context, threadID string, status protocol.WorkThreadStatus, officeSessionID string, nowMs int64) error {
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE office_bridge_work_threads
-		SET status = COALESCE(NULLIF(?, ''), status), office_session_id = COALESCE(NULLIF(?, ''), office_session_id), updated_at = ?
-		WHERE thread_id = ? AND status IN ('running', 'awaiting_gate', 'active')`), status, officeSessionID, nowMs, threadID)
+const workRunLeaseMs = int64(protocol.WireProtocolDefaultLeaseSec) * 1000
+
+// A pre-migration busy thread has no lease. Allow one lease from its last
+// activity before reclaiming it; never use updated_at as a run identity.
+const expiredWorkRun = `run_lease_expires_at <= ? AND (run_lease_expires_at > 0 OR updated_at <= ?)`
+
+func checkWorkRun(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrDispatchNotFound
+	}
 	return err
 }
 
-func (s *Store) UpdateWorkThreadStatus(ctx context.Context, threadID, status, officeSessionID string, nowMs int64) error {
-	_, err := s.db.ExecContext(ctx, s.q(`
-		UPDATE office_bridge_work_threads
-		SET status = CASE WHEN ? != '' THEN ? ELSE status END,
-			office_session_id = CASE WHEN ? != '' THEN ? ELSE office_session_id END,
-			updated_at = ?
-		WHERE thread_id = ?`),
-		status, status, officeSessionID, officeSessionID, nowMs, strings.TrimSpace(threadID),
-	)
-	return err
+func (s *Store) renewWorkRun(ctx context.Context, threadID, runID string, expiresAt int64) error {
+	return checkWorkRun(s.db.ExecContext(ctx, s.q(`UPDATE office_bridge_work_threads
+		SET run_lease_expires_at = CASE WHEN run_lease_expires_at < ? THEN ? ELSE run_lease_expires_at END
+		WHERE thread_id = ? AND run_id = ? AND status IN ('running', 'awaiting_gate')`), expiresAt, expiresAt, threadID, runID))
+}
+
+func (s *Store) updateLiveThreadStatus(ctx context.Context, threadID, runID string, status protocol.WorkThreadStatus, officeSessionID string, nowMs int64) error {
+	return checkWorkRun(s.db.ExecContext(ctx, s.q(`UPDATE office_bridge_work_threads
+		SET status = COALESCE(NULLIF(?, ''), status), office_session_id = COALESCE(NULLIF(?, ''), office_session_id), updated_at = ?
+		WHERE thread_id = ? AND run_id = ? AND status IN ('running', 'awaiting_gate', 'active')`), status, officeSessionID, nowMs, threadID, runID))
+}
+
+// All terminal paths fence on the dispatch ID. Expiry also competes with a
+// concurrent owner's renewal; losing either race must not invalidate its gates.
+func (s *Store) finishWorkRun(ctx context.Context, threadID, runID string, status protocol.WorkThreadStatus, officeSessionID string, nowMs int64, expiredOnly bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := `UPDATE office_bridge_work_threads SET status = ?, run_id = '', run_lease_expires_at = 0,
+		office_session_id = COALESCE(NULLIF(?, ''), office_session_id), updated_at = ?
+		WHERE thread_id = ? AND run_id = ? AND status IN ('running', 'awaiting_gate')`
+	args := []any{status, officeSessionID, nowMs, threadID, runID}
+	if expiredOnly {
+		q += ` AND ` + expiredWorkRun
+		args = append(args, nowMs, nowMs-workRunLeaseMs)
+	}
+	if err := checkWorkRun(tx.ExecContext(ctx, s.q(q), args...)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE office_interaction_gates SET decision = 'expired', decided_at = ?
+		WHERE thread_id = ? AND decision = 'pending'`), nowMs, threadID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) expireWorkRuns(ctx context.Context, nowMs int64) error {
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT thread_id, run_id FROM office_bridge_work_threads
+		WHERE status IN ('running', 'awaiting_gate') AND `+expiredWorkRun), nowMs, nowMs-workRunLeaseMs)
+	if err != nil {
+		return err
+	}
+	var expired []struct{ threadID, runID string }
+	for rows.Next() {
+		var run struct{ threadID, runID string }
+		if err := rows.Scan(&run.threadID, &run.runID); err != nil {
+			rows.Close()
+			return err
+		}
+		expired = append(expired, run)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, run := range expired {
+		err := s.finishWorkRun(ctx, run.threadID, run.runID, protocol.WorkThreadStatusFailed, "", nowMs, true)
+		if err != nil && !errors.Is(err, ErrDispatchNotFound) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) SetWorkThreadArchived(ctx context.Context, threadID string, archived bool, nowMs int64) (WorkThreadRecord, error) {
@@ -777,7 +869,21 @@ func (s *Store) InsertInteractionGate(ctx context.Context, rec InteractionGateRe
 	if strings.TrimSpace(rec.DecisionPayloadJSON) == "" {
 		rec.DecisionPayloadJSON = "{}"
 	}
-	res, err := s.db.ExecContext(ctx, s.q(`
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// Serialize gate creation with completion and recovery on the thread row.
+	if rec.ThreadID != "" {
+		if err := checkWorkRun(tx.ExecContext(ctx, s.q(`UPDATE office_bridge_work_threads
+			SET status = 'awaiting_gate', office_session_id = COALESCE(NULLIF(?, ''), office_session_id), updated_at = ?
+			WHERE thread_id = ? AND run_id = ? AND status IN ('running', 'awaiting_gate', 'active')`),
+			rec.OfficeSessionID, rec.CreatedAt, rec.ThreadID, rec.DispatchID)); err != nil {
+			return false, err
+		}
+	}
+	res, err := tx.ExecContext(ctx, s.q(`
 		INSERT INTO office_interaction_gates (
 			gate_id, space_id, conversation_id, thread_id, dispatch_id, node_id, office_session_id,
 			gate_kind, title, summary, payload_json, nonce, expires_at, decision,
@@ -791,8 +897,11 @@ func (s *Store) InsertInteractionGate(ctx context.Context, rec InteractionGateRe
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func (s *Store) GetInteractionGate(ctx context.Context, gateID string) (InteractionGateRecord, error) {

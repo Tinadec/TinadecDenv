@@ -462,15 +462,24 @@ func (s *Service) SweepExpiredDispatches(ctx context.Context, channelID string) 
 	dispatcher := s.getNodeSessionDispatcher()
 	var transitioned []DispatchRecord
 	for _, rec := range expired {
-		if rec.runID != "" && dispatcher != nil && dispatcher.IsWorkSessionActive(rec.runID) {
-			// A long generation or an open gate is not an abandoned lease.
-			_, err := h.db.ExecContext(ctx, h.q(`UPDATE work_dispatch_queue SET lease_expires_at = ?
-				WHERE channel_id = ? AND dispatch_id = ? AND revision = ? AND run_id = ?`),
-				nowMs+DefaultLeaseDurationMs, channelID, rec.DispatchID, rec.revision, rec.runID)
+		if rec.runID != "" {
+			if dispatcher == nil {
+				continue
+			}
+			active, err := dispatcher.IsWorkSessionActive(ctx, rec.ThreadID, rec.runID)
 			if err != nil {
 				return transitioned, err
 			}
-			continue
+			if active {
+				// A long generation or an open gate is not an abandoned lease.
+				_, err := h.db.ExecContext(ctx, h.q(`UPDATE work_dispatch_queue SET lease_expires_at = ?
+					WHERE channel_id = ? AND dispatch_id = ? AND revision = ? AND run_id = ? AND lease_expires_at = ?`),
+					nowMs+DefaultLeaseDurationMs, channelID, rec.DispatchID, rec.revision, rec.runID, rec.LeaseExpiresAt)
+				if err != nil {
+					return transitioned, err
+				}
+				continue
+			}
 		}
 		nextStatus := protocol.DispatchLifecycleStatusBlocked
 		errMsg := "node lease expired after max attempts"

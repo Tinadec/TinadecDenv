@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,6 +121,8 @@ func TestV4SchemaMigrationAndPGSQL(t *testing.T) {
 		"ADD COLUMN IF NOT EXISTS ring",
 		"ADD COLUMN IF NOT EXISTS probe_json",
 		"ADD COLUMN IF NOT EXISTS provider_proxy_enabled",
+		"ADD COLUMN IF NOT EXISTS run_id",
+		"ADD COLUMN IF NOT EXISTS run_lease_expires_at",
 		"office_bridge_node_workspaces",
 		"office_bridge_node_modes",
 		"office_bridge_node_external_agents",
@@ -129,6 +132,123 @@ func TestV4SchemaMigrationAndPGSQL(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("BuildPGNodeBusV4MigrationSQL missing %q", want)
 		}
+	}
+}
+
+func TestV4RecoverPreLeaseThread(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenSQLiteStore(ctx, "file:"+t.Name()+"?mode=memory&cache=shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.db.ExecContext(ctx, `DROP INDEX idx_ob_thread_lease;
+		ALTER TABLE office_bridge_work_threads DROP COLUMN run_lease_expires_at;
+		ALTER TABLE office_bridge_work_threads DROP COLUMN run_id;
+		INSERT INTO office_bridge_work_threads (thread_id, space_id, parent_conversation_id, title, node_id, project_id,
+			status, created_by_user_id, created_at, updated_at, archived, office_session_id)
+		VALUES ('legacy', 'ch', 'conv', 'job', 'node', 'proj', 'running', 'user', 100, 100, 1, 'saved')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.expireWorkRuns(ctx, 100+workRunLeaseMs-1); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := st.GetWorkThread(ctx, "legacy"); err != nil || rec.Status != "running" {
+		t.Fatalf("recent legacy run was reset: %+v %v", rec, err)
+	}
+	if err := st.expireWorkRuns(ctx, 100+workRunLeaseMs); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := st.GetWorkThread(ctx, "legacy")
+	if err != nil || rec.Status != "failed" || !rec.Archived || rec.OfficeSessionID != "saved" {
+		t.Fatalf("legacy recovery lost thread: %+v %v", rec, err)
+	}
+	if err := st.beginWorkThreadRun(ctx, rec, rec.UpdatedAt); err == nil {
+		t.Fatal("recovery allowed a run on an archived thread")
+	}
+}
+
+func TestV4WorkRunLeaseFencesOldOwner(t *testing.T) {
+	ctx := context.Background()
+	var clock atomic.Int64
+	clock.Store(1795762800000)
+	path := "file:" + t.Name() + "?mode=memory&cache=shared"
+	st, err := OpenSQLiteStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `CREATE TABLE conversations (id TEXT PRIMARY KEY, channel_id TEXT, space_id TEXT);
+		INSERT INTO conversations VALUES ('conv', 'ch', 'ch')`); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(Config{Store: st, Clock: clock.Load})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	_, ws, node := dialTestNodeWS(t, svc, "ch", "lease-owner")
+	defer ws.Close(websocket.StatusNormalClosure, "done")
+	nc, _ := svc.getNodeConn(node)
+	req := protocol.CreateWorkThreadRequest{NodeID: node, ProjectID: "proj", Text: "resume"}
+	first, err := svc.CreateWorkThreadAndDispatch(ctx, "ch", "conv", "usr_owner", false, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readTestWSFrame(t, ws, FrameTypeSessionDispatch)
+	tid := first.Thread.ThreadID
+	gate := protocol.InteractionGateRequestedPayload{GateID: "old-gate", ThreadID: &tid, DispatchID: first.DispatchID,
+		GateKind: protocol.InteractionGateKindPlanConfirm, Nonce: "old-nonce", ExpiresAt: clock.Load() + 10*workRunLeaseMs}
+	svc.handleInteractionGateRequested(ctx, nc, gate)
+	peer, err := OpenSQLiteStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewService(Config{Store: peer, Clock: clock.Load})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	clock.Add(workRunLeaseMs * 2 / 3)
+	if err := svc.sweepWorkSessions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	clock.Add(workRunLeaseMs / 2)
+	if err := peer.expireWorkRuns(ctx, clock.Load()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := peer.GetWorkThread(ctx, tid); err != nil || got.Status != "awaiting_gate" || got.runID != first.DispatchID {
+		t.Fatalf("peer stole an active gate: %+v %v", got, err)
+	}
+	decision := protocol.DecideInteractionGateRequest{Nonce: gate.Nonce, IdempotencyKey: "old-key", Decision: protocol.InteractionGateDecisionApproved}
+	if _, err := restarted.DecideInteractionGate(ctx, "ch", gate.GateID, "usr_owner", false, decision); !errors.Is(err, ErrNodeOffline) {
+		t.Fatalf("another instance consumed the live owner's gate: %v", err)
+	}
+	// Simulate an owner that stopped renewing but can still deliver late callbacks.
+	clock.Add(workRunLeaseMs)
+	if _, err := restarted.DecideInteractionGate(ctx, "ch", gate.GateID, "usr_owner", false, decision); !errors.Is(err, ErrGateExpired) {
+		t.Fatalf("approved expired run before the sweep: %v", err)
+	}
+	second, err := svc.DispatchWorkThreadSession(ctx, "ch", "conv", "usr_owner", tid, req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readTestWSFrame(t, ws, FrameTypeSessionDispatch)
+	_, err = svc.DecideInteractionGate(ctx, "ch", gate.GateID, "usr_owner", false, decision)
+	if !errors.Is(err, ErrGateExpired) {
+		t.Fatalf("abandoned gate could still be approved: %v", err)
+	}
+	svc.handleSessionComplete(ctx, nc, protocol.SessionCompletePayload{ThreadID: tid, DispatchID: first.DispatchID, OfficeSessionID: "wrong"})
+	if err := peer.finishWorkRun(ctx, tid, first.DispatchID, protocol.WorkThreadStatusFailed, "wrong", clock.Load(), false); !errors.Is(err, ErrDispatchNotFound) {
+		t.Fatalf("stale disconnect accepted: %v", err)
+	}
+	if _, err := peer.InsertInteractionGate(ctx, InteractionGateRecord{GateID: "late", ThreadID: tid, DispatchID: first.DispatchID}); !errors.Is(err, ErrDispatchNotFound) {
+		t.Fatalf("late gate accepted: %v", err)
+	}
+	if got, err := peer.GetWorkThread(ctx, tid); err != nil || got.Status != "running" || got.runID != second.DispatchID || got.OfficeSessionID != "" {
+		t.Fatalf("stale owner changed the replacement: %+v %v", got, err)
 	}
 }
 
@@ -416,7 +536,7 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 	if err != nil || retry.DispatchID == createResp.DispatchID {
 		t.Fatalf("restart completed session: %+v %v", retry, err)
 	}
-	if bound != retry.DispatchID || !svc.IsWorkSessionActive(bound) {
+	if active, err := svc.IsWorkSessionActive(ctx, tid, bound); err != nil || !active || bound != retry.DispatchID {
 		t.Fatalf("missing run binding: %s", bound)
 	}
 	restart := readTestWSFrame(t, ws1, FrameTypeSessionDispatch)
@@ -430,13 +550,13 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 	_ = readTestWSFrame(t, ws1, FrameTypeSessionCancel)
 	select {
 	case stop := <-stops:
-		if stop != bound+":cancelled" || svc.IsWorkSessionActive(bound) {
+		if active, err := svc.IsWorkSessionActive(ctx, tid, bound); err != nil || active || stop != bound+":cancelled" {
 			t.Fatalf("unexpected stopped run: %q", stop)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no cancellation hook")
 	}
-	if err := st.updateLiveThreadStatus(ctx, tid, protocol.WorkThreadStatusRunning, "stale", time.Now().UnixMilli()); err != nil {
+	if err := st.updateLiveThreadStatus(ctx, tid, bound, protocol.WorkThreadStatusRunning, "stale", time.Now().UnixMilli()); !errors.Is(err, ErrDispatchNotFound) {
 		t.Fatal(err)
 	}
 	ended, err := st.GetWorkThread(ctx, tid)
@@ -553,7 +673,7 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 		t.Fatal("no disconnect hook")
 	}
 	interrupted, err := st.GetWorkThread(ctx, tid)
-	if err != nil || interrupted.Status != "failed" || svc.findActiveDispatchForThread(tid) != "" {
+	if err != nil || interrupted.Status != "failed" || interrupted.runID != "" {
 		t.Fatalf("paused worker left a running dispatch: %+v, %v", interrupted, err)
 	}
 }

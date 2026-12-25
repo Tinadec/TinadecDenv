@@ -1055,8 +1055,8 @@ type officeNodeDispatcherAdapter struct {
 	ob *officebridge.Service
 }
 
-func (a officeNodeDispatcherAdapter) IsWorkSessionActive(id string) bool {
-	return a.ob.IsWorkSessionActive(id)
+func (a officeNodeDispatcherAdapter) IsWorkSessionActive(ctx context.Context, threadID, id string) (bool, error) {
+	return a.ob.IsWorkSessionActive(ctx, threadID, id)
 }
 
 func (a officeNodeDispatcherAdapter) DispatchWorkSession(ctx context.Context, req work.NodeDispatchRequest) (work.NodeDispatchResult, error) {
