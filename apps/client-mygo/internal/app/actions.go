@@ -84,7 +84,7 @@ func (m *AppModel) closeThread() {
 func (m *AppModel) CloseThread() {
 	m.closeThread()
 	if m.MobileMode && m.contextView.target != "" && len(m.contextView.items) != 0 {
-		m.contextView.locating = true
+		m.contextView.anchor = m.contextView.target
 	}
 	m.bumpLocked()
 }
@@ -122,6 +122,7 @@ func (m *AppModel) sendThreadReply(ctx context.Context, async bool) error {
 			} else {
 				if m.ActiveThreadRoot != nil && m.ActiveThreadRoot.ID == root.ID && m.ThreadReplyInput.Peek() == draft {
 					m.ThreadReplyInput.Set("")
+					m.threadTarget = msg.ID
 				}
 				if id := threadDraftKey(root.ID); m.localStore.Draft(id) == draft {
 					m.localStore.SaveDraft(id, "")
@@ -202,33 +203,6 @@ func (m *AppModel) ToggleReactionSync(ctx context.Context, id, emoji string) err
 	return m.react(ctx, false, id, emoji)
 }
 func (m *AppModel) ToggleReactionAsync(id, emoji string) { _ = m.react(nil, true, id, emoji) }
-
-func (m *AppModel) search(ctx context.Context, async bool) error {
-	q := strings.TrimSpace(m.MsgSearchInput.Peek())
-	m.SearchResults = nil
-	if q == "" {
-		m.bumpLocked()
-		return nil
-	}
-	return m.request(ctx, async, "搜索", func(ctx context.Context, client *sdk.Client) error {
-		res, err := client.SearchMessages(ctx, q, "", 30)
-		if err == nil {
-			m.onClient(client, func() {
-				if q != strings.TrimSpace(m.MsgSearchInput.Peek()) || (async && !m.SearchOpen) {
-					return
-				}
-				m.SearchResults = res.Messages
-				if len(m.SearchResults) == 0 {
-					m.ShowToast("没有匹配的消息")
-				}
-				m.bumpLocked()
-			})
-		}
-		return err
-	})
-}
-func (m *AppModel) SearchMessagesSync(ctx context.Context) error { return m.search(ctx, false) }
-func (m *AppModel) SearchMessagesAsync()                         { _ = m.search(nil, true) }
 
 func (m *AppModel) startConversation(title, peer string) {
 	if title == "" && peer == "" || m.creatingConversation {

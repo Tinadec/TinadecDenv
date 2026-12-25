@@ -313,8 +313,11 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	tt.Frame()
 
 	m.MsgSearchInput.Set("TinadecDenv")
-	if err := m.SearchMessagesSync(context.Background()); err != nil || len(m.SearchResults) != 1 {
-		t.Fatalf("SearchMessagesSync failed: err=%v hits=%d", err, len(m.SearchResults))
+	if err := m.SearchMessagesSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.msgSearch.results; len(got) != 1 || got[0].ID != "msg_1" {
+		t.Fatalf("unexpected search results: %+v", got)
 	}
 	if err := m.RecallMessageSync(context.Background(), m.Messages[1]); err != nil || !IsMessageRecalled(m.Messages[1]) {
 		t.Fatalf("RecallMessageSync failed: err=%v recalled=%v", err, IsMessageRecalled(m.Messages[1]))

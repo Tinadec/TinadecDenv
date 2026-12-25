@@ -1256,12 +1256,28 @@ func (c *Client) UnpinMessage(ctx context.Context, messageID string) (*protocol.
 
 // SearchMessages performs full-text search across messages, files, and work items.
 func (c *Client) SearchMessages(ctx context.Context, query, conversationID string, limit int) (*protocol.SearchResponse, error) {
+	return c.search(ctx, query, conversationID, "", "", limit)
+}
+
+// SearchMessagePage requests only message matches, so unrelated files and work
+// items cannot advance the opaque continuation cursor.
+func (c *Client) SearchMessagePage(ctx context.Context, query, conversationID, cursor string, limit int) (*protocol.SearchResponse, error) {
+	return c.search(ctx, query, conversationID, protocol.SearchScopeMessages, cursor, limit)
+}
+
+func (c *Client) search(ctx context.Context, query, conversationID string, scope protocol.SearchScope, cursor string, limit int) (*protocol.SearchResponse, error) {
 	if limit <= 0 {
 		limit = 30
 	}
 	q := url.Values{}
 	q.Set("q", strings.TrimSpace(query))
 	q.Set("limit", fmt.Sprintf("%d", limit))
+	if scope != "" {
+		q.Set("scope", string(scope))
+	}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
 	if strings.TrimSpace(conversationID) != "" {
 		q.Set("conversation_id", strings.TrimSpace(conversationID))
 	}

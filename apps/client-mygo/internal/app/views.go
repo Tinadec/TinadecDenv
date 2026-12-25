@@ -46,13 +46,9 @@ func (m *AppModel) Render() {
 		m.QuickSwitcherOpen.Set(!m.QuickSwitcherOpen.Peek())
 	}
 	toggleSearch := func() {
-		if !m.Authenticated {
-			return
+		if m.Authenticated {
+			m.toggleSearch()
 		}
-		m.ShellState.SelectSection("messages")
-		m.StageMode, m.MobileTab, m.MobileInChat = "chat", "messages", m.MobileMode
-		m.SearchOpen = !m.SearchOpen
-		m.bumpLocked()
 	}
 	ui.Shortcut(ui.Cmd, ui.KeyK, openQuickSwitch)
 	ui.Shortcut(ui.Ctrl, ui.KeyK, openQuickSwitch)
@@ -821,13 +817,16 @@ func (m *AppModel) renderMobileShell(c *ui.Context, t tinadecui.Tokens) {
 		).Children(func() {
 			if m.MobileInChat {
 				if m.ActiveThreadRoot != nil {
-					ui.DynamicOn(m.InspectorRev.Get, func(int) {
-						if m.ActiveThreadRoot == nil {
-							return
-						}
-						tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{Title: "话题回复", Leading: func() { tinadecui.IconButton(c, tinadecui.IconArrowLeft, "返回对话", m.CloseThread) }})
-						ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() { m.renderThread(c, t) })
+					tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{Title: "话题回复", Leading: func() { tinadecui.IconButton(c, tinadecui.IconArrowLeft, "返回对话", m.CloseThread) }})
+					// A live update replaces the rows, not the reader's viewport or focused editor.
+					ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
+						ui.DynamicOn(m.InspectorRev.Get, func(int) {
+							if m.ActiveThreadRoot != nil {
+								m.renderThread(c, t)
+							}
+						})
 					})
+					ui.Column().Style(style.Width(style.Fill), style.Padding(8, 12), style.Shrink(0)).Children(func() { m.renderThreadComposer(c) })
 				} else {
 					m.renderMainStage(c, t, true)
 				}
@@ -1088,17 +1087,14 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 					}
 				},
 				Trailing: func() {
-					tinadecui.IconButton(c, tinadecui.IconSearch, "全文搜索消息", func() {
-						m.StageMode = "chat"
-						m.SearchOpen = !m.SearchOpen
-						m.bumpLocked()
-					})
+					tinadecui.IconButton(c, tinadecui.IconSearch, "全文搜索消息", m.toggleSearch)
 					activeIdx := 0
 					if m.StageMode == "board" {
 						activeIdx = 1
 					}
 					tinadecui.SegmentedTabsControlled(c, activeIdx, []string{"对话", "看板"}, func(idx int) {
 						if idx == 1 {
+							m.closeSearch()
 							m.StageMode = "board"
 							m.RefreshBoardAsync()
 						} else {
@@ -1121,7 +1117,12 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 			return
 		}
 
-		// Floating Island Create Group / Search / Pinned Cards (reactive & spring-animated, zero hard divider bars!)
+		// Keep the focused input mounted when a search or push updates results.
+		ui.DynamicOn(func() bool { m.Rev.Get(); return m.SearchOpen }, func(open bool) {
+			if open {
+				m.renderMessageSearch(c, t)
+			}
+		})
 		ui.DynamicOn(m.Rev.Get, func(int) {
 			if m.NewGroupOpen {
 				ui.Column().Style(
@@ -1156,86 +1157,6 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 								},
 							})
 						})
-					}).Style(style.Width(style.Fill))
-				})
-			}
-
-			if m.SearchOpen {
-				ui.Column().Style(
-					style.Width(style.Fill),
-					style.Padding(tinadecui.Space(1), tinadecui.Space(4), tinadecui.Space(1)),
-					style.Shrink(0),
-					style.Enter(style.Opacity(0), style.Y(-8), style.Scale(0.98)),
-					style.Exit(style.Opacity(0), style.Y(-6)),
-					ui.Animate(&ui.Transition{Animation: tinadecui.SpringSnappy, Opacity: true, Pose: true}),
-				).Children(func() {
-					tinadecui.IslandWith(c, tinadecui.IslandOptions{
-						Padding:    tinadecui.Space(2) + 2,
-						Gap:        tinadecui.Space(2),
-						Radius:     tinadecui.RadiusIsland,
-						Background: t.Panel,
-					}, func() {
-						ui.Row().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2)), style.Align(style.Center)).Children(func() {
-							ui.TextInput(m.MsgSearchInput).
-								Placeholder("全文搜索频道消息关键词，回车搜索…").
-								OnSubmit(m.SearchMessagesAsync).
-								Style(style.Grow(1), style.Height(34))
-							tinadecui.ButtonWith(c, "搜索", tinadecui.ButtonOptions{
-								Variant: tinadecui.ButtonPrimary,
-								Size:    tinadecui.SizeSM,
-								Icon:    tinadecui.IconSearch,
-								OnClick: m.SearchMessagesAsync,
-							})
-							tinadecui.ButtonWith(c, "关闭", tinadecui.ButtonOptions{
-								Variant: tinadecui.ButtonGhost,
-								Size:    tinadecui.SizeSM,
-								OnClick: func() {
-									m.SearchOpen = false
-									m.SearchResults = nil
-									m.bumpLocked()
-								},
-							})
-						})
-						if len(m.SearchResults) > 0 {
-							ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1))).Children(func() {
-								ui.ScrollView().Style(style.MaxHeight(160), style.Width(style.Fill)).Children(func() {
-									for _, hit := range m.SearchResults {
-										hit := hit
-										ui.Row().
-											Style(
-												style.Width(style.Fill),
-												style.Padding(tinadecui.Space(1)+2, tinadecui.Space(2)),
-												style.Gap(tinadecui.Space(2)),
-												style.Align(style.Center),
-												style.Radius(tinadecui.RadiusControl),
-												style.Background(t.Canvas),
-												style.Cursor(style.CursorPointer),
-												style.Hover(style.Background(t.Hover)),
-												ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
-											).
-											Role(ui.RoleButton).
-											Focusable().
-											OnClick(func() {
-												m.SearchOpen = false
-												m.locateMessage(hit.ConversationID, hit.ID, hit.Seq)
-											}).
-											Children(func() {
-												ui.Text(m.AuthorDisplayName(hit.SenderID)+":").Style(
-													style.FontSize(11.5),
-													style.FontWeight(style.Semibold),
-													style.TextColor(t.TextPrimary),
-												)
-												ui.Text(hit.BodyText).Style(
-													style.FontSize(11.5),
-													style.TextColor(t.TextSecondary),
-													style.MaxLines(1),
-													style.Grow(1),
-												)
-											})
-									}
-								})
-							})
-						}
 					}).Style(style.Width(style.Fill))
 				})
 			}
@@ -1555,6 +1476,7 @@ func (m *AppModel) renderInspector(c *ui.Context, t tinadecui.Tokens) {
 			m.ShellState.CloseInspector()
 			m.CloseThread()
 		},
+		Footer: func() { m.renderThreadComposer(c) },
 		Body: func() {
 			ui.DynamicOn(m.InspectorRev.Get, func(int) {
 				if m.ActiveThreadRoot != nil {

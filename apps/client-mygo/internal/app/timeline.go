@@ -56,6 +56,7 @@ func (m *AppModel) saveDraft() {
 
 func (m *AppModel) resetConversation() {
 	m.timelineRequest++
+	m.closeSearch()
 	m.closeThread()
 	m.ActiveConvID = ""
 	m.Messages, m.liveStart = nil, 0
@@ -112,11 +113,12 @@ func (m *AppModel) showConversation(id string) bool {
 		// Retire both requests immediately, before an asynchronous tail refresh starts.
 		m.timelineRequest++
 		m.contextView = messageContext{}
+		m.closeSearch()
 		m.closeThread()
 	}
 	m.ShellState.SelectSection("messages")
 	m.MobileTab, m.MobileInChat, m.StageMode = "messages", m.MobileMode, "chat"
-	m.SearchOpen, m.ErrorMessage = false, ""
+	m.ErrorMessage = ""
 	m.board.detail = nil
 	m.saveStateLocked()
 	return true
@@ -132,7 +134,7 @@ func (m *AppModel) SelectConversation(id string) {
 }
 
 func (m *AppModel) readable(id string) bool {
-	return m.ActiveConvID == id && m.ShellState.ActiveSection == "messages" && m.StageMode == "chat" &&
+	return m.ActiveConvID == id && m.ShellState.ActiveSection == "messages" && m.StageMode == "chat" && !m.SearchOpen &&
 		(!m.MobileMode || (m.MobileInChat && m.ActiveThreadRoot == nil)) && !m.contextView.historical() &&
 		!m.contextView.paging && m.chatScroll.MaxY()-m.chatScroll.Y() < 48
 }
@@ -279,10 +281,10 @@ func (m *AppModel) locateMessage(convID, id string, seq int64) {
 				for _, msg := range page.Items {
 					if msg.ID == id && msg.Seq == seq && msg.ConversationID == convID {
 						m.contextView.items = page.Items
-						m.contextView.locating = true
+						m.contextView.anchor = id
 						m.contextView.atStart = page.HasMoreBefore != nil && !*page.HasMoreBefore
 						m.contextView.atEnd = page.HasMoreAfter != nil && !*page.HasMoreAfter
-						if msg.ThreadRootID != nil {
+						if msg.ThreadRootID != nil && !m.SearchOpen && m.ShellState.ActiveSection == "messages" && (!m.MobileMode || m.MobileInChat) {
 							m.OpenThreadAsync(msg)
 						}
 						break
@@ -342,6 +344,9 @@ func (m *AppModel) upsertMessageLocked(msg protocol.MessageDto) {
 	id := msg.ConversationID
 	if msg.ID == "" || m.conversation(id) == nil {
 		return
+	}
+	if m.msgSearch != nil && (IsMessageRecalled(msg) || IsMessageEdited(msg)) {
+		m.msgSearch.applyUpdate(msg)
 	}
 	follow := m.readable(id)
 	if id == m.ActiveConvID {

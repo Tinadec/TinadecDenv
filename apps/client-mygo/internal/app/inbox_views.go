@@ -157,10 +157,7 @@ func (m *AppModel) renderThread(c *ui.Context, t tinadecui.Tokens) {
 				ui.Text(m.AuthorDisplayName(rep.SenderID)).Style(style.FontSize(12), style.FontWeight(style.Semibold), style.TextColor(t.TextPrimary))
 				body(rep)
 			}).Style(style.Width(style.Fill))
-			if rep.ID == m.threadTarget {
-				row.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center, NearestContainer: true})
-				m.threadTarget = ""
-			}
+			revealMessageRow(row, rep.ID, &m.threadTarget)
 			if m.threadPage.after > 0 && rep.Seq == m.threadPage.after {
 				label := "加载更多回复"
 				if m.threadPage.busy {
@@ -169,10 +166,31 @@ func (m *AppModel) renderThread(c *ui.Context, t tinadecui.Tokens) {
 				tinadecui.ButtonWith(c, label, tinadecui.ButtonOptions{Variant: tinadecui.ButtonSecondary, Size: tinadecui.SizeSM, Disabled: m.threadPage.busy, OnClick: m.loadMoreReplies})
 			}
 		}
-		ui.TextInput(m.ThreadReplyInput).Placeholder("回复此话题，回车发送…").OnSubmit(m.SendThreadReplyAsync).Style(style.Width(style.Fill), style.Height(34))
-		ui.Row().Style(style.Gap(8)).Children(func() {
-			tinadecui.ButtonWith(c, "发送回复", tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, Disabled: m.threadSends[threadSendKey{m.activeClient, root.ID}], OnClick: m.SendThreadReplyAsync})
-			tinadecui.ButtonWith(c, "关闭话题", tinadecui.ButtonOptions{Variant: tinadecui.ButtonGhost, Size: tinadecui.SizeSM, OnClick: m.CloseThread})
+	})
+}
+
+func (m *AppModel) renderThreadComposer(c *ui.Context) {
+	ui.DynamicOn(func() string {
+		m.InspectorRev.Get()
+		if m.ActiveThreadRoot == nil {
+			return ""
+		}
+		return m.ActiveThreadRoot.ID
+	}, func(root string) {
+		if root == "" {
+			return
+		}
+		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
+			ui.TextInput(m.ThreadReplyInput).Placeholder("回复此话题…").OnSubmit(m.SendThreadReplyAsync).Label("话题回复输入框").Style(style.MinWidth(0), style.Grow(1), style.Height(34))
+			ui.DynamicOn(func() bool {
+				m.InspectorRev.Get()
+				return m.threadSends[threadSendKey{m.activeClient, root}]
+			}, func(busy bool) {
+				tinadecui.ButtonWith(c, "发送回复", tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, Disabled: busy, OnClick: m.SendThreadReplyAsync})
+			})
+			if !m.MobileMode {
+				tinadecui.IconButton(c, tinadecui.IconClose, "关闭话题", m.CloseThread)
+			}
 		})
 	})
 }

@@ -142,6 +142,21 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 	})
 }
 
+// A stage switch and a rows refresh may both mount the target before layout.
+// Only the row still mounted on the next frame can consume the scroll request.
+func revealMessageRow(row ui.Element, id string, pending *string) {
+	if id == "" || id != *pending {
+		return
+	}
+	ui.OnFrame(func(ui.Frame) bool {
+		if id == *pending {
+			row.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center, NearestContainer: true})
+			*pending = ""
+		}
+		return false
+	})
+}
+
 func (m *AppModel) renderPageButton(c *ui.Context, newer bool) {
 	label := "加载更早消息"
 	if newer {
@@ -216,16 +231,9 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 			}),
 		)
 
-	if msg.ID == m.contextView.anchor {
-		row.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center, NearestContainer: true})
-		m.contextView.anchor = ""
-	}
+	revealMessageRow(row, msg.ID, &m.contextView.anchor)
 	if msg.ID == m.contextView.target {
 		row.Style(style.Background(t.Selected))
-		if m.contextView.locating {
-			row.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center, NearestContainer: true})
-			m.contextView.locating = false
-		}
 	}
 
 	// Native Right-Click Context Menu on EVERY non-recalled message

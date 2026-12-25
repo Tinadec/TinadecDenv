@@ -91,8 +91,7 @@ func (m *AppModel) resetWorkspace() {
 	m.inboxPaged, m.inboxChanged = false, false
 	clear(m.decisions)
 	clear(m.reacting)
-	m.SearchOpen, m.NewGroupOpen = false, false
-	m.SearchResults = nil
+	m.NewGroupOpen = false
 	clear(m.TypingByConv)
 	clear(m.queuedReads)
 	clear(m.approvalBusy)

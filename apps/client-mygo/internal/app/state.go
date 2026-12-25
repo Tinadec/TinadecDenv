@@ -163,7 +163,8 @@ type AppModel struct {
 	Conversations    []protocol.ConversationDto
 	ActiveConvID     string
 	Messages         []protocol.MessageDto
-	SearchResults    []protocol.MessageDto
+	searchScope      string
+	msgSearch        *messageSearch
 	ReplyToMessage   *protocol.MessageDto
 	EditingMessage   *protocol.MessageDto
 	ActiveThreadRoot *protocol.MessageDto
@@ -957,7 +958,20 @@ func (m *AppModel) syncLayout() {
 		return
 	}
 	m.MobileMode = mobile
-	m.MobileInChat = mobile && m.ShellState.ActiveSection == "messages" && m.ActiveConvID != ""
+	m.MobileInChat = mobile && m.ShellState.ActiveSection == "messages" && (m.ActiveConvID != "" || m.SearchOpen)
+	if m.ActiveThreadRoot != nil {
+		if mobile && m.SearchOpen {
+			m.closeThread()
+		} else {
+			if !mobile {
+				m.ShellState.OpenInspector()
+				m.contextView.anchor = m.contextView.target
+			}
+			if m.threadTarget == "" {
+				m.threadTarget = m.contextView.target
+			}
+		}
+	}
 	if mobile {
 		m.MobileTab = m.ShellState.ActiveSection
 		if m.MobileTab == "channels" {
