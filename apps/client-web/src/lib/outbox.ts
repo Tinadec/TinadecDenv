@@ -6,6 +6,7 @@ import {
   clearScopeData,
   deleteScopedOutboxRecord,
   getActiveCacheScope,
+  isMessageAck,
   isValidScope,
   listScopedOutboxRecords,
   putScopedOutboxRecord,
@@ -283,12 +284,15 @@ export async function replayScopedOutbox(
         attempts: rec.attempts + 1,
         updatedAt: Date.now(),
       }
-      await putScopedOutboxRecord(sending)
+      if (!await putScopedOutboxRecord(sending, 'update')) continue
       if (gen !== replayGeneration || (activeScopeKey && activeScopeKey !== scopePrefix)) break
 
       let result: Awaited<ReturnType<OutboxSendExecutor>>
       try {
         result = await exec(sending)
+        if (result.ok && !isMessageAck(result.message, sending.conversationId, sending.userId, sending.clientMsgId)) {
+          result = { ok: false, message: 'Message acknowledgement mismatch' }
+        }
       } catch (err: unknown) {
         result = {
           ok: false,
@@ -312,19 +316,17 @@ export async function replayScopedOutbox(
           sending.attempts >= sending.maxAttempts
 
         if (isPermanent) {
-          permanentFailed += 1
           const failedRec: ScopedOutboxRecord = {
             ...sending,
             status: 'permanent_failed',
             lastError: result.message,
             updatedAt: Date.now(),
           }
-          await putScopedOutboxRecord(failedRec)
+          if (!await putScopedOutboxRecord(failedRec, 'update')) continue
+          permanentFailed += 1
           onFailedCallback?.(failedRec, result.message, true)
         } else {
-          retried += 1
           const nextAt = Date.now() + computeOutboxBackoffMs(sending.attempts)
-          earliestNextRetry = Math.min(earliestNextRetry, nextAt)
           const waitRec: ScopedOutboxRecord = {
             ...sending,
             status: 'retry_wait',
@@ -332,7 +334,9 @@ export async function replayScopedOutbox(
             lastError: result.message,
             updatedAt: Date.now(),
           }
-          await putScopedOutboxRecord(waitRec)
+          if (!await putScopedOutboxRecord(waitRec, 'update')) continue
+          retried += 1
+          earliestNextRetry = Math.min(earliestNextRetry, nextAt)
           onFailedCallback?.(waitRec, result.message, false)
         }
       }

@@ -853,7 +853,7 @@ function normalizeDmMessageToMessageDto(raw: RawDmMessageDto, dmId: string): Mes
     seq: raw.seq,
     sender_kind: 'user',
     sender_id: raw.sender_id,
-    client_msg_id: raw.client_msg_id || raw.id,
+    client_msg_id: raw.client_msg_id ?? '',
     kind: (raw.kind as MessageDto['kind']) || 'text',
     body_text: extractDmBodyText(raw),
     payload_json: payload,

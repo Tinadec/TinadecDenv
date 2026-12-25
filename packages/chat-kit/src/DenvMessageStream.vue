@@ -254,7 +254,7 @@ const renderedRows = computed(() => {
     const grouped = index > 0 && !dateDivider && !showUnreadDivider
       ? canGroupChatMessages(prevMsg!, msg, props.layout, contexts[index - 1], contexts[index])
       : false
-    const delivery = props.deliveryStatusByMsgId[msg.id] ?? props.deliveryStatusByMsgId[msg.client_msg_id] ?? null
+    const delivery = msg.sender_id === props.selfSenderId ? props.deliveryStatusByMsgId[msg.id] : undefined
     return {
       key: buildVirtualRowKey(props.serverOrigin, props.conversationId, msg),
       message: msg,
@@ -262,8 +262,8 @@ const renderedRows = computed(() => {
       grouped,
       dateDivider,
       showUnreadDivider,
-      deliveryStatus: delivery?.status ?? 'sent',
-      deliveryError: delivery?.error ?? '',
+      deliveryStatus: delivery?.status,
+      deliveryError: delivery?.error,
       topicSummary: summary,
       mirroredFromTopic: mirrored,
       reactions: props.reactionsByMsgId[msg.id] ?? [],

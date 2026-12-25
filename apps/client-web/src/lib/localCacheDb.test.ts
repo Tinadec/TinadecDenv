@@ -3,7 +3,7 @@ import { reactive } from 'vue'
 import type { MessageDto } from '@denv/ui-core/generated/contracts.gen'
 import {
   clearAllLocalCacheForTest, getScopedMessages, getScopedSyncCursor,
-  putScopedMessages, putScopedSyncCursor, type ConversationCacheScope,
+  mergeScopedMessages, putScopedMessages, putScopedSyncCursor, type ConversationCacheScope,
 } from './localCacheDb'
 
 const scope: ConversationCacheScope = {
@@ -38,6 +38,34 @@ describe('scoped incremental message cache', () => {
     expect((await getScopedSyncCursor(scope))?.lastSeq).toBe(3)
     await putScopedMessages(scope, [message(4, { client_msg_id: 'pending' })])
     expect((await getScopedMessages(scope)).map((m) => m.id)).toEqual(['message_1', 'message_2', 'message_4'])
+  })
+
+  it('keeps both authors across cache writes, replacing only the pending sender on duplicate ACKs', async () => {
+    const mine = message(3, { sender_id: scope.userId, client_msg_id: 'shared' })
+    const local = { ...mine, id: 'local_pending' }
+    const peer = message(2, { client_msg_id: 'shared' })
+    await putScopedMessages(scope, [local])
+    await putScopedMessages(scope, [peer, peer])
+    expect((await getScopedMessages(scope)).map((m) => m.id)).toEqual([peer.id, local.id])
+    await putScopedMessages(scope, [mine, mine, local, peer])
+    expect((await getScopedMessages(scope)).map((m) => m.id)).toEqual([peer.id, mine.id])
+  })
+
+  it('uses only server IDs for incomplete legacy keys and does not conflate conversations', () => {
+    const shared = { client_msg_id: 'shared' }
+    const rows = [
+      message(1, shared), message(2, { ...shared, conversation_id: 'other' }),
+      message(3, { client_msg_id: '' }), message(4, { client_msg_id: '' }),
+      message(5, { client_msg_id: ' ' }), message(6, { client_msg_id: ' ' }),
+      message(7, { ...shared, sender_id: '' }), message(8, { ...shared, sender_id: '' }),
+      message(9, shared), message(10, shared),
+    ]
+    for (const row of rows.slice(-2)) Reflect.deleteProperty(row, 'sender_id')
+    const partial = { ...rows[0]!, body_text: 'updated' }
+    Reflect.deleteProperty(partial, 'client_msg_id')
+    const merged = mergeScopedMessages(rows, [partial, rows[2]!])
+    expect(merged.map((m) => m.id)).toEqual(rows.map((m) => m.id))
+    expect(merged[0]).toMatchObject({ body_text: 'updated', client_msg_id: 'shared' })
   })
 
   it('retains only the latest 500 messages and does not let an unpersisted cursor skip messages', async () => {

@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AdapterEventHandler, AdapterStatus } from '@denv/ui-core/adapter'
 import * as realApi from '../lib/realApi'
+import { clearAllLocalCacheForTest } from '../lib/localCacheDb'
+import { enqueueScopedOutboxMessage, refreshOutbox, replayScopedOutbox, stopOutboxReplay } from '../lib/outbox'
 
 const realtime = vi.hoisted(() => ({
   token: null as string | null,
@@ -178,9 +180,11 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     setActivePinia(createPinia())
   })
 
-  afterEach(() => {
+  afterEach(async () => {
     useWorkspaceStore().$dispose()
     realtime.token = null
+    stopOutboxReplay()
+    await clearAllLocalCacheForTest()
     vi.restoreAllMocks()
   })
 
@@ -193,6 +197,85 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     for (const handler of realtime.events) handler(event)
     expect(store.activeMessages.map((m) => m.id)).toEqual(['msg_1', 'msg_2', 'message_live'])
     expect(store.conversations[0]?.last_seq).toBe(3)
+  })
+
+  it('keeps a peer echo separate through HTTP failure and accepts only our retry ACK once', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'send-token'
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof realApi.postConversationMessage>>>()
+    const post = vi.spyOn(realApi, 'postConversationMessage').mockReturnValueOnce(first.promise)
+    const local = store.sendMessage('mine')!
+    const peer = { ...local, id: 'peer', sender_id: 'usr_peer', body_text: 'theirs', payload_json: {} }
+    const emit = (message: typeof peer) => {
+      for (const handler of realtime.events) handler({ type: 'channel.wire_event', payload: { op: 'im.event', data: { message } } })
+    }
+    emit(peer)
+    emit(peer)
+    emit({ ...peer, id: 'different-conv', conversation_id: 'cnv_dm_1', sender_id: store.selfUserId })
+    expect(store.messageDeliveryById[local.id]?.status).toBe('pending')
+    expect(store.activeMessages.map((m) => m.id)).toEqual(['msg_1', 'msg_2', peer.id, local.id])
+    expect((await refreshOutbox()).map((row) => row.local_id)).toEqual([local.id])
+    first.reject(new Error('offline'))
+    await vi.waitFor(() => expect(store.failedActiveMessages[0]?.messageId).toBe(local.id))
+    const ack = { ...local, id: 'mine', seq: 4, payload_json: {} }
+    post.mockImplementationOnce(async () => {
+      emit(ack)
+      emit(ack)
+      throw new Error('lost response')
+    })
+    expect(await store.retryFailedMessage(local.id)).toBe(true)
+    expect(post.mock.calls[1]?.[1].client_msg_id).toBe(local.client_msg_id)
+    expect(store.messageDeliveryById[local.id]).toBeUndefined()
+    expect(store.activeMessages.map((m) => m.id)).toEqual(['msg_1', 'msg_2', peer.id, ack.id])
+    expect(await refreshOutbox()).toEqual([])
+  })
+
+  it('keeps distinct authors in the open topic, in history and after the HTTP reply replaces its local row', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    await store.openThread('msg_2')
+    realtime.token = 'thread-token'
+    const reply = Promise.withResolvers<Awaited<ReturnType<typeof realApi.postConversationMessage>>>()
+    vi.spyOn(realApi, 'postConversationMessage').mockReturnValueOnce(reply.promise)
+    const local = store.sendThreadReply('msg_2', 'mine')!
+    const peer = { ...local, id: 'peer', sender_id: 'usr_peer', created_at: 20, seq: 3, body_text: 'peer', payload_json: {} }
+    store.ingestPublishedMessage(peer)
+    store.ingestPublishedMessage(peer)
+    expect(store.activeTopicReplies.map((m) => m.id)).toEqual([peer.id, local.id])
+    expect(store.messageDeliveryById[local.id]?.status).toBe('pending')
+    const older = { ...peer, id: 'earlier', sender_id: 'cmp_coder', seq: 1, created_at: 10 }
+    store.messages = store.messages.filter((m) => m.seq > 1)
+    vi.spyOn(realApi, 'listConversationMessages').mockResolvedValueOnce({ items: [older] })
+    await store.loadOlderMessages()
+    const mine = { ...local, id: 'mine', seq: 4, payload_json: {} }
+    reply.resolve(mine)
+    await reply.promise
+    expect(store.activeTopicReplies.map((m) => m.id)).toEqual([older.id, peer.id, mine.id])
+    expect(store.thread?.replies.map((m) => m.id)).toEqual([older.id, peer.id, mine.id])
+    expect(store.topicSummariesByMsgId.msg_2?.replyCount).toBe(3)
+    expect(await refreshOutbox()).toEqual([])
+  })
+
+  it('reconciles a restored send only with its author even if a replay fails after the wire ACK', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const peer = { ...store.messages[0]!, id: 'peer', seq: 3, client_msg_id: 'restored' }
+    await enqueueScopedOutboxMessage({
+      conversationId: peer.conversation_id, clientMsgId: peer.client_msg_id, localMessageId: 'local_restored',
+      body: 'mine', previewText: 'mine', payloadJson: {},
+    })
+    store.ingestPublishedMessage(peer)
+    expect((await refreshOutbox()).map((row) => row.local_id)).toEqual(['local_restored'])
+    const mine = { ...peer, id: 'mine', sender_id: store.selfUserId, seq: 4 }
+    const replay = await replayScopedOutbox(undefined, async () => {
+      store.ingestPublishedMessage(mine)
+      store.ingestPublishedMessage(mine)
+      return { ok: false, message: 'lost response' }
+    })
+    expect(replay.retried).toBe(0)
+    expect(await refreshOutbox()).toEqual([])
+    expect(store.activeMessages.map((m) => m.id)).toEqual(['msg_1', 'msg_2', peer.id, mine.id])
   })
 
   it('opens the exact topic reply rather than a local message sharing its sequence', async () => {
@@ -253,7 +336,7 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
     realtime.token = 'recovery-token'
-    const recovered = { ...store.messages[0]!, id: 'message_recovered', client_msg_id: 'client_recovered', seq: 3 }
+    const recovered = { ...store.messages[0]!, sender_id: store.selfUserId, id: 'message_recovered', client_msg_id: 'client_recovered', seq: 3 }
     const conversation = { ...store.conversations[0]!, title: 'Recovered title', last_seq: 3 }
     store.messageDeliveryById = {
       local_recovered: {

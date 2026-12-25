@@ -34,6 +34,7 @@ import {
   acceptFriendRequest, directory, dms, friends, hubLoading, hubTarget, loadHub, officialError,
   type HomeActivity as Activity,
 } from '../lib/home'
+import { isMessageAck, mergeScopedMessages } from '../lib/localCacheDb'
 import { usePrefs } from '../lib/prefs'
 import { createDirectDm, listConversationMessages, postConversationMessage, postConversationReadAck, updateDirectoryMemberPrefs } from '../lib/realApi'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -277,6 +278,12 @@ const discoveryAgents = computed(() => directory.value?.agents ?? [])
 const discoveryEmpty = computed(() => !hubLoading.value && !discoveryChannels.value.length && !discoveryAgents.value.length)
 const unifiedDmMessages = computed(() => activeDmId.value ? dmLogs.value[activeDmId.value] ?? [] : [])
 
+function mergeDmPage(id: string, page: MessageDto[], existing: MessageDto[]): void {
+  dmLogs.value[id] = mergeScopedMessages(existing, page)
+  const pending = failed.value[id]
+  if (pending && page.some((m) => isMessageAck(m, id, dmUserId.value, pending.client_msg_id))) delete failed.value[id]
+}
+
 async function openDm(friend: { user: UserSummaryDto; dm_conversation_id?: string }): Promise<void> {
   const generation = ++dmRequest
   dmError.value = ''
@@ -299,7 +306,7 @@ async function openDm(friend: { user: UserSummaryDto; dm_conversation_id?: strin
     // Keep a send that was confirmed while reopening this DM.
     const latest = page.items.at(-1)?.seq ?? 0
     const newer = dmLogs.value[id]?.filter((m) => m.seq > latest) ?? []
-    dmLogs.value[id] = newer.length ? [...page.items, ...newer] : page.items
+    mergeDmPage(id, page.items, newer)
     dmHasMore.value = Boolean(page.has_more_before)
     const last = page.items.at(-1)
     if (last) await postConversationReadAck(id, last.seq, hubTarget())
@@ -320,7 +327,7 @@ async function loadOlderDms(): Promise<void> {
   try {
     const page = await listConversationMessages(id, { before_seq: before, limit: 60 }, hubTarget())
     if (generation !== dmRequest) return
-    dmLogs.value[id] = [...page.items, ...unifiedDmMessages.value]
+    mergeDmPage(id, page.items, unifiedDmMessages.value)
     dmHasMore.value = Boolean(page.has_more_before)
   } catch (err) {
     if (generation === dmRequest) dmError.value = err instanceof Error ? err.message : String(err)
@@ -350,12 +357,13 @@ async function sendDm(id: string, send: { body: string; client_msg_id: string; q
       payload_json: send.quote ? { quoted_message: send.quote } : undefined,
     }, hubTarget())
     if (owner !== sending.value) return
-    const rows = dmLogs.value[id] ?? []
-    if (!rows.some((row) => row.id === saved.id)) dmLogs.value[id] = [...rows, saved]
-    delete failed.value[id]
+    if (!isMessageAck(saved, id, dmUserId.value, send.client_msg_id)) throw new Error('Message acknowledgement mismatch')
+    mergeDmPage(id, [saved], dmLogs.value[id] ?? [])
     if (activeDmId.value === id) await nextTick(() => dmStreamRef.value?.scrollToBottom())
   } catch {
-    if (owner === sending.value) failed.value[id] = send
+    if (owner === sending.value && !dmLogs.value[id]?.some((m) => isMessageAck(m, id, dmUserId.value, send.client_msg_id))) {
+      failed.value[id] = send
+    }
   } finally {
     owner[id] = false
   }

@@ -47,9 +47,11 @@ import { globalHumanMembers, refreshGlobalDirectory } from '../lib/globalDirecto
 import {
   getActiveCacheScope,
   buildScopePrefix,
+  clientMessageKey,
   getScopedConversations,
   getScopedMessages,
   getScopedSyncCursor,
+  isMessageAck,
   mergeScopedMessages,
   putScopedConversations,
   putScopedMessages,
@@ -78,6 +80,7 @@ import {
   enqueueScopedOutboxMessage,
   markOutboxAcked,
   outboxGapReloadNotice,
+  outboxPending,
   refreshOutbox,
   replayScopedOutbox,
   stopOutboxAndPurgeScope,
@@ -634,28 +637,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function mergeMessagesForConversation(convId: string, remoteItems: readonly MessageDto[], fromCache = false): void {
     if (remoteItems.length === 0) return
-    for (const message of remoteItems) reconcileMessageDelivery(message)
-    const others = messages.value.filter((existing) => existing.conversation_id !== convId)
-    const existingConv = messages.value.filter((existing) => existing.conversation_id === convId)
     const topLevelIncoming: MessageDto[] = []
-
+    const replies = new Map<string, MessageDto[]>()
     for (const item of remoteItems) {
-      if (item.thread_root_id) {
-        const rootId = item.thread_root_id
-        const bucket = localThreadReplies.value[rootId] ?? []
-        const idx = bucket.findIndex(
-          (r) => r.id === item.id || (item.client_msg_id && r.client_msg_id === item.client_msg_id),
-        )
-        const nextBucket =
-          idx >= 0 ? bucket.map((r, i) => (i === idx ? item : r)) : [...bucket, item]
-        localThreadReplies.value = { ...localThreadReplies.value, [rootId]: nextBucket }
-      } else {
+      reconcileMessageDelivery(item)
+      const rootId = item.thread_root_id
+      if (!rootId) {
         topLevelIncoming.push(item)
+        continue
+      }
+      const bucket = replies.get(rootId)
+      if (bucket) bucket.push(item)
+      else replies.set(rootId, [item])
+    }
+    for (const [rootId, items] of replies) {
+      localThreadReplies.value[rootId] = mergeScopedMessages(localThreadReplies.value[rootId] ?? [], items)
+      if (thread.value?.root_message.id === rootId) {
+        thread.value.replies = mergeScopedMessages(thread.value.replies, items)
       }
     }
-
-    const mergedConv = mergeScopedMessages(existingConv, topLevelIncoming)
-    messages.value = [...others, ...mergedConv]
+    if (topLevelIncoming.length) {
+      const others = messages.value.filter((existing) => existing.conversation_id !== convId)
+      const existingConv = messages.value.filter((existing) => existing.conversation_id === convId)
+      messages.value = [...others, ...mergeScopedMessages(existingConv, topLevelIncoming)]
+    }
 
     if (fromCache) return
     const scope = currentScope()
@@ -1513,15 +1518,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const wireReplies = repliesByRoot.value.get(rootId) ?? []
     const merged: MessageDto[] = []
     const seenIds = new Set<string>()
-    const seenClientIds = new Set<string>()
+    const seenClientKeys = new Set<string>()
 
-    for (const item of [...serverReplies, ...wireReplies, ...localReplies]) {
-      if (seenIds.has(item.id) || (item.client_msg_id && seenClientIds.has(item.client_msg_id))) {
-        continue
+    for (const source of [serverReplies, wireReplies, localReplies]) {
+      for (const item of source) {
+        if (seenIds.has(item.id)) continue
+        const key = clientMessageKey(item)
+        if (key && seenClientKeys.has(key)) continue
+        seenIds.add(item.id)
+        if (key) seenClientKeys.add(key)
+        merged.push(item)
       }
-      seenIds.add(item.id)
-      if (item.client_msg_id) seenClientIds.add(item.client_msg_id)
-      merged.push(item)
     }
     return merged.sort((a, b) => a.created_at - b.created_at || a.seq - b.seq)
   }
@@ -2092,6 +2099,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  function applyThreadSnapshot(remote: ThreadResponse): void {
+    thread.value = remote
+    // Only fold confirmed sends into the conversation window. An isolated topic
+    // snapshot must not move the conversation's history pagination boundary.
+    const acknowledged = remote.replies.filter(reconcileMessageDelivery)
+    if (acknowledged.length) {
+      const rootId = remote.root_message.id
+      localThreadReplies.value[rootId] = mergeScopedMessages(localThreadReplies.value[rootId] ?? [], acknowledged)
+    }
+  }
+
   async function openThread(messageId: string, mode?: DetailViewMode): Promise<void> {
     const conv = activeConversation.value
     const localRoot = messages.value.find((m) => m.id === messageId) ?? null
@@ -2119,7 +2137,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     try {
       const remote = await getConversationThread(conv.id, messageId)
       if (gen === switchGeneration && activeConvId.value === conv.id && threadRootId.value === messageId) {
-        thread.value = remote
+        applyThreadSnapshot(remote)
       }
     } catch (err: unknown) {
       if (!localRoot && gen === switchGeneration && activeConvId.value === conv.id && threadRootId.value === messageId) {
@@ -2800,65 +2818,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       })
 
       if (gen !== switchGeneration) return false
-      const nextMap = { ...messageDeliveryById.value }
-      delete nextMap[entry.messageId]
-      messageDeliveryById.value = nextMap
-      void markOutboxAcked(entry.clientMsgId, entry.conversationId, scope)
-
-      if (entry.threadRootId) {
-        const cur = localThreadReplies.value[entry.threadRootId] ?? []
-        localThreadReplies.value = {
-          ...localThreadReplies.value,
-          [entry.threadRootId]: cur.map((r) =>
-            r.client_msg_id === entry.clientMsgId || r.id === entry.messageId ? persisted : r,
-          ),
-        }
-        if (thread.value && thread.value.root_message.id === entry.threadRootId) {
-          thread.value = {
-            ...thread.value,
-            replies: thread.value.replies.map((r) =>
-              r.client_msg_id === entry.clientMsgId || r.id === entry.messageId ? persisted : r,
-            ),
-          }
-        }
-      } else {
-        mergeMessagesForConversation(entry.conversationId, [persisted])
-        if (threadRootId.value === entry.messageId) {
-          threadRootId.value = persisted.id
-        }
-        if (thread.value && thread.value.root_message.id === entry.messageId) {
-          thread.value = {
-            ...thread.value,
-            root_message: persisted,
-          }
-        }
-        if (localThreadReplies.value[entry.messageId]) {
-          const moved = localThreadReplies.value[entry.messageId]!.map((r) => ({
-            ...r,
-            thread_root_id: persisted.id,
-          }))
-          const nextLocal = { ...localThreadReplies.value }
-          delete nextLocal[entry.messageId]
-          nextLocal[persisted.id] = [...(nextLocal[persisted.id] ?? []), ...moved]
-          localThreadReplies.value = nextLocal
-        }
-        if (entry.topicTitle) {
-          setTopicTitle(persisted.id, entry.topicTitle)
-        }
-        const conv = conversations.value.find((c) => c.id === entry.conversationId)
-        if (conv) {
-          conv.last_seq = Math.max(conv.last_seq, persisted.seq)
-          conv.read_seq = Math.max(conv.read_seq, persisted.seq)
-        }
+      if (!isMessageAck(persisted, entry.conversationId, scope.userId, entry.clientMsgId)) {
+        throw new Error('Message acknowledgement mismatch')
       }
+      mergeMessagesForConversation(entry.conversationId, [persisted])
       return true
     } catch (err: unknown) {
       if (gen !== switchGeneration) return false
-      // A wire ACK/snapshot can win the race against a lost HTTP response.
-      const acknowledged = [...messages.value, ...Object.values(localThreadReplies.value).flat()].some((message) =>
-        !message.id.startsWith('local_') && message.conversation_id === entry.conversationId && message.client_msg_id === entry.clientMsgId,
-      )
-      if (acknowledged) return true
+      // An authenticated wire ACK or snapshot may have settled the send before HTTP failed.
+      if (!messageDeliveryById.value[entry.messageId]) return true
       const errMsg = err instanceof Error ? err.message : String(err)
       setDelivery('failed', errMsg)
       recordError(entry.threadRootId ? 'thread_reply_send_failed' : 'im_send_failed', errMsg)
@@ -3210,37 +3178,42 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
   }
 
-  function reconcileMessageDelivery(message: MessageDto): void {
-    if (message.id.startsWith('local_') || !message.client_msg_id) return
-    const matching = Object.entries(messageDeliveryById.value).filter(([, entry]) =>
-      entry.conversationId === message.conversation_id && entry.clientMsgId === message.client_msg_id,
+  function reconcileMessageDelivery(message: MessageDto): boolean {
+    if (!isSelfSender(message.sender_id) || message.id.startsWith('local_') || !message.client_msg_id?.trim()) return false
+    const entry = Object.values(messageDeliveryById.value).find((pending) =>
+      isMessageAck(message, pending.conversationId, selfUserId.value, pending.clientMsgId),
     )
-    if (!matching.length) return
-    const next = { ...messageDeliveryById.value }
-    for (const [id] of matching) delete next[id]
-    messageDeliveryById.value = next
+    // Restored outbox entries need not have an in-memory optimistic row.
+    if (!entry && !outboxPending.value.some((pending) =>
+      isMessageAck(message, pending.conversation_id, pending.user_id, pending.client_msg_id),
+    )) return false
     void markOutboxAcked(message.client_msg_id, message.conversation_id, currentScope())
+    if (!entry) return true
+    delete messageDeliveryById.value[entry.messageId]
+    if (entry.threadRootId) return true
+
+    // Promote a local topic root whichever transport delivered the first ACK.
+    if (threadRootId.value === entry.messageId) threadRootId.value = message.id
+    if (thread.value?.root_message.id === entry.messageId) thread.value.root_message = message
+    const replies = localThreadReplies.value[entry.messageId]
+    if (replies) {
+      const moved = replies.map((r) => ({ ...r, thread_root_id: message.id }))
+      delete localThreadReplies.value[entry.messageId]
+      localThreadReplies.value[message.id] = mergeScopedMessages(localThreadReplies.value[message.id] ?? [], moved)
+    }
+    if (entry.topicTitle) setTopicTitle(message.id, entry.topicTitle)
+    const conv = conversations.value.find((c) => c.id === entry.conversationId)
+    if (conv) {
+      conv.last_seq = Math.max(conv.last_seq, message.seq)
+      conv.read_seq = Math.max(conv.read_seq, message.seq)
+    }
+    return true
   }
 
   function applyIncomingMessageDto(message: MessageDto): void {
     if (message.channel_id && message.channel_id !== activeChannelId.value) return
     mergeMessagesForConversation(message.conversation_id, [message])
-    if (message.thread_root_id) {
-      const rootId = message.thread_root_id
-      if (thread.value && thread.value.root_message.id === rootId) {
-        const rIdx = thread.value.replies.findIndex(
-          (r) => r.id === message.id || (Boolean(message.client_msg_id) && r.client_msg_id === message.client_msg_id),
-        )
-        thread.value = {
-          ...thread.value,
-          replies:
-            rIdx >= 0
-              ? thread.value.replies.map((r, i) => (i === rIdx ? message : r))
-              : [...thread.value.replies, message],
-        }
-      }
-      return
-    }
+    if (message.thread_root_id) return
     if (thread.value && thread.value.root_message.id === message.id) {
       thread.value = { ...thread.value, root_message: message }
     }
@@ -3317,7 +3290,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           if (threadRootId.value && convId && channelBearer.value && !threadRootId.value.startsWith('local_')) {
             const rootId = threadRootId.value
             const refreshed = await getConversationThread(convId, rootId)
-            if (gen === switchGeneration && threadRootId.value === rootId) thread.value = refreshed
+            if (gen === switchGeneration && threadRootId.value === rootId) applyThreadSnapshot(refreshed)
           }
           if (!convId) await replayScopedOutbox(scope)
         } catch (err) {

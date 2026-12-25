@@ -19,7 +19,8 @@ import {
   syncedCompanions,
   workSessionBackflows,
 } from './officeBridge'
-import { listConversations, redeemInvite } from './realApi'
+import { listConversationMessages, listConversations, redeemInvite } from './realApi'
+import { mergeScopedMessages } from './localCacheDb'
 import { feeds, homeBadgeCount, loadToday, markActivityRead, markInboxSelection, todayItems } from './home'
 import { approvalStates, decideApproval } from './exec'
 import {
@@ -410,6 +411,19 @@ describe('Workspace P2-8 optimistic delivery failure/retry/discard & P2-10 DM fa
     expect(store.activeTopicReplies.some((r) => r.id === failedReply!.id)).toBe(false)
   })
 
+  it('does not turn a legacy DM server ID into a client key when merging overlapping pages', async () => {
+    session.saveAuth('jwt_tok', 'ref_tok', 'usr_1')
+    const legacy = { id: 'legacy', sender_id: 'usr_1', seq: 1, created_at: 1 }
+    const mine = { ...legacy, id: 'mine', client_msg_id: legacy.id, seq: 2 }
+    const peer = { ...mine, id: 'peer', sender_id: 'usr_2', seq: 3 }
+    globalThis.fetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ items: [mine, peer] }))
+      .mockResolvedValueOnce(jsonResponse({ items: [legacy, mine] }))
+    const latest = await listConversationMessages('dmc_bob')
+    const older = await listConversationMessages('dmc_bob', { before_seq: 3 })
+    const merged = mergeScopedMessages(latest.items, older.items)
+    expect(merged.map((m) => m.id)).toEqual(['legacy', 'mine', 'peer'])
+  })
   it('P2-10: openMemberDm propagates 403/401/500 directly and ONLY falls back to /api/v1/dms on 404 or 501', async () => {
     session.saveAuth('jwt_tok', 'ref_tok', 'usr_1')
     const store = useWorkspaceStore()

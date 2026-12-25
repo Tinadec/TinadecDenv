@@ -926,13 +926,11 @@ const deliveryStatusByMsgId = computed<Record<string, { status: 'sending' | 'fai
   const map: Record<string, { status: 'sending' | 'failed'; error?: string }> = {}
   const convId = workspace.activeConvId
   for (const item of outboxPending.value) {
-    if (convId && item.conversation_id !== convId) continue
+    if (item.conversation_id !== convId || item.user_id !== workspace.selfUserId) continue
     if (item.status === 'pending' || item.status === 'sending' || item.status === 'retry_wait') {
       map[item.local_id] = { status: 'sending' }
-      map[item.client_msg_id] = { status: 'sending' }
     } else if (item.status === 'permanent_failed') {
       map[item.local_id] = { status: 'failed', error: item.last_error }
-      map[item.client_msg_id] = { status: 'failed', error: item.last_error }
     }
   }
   for (const failed of workspace.failedActiveMessages) {

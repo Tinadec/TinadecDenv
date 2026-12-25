@@ -14,7 +14,7 @@ import { activeChannelId, session } from './client'
  * - `clearScopeData(scope)` atomically purges all cached messages, conversations, sync cursors,
  *   drafts, and outbox entries for a scope on logout / account switch / server switch.
  * - `mergeScopedMessages()` provides provable deterministic ordering by `(serverOrigin, conversationId, seq)`
- *   with dual deduplication on `message.id` and `client_msg_id` + atomic pending replacement.
+ *   with deduplication by message ID or the sender's in-conversation client ID.
  */
 
 export const LOCAL_CACHE_DB_NAME = 'denv_scoped_cache_v2'
@@ -138,11 +138,23 @@ export function getActiveCacheScope(overrides?: Partial<CacheScope>): CacheScope
   }
 }
 
+// Older cached DTOs may lack any part of this key. Only their server ID is reliable.
+export function clientMessageKey(message: MessageDto): string | null {
+  const { conversation_id, sender_id, client_msg_id } = message
+  if (!conversation_id?.trim() || !sender_id?.trim() || !client_msg_id?.trim()) return null
+  return JSON.stringify([conversation_id, sender_id, client_msg_id])
+}
+
+export function isMessageAck(message: MessageDto, conversationId: string, senderId: string, clientMsgId: string): boolean {
+  return Boolean(message.id && !message.id.startsWith('local_') &&
+    senderId?.trim() && message.sender_id === senderId &&
+    conversationId?.trim() && message.conversation_id === conversationId &&
+    clientMsgId?.trim() && message.client_msg_id === clientMsgId)
+}
+
 /**
- * Provable deterministic merge for messages within a single `(serverOrigin, conversationId)` scope:
- * - Deduplicates by BOTH `message.id` and `client_msg_id`.
- * - Atomically replaces any local optimistic `local_*` pending entry when a persisted server message
- *   arrives with matching `client_msg_id` or `id` (NEVER produces duplicate messages).
+ * Deterministic merge within a server scope:
+ * - A persisted server message replaces the matching sender's optimistic pending row.
  * - Preserves authoritative server fields on duplicate ACK / out-of-order WS events.
  * - Sorts strictly by `(seq, created_at, id)` for persisted messages, keeping unpersisted `local_*`
  *   messages ordered after the last known seq by `created_at`.
@@ -152,62 +164,34 @@ export function mergeScopedMessages(
   incoming: readonly MessageDto[],
 ): MessageDto[] {
   const byId = new Map<string, MessageDto>()
-  const idByClientMsgId = new Map<string, string>()
+  const idByClientKey = new Map<string, string>()
 
   const upsert = (msg: MessageDto) => {
-    if (!msg || !msg.id) return
-    const clientId = (msg.client_msg_id || '').trim()
-    const isIncomingLocal = msg.id.startsWith('local_')
-
-    // Check existing match by client_msg_id first to guarantee atomic pending -> persisted replacement
-    if (clientId && idByClientMsgId.has(clientId)) {
-      const prevId = idByClientMsgId.get(clientId)!
-      const prev = byId.get(prevId)
-      if (prev) {
-        const isPrevLocal = prev.id.startsWith('local_')
-        // Never overwrite a persisted server message with an older local optimistic copy
-        if (!isPrevLocal && isIncomingLocal) {
-          return
-        }
-        // If replacing local pending with persisted server message, remove the old local key atomically
-        if (prev.id !== msg.id) {
-          if (!isPrevLocal && !isIncomingLocal && prev.seq > msg.seq) return
-          byId.delete(prevId)
-        } else if (!isPrevLocal && !isIncomingLocal) {
-          // Prefer newer seq / updated payload on duplicate delivery
-          const mergedPayload = {
-            ...(prev.payload_json ?? {}),
-            ...(msg.payload_json ?? {}),
-          }
-          const winner: MessageDto =
-            msg.seq >= prev.seq
-              ? { ...prev, ...msg, payload_json: mergedPayload }
-              : { ...msg, ...prev, payload_json: mergedPayload }
-          byId.set(winner.id, winner)
-          idByClientMsgId.set(clientId, winner.id)
-          return
-        }
+    if (!msg?.id) return
+    const existing = byId.get(msg.id)
+    if (existing) {
+      // Partial updates of a known ID must not erase its identity or leave a stale index.
+      const [older, newer] = existing.seq > msg.seq ? [msg, existing] : [existing, msg]
+      msg = {
+        ...older,
+        ...newer,
+        conversation_id: existing.conversation_id || msg.conversation_id,
+        sender_id: existing.sender_id || msg.sender_id,
+        client_msg_id: existing.client_msg_id?.trim() ? existing.client_msg_id : msg.client_msg_id,
+        payload_json: { ...older.payload_json, ...newer.payload_json },
       }
     }
-
-    const existingSameId = byId.get(msg.id)
-    if (existingSameId) {
-      const merged: MessageDto = {
-        ...existingSameId,
-        ...msg,
-        payload_json: {
-          ...(existingSameId.payload_json ?? {}),
-          ...(msg.payload_json ?? {}),
-        },
+    const key = clientMessageKey(msg)
+    if (key) {
+      const prevId = idByClientKey.get(key)
+      if (prevId && prevId !== msg.id) {
+        const prev = byId.get(prevId)!
+        if (!prevId.startsWith('local_') && (msg.id.startsWith('local_') || prev.seq > msg.seq)) return
+        byId.delete(prevId)
       }
-      byId.set(msg.id, merged)
-    } else {
-      byId.set(msg.id, msg)
+      idByClientKey.set(key, msg.id)
     }
-
-    if (clientId) {
-      idByClientMsgId.set(clientId, msg.id)
-    }
+    byId.set(msg.id, msg)
   }
 
   for (const m of existing) upsert(m)
@@ -511,17 +495,22 @@ export async function getScopedSyncCursor(
 
 // ---- Scoped Drafts & Outbox Store ----
 
-export async function putScopedOutboxRecord(record: ScopedOutboxRecord): Promise<void> {
-  if (!record.userId.trim() || !record.channelId.trim() || !record.conversationId.trim()) return
-  record = cacheValue(record)
+export async function putScopedOutboxRecord(record: ScopedOutboxRecord, mode: 'enqueue' | 'update' = 'enqueue'): Promise<boolean> {
+  if (!record.userId.trim() || !record.channelId.trim() || !record.conversationId.trim()) return false
   const db = await openDb()
+  // A wire ACK may have deleted this send while its replay was in flight.
   if (!db) {
-    memBacking.drafts_and_outbox.set(record.key, { ...record })
-    return
+    if (mode === 'update' && !memBacking.drafts_and_outbox.has(record.key)) return false
+    memBacking.drafts_and_outbox.set(record.key, cacheValue(record))
+    return true
   }
   const tx = db.transaction(STORE_DRAFTS_OUTBOX, 'readwrite')
-  tx.objectStore(STORE_DRAFTS_OUTBOX).put(record)
-  await idbTxDone(tx)
+  const done = idbTxDone(tx)
+  const store = tx.objectStore(STORE_DRAFTS_OUTBOX)
+  const write = mode === 'enqueue' || await idbReq(store.getKey(record.key)) !== undefined
+  if (write) store.put(cacheValue(record))
+  await done
+  return write
 }
 
 export async function deleteScopedOutboxRecord(key: string): Promise<void> {
