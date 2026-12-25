@@ -15,6 +15,7 @@ import {
   clearSharedWorkspaceTokens,
   readSameOriginWorkspaceTokens,
   writeRefreshedWorkspaceTokens,
+  type WorkspaceSsoTokens,
 } from '@/lib/workspaceSso'
 
 export type AdminModuleKey =
@@ -111,6 +112,8 @@ class NonAdminAccessError extends DenvApiError {
   }
 }
 
+class StaleSessionOperationError extends Error {}
+
 export const useAdminSessionStore = defineStore('adminSession', () => {
   const token = ref<string | null>(readStoredToken())
   const sessionSource = ref<AdminSessionSource | null>(token.value ? 'standalone' : null)
@@ -127,7 +130,15 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
     typeof window !== 'undefined' ? (parseAdminPath(window.location.pathname) ?? 'members') : 'members',
   )
 
-  let refreshInFlight: Promise<AuthResponse> | null = null
+  let sessionGeneration = 0
+  const refreshInFlight = new Map<string, Promise<AuthResponse>>()
+
+  const isCurrentOperation = (generation: number): boolean => generation === sessionGeneration
+
+  const sameWorkspaceSnapshot = (left: WorkspaceSsoTokens, right: WorkspaceSsoTokens): boolean =>
+    left.accessToken === right.accessToken &&
+    left.refreshToken === right.refreshToken &&
+    left.registryEntryId === right.registryEntryId
 
   const api: SelfhostAdminApi = createSelfhostAdminApi({
     getAccessToken: () => token.value,
@@ -161,12 +172,15 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
   }
 
   async function refreshPendingCount(): Promise<void> {
-    if (!token.value || !isAuthenticated.value) {
+    const generation = sessionGeneration
+    const expectedToken = token.value
+    if (!expectedToken || !isAuthenticated.value) {
       pendingAdmissionsCount.value = 0
       return
     }
     try {
       const res = await api.listAdmissions('pending')
+      if (!isCurrentOperation(generation) || token.value !== expectedToken) return
       pendingAdmissionsCount.value = (res.items ?? []).filter((a) => a.status === 'pending').length
     } catch {
       // non-fatal badge count refresh
@@ -174,23 +188,29 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
   }
 
   async function refreshWorkspaceTokenSingleFlight(refreshToken: string): Promise<AuthResponse> {
-    if (refreshInFlight) return refreshInFlight
-    refreshInFlight = api
-      .refreshAuthToken(refreshToken)
-      .then((res) => {
-        writeRefreshedWorkspaceTokens(res.access_token, res.refresh_token)
-        return res
-      })
-      .finally(() => {
-        refreshInFlight = null
-      })
-    return refreshInFlight
+    const existing = refreshInFlight.get(refreshToken)
+    if (existing) return existing
+
+    const request = api.refreshAuthToken(refreshToken).finally(() => {
+      if (refreshInFlight.get(refreshToken) === request) {
+        refreshInFlight.delete(refreshToken)
+      }
+    })
+    refreshInFlight.set(refreshToken, request)
+    return request
   }
 
-  async function verifyAdminAccess(rawToken: string): Promise<AdminSessionInfo> {
+  async function verifyAdminAccess(
+    rawToken: string,
+    generation = sessionGeneration,
+  ): Promise<AdminSessionInfo> {
+    const assertCurrent = (): void => {
+      if (!isCurrentOperation(generation)) throw new StaleSessionOperationError()
+    }
     // Verify identity via /api/v1/auth/me (admin guard) AND /api/v1/admin/session
     try {
       const me = await api.getAuthMe(rawToken)
+      assertCurrent()
       authMe.value = me
       if (me.status === 'suspended') {
         throw new DenvApiError('当前账号已被停用，无法进入管理控制台。', 403, null)
@@ -213,6 +233,7 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
     }
 
     const verified = await api.getAdminSession(rawToken)
+    assertCurrent()
     if (!isAdminRole(verified.base_role)) {
       const handle = verified.handle?.trim() || 'unknown'
       const displayName = verified.display_name?.trim() || handle
@@ -225,13 +246,18 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
     return verified
   }
 
-  async function trySameOriginWorkspaceSso(): Promise<boolean> {
+  async function trySameOriginWorkspaceSso(generation: number): Promise<boolean> {
     const shared = readSameOriginWorkspaceTokens()
     if (!shared.accessToken && !shared.refreshToken) {
       return false
     }
 
+    let expectedWorkspace = shared
+    const isCurrentWorkspaceOperation = (): boolean =>
+      isCurrentOperation(generation) && sameWorkspaceSnapshot(expectedWorkspace, readSameOriginWorkspaceTokens())
+
     const applyWorkspaceAdmin = (activeToken: string, verified: AdminSessionInfo): boolean => {
+      if (!isCurrentWorkspaceOperation()) return false
       token.value = activeToken
       session.value = verified
       sessionSource.value = 'shared_workspace'
@@ -242,6 +268,7 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
     }
 
     const handleForbidden = (err: unknown): boolean => {
+      if (!isCurrentWorkspaceOperation()) return false
       session.value = null
       authMe.value = null
       token.value = null
@@ -270,7 +297,7 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
     // 1. Try existing same-origin workspace access token first
     if (shared.accessToken) {
       try {
-        const verified = await verifyAdminAccess(shared.accessToken)
+        const verified = await verifyAdminAccess(shared.accessToken, generation)
         return applyWorkspaceAdmin(shared.accessToken, verified)
       } catch (err) {
         if (handleForbidden(err)) return false
@@ -284,7 +311,10 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
     if (shared.refreshToken) {
       try {
         const refreshed = await refreshWorkspaceTokenSingleFlight(shared.refreshToken)
-        const verified = await verifyAdminAccess(refreshed.access_token)
+        if (!isCurrentWorkspaceOperation()) return false
+        writeRefreshedWorkspaceTokens(refreshed.access_token, refreshed.refresh_token)
+        expectedWorkspace = readSameOriginWorkspaceTokens()
+        const verified = await verifyAdminAccess(refreshed.access_token, generation)
         return applyWorkspaceAdmin(refreshed.access_token, verified)
       } catch (err) {
         if (handleForbidden(err)) return false
@@ -295,12 +325,14 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
   }
 
   async function bootstrap(): Promise<void> {
+    const generation = ++sessionGeneration
     booting.value = true
     offlineError.value = null
     authError.value = null
     nonAdminWorkspaceUser.value = null
     try {
       const [h, st] = await Promise.all([api.getHealth(), api.getSetupStatus()])
+      if (!isCurrentOperation(generation)) return
       health.value = h
       setupStatus.value = st
 
@@ -317,13 +349,15 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
       const standaloneToken = readStoredToken()
       if (standaloneToken) {
         try {
-          const verified = await verifyAdminAccess(standaloneToken)
+          const verified = await verifyAdminAccess(standaloneToken, generation)
+          if (!isCurrentOperation(generation)) return
           token.value = standaloneToken
           session.value = verified
           sessionSource.value = 'standalone'
           void refreshPendingCount()
           return
         } catch (err) {
+          if (!isCurrentOperation(generation)) return
           session.value = null
           authMe.value = null
           token.value = null
@@ -343,15 +377,17 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
       }
 
       // 2. Seamless same-origin workspace SSO (reuse logged-in workspace Owner/Admin session)
-      await trySameOriginWorkspaceSso()
+      await trySameOriginWorkspaceSso(generation)
     } catch (err) {
+      if (!isCurrentOperation(generation)) return
       offlineError.value = formatApiError(err)
     } finally {
-      booting.value = false
+      if (isCurrentOperation(generation)) booting.value = false
     }
   }
 
   async function signInWithPassword(identifier: string, password: string): Promise<void> {
+    const generation = ++sessionGeneration
     authError.value = null
     const authResp = await api.login({
       identifier: identifier.trim(),
@@ -360,10 +396,14 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
       device_name: 'Self-Host Admin Console',
       client_kind: 'pwa_wasm',
     })
-    await signInWithToken(authResp.access_token)
+    if (!isCurrentOperation(generation)) return
+    await signInWithToken(authResp.access_token, generation)
   }
 
-  async function signInWithToken(rawToken: string): Promise<void> {
+  async function signInWithToken(
+    rawToken: string,
+    generation = ++sessionGeneration,
+  ): Promise<void> {
     authError.value = null
     const trimmed = rawToken.trim().replace(/^Bearer\s+/i, '')
     if (!trimmed) {
@@ -371,7 +411,8 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
       return
     }
     try {
-      const verified = await verifyAdminAccess(trimmed)
+      const verified = await verifyAdminAccess(trimmed, generation)
+      if (!isCurrentOperation(generation)) return
       token.value = trimmed
       writeStoredToken(trimmed)
       session.value = verified
@@ -384,6 +425,7 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
       }
       void refreshPendingCount()
     } catch (err) {
+      if (!isCurrentOperation(generation)) return
       session.value = null
       authMe.value = null
       if (err instanceof NonAdminAccessError) {
@@ -401,6 +443,7 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
   }
 
   async function signOut(): Promise<void> {
+    const generation = ++sessionGeneration
     const activeToken = token.value
     const source = sessionSource.value
     const shared = source === 'shared_workspace' ? readSameOriginWorkspaceTokens() : null
@@ -416,6 +459,8 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
       }
     }
 
+    if (!isCurrentOperation(generation)) return
+    booting.value = false
     token.value = null
     session.value = null
     authMe.value = null
@@ -425,7 +470,7 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
     pendingAdmissionsCount.value = 0
     writeStoredToken(null)
     if (source === 'shared_workspace') {
-      clearSharedWorkspaceTokens()
+      clearSharedWorkspaceTokens(shared ?? undefined)
     }
   }
 

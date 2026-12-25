@@ -2926,9 +2926,11 @@ export interface SessionDispatchPayload {
   project_id: string;
   executor_kind: SessionExecutorKind;
   mode_version_id?: string;
+  mode_slug?: string;
   external_agent_id?: string;
   office_session_id?: string;
   actor_companion_id?: string;
+  caller_role?: string;
   permission_mode: string;
   text: string;
   attachments?: SessionDispatchAttachmentDto[];
@@ -3046,6 +3048,7 @@ export interface ToolRemoteInvokePayload {
   lease_token: string;
   target_workspace_id: string;
   tool_id: string;
+  caller_role?: string;
   args: Record<string, unknown>;
 }
 

@@ -381,6 +381,16 @@ func (s *Service) ListWorkThreads(ctx context.Context, channelID, convID string,
 	return protocol.WorkThreadsListResponse{Items: items}, nil
 }
 
+// Only the user who paired this node can use its owner preset. The sender
+// cannot select a role through a work item or a forwarded tool payload.
+func dispatchCallerRole(node NodeRecord, actorUserID string) *string {
+	role := "member"
+	if node.OwnerUserID != "" && node.OwnerUserID == strings.TrimSpace(actorUserID) {
+		role = "owner"
+	}
+	return &role
+}
+
 func (s *Service) CreateWorkThreadAndDispatch(
 	ctx context.Context,
 	channelID, convID, actorUserID string,
@@ -527,8 +537,7 @@ func (s *Service) CreateWorkThreadAndDispatch(
 		ConversationID:   convID,
 		ProjectID:        projectID,
 		ExecutorKind:     execKind,
-		ModeVersionID:    req.ModeVersionID,
-		ExternalAgentID:  req.ExternalAgentID,
+		CallerRole:       dispatchCallerRole(node, actorUserID),
 		ActorCompanionID: req.ActorCompanionID,
 		PermissionMode:   effectivePermMode,
 		Text:             text,
@@ -606,11 +615,9 @@ func (s *Service) DispatchWorkThreadSession(
 		v := strings.TrimSpace(existing.OfficeSessionID)
 		officeSessPtr = &v
 	}
-	modeVerID := ""
-	if req.ModeVersionID != nil {
-		modeVerID = strings.TrimSpace(*req.ModeVersionID)
-	} else {
-		modeVerID = existing.ModeVersionID
+	modeVerID, modeSlug := derefStrPtr(req.ModeVersionID), derefStrPtr(req.ModeSlug)
+	if modeVerID == "" && modeSlug == "" {
+		modeVerID, modeSlug = existing.ModeVersionID, existing.ModeSlug
 	}
 	extAgentID := ""
 	if req.ExternalAgentID != nil {
@@ -652,6 +659,7 @@ func (s *Service) DispatchWorkThreadSession(
 		ProjectID:        existing.ProjectID,
 		ExecutorKind:     execKind,
 		OfficeSessionID:  officeSessPtr,
+		CallerRole:       dispatchCallerRole(node, actorUserID),
 		ActorCompanionID: req.ActorCompanionID,
 		PermissionMode:   effectivePermMode,
 		Text:             strings.TrimSpace(req.Text),
@@ -1331,6 +1339,8 @@ func (s *Service) InvokeRemoteTool(
 		delete(s.pendingRPC, payload.CallID)
 		s.rpcMu.Unlock()
 	}()
+	// An authorized call without a verified user identity is never an owner call.
+	payload.CallerRole = dispatchCallerRole(node, "")
 	if err := s.sendFrame(nc, FrameTypeToolRemoteInvoke, payload.CallID, payload); err != nil {
 		return protocol.ToolRemoteResultPayload{}, err
 	}
@@ -1428,6 +1438,7 @@ func (s *Service) handleToolRemoteInvoke(ctx context.Context, nc *nodeConn, env 
 	s.remoteToolCallers[payload.CallID] = nc.nodeID
 	s.remoteToolMu.Unlock()
 
+	payload.CallerRole = dispatchCallerRole(targetNode, "")
 	_ = s.sendFrame(targetConn, FrameTypeToolRemoteInvoke, payload.CallID, payload)
 }
 

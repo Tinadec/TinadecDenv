@@ -4509,12 +4509,16 @@ public sealed record SessionDispatchPayload
     public required string ExecutorKind { get; init; }
     [JsonPropertyName("mode_version_id")]
     public string? ModeVersionId { get; init; }
+    [JsonPropertyName("mode_slug")]
+    public string? ModeSlug { get; init; }
     [JsonPropertyName("external_agent_id")]
     public string? ExternalAgentId { get; init; }
     [JsonPropertyName("office_session_id")]
     public string? OfficeSessionId { get; init; }
     [JsonPropertyName("actor_companion_id")]
     public string? ActorCompanionId { get; init; }
+    [JsonPropertyName("caller_role")]
+    public string? CallerRole { get; init; }
     [JsonPropertyName("permission_mode")]
     public required string PermissionMode { get; init; }
     [JsonPropertyName("text")]
@@ -4713,6 +4717,8 @@ public sealed record ToolRemoteInvokePayload
     public required string TargetWorkspaceId { get; init; }
     [JsonPropertyName("tool_id")]
     public required string ToolId { get; init; }
+    [JsonPropertyName("caller_role")]
+    public string? CallerRole { get; init; }
     [JsonPropertyName("args")]
     public required IReadOnlyDictionary<string, JsonElement> Args { get; init; }
 }

@@ -140,9 +140,19 @@ export function writeRefreshedWorkspaceTokens(
   }
 }
 
-export function clearSharedWorkspaceTokens(): void {
+export function clearSharedWorkspaceTokens(expected?: WorkspaceSsoTokens): void {
   const storage = getStorage()
   if (!storage) return
+  if (expected) {
+    const current = readSameOriginWorkspaceTokens()
+    if (
+      current.accessToken !== expected.accessToken ||
+      current.refreshToken !== expected.refreshToken ||
+      current.registryEntryId !== expected.registryEntryId
+    ) {
+      return
+    }
+  }
   try {
     storage.removeItem(SHARED_ACCESS_TOKEN_KEY)
     storage.removeItem(SHARED_REFRESH_TOKEN_KEY)

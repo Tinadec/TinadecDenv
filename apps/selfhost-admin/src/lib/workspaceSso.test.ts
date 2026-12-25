@@ -292,6 +292,66 @@ describe('selfhost-admin same-origin seamless workspace SSO', () => {
     expect(updatedRegistry[1].refreshToken).toBe('fresh_ref_2')
   })
 
+  it('does not apply an old workspace refresh after local workspace tokens switch', async () => {
+    localStorageMock.setItem(SHARED_ACCESS_TOKEN_KEY, 'expired_workspace_a')
+    localStorageMock.setItem(SHARED_REFRESH_TOKEN_KEY, 'refresh_workspace_a')
+
+    let releaseRefresh!: (response: Response) => void
+    let markRefreshStarted!: () => void
+    const refreshStarted = new Promise<void>((resolve) => {
+      markRefreshStarted = resolve
+    })
+    const refreshPending = new Promise<Response>((resolve) => {
+      releaseRefresh = resolve
+    })
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const auth = new Headers(init?.headers).get('Authorization')
+      if (url.endsWith('/api/v1/health')) {
+        return jsonResp({ status: 'ok', service: 'denv-selfhost', mode: 'selfhost', time: 1 })
+      }
+      if (url.endsWith('/api/v1/setup/status')) {
+        return jsonResp({
+          initialized: true,
+          host_mode: 'selfhost',
+          channel_id: 'chn_01',
+          instance_pubkey_hex: 'pub_01',
+          policy: SAMPLE_POLICY,
+        })
+      }
+      if (url.endsWith('/api/v1/auth/me') && auth === 'Bearer expired_workspace_a') {
+        return jsonResp({ code: 'expired', message: 'expired' }, 401)
+      }
+      if (url.endsWith('/api/v1/auth/refresh')) {
+        markRefreshStarted()
+        return refreshPending
+      }
+      return jsonResp({ code: 'unexpected' }, 500)
+    }) as unknown as typeof fetch
+
+    setActivePinia(createPinia())
+    const store = useAdminSessionStore()
+    const bootstrap = store.bootstrap()
+    await refreshStarted
+
+    localStorageMock.setItem(SHARED_ACCESS_TOKEN_KEY, 'workspace_b_access')
+    localStorageMock.setItem(SHARED_REFRESH_TOKEN_KEY, 'workspace_b_refresh')
+    releaseRefresh(
+      jsonResp({
+        access_token: 'stale_workspace_a_access',
+        refresh_token: 'stale_workspace_a_refresh',
+        expires_in: 3600,
+        user: { id: 'usr_a', handle: 'a', display_name: 'A' },
+      }),
+    )
+    await bootstrap
+
+    expect(store.sessionSource).toBeNull()
+    expect(localStorageMock.getItem(SHARED_ACCESS_TOKEN_KEY)).toBe('workspace_b_access')
+    expect(localStorageMock.getItem(SHARED_REFRESH_TOKEN_KEY)).toBe('workspace_b_refresh')
+  })
+
   it('shows clear non-admin notice with @handle on 403 member account without wiping workspace localStorage', async () => {
     localStorageMock.setItem(SHARED_ACCESS_TOKEN_KEY, 'ws_tok_bob')
     localStorageMock.setItem(SHARED_REFRESH_TOKEN_KEY, 'ws_ref_bob')

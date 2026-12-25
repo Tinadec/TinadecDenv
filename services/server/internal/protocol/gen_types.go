@@ -3890,9 +3890,11 @@ type SessionDispatchPayload struct {
 	ProjectID        string                         `json:"project_id"`
 	ExecutorKind     SessionExecutorKind            `json:"executor_kind"`
 	ModeVersionID    *string                        `json:"mode_version_id,omitempty"`
+	ModeSlug         *string                        `json:"mode_slug,omitempty"`
 	ExternalAgentID  *string                        `json:"external_agent_id,omitempty"`
 	OfficeSessionID  *string                        `json:"office_session_id,omitempty"`
 	ActorCompanionID *string                        `json:"actor_companion_id,omitempty"`
+	CallerRole       *string                        `json:"caller_role,omitempty"`
 	PermissionMode   string                         `json:"permission_mode"`
 	Text             string                         `json:"text"`
 	Attachments      []SessionDispatchAttachmentDto `json:"attachments,omitempty"`
@@ -4010,6 +4012,7 @@ type ToolRemoteInvokePayload struct {
 	LeaseToken        string                     `json:"lease_token"`
 	TargetWorkspaceID string                     `json:"target_workspace_id"`
 	ToolID            string                     `json:"tool_id"`
+	CallerRole        *string                    `json:"caller_role,omitempty"`
 	Args              map[string]json.RawMessage `json:"args"`
 }
 

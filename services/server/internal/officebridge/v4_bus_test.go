@@ -18,6 +18,7 @@ import (
 	"tinadec.dev/denv/server/internal/protocol"
 )
 
+func stringPtr(v string) *string { return &v }
 func dialTestNodeWS(t *testing.T, svc *Service, spaceID, nodeName string) (ts *httptest.Server, ws *websocket.Conn, nodeID string) {
 	t.Helper()
 	ctx := context.Background()
@@ -233,7 +234,7 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 	if err := json.Unmarshal(dispEnv.Payload, &dispPayload); err != nil {
 		t.Fatalf("unmarshal session.dispatch: %v", err)
 	}
-	if dispPayload.ExecutorKind != protocol.SessionExecutorKindExternalCli || dispPayload.PermissionMode != PermissionModeAutoApprove {
+	if dispPayload.ExecutorKind != protocol.SessionExecutorKindExternalCli || dispPayload.PermissionMode != PermissionModeAutoApprove || derefStrPtr(dispPayload.CallerRole) != "owner" {
 		t.Fatalf("unexpected dispatch payload: %+v", dispPayload)
 	}
 
@@ -436,6 +437,7 @@ func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.
 		})
 	}()
 	toolRes, err := svc.InvokeRemoteTool(ctx, "chn_1", "chn_1", nodeID2, false, protocol.ToolRemoteInvokePayload{
+		CallerRole:        stringPtr("owner"),
 		CallID:            "call_ok_1",
 		LeaseToken:        "lease_1",
 		TargetWorkspaceID: "ws_1",
