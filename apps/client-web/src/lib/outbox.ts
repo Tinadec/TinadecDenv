@@ -380,10 +380,9 @@ export function classifyJumpResult(
   targetSeq?: number,
   wasOutOfWindowFetch = false,
 ): JumpMessageResult {
-  const byId = messages.find((m) => m.id === targetMessageId)
-  const matchingSeq =
-    targetSeq !== undefined ? messages.filter((m) => m.seq === targetSeq) : []
-  const target = byId ?? matchingSeq[0] ?? null
+  // A sequence locates a page, not a message. Optimistic rows may share a sequence.
+  const target = messages.find((m) => m.id === targetMessageId)
+  const matchingSeq = targetSeq !== undefined ? messages.filter((m) => m.seq === targetSeq) : []
 
   if (!target) {
     return {
@@ -393,7 +392,7 @@ export function classifyJumpResult(
       duplicateSeqCount: matchingSeq.length,
     }
   }
-  if (target.payload_json?.recalled || target.payload_json?.deleted) {
+  if (target.recalled_at != null || target.payload_json?.recalled || target.payload_json?.deleted) {
     return {
       state: 'recalled_or_deleted',
       messageId: target.id,

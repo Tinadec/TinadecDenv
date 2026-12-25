@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AdapterEventHandler, AdapterStatus } from '@denv/ui-core/adapter'
 import * as realApi from '../lib/realApi'
@@ -194,6 +195,60 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(store.conversations[0]?.last_seq).toBe(3)
   })
 
+  it('opens the exact topic reply rather than a local message sharing its sequence', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'inbox-token'
+    const reply = { ...store.messages[1]!, id: 'msg_reply', client_msg_id: 'reply', thread_root_id: 'msg_1' }
+    vi.spyOn(realApi, 'listConversationMessages').mockResolvedValueOnce({ items: [reply], target_status: 'found' })
+    const jump = await store.jumpToMessageWithAroundSeq('cnv_group_1', reply.id, reply.seq)
+    expect(jump).toMatchObject({ state: 'out_of_window_loaded', messageId: reply.id })
+    expect(store.threadRootId).toBe('msg_1')
+    expect(store.activeTopicReplies.map((msg) => msg.id)).toEqual(['msg_reply'])
+  })
+
+  it('does not reopen a topic when a newer same-conversation jump wins', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'inbox-token'
+    const reply = { ...store.messages[1]!, seq: 10, id: 'old_reply', client_msg_id: 'reply', thread_root_id: 'msg_1' }
+    const page = Promise.withResolvers<realApi.ConversationMessagesPageDto>()
+    vi.spyOn(realApi, 'listConversationMessages').mockReturnValueOnce(page.promise)
+    const old = store.jumpToMessageWithAroundSeq('cnv_group_1', reply.id, reply.seq)
+    const latest = await store.jumpToMessageWithAroundSeq('cnv_group_1', 'msg_2', 2)
+    page.resolve({ items: [reply] })
+    expect(latest).toMatchObject({ state: 'loaded', messageId: 'msg_2' })
+    expect((await old).state).toBe('cancelled')
+    expect(store.isTopicFocusMode).toBe(false)
+  })
+
+  it('reconciles reaction echoes and rolls back only the failed user, not concurrent reactions', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'reaction-token'
+    const delta = { message_id: 'msg_1', emoji: 'yes', user_id: 'usr_test_self', added: true, counts: { yes: 1 } }
+    const first = Promise.withResolvers<typeof delta>()
+    const toggle = vi.spyOn(realApi, 'toggleMessageReaction').mockReturnValueOnce(first.promise).mockRejectedValueOnce(new Error('offline'))
+    const emit = (reaction: typeof delta) => {
+      for (const handler of realtime.events) handler({ type: 'channel.wire_event', payload: {
+        op: 'im.event', data: { event_kind: 'reaction.toggled', conversation_id: 'cnv_group_1', reaction },
+      } })
+    }
+    expect(store.toggleReaction('msg_1', 'yes')).toBe(true)
+    emit(delta)
+    emit(delta)
+    expect(store.reactionsByMsgId.msg_1?.[0]).toMatchObject({ count: 1, reactedBySelf: true })
+    // A wire echo updates membership but does not settle the in-flight HTTP toggle.
+    expect(store.toggleReaction('msg_1', 'yes')).toBe(false)
+    first.resolve(delta)
+    await first.promise
+    await nextTick()
+    expect(store.toggleReaction('msg_1', 'yes')).toBe(true)
+    emit({ ...delta, user_id: 'usr_peer', counts: { yes: 2 } })
+    await vi.waitFor(() => expect(store.reactionsByMsgId.msg_1?.[0]).toMatchObject({ count: 2, reactedBySelf: true }))
+    expect(toggle).toHaveBeenCalledTimes(2)
+    expect(store.messages[0]?.body_text).toBe('First real message')
+  })
   it('recovers the current messages, conversation list and acknowledged send state after reconnect', async () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)

@@ -9,6 +9,7 @@ import type {
   ConversationVisibility,
   EffectivePolicy,
   MessageDto,
+  ReactionToggleDto,
   ThreadResponse,
   UserDto,
 } from '@denv/ui-core/generated/contracts.gen'
@@ -1180,7 +1181,7 @@ export interface ActionInboxResponseDto {
   next_cursor?: string
 }
 
-export function getActionInboxApi(
+export async function getActionInboxApi(
   params: {
     filter?: 'all' | ActionInboxCategory
     unread_only?: boolean
@@ -1195,7 +1196,11 @@ export function getActionInboxApi(
   if (params.cursor) qs.set('cursor', params.cursor)
   if (params.limit !== undefined) qs.set('limit', String(params.limit))
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
-  return requestJson<ActionInboxResponseDto>(`/api/v1/inbox${suffix}`, opts)
+  const page = await requestJson<ActionInboxResponseDto>(`/api/v1/inbox${suffix}`, opts)
+  if (opts.channelId && page.items?.some((item) => item.channel_id !== opts.channelId)) {
+    throw new ApiRequestError('Inbox response belongs to another channel', 200, 'channel_mismatch')
+  }
+  return page
 }
 
 export function markInboxReadApi(
@@ -1295,8 +1300,8 @@ export function toggleMessageReaction(
   messageId: string,
   emoji: string,
   opts: RequestTargetOpts = {},
-): Promise<MessageDto> {
-  return requestJson<MessageDto>(`/api/v1/messages/${encodeURIComponent(messageId)}/reactions`, {
+): Promise<ReactionToggleDto> {
+  return requestJson<ReactionToggleDto>(`/api/v1/messages/${encodeURIComponent(messageId)}/reactions`, {
     method: 'POST',
     body: { emoji },
     baseUrl: opts.baseUrl,

@@ -16,8 +16,8 @@ import {
   type InlineDiffApproval,
 } from '@denv/chat-kit'
 import { UiButton, UiSelectField } from '@denv/tinadec-ui/ui'
-import { decideApproval, newIdempotencyKey } from '../lib/exec'
-import { activeChannelId } from '../lib/client'
+import { approvalStates, decideApproval, newIdempotencyKey } from '../lib/exec'
+import { loadToday } from '../lib/home'
 import {
   formatApprovalDecisionLabel,
   formatCardKindLabel,
@@ -25,7 +25,7 @@ import {
   formatRiskLevelLabel,
   formatWorkStatusLabel,
 } from '../lib/labels'
-import { decideDiffApproval, decideRecruitmentEvent } from '../lib/officeBridge'
+import { decideDiffApproval, decideRecruitmentEvent, diffApprovalCards, expiredDiffApprovalIds } from '../lib/officeBridge'
 import { usePrefs } from '../lib/prefs'
 import { resolveMediaAssetUrl } from '../lib/realApi'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -130,11 +130,14 @@ const persistedDiffApprovals = computed<Array<InlineDiffApproval & { spaceId?: s
   return list
     .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && Boolean(item.approval_id || item.approvalId))
     .map((item) => {
-      const rawDec = String(item.decision ?? 'pending').toLowerCase()
+      const approvalId = String(item.approval_id ?? item.approvalId)
+      const live = diffApprovalCards.value.find((card) => card.approvalId === approvalId && card.conversationId === props.message.conversation_id)
+      const rawDec = expiredDiffApprovalIds.value.has(approvalId) ? 'expired'
+        : String(live && live.decision !== 'pending' ? live.decision : item.decision ?? 'pending').toLowerCase()
       const decision: InlineDiffApproval['decision'] =
         rawDec === 'approved' || rawDec === 'rejected' || rawDec === 'expired' ? rawDec : 'pending'
       return {
-        approvalId: String(item.approval_id ?? item.approvalId),
+        approvalId,
         spaceId: typeof item.space_id === 'string' ? item.space_id : undefined,
         filePath: String(item.file_path ?? item.filePath ?? ''),
         unifiedDiff: String(item.unified_diff ?? item.unifiedDiff ?? ''),
@@ -194,7 +197,9 @@ async function handlePersistedDiffDecision(
       expected_diff_sha256: card.diffSha256,
       nonce: card.nonce,
     })
+    void loadToday(true)
   } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
     diffError.value = {
       ...diffError.value,
       [card.approvalId]: err instanceof Error ? err.message : String(err),
@@ -213,21 +218,27 @@ const paramsSummary = computed(() => {
   }))
 })
 
-const canDecide = computed(() => text('approval_id') !== null && text('execution_id') !== null)
+const canDecide = computed(() => {
+  const eligible = payload.value.eligible_approver_ids
+  return Boolean(text('approval_id') && text('execution_id') &&
+    (!Array.isArray(eligible) || eligible.includes(workspace.selfUserId)))
+})
 
 const scope = ref<ApprovalScopeValue>('once')
-const decided = ref<ApprovalDecisionValue | null>(null)
-const pending = ref(false)
+const approvalState = computed(() => approvalStates.get(text('approval_id') ?? ''))
+const pending = computed(() => approvalState.value === 'submitting')
+const decided = computed(() => pending.value ? null : approvalState.value ?? null)
+const approvalError = ref('')
 
 const recruitmentStatus = ref<string>(text('status') ?? 'applied')
 const recruitmentBusy = ref(false)
 const recruitmentError = ref('')
 
 async function decide(decision: ApprovalDecisionValue): Promise<void> {
-  if (!canDecide.value || pending.value) return
-  pending.value = true
+  if (!canDecide.value || approvalState.value) return
+  approvalError.value = ''
   try {
-    await decideApproval(activeChannelId(), {
+    await decideApproval({
       approval_id: text('approval_id') ?? '',
       execution_id: text('execution_id') ?? '',
       core_permission_req_id: text('core_permission_req_id') ?? '',
@@ -235,12 +246,10 @@ async function decide(decision: ApprovalDecisionValue): Promise<void> {
       scope: scope.value,
       idempotency_key: newIdempotencyKey(),
     })
-    decided.value = decision
-  } catch {
-    // decideApproval already recorded the failure; the buttons stay live so the
-    // user can retry with a fresh idempotency key.
-  } finally {
-    pending.value = false
+    void loadToday(true)
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    approvalError.value = err instanceof Error ? err.message : String(err)
   }
 }
 
@@ -486,8 +495,9 @@ async function handleRecruitmentAction(action: 'approve' | 'reject' | 'undo'): P
         </UiButton>
       </template>
       <span v-else class="semantic-card-decided" data-testid="approval-decided">
-        {{ formatApprovalDecisionLabel(decided, isZh) }}
+        {{ decided === 'resolved' ? copy('此申请已处理', 'Already decided') : formatApprovalDecisionLabel(decided, isZh) }}
       </span>
+      <p v-if="approvalError" role="alert">{{ approvalError }}</p>
     </div>
     <AgentToolTraceCard
       v-if="persistedToolSteps.length > 0"

@@ -13,6 +13,7 @@ import {
   House,
 } from '@lucide/vue'
 import { activeChannelEntry } from '../lib/channelRegistry'
+import { inboxBadgeCount } from '../lib/home'
 import { DenvAvatar } from '@denv/chat-kit'
 import { useShellLayout, type MobileShellTab } from '../composables/useShellLayout'
 import { formatBadgeCount, spaceUnreadSummary } from '../lib/chrome'
@@ -48,11 +49,13 @@ function spaceBadge(spaceId: string) {
   return spaceUnreadSummary(workspace.conversations, spaceId)
 }
 
-async function handleTabClick(tab: MobileShellTab): Promise<void> {
-  if (tab === 'messages' || tab === 'board') {
-    const id = activeChannelEntry.value?.id ?? channelSpaces.value[0]?.id
+let navigation = 0
+async function handleTabClick(tab: MobileShellTab, spaceId?: string): Promise<void> {
+  const attempt = ++navigation
+  if (tab === 'messages' || tab === 'board' || spaceId) {
+    const id = spaceId ?? activeChannelEntry.value?.id ?? channelSpaces.value[0]?.id
     if (!id) return emit('open-join-channel')
-    if (!await workspace.enterWorkspace(id)) return
+    if (!await workspace.enterWorkspace(id) || attempt !== navigation || workspace.activeSpaceId !== id) return
   }
   shell.selectMobileTab(tab)
   if (tab === 'home') workspace.selectSpace('home')
@@ -61,15 +64,16 @@ async function handleTabClick(tab: MobileShellTab): Promise<void> {
   else if (tab === 'contacts') workspace.openContactsHub()
 }
 
-async function pickChannel(spaceId: string): Promise<void> {
-  shell.closeMobileChannelSheet()
-  if (!await workspace.enterWorkspace(spaceId)) return
+function pickChannel(spaceId: string): void {
+  // Hydration temporarily shows Members. Keep the tab that opened the sheet.
   const tab = shell.mobileTab.value
-  await handleTabClick(tab === 'board' || tab === 'contacts' ? tab : 'messages')
+  shell.closeMobileChannelSheet()
+  void handleTabClick(tab === 'board' || tab === 'contacts' ? tab : 'messages', spaceId)
 }
 
 function openInboxFromSheet(): void {
   shell.closeMobileChannelSheet()
+  if (!activeChannelEntry.value) return emit('open-join-channel')
   shell.selectMobileTab('board')
   workspace.openActionInbox()
 }
@@ -221,8 +225,8 @@ function openJoinFromSheet(): void {
                 <Inbox :size="17" aria-hidden="true" />
               </span>
               <span class="mobile-sheet-row-name">{{ copy('待我处理与审批', 'Action Inbox') }}</span>
-              <span v-if="workspace.globalUnreadSummary.mentionCount > 0" class="mobile-sheet-unread">
-                {{ formatBadgeCount(workspace.globalUnreadSummary.mentionCount) }}
+              <span v-if="inboxBadgeCount > 0" class="mobile-sheet-unread">
+                {{ formatBadgeCount(inboxBadgeCount) }}
               </span>
             </button>
 

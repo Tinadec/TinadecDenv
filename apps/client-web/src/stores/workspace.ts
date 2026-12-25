@@ -12,6 +12,7 @@ import {
   type ConversationKind,
   type ConversationVisibility,
   type MessageDto,
+  type ReactionToggleDto,
   type ThreadResponse,
   type WorkItemDto,
 } from '@denv/ui-core/generated/contracts.gen'
@@ -33,6 +34,7 @@ import type { ChatMentionCandidate } from '@denv/chat-kit/mentions'
 import type { DenvAvatarEntityKind } from '@denv/chat-kit/avatar'
 import {
   activeChannelEntry,
+  channelScope,
   activeChannelEntryId,
   findJoinedChannelById,
   getActiveBaseUrl,
@@ -772,11 +774,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  let jumpGeneration = 0
+  watch([activeSpaceId, activeConvId, mainView, activeWorkItemId, threadRootId], () => {
+    jumpGeneration++
+  }, { flush: 'sync' })
+
   async function jumpToMessageWithAroundSeq(
     convId: string,
     messageId: string,
     targetSeq?: number,
-  ): Promise<JumpMessageResult> {
+    signal?: AbortSignal,
+  ): Promise<JumpMessageResult | { state: 'cancelled' }> {
     if (convId && convId !== activeConvId.value) {
       selectConversation(convId)
     } else if (mainView.value !== 'chat') {
@@ -786,6 +794,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const gen = switchGeneration
     const currentMsgs = messages.value.filter((m) => m.conversation_id === targetConv)
     const localResult = classifyJumpResult(currentMsgs, messageId, targetSeq, false)
+    let jump = ++jumpGeneration
+    const stillInChat = () => !signal?.aborted && jump === jumpGeneration && gen === switchGeneration &&
+      activeConvId.value === targetConv && mainView.value === 'chat'
     if (localResult.state === 'loaded' || localResult.state === 'recalled_or_deleted') {
       lastJumpNotice.value =
         localResult.state === 'recalled_or_deleted' ? '目标消息已被撤回或删除' : null
@@ -793,8 +804,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     if (targetSeq && targetSeq > 0 && session.accessToken) {
       try {
-        const res = await listConversationMessages(targetConv, { around_seq: targetSeq, limit: 60 })
-        if (gen !== switchGeneration || activeConvId.value !== targetConv) return { state: 'server_gap', messageId }
+        const res = await listConversationMessages(targetConv, { around_seq: targetSeq, limit: 60 }, { signal })
+        if (!stillInChat()) return { state: 'cancelled' }
+        if (res.target_status === 'not_found' || res.items?.some((m) => m.conversation_id !== targetConv || m.channel_id !== activeChannelId.value)) {
+          lastJumpNotice.value = '目标消息不存在或已被清理'
+          return { state: 'server_gap', messageId, seq: targetSeq }
+        }
         if (res.items?.length) {
           mergeMessagesForConversation(targetConv, res.items)
         }
@@ -806,8 +821,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           lastJumpNotice.value = '目标消息已被撤回'
           return { state: 'recalled_or_deleted', messageId, seq: targetSeq }
         }
-        const afterMsgs = messages.value.filter((m) => m.conversation_id === targetConv)
-        const resolved = classifyJumpResult(afterMsgs, messageId, targetSeq, true)
+        // The main stream excludes topic replies. Resolve against the original page before
+        // looking in the topic bucket, including when the reply is beyond the first thread page.
+        const resolved = classifyJumpResult(res.items ?? [], messageId, targetSeq, true)
+        const reply = res.items?.find((m) => m.id === messageId && m.thread_root_id)
+        if (reply?.thread_root_id && resolved.state === 'out_of_window_loaded') {
+          const opening = openThread(reply.thread_root_id, 'focus')
+          // The synchronous transition to this topic is part of our own jump.
+          jump = jumpGeneration
+          await opening
+          if (!stillInChat()) return { state: 'cancelled' }
+          if (threadRootId.value !== reply.thread_root_id || !activeTopicRootMessage.value) {
+            return { state: 'server_gap', messageId }
+          }
+          // The thread request can be newer than the around-seq page (e.g. a recall).
+          const visible = classifyJumpResult(activeTopicReplies.value, messageId, targetSeq, true)
+          if (visible.state !== 'out_of_window_loaded') return visible
+        }
         lastJumpNotice.value =
           resolved.state === 'recalled_or_deleted'
             ? '目标消息已被撤回或删除'
@@ -816,11 +846,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
               : null
         return resolved
       } catch {
-        if (gen === switchGeneration && activeConvId.value === targetConv) lastJumpNotice.value = '无法定位历史消息'
+        if (!stillInChat()) return { state: 'cancelled' }
+        lastJumpNotice.value = '无法定位历史消息'
         return { state: 'server_gap', messageId, seq: targetSeq }
       }
     }
     await loadMessagesForConversation(targetConv)
+    if (!stillInChat()) return { state: 'cancelled' }
     const fallbackMsgs = messages.value.filter((m) => m.conversation_id === targetConv)
     return classifyJumpResult(fallbackMsgs, messageId, targetSeq, true)
   }
@@ -911,6 +943,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   const hydratedEntryId = ref<string>('')
+  watch(() => channelScope(activeChannelEntry.value), () => {
+    hydratedEntryId.value = ''
+  }, { flush: 'sync' })
   let switchGeneration = 0
 
   async function hydrateWorkspace(expectedGen?: number): Promise<void> {
@@ -921,6 +956,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     hydrating.value = true
     workspaceError.value = null
     const entry = activeChannelEntry.value
+    const initialChannelScope = channelScope(entry)
     const isOfficialHost =
       setupStatus.value?.host_mode === 'official_cloud' ||
       setupStatus.value?.host_mode === 'official'
@@ -960,7 +996,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
       }
 
-      if (gen !== switchGeneration) return
+      if (gen !== switchGeneration || initialChannelScope !== channelScope(activeChannelEntry.value)) return
       const [chanRes, convsRes, spacesRes, meRes] = await Promise.all([
         getPrimaryChannel({ baseUrl: targetBaseUrl, token: targetToken }),
         listConversations({ baseUrl: targetBaseUrl, token: targetToken }),
@@ -968,7 +1004,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         getAuthMe(targetToken, targetBaseUrl).catch(() => null),
       ])
 
-      if (gen !== switchGeneration) return
+      if (gen !== switchGeneration || initialChannelScope !== channelScope(activeChannelEntry.value)) return
 
       // Sync target server's authoritative role & identity (R4 P2-1: zero role bleed across servers)
       if (meRes) {
@@ -1056,18 +1092,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const savedConv = safeStorageGet(ACTIVE_CONV_STORAGE_KEY)
       const activeEntrySpaceId = entry?.id || spaces.value.find((s) => s.kind !== 'home')?.id || 'home'
 
-      if (savedSpace === 'home' || !savedSpace) {
-        activeSpaceId.value = 'home'
-        mainView.value = 'home'
-      } else {
-        activeSpaceId.value = activeEntrySpaceId
-        mainView.value = 'members'
-      }
-
-      if (savedSpace === activeEntrySpaceId && savedConv && conversations.value.some((c) => c.id === savedConv)) {
-        activeConvId.value = savedConv
-      } else {
-        activeConvId.value = ''
+      // A slow channel switch must not restore storage over a newer navigation.
+      if (expectedGen === undefined || (activeSpaceId.value === activeEntrySpaceId && mainView.value === 'members')) {
+        const home = expectedGen === undefined && (savedSpace === 'home' || !savedSpace)
+        activeSpaceId.value = home ? 'home' : activeEntrySpaceId
+        mainView.value = home ? 'home' : 'members'
+        activeConvId.value = savedSpace === activeEntrySpaceId && savedConv && conversations.value.some((c) => c.id === savedConv)
+          ? savedConv : ''
       }
 
       // Parallel hydration of active conversation messages, directory, work items, and Office bridge
@@ -1159,6 +1190,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const entry = findJoinedChannelById(entryId)
     if (!entry) return false
     const gen = ++switchGeneration
+    const scope = channelScope(entry)
     stopOfficeBridgeEvents()
     // Switching is not logout: keep unsent messages and cached history under their original scope.
     stopOutboxReplay()
@@ -1184,9 +1216,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     backendSpaceId.value = entry.spaceId && !isRegistrySpaceKey(entry.spaceId) ? entry.spaceId : ''
     await stopped
-    if (gen !== switchGeneration) return false
+    if (gen !== switchGeneration || channelScope(activeChannelEntry.value) !== scope) return false
     await hydrateWorkspace(gen)
-    return gen === switchGeneration && hydratedEntryId.value === entryId && !workspaceError.value
+    return gen === switchGeneration && hydratedEntryId.value === entryId && !workspaceError.value &&
+      activeSpaceId.value === entryId && mainView.value === 'members'
   }
 
   async function enterWorkspace(entryId: string): Promise<boolean> {
@@ -1918,11 +1951,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  function openActionInbox(): void {
-    if (activeSpaceId.value === 'home') {
-      homeTab.value = 'today'
-      mainView.value = 'home'
-      return
+  async function openActionInbox(): Promise<void> {
+    const entry = activeChannelEntry.value
+    if (!entry) return selectSpace('home')
+    if (activeSpaceId.value === 'home' || hydratedEntryId.value !== entry.id) {
+      if (!await enterWorkspace(entry.id) || activeSpaceId.value !== entry.id || mainView.value !== 'members') return
     }
     mainView.value = 'inbox'
     if (topicViewMode.value === 'focus') topicViewMode.value = 'drawer'
@@ -2082,13 +2115,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     // E2E-3: Never fetch server thread endpoint for an unpersisted optimistic local_ ID (avoids 404).
     if (!conv || !channelBearer.value || messageId.startsWith('local_')) return
+    const gen = switchGeneration
     try {
       const remote = await getConversationThread(conv.id, messageId)
-      if (threadRootId.value === messageId) {
+      if (gen === switchGeneration && activeConvId.value === conv.id && threadRootId.value === messageId) {
         thread.value = remote
       }
     } catch (err: unknown) {
-      if (!localRoot && threadRootId.value === messageId) {
+      if (!localRoot && gen === switchGeneration && activeConvId.value === conv.id && threadRootId.value === messageId) {
         thread.value = null
         threadError.value = err instanceof Error ? err.message : String(err)
       }
@@ -2523,23 +2557,56 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return map
   })
 
+  // HTTP and im.event report membership, not a second toggle. An echo may
+  // arrive before the request settles, including when its response is lost.
+  const pendingReactions = new Map<string, { acknowledged: boolean }>()
+  const reactionKey = (id: string, emoji: string) => JSON.stringify([switchGeneration, id, emoji])
+
+  function applyReaction(delta: ReactionToggleDto, convId?: string): void {
+    const { message_id: id, emoji, user_id: actor, added } = delta
+    const self = selfUserId.value
+    updateMessageById(id, (msg) => {
+      if ((convId && msg.conversation_id !== convId) || msg.recalled_at) return msg
+      if (actor === self) {
+        const pending = pendingReactions.get(reactionKey(id, emoji))
+        if (pending) pending.acknowledged = true
+      }
+      const current = normalizeReactions(msg.payload_json?.reactions)
+      const prior = current.find((r) => r.emoji === emoji)
+      const users = new Set(prior?.userIds)
+      if (added) users.add(actor)
+      else users.delete(actor)
+      const count = delta.counts[emoji] ?? users.size
+      const reactions = current.filter((r) => r.emoji !== emoji)
+      if (count > 0) reactions.push({ emoji, count, userIds: [...users], reactedBySelf: users.has(self) })
+      return { ...msg, payload_json: { ...msg.payload_json, reactions } }
+    })
+  }
+
   function toggleReaction(messageId: string, emoji: string, userId?: string): boolean {
     const cleanEmoji = emoji.trim()
-    if (!cleanEmoji) return false
     const actor = userId || selfUserId.value
+    const gen = switchGeneration
+    const key = reactionKey(messageId, cleanEmoji)
+    if (!cleanEmoji || !actor || pendingReactions.has(key)) return false
+    const remote = Boolean(session.accessToken && !messageId.startsWith('local_'))
+    let wasAdded = false
     const updated = updateMessageById(messageId, (msg) => {
       const current = normalizeReactions(msg.payload_json?.reactions)
+      wasAdded = Boolean(current.find((r) => r.emoji === cleanEmoji)?.reactedBySelf)
       const next = toggleReactionList(current, cleanEmoji, actor)
-      return {
-        ...msg,
-        payload_json: {
-          ...(msg.payload_json ?? {}),
-          reactions: next,
-        },
-      }
+      return { ...msg, payload_json: { ...msg.payload_json, reactions: next } }
     })
-    if (updated && session.accessToken && !messageId.startsWith('local_')) {
-      void toggleMessageReaction(messageId, cleanEmoji).catch(() => {})
+    if (updated && remote) {
+      const pending = { acknowledged: false }
+      pendingReactions.set(key, pending)
+      void toggleMessageReaction(messageId, cleanEmoji).then((delta) => {
+        if (gen === switchGeneration && !pending.acknowledged) applyReaction(delta, updated.conversation_id)
+      }, (err: unknown) => {
+        if (gen !== switchGeneration || pending.acknowledged) return
+        applyReaction({ message_id: messageId, emoji: cleanEmoji, user_id: actor, added: wasAdded, counts: {} }, updated.conversation_id)
+        recordError('reaction_failed', err instanceof Error ? err.message : String(err))
+      }).finally(() => pendingReactions.delete(key))
     }
     return updated !== null
   }
@@ -3156,6 +3223,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function applyIncomingMessageDto(message: MessageDto): void {
+    if (message.channel_id && message.channel_id !== activeChannelId.value) return
     mergeMessagesForConversation(message.conversation_id, [message])
     if (message.thread_root_id) {
       const rootId = message.thread_root_id
@@ -3181,8 +3249,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (conv) {
       conv.last_seq = Math.max(conv.last_seq, message.seq)
       conv.last_message_at = Math.max(conv.last_message_at ?? 0, message.created_at)
-      if (message.body_text) {
-        conv.last_preview_text = `${principalName(message.sender_id)}: ${message.body_text}`
+      if (message.seq === conv.last_seq) {
+        if (message.recalled_at || message.payload_json?.recalled) conv.last_preview_text = '消息已撤回'
+        else if (message.body_text) conv.last_preview_text = `${principalName(message.sender_id)}: ${message.body_text}`
       }
     }
   }
@@ -3296,7 +3365,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }),
     onWireEvent(WireOp.CtrlHelloOk, recoverRealtimeSnapshot),
     onWireEvent(WireOp.ImEvent, (_op, data) => {
-      if (!isRecord(data) || !isRecord(data.message) || typeof data.message.id !== 'string') return
+      if (!isRecord(data) || (data.channel_id && data.channel_id !== activeChannelId.value)) return
+      if (data.event_kind === 'reaction.toggled' && isRecord(data.reaction)) {
+        const r = data.reaction
+        if (typeof data.conversation_id === 'string' && typeof r.message_id === 'string' &&
+          typeof r.user_id === 'string' && typeof r.emoji === 'string' && typeof r.added === 'boolean' && isRecord(r.counts)) {
+          applyReaction(r as unknown as ReactionToggleDto, data.conversation_id)
+        }
+        return
+      }
+      if (!isRecord(data.message) || typeof data.message.id !== 'string') return
       const message = data.message as unknown as MessageDto
       applyIncomingMessageDto(message)
     }),

@@ -33,6 +33,8 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   decided: [gate: InteractionGateDto]
+  submitting: [busy: boolean]
+  unavailable: [message: string]
 }>()
 
 const isZh = computed(() => props.locale.toLowerCase().startsWith('zh'))
@@ -119,6 +121,7 @@ async function submitDecision(
 ): Promise<void> {
   if (busy.value || !isPending.value) return
   busy.value = true
+  emit('submitting', true)
   errorText.value = ''
   try {
     const res = await decideInteractionGate(props.gate.gate_id, {
@@ -129,8 +132,12 @@ async function submitDecision(
     emit('decided', res.gate)
   } catch (err: unknown) {
     errorText.value = err instanceof Error ? err.message : String(err)
+    if (err instanceof Error && 'code' in err && (err.code === 'interaction_gate_expired' || err.code === 'interaction_gate_already_decided')) {
+      emit('unavailable', errorText.value)
+    }
   } finally {
     busy.value = false
+    emit('submitting', false)
   }
 }
 

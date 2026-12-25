@@ -147,7 +147,7 @@ watch([shell.isMobileViewport, () => workspace.mainView, () => workspace.homeTab
   if (!mobile) return
   if (view === 'home') shell.selectMobileTab(homeTab === 'directory' ? 'contacts' : 'home')
   else if (view === 'members') shell.selectMobileTab('contacts')
-  else if (view === 'board') shell.selectMobileTab('board')
+  else if (view === 'board' || view === 'inbox') shell.selectMobileTab('board')
 }, { immediate: true })
 
 // On mobile, opening a DM from Contacts or jumping to a conversation from Action Inbox

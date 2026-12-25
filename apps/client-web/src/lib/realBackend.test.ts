@@ -20,7 +20,8 @@ import {
   workSessionBackflows,
 } from './officeBridge'
 import { listConversations, redeemInvite } from './realApi'
-import { feeds, loadToday, todayItems } from './home'
+import { feeds, homeBadgeCount, loadToday, markActivityRead, markInboxSelection, todayItems } from './home'
+import { approvalStates, decideApproval } from './exec'
 import {
   activeChannelEntryId,
   buildRegistryEntryId,
@@ -622,6 +623,113 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
     expect(globalDirectoryErrors.value).toEqual({})
     expect(joinedChannels.value.map((ch) => ch.refreshToken)).toEqual(['next', 'next'])
     expect(session.accessToken).toBe('private')
+  })
+
+  it('keeps a confirmed inbox read when an older activity refresh completes later', async () => {
+    upsertJoinedChannel({ name: 'Inbox test', description: '', hostMode: 'official', baseUrl: '', channelId: 'chn_inbox',
+      userId: 'usr_inbox', displayName: 'Lee', handle: 'lee', accessToken: 'inbox-token', refreshToken: 'rotate',
+      online: true, unreadCount: 0, lastError: null })
+    const source = {
+      item_id: 'mention:msg_1', source_type: 'mention', source_id: 'msg_1', category: 'mentions',
+      channel_id: 'chn_inbox', message_id: 'msg_1', message_seq: 1, conversation_id: 'cnv_inbox',
+      title: 'Review requested', preview: '@lee', created_at: 1, read: false,
+    }
+    const conversations = Promise.withResolvers<Response>()
+    let waitForConversations = false
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = String(input)
+      if (request.endsWith('/api/v1/inbox/read')) {
+        expect(new Headers(init?.headers).get('X-Channel-Id')).toBe('chn_inbox')
+        expect(JSON.parse(String(init?.body))).toEqual({ item_ids: ['mention:msg_1'] })
+        return jsonResponse({ marked_count: 1, unread_count: 0 })
+      }
+      if (request.endsWith('/conversations')) return waitForConversations ? conversations.promise : jsonResponse({ items: [] })
+      return jsonResponse({ items: [source], unread_count: 1 })
+    }) as typeof fetch
+    await loadToday()
+    waitForConversations = true
+    const refreshed = loadToday()
+    try {
+      await markActivityRead(todayItems.value[0]!)
+    } finally {
+      conversations.resolve(jsonResponse({ items: [] }))
+      await refreshed
+    }
+    expect({ badge: homeBadgeCount.value, item: todayItems.value[0]?.item?.read, unread: todayItems.value[0]?.unread })
+      .toEqual({ badge: 0, item: true, unread: 0 })
+  })
+
+  it('applies a category read during the first activity load without hiding unrelated unread rows', async () => {
+    const entry = upsertJoinedChannel({ name: 'Inbox', description: '', hostMode: 'official', baseUrl: '', channelId: 'chn_read',
+      userId: 'usr_read', displayName: 'Lee', handle: 'lee', accessToken: 'read-token', refreshToken: 'rotate',
+      online: true, unreadCount: 0, lastError: null })
+    const conversations = Promise.withResolvers<Response>()
+    const row = { channel_id: entry.channelId, source_id: 'msg', title: 'Message', preview: 'Hi', created_at: 1, read: false }
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/conversations')) return conversations.promise
+      if (String(input).endsWith('/inbox/read')) {
+        expect(JSON.parse(String(init?.body))).toEqual({ mark_all: true, category: 'mentions' })
+        return jsonResponse({ marked_count: 1, unread_count: 1 })
+      }
+      return jsonResponse({ items: [
+        { ...row, item_id: 'mention:msg', category: 'mentions', source_type: 'mention' },
+        { ...row, item_id: 'reply:other', category: 'replies', source_type: 'reply' },
+      ], unread_count: 2 })
+    }) as typeof fetch
+    const loading = loadToday()
+    try {
+      await markInboxSelection(entry, 'mentions')
+    } finally {
+      conversations.resolve(jsonResponse({ items: [] }))
+      await loading
+    }
+    expect(todayItems.value.filter((item) => item.unread).map((item) => item.item?.item_id)).toEqual(['reply:other'])
+    expect(homeBadgeCount.value).toBe(1)
+  })
+
+  it('does not publish another channel’s inbox response as the requested workspace', async () => {
+    const entry = upsertJoinedChannel({ name: 'Inbox', description: '', hostMode: 'official', baseUrl: '', channelId: 'chn_expected',
+      userId: 'usr_1', displayName: 'Lee', handle: 'lee', accessToken: 'read-token', refreshToken: 'rotate',
+      online: true, unreadCount: 0, lastError: null })
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => String(input).endsWith('/conversations')
+      ? jsonResponse({ items: [] })
+      : jsonResponse({ items: [{ item_id: 'mention:other', channel_id: 'chn_elsewhere', title: 'Other channel' }], unread_count: 1 })) as typeof fetch
+    await loadToday()
+    expect(feeds.value[entry.id]?.error).toBe('unavailable')
+    expect(todayItems.value).toEqual([])
+    expect(homeBadgeCount.value).toBe(0)
+  })
+
+  it('keeps the actual approval outcome scoped, with conflicts terminal and failures retryable', async () => {
+    const entry = upsertJoinedChannel({ name: 'A', description: '', hostMode: 'official', baseUrl: '', channelId: 'chn_A',
+      userId: 'usr_1', displayName: 'Lee', handle: 'lee', accessToken: 'token', refreshToken: 'rotate',
+      online: true, unreadCount: 0, lastError: null })
+    const other = upsertJoinedChannel({ ...entry, id: 'B', channelId: 'chn_B' })
+    setActiveChannelEntry(entry.id)
+    session.saveAuth('token', 'rotate', entry.userId)
+    const payload = { approval_id: 'apr_1', execution_id: 'run_1', core_permission_req_id: 'req_1',
+      decision: 'approved', scope: 'once', idempotency_key: 'first' } as const
+    const late = Promise.withResolvers<Response>()
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(jsonResponse({ message: 'offline' }, 503))
+      .mockResolvedValueOnce(jsonResponse({ code: 'approval_already_decided' }, 409))
+      .mockResolvedValueOnce(jsonResponse(payload))
+    globalThis.fetch = fetchMock as typeof fetch
+    const pending = decideApproval(payload)
+    expect(approvalStates.get('apr_1')).toBe('submitting')
+    setActiveChannelEntry(other.id)
+    late.resolve(jsonResponse(payload))
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(approvalStates.has('apr_1')).toBe(false)
+    await expect(decideApproval(payload)).rejects.toThrow('offline')
+    expect(approvalStates.has('apr_1')).toBe(false)
+    await decideApproval({ ...payload, idempotency_key: 'retry' })
+    expect(approvalStates.get('apr_1')).toBe('resolved')
+    setActiveChannelEntry(entry.id)
+    await decideApproval(payload)
+    expect(approvalStates.get('apr_1')).toBe('approved')
+    expect(new Headers(fetchMock.mock.calls[2]?.[1]?.headers).get('X-Channel-Id')).toBe('chn_B')
   })
 
   it('keeps the selected conversation loading when a previous request fails and reuses in-flight history', async () => {

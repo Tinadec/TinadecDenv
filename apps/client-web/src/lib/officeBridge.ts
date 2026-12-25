@@ -1,5 +1,5 @@
 import { computed, ref } from 'vue'
-import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl, resolveShareOrigin } from './channelRegistry'
+import { activeChannelEntry, channelScope, getActiveBaseUrl, normalizeServerBaseUrl, resolveShareOrigin } from './channelRegistry'
 import { fetchWithSession, session } from './client'
 import { handleNodeBusRealtimeEvent } from './workThreads'
 
@@ -216,6 +216,8 @@ export const activeCompanionStreams = ref<Record<string, CompanionStreamState>>(
 export const workSessionBackflows = ref<WorkSessionBackflowItem[]>([])
 export const recruitmentCards = ref<RecruitmentCardDto[]>([])
 export const diffApprovalCards = ref<OfficeDiffApprovalDto[]>([])
+// A persisted message can outlive the live card that originally carried its diff.
+export const expiredDiffApprovalIds = ref(new Set<string>())
 
 export const onlineOfficeNodes = computed(() =>
   officeNodes.value.filter((n) => n.online && !n.paused),
@@ -304,8 +306,10 @@ export function fetchOfficeCompanionsForServer(
 }
 
 let rosterGeneration = 0
+let bridgeGeneration = 0
 
 export function clearOfficeBridgeState(): void {
+  bridgeGeneration++
   rosterGeneration++
   officeNodes.value = []
   syncedCompanions.value = []
@@ -316,6 +320,7 @@ export function clearOfficeBridgeState(): void {
   workSessionBackflows.value = []
   recruitmentCards.value = []
   diffApprovalCards.value = []
+  expiredDiffApprovalIds.value.clear()
 }
 
 /**
@@ -845,7 +850,9 @@ export function handleBridgeSseEvent(eventName: string, rawData: unknown): void 
     const approvalId = String(raw.approval_id ?? raw.id ?? '')
     if (!approvalId) return
     const existingIdx = diffApprovalCards.value.findIndex((c) => c.approvalId === approvalId)
-    const rawDec = String(raw.decision ?? 'pending').toLowerCase()
+    const rawDec = expiredDiffApprovalIds.value.has(approvalId) ? 'expired' : String(raw.decision ?? 'pending').toLowerCase()
+    // A delivery result can follow the recorded decision without a decision field.
+    if (existingIdx >= 0 && rawDec === 'pending' && diffApprovalCards.value[existingIdx]!.decision !== 'pending') return
     const decision: OfficeDiffApprovalDto['decision'] =
       rawDec === 'approved' || rawDec === 'rejected' || rawDec === 'expired' ? rawDec : 'pending'
     const card: OfficeDiffApprovalDto = {
@@ -932,6 +939,13 @@ export async function decideDiffApproval(
   },
 ): Promise<{ ok: boolean; applied?: boolean; already_decided?: boolean; approval?: Record<string, unknown> }> {
   const safeSpace = sanitizeBackendSpaceId(spaceId) || spaceId
+  const generation = bridgeGeneration
+  const owner = channelScope(activeChannelEntry.value)
+  function assertCurrent() {
+    if (generation !== bridgeGeneration || owner !== channelScope(activeChannelEntry.value)) {
+      throw new DOMException('Workspace changed', 'AbortError')
+    }
+  }
   const res = await apiJson<{
     ok: boolean
     applied?: boolean
@@ -941,6 +955,7 @@ export async function decideDiffApproval(
     `/api/v1/spaces/${encodeURIComponent(safeSpace)}/diff-approvals/${encodeURIComponent(approvalId)}/decision`,
     {
       method: 'POST',
+      signal: AbortSignal.timeout(12_000),
       body: JSON.stringify({
         action: payload.action,
         ...(payload.reason ? { reason: payload.reason } : {}),
@@ -950,14 +965,30 @@ export async function decideDiffApproval(
         idempotency_key: payload.idempotency_key || `diff_${approvalId}_${Date.now()}`,
       }),
     },
-  )
-  const decision: OfficeDiffApprovalDto['decision'] =
-    payload.action === 'approve' ? 'approved' : 'rejected'
+  ).catch((err: unknown) => {
+    assertCurrent()
+    if (err instanceof Error && 'code' in err && err.code === 'diff_approval_expired') {
+      expiredDiffApprovalIds.value.add(approvalId)
+      diffApprovalCards.value = diffApprovalCards.value.map((card) =>
+        card.approvalId === approvalId && card.spaceId === safeSpace ? { ...card, decision: 'expired' } : card,
+      )
+    }
+    throw err
+  })
+  assertCurrent()
+  const decision = res?.approval?.decision
+  if (!res?.ok || res.approval?.approval_id !== approvalId || res.approval.space_id !== safeSpace ||
+      (decision !== 'approved' && decision !== 'rejected' && decision !== 'expired')) {
+    throw new Error('Invalid diff approval decision response')
+  }
+  if (!diffApprovalCards.value.some((card) => card.approvalId === approvalId)) {
+    handleBridgeSseEvent('office.diff_decision', res.approval)
+  }
   diffApprovalCards.value = diffApprovalCards.value.map((card) =>
-    card.approvalId === approvalId
+    card.approvalId === approvalId && card.spaceId === safeSpace
       ? {
           ...card,
-          decision: (res.approval?.decision as OfficeDiffApprovalDto['decision']) ?? decision,
+          decision,
           decidedBy: (res.approval?.decided_by as string | undefined) ?? card.decidedBy,
           decidedAt: Number(res.approval?.decided_at ?? Date.now()),
         }

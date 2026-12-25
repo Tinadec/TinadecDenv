@@ -25,6 +25,7 @@ import {
 } from './outbox'
 import {
   cancelCompanionDispatch,
+  clearOfficeBridgeState,
   decideDiffApproval,
   diffApprovalCards,
   handleBridgeSseEvent,
@@ -174,11 +175,14 @@ describe('Phase 2 v2 Elevation — Positive & Negative Security/Isolation Suite 
   it('Pillar 1.1: around_seq jump classifies all 4 states (loaded, out_of_window_loaded, recalled_or_deleted, server_gap)', () => {
     const msgs = [
       makeMsg({ id: 'msg_10', seq: 10, body_text: 'Active' }),
-      makeMsg({ id: 'msg_11', seq: 11, body_text: '', payload_json: { recalled: true } }),
+      makeMsg({ id: 'msg_11', seq: 11, body_text: '', recalled_at: 1500 }),
     ]
     expect(classifyJumpResult(msgs, 'msg_10', 10, false).state).toBe('loaded')
     expect(classifyJumpResult(msgs, 'msg_10', 10, true).state).toBe('out_of_window_loaded')
     expect(classifyJumpResult(msgs, 'msg_11', 11, false).state).toBe('recalled_or_deleted')
+    expect(classifyJumpResult(msgs, 'other', 11, true)).toMatchObject({ state: 'server_gap', messageId: 'other' })
+    expect(classifyJumpResult([makeMsg({ id: 'recall', seq: 12, payload_json: { recalled: true } })], 'recall').state)
+      .toBe('recalled_or_deleted')
     expect(classifyJumpResult(msgs, 'msg_999', 999, true).state).toBe('server_gap')
   })
 
@@ -275,6 +279,40 @@ describe('Phase 2 v2 Elevation — Positive & Negative Security/Isolation Suite 
     expect(workspace.conversations[0]?.read_seq).toBe(9)
   })
 
+  it('keeps the server’s winning diff decision and ignores a late response after a workspace reset', async () => {
+    const card = { approval_id: 'apr_race', space_id: 'spc_1', conversation_id: 'cnv_1', file_path: 'src/app.ts',
+      unified_diff: '-old\n+new', decision: 'pending' }
+    handleBridgeSseEvent('office.chat_diff_approval', card)
+    globalThis.fetch = vi.fn(async () => Response.json({
+      ok: true, applied: false, already_decided: true, approval: { ...card, decision: 'rejected' },
+    })) as unknown as typeof fetch
+    await decideDiffApproval(card.space_id, card.approval_id, { action: 'approve' })
+    handleBridgeSseEvent('office.diff_decision_result', { approval_id: card.approval_id, apply_status: 'skipped' })
+    expect(diffApprovalCards.value[0]?.decision).toBe('rejected')
+
+    clearOfficeBridgeState()
+    handleBridgeSseEvent('office.chat_diff_approval', card)
+    const pending = decideDiffApproval(card.space_id, card.approval_id, { action: 'approve' })
+    clearOfficeBridgeState()
+    handleBridgeSseEvent('office.chat_diff_approval', { ...card, conversation_id: 'cnv_other' })
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(diffApprovalCards.value[0]).toMatchObject({ conversationId: 'cnv_other', decision: 'pending' })
+  })
+
+  it('keeps an expired diff closed when an old request event is replayed', async () => {
+    const card = { approval_id: 'apr_expired', space_id: 'spc_1', conversation_id: 'cnv_1', file_path: 'src/app.ts' }
+    handleBridgeSseEvent('office.chat_diff_approval', card)
+    globalThis.fetch = vi.fn(async () => Response.json({ code: 'diff_approval_expired' }, { status: 410 })) as unknown as typeof fetch
+    try {
+      await expect(decideDiffApproval(card.space_id, card.approval_id, { action: 'approve' }))
+        .rejects.toMatchObject({ code: 'diff_approval_expired' })
+      handleBridgeSseEvent('office.chat_diff_approval', card)
+      expect(diffApprovalCards.value[0]?.decision).toBe('expired')
+    } finally {
+      clearOfficeBridgeState()
+    }
+  })
+
   it('Pillars 2, 5.2 & 7.1: desktop updater state machine, tool trace/cancel, diff approval, and sessions endpoints work end-to-end', async () => {
     applyDesktopUpdaterStatus({ state: 'checking', currentVersion: '0.1.0' })
     expect(desktopUpdaterState.value.state).toBe('checking')
@@ -323,7 +361,9 @@ describe('Phase 2 v2 Elevation — Positive & Negative Security/Isolation Suite 
       if (url.includes('/diff-approvals/apr_diff_1/decision')) {
         expect(init?.method).toBe('POST')
         return new Response(
-          JSON.stringify({ ok: true, applied: true, approval: { decision: 'approved', decided_at: 5000 } }),
+          JSON.stringify({ ok: true, applied: true, approval: {
+            approval_id: 'apr_diff_1', space_id: 'spc_1', decision: 'approved', decided_at: 5000,
+          } }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         )
       }

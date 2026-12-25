@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AtSign,
+  Check,
   CheckCheck,
   CheckSquare,
   Inbox,
@@ -13,19 +14,15 @@ import {
 import { UiButton } from '@denv/tinadec-ui/ui'
 import {
   getActionInboxApi,
-  markInboxReadApi,
   type ActionInboxCategory,
   type ActionInboxItemDto,
 } from '../lib/realApi'
-import { useWorkspaceStore } from '../stores/workspace'
-import { activeChannelEntryId, getActiveBaseUrl } from '../lib/channelRegistry'
+import { activeChannelEntry, channelScope } from '../lib/channelRegistry'
+import { activityRead, inboxActivity, inboxBadgeCount, markInboxSelection, setInboxCount, type HomeActivity } from '../lib/home'
 
-const emit = defineEmits<{
-  'jump-message': [payload: { conversationId: string; messageId: string; seq?: number }]
-}>()
-
+const props = defineProps<{ revision: number }>()
+const emit = defineEmits<{ open: [row: HomeActivity] }>()
 const { locale } = useI18n()
-const workspace = useWorkspaceStore()
 
 const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
 const copy = (zh: string, en: string) => (isZh.value ? zh : en)
@@ -43,16 +40,15 @@ const countsByCategory = ref<Record<ActionInboxCategory, number>>({
   tasks: 0,
 })
 
-let loadGeneration = 0
-
-function clearInboxState(): void {
-  loadGeneration += 1
-  loading.value = false
-  errorMsg.value = ''
-  items.value = []
-  unreadCount.value = 0
-  countsByCategory.value = { mentions: 0, replies: 0, approvals: 0, tasks: 0 }
-}
+const pageSize = 40
+const cursor = ref('')
+const marking = ref('')
+let mutation = 0
+const categoryUnread = computed(() => activeFilter.value === 'all' ? unreadCount.value : countsByCategory.value[activeFilter.value])
+const scope = computed(() => channelScope(activeChannelEntry.value))
+let request: AbortController | undefined
+let failedPage = false
+let reloadAfterMark = false
 
 const filterTabs = computed<Array<{ id: 'all' | ActionInboxCategory; label: string; count: number }>>(() => [
   { id: 'all', label: copy('全部', 'All'), count: unreadCount.value },
@@ -62,120 +58,124 @@ const filterTabs = computed<Array<{ id: 'all' | ActionInboxCategory; label: stri
   { id: 'tasks', label: copy('我的任务', 'Tasks'), count: countsByCategory.value.tasks },
 ])
 
-async function loadInbox(): Promise<void> {
-  const generation = ++loadGeneration
+async function loadInbox(append = false): Promise<void> {
+  request?.abort()
+  const entry = activeChannelEntry.value
+  if (!entry) return
+  const controller = new AbortController()
+  request = controller
   loading.value = true
   errorMsg.value = ''
   try {
     const res = await getActionInboxApi({
       filter: activeFilter.value,
       unread_only: unreadOnly.value,
-      limit: 40,
+      cursor: append ? cursor.value : undefined,
+      limit: pageSize,
+    }, {
+      baseUrl: entry.baseUrl, token: entry.accessToken, channelId: entry.channelId,
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]),
     })
-    if (generation !== loadGeneration) return
-    items.value = res.items ?? []
-    unreadCount.value = res.unread_count ?? 0
-    if (res.counts_by_category) {
-      countsByCategory.value = {
-        mentions: res.counts_by_category.mentions ?? 0,
-        replies: res.counts_by_category.replies ?? 0,
-        approvals: res.counts_by_category.approvals ?? 0,
-        tasks: res.counts_by_category.tasks ?? 0,
-      }
+    if (controller.signal.aborted) return
+    if (append) {
+      const seen = new Set(items.value.map((item) => item.item_id))
+      for (const item of res.items ?? []) if (!seen.has(item.item_id)) items.value.push(item)
+    } else {
+      items.value = res.items ?? []
     }
-  } catch (err: unknown) {
-    if (generation !== loadGeneration) return
+    cursor.value = res.next_cursor ?? ''
+    unreadCount.value = res.unread_count
+    countsByCategory.value = res.counts_by_category
+    setInboxCount(entry, res.unread_count)
+  } catch (err) {
+    if (controller.signal.aborted) return
+    failedPage = append
     errorMsg.value = err instanceof Error ? err.message : String(err)
   } finally {
-    if (generation === loadGeneration) loading.value = false
+    if (!controller.signal.aborted) loading.value = false
   }
 }
 
-async function markAllRead(): Promise<void> {
-  const generation = loadGeneration
+async function markRead(item?: ActionInboxItemDto) {
+  const entry = activeChannelEntry.value
+  if (!entry || marking.value || loading.value) return
+  const generation = ++mutation
+  const filter = activeFilter.value
+  marking.value = item?.item_id ?? 'all'
+  errorMsg.value = ''
   try {
-    const res = await markInboxReadApi({
-      mark_all: true,
-      category: activeFilter.value === 'all' ? undefined : activeFilter.value,
-    })
-    if (generation !== loadGeneration) return
-    unreadCount.value = res.unread_count
-    items.value = items.value.map((i) => ({ ...i, read: true }))
-    if (activeFilter.value === 'all') {
-      countsByCategory.value = { mentions: 0, replies: 0, approvals: 0, tasks: 0 }
+    const result = await markInboxSelection(entry, item ?? filter)
+    if (generation !== mutation) return
+    unreadCount.value = result.unread_count
+    if (item) {
+      item.read = true
+      countsByCategory.value[item.category] = Math.max(0, countsByCategory.value[item.category] - 1)
+      if (unreadOnly.value) items.value = items.value.filter((row) => !row.read)
     } else {
-      countsByCategory.value = { ...countsByCategory.value, [activeFilter.value]: 0 }
+      if (filter === 'all') countsByCategory.value = { mentions: 0, replies: 0, approvals: 0, tasks: 0 }
+      else countsByCategory.value[filter] = 0
+      if (unreadOnly.value) {
+        items.value = []
+        cursor.value = ''
+      } else {
+        for (const row of items.value) row.read = true
+      }
     }
-  } catch (err: unknown) {
-    if (generation !== loadGeneration) return
-    errorMsg.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
-async function handleOpenItem(item: ActionInboxItemDto): Promise<void> {
-  if (!item.read) {
-    const generation = loadGeneration
-    void markInboxReadApi({ item_ids: [item.item_id] })
-      .then((res) => {
-        if (generation !== loadGeneration) return
-        unreadCount.value = res.unread_count
-        items.value = items.value.map((row) =>
-          row.item_id === item.item_id ? { ...row, read: true } : row,
-        )
-      })
-      .catch(() => {})
-  }
-  if (item.work_item_id) {
-    workspace.openWorkItemDetail(item.work_item_id)
-    return
-  }
-  if (item.conversation_id && item.message_id) {
-    await workspace.jumpToMessageWithAroundSeq(item.conversation_id, item.message_id, item.message_seq)
-    emit('jump-message', {
-      conversationId: item.conversation_id,
-      messageId: item.message_id,
-      seq: item.message_seq,
-    })
-    return
-  }
-  if (item.conversation_id) {
-    workspace.selectConversation(item.conversation_id)
-  }
-}
-
-function formatTime(ts: number): string {
-  if (!ts) return ''
-  try {
-    return new Date(ts).toLocaleTimeString(locale.value || 'zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-    })
+    if (unreadOnly.value && !items.value.length && cursor.value) void loadInbox(true)
   } catch {
-    return ''
+    if (generation !== mutation) return
+    failedPage = false
+    errorMsg.value = copy('未能标为已读，请重试。', 'Could not mark as read. Try again.')
+  } finally {
+    if (generation === mutation) {
+      marking.value = ''
+      if (reloadAfterMark) {
+        reloadAfterMark = false
+        void loadInbox()
+      }
+    }
   }
 }
 
-watch([activeFilter, unreadOnly], () => {
-  void loadInbox()
-})
+function open(item: ActionInboxItemDto) {
+  const entry = activeChannelEntry.value
+  if (entry && !marking.value) emit('open', inboxActivity(entry, item))
+}
 
-watch(
-  [
-    activeChannelEntryId,
-    () => getActiveBaseUrl(),
-    () => workspace.activeBackendSpaceId,
-    () => workspace.activeSpaceId,
-    () => workspace.activeChannelId,
-  ],
-  () => {
-    clearInboxState()
+const formatter = computed(() => new Intl.DateTimeFormat(locale.value, {
+  month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+}))
+
+watch(scope, () => {
+  request?.abort()
+  mutation++
+  reloadAfterMark = false
+  marking.value = ''
+  unreadCount.value = 0
+  countsByCategory.value = { mentions: 0, replies: 0, approvals: 0, tasks: 0 }
+}, { flush: 'sync' })
+// The review may have been dismissed, or the inbox remounted, before its read completes.
+watch([scope, activeFilter, unreadOnly, () => props.revision,
+  () => activityRead.value[scope.value],
+], () => {
+  if (marking.value) {
+    reloadAfterMark = true
+    return
+  }
+  items.value = []
+  cursor.value = ''
+  errorMsg.value = ''
+  loading.value = false
+  void loadInbox()
+}, { immediate: true })
+watch(inboxBadgeCount, (count) => {
+  if (!loading.value && !marking.value && !errorMsg.value && items.value.length <= pageSize && count !== unreadCount.value) {
     void loadInbox()
-  },
-  { flush: 'sync' },
-)
-
-onMounted(() => {
-  void loadInbox()
+  }
+}, { flush: 'post' })
+onBeforeUnmount(() => {
+  request?.abort()
+  mutation++
 })
 </script>
 
@@ -188,47 +188,49 @@ onMounted(() => {
         <span v-if="unreadCount > 0" class="inbox-count-pill" data-testid="inbox-unread-count">
           {{ unreadCount }}
         </span>
+        <span class="inbox-workspace">{{ activeChannelEntry?.name }}</span>
       </div>
 
       <div class="inbox-actions">
         <label class="inbox-toggle">
-          <input v-model="unreadOnly" type="checkbox" data-testid="inbox-unread-only" />
+          <input v-model="unreadOnly" type="checkbox" :disabled="!!marking" data-testid="inbox-unread-only" />
           <span>{{ copy('仅看未读', 'Unread only') }}</span>
         </label>
         <UiButton
           variant="outline"
           size="xs"
           class="inbox-btn"
-          :disabled="loading"
+          :disabled="loading || !!marking"
           data-testid="inbox-refresh-btn"
-          @click="loadInbox"
+          @click="loadInbox()"
         >
           <RefreshCw :size="12" aria-hidden="true" />
-          <span>{{ copy('刷新', 'Refresh') }}</span>
+          <span v-if="!loading && inboxBadgeCount !== unreadCount">{{ copy('有更新，刷新', 'Refresh updates') }}</span>
+          <span v-else>{{ copy('刷新', 'Refresh') }}</span>
         </UiButton>
         <UiButton
           variant="outline"
           size="xs"
           class="inbox-btn"
-          :disabled="unreadCount === 0"
+          :disabled="loading || !!marking || !categoryUnread || !items.length"
           data-testid="inbox-mark-all-read-btn"
-          @click="markAllRead"
+          @click="markRead()"
         >
           <CheckCheck :size="12" aria-hidden="true" />
-          <span>{{ copy('全部已读', 'Mark all read') }}</span>
+          <span>{{ activeFilter === 'all' ? copy('全部已读', 'Mark all read') : copy('本类已读', 'Mark category read') }}</span>
         </UiButton>
       </div>
     </header>
 
-    <div class="inbox-tabs" role="tablist">
+    <div class="inbox-tabs" role="group" :aria-label="copy('筛选收件箱', 'Filter inbox')">
       <button
         v-for="tab in filterTabs"
         :key="tab.id"
         type="button"
-        role="tab"
+        :disabled="!!marking"
         class="inbox-tab"
         :class="{ 'is-active': activeFilter === tab.id }"
-        :aria-selected="activeFilter === tab.id"
+        :aria-pressed="activeFilter === tab.id"
         :data-testid="`inbox-tab-${tab.id}`"
         @click="activeFilter = tab.id"
       >
@@ -237,41 +239,49 @@ onMounted(() => {
       </button>
     </div>
 
-    <p v-if="errorMsg" class="inbox-error" role="alert">{{ errorMsg }}</p>
+    <div v-if="errorMsg" class="inbox-error" role="alert">
+      <span>{{ errorMsg }}</span>
+      <UiButton variant="outline" size="xs" @click="loadInbox(failedPage)">{{ copy('重新加载', 'Reload') }}</UiButton>
+    </div>
 
-    <div class="inbox-list" data-testid="inbox-list">
-      <div v-if="loading && items.length === 0" class="inbox-empty">
+    <div class="inbox-list" data-testid="inbox-list" :aria-busy="loading">
+      <div v-if="loading && !items.length" class="inbox-empty" role="status">
         {{ copy('正在加载待办收件箱…', 'Loading action inbox…') }}
       </div>
-      <div v-else-if="items.length === 0" class="inbox-empty" data-testid="inbox-empty">
-        {{ copy('暂无待处理事项，一切井井有条。', 'All clear — no pending items.') }}
+      <div v-else-if="!items.length && !errorMsg" class="inbox-empty" data-testid="inbox-empty">
+        <Inbox :size="24" aria-hidden="true" />
+        <span>{{ unreadOnly ? copy('当前筛选下没有未读事项', 'No unread items in this view') : activeFilter === 'all' ? copy('暂无待处理事项', 'Your inbox is empty') : copy('此分类暂无事项', 'No items in this category') }}</span>
+        <UiButton v-if="unreadOnly || activeFilter !== 'all'" variant="outline" size="xs" @click="unreadOnly = false; activeFilter = 'all'">
+          {{ copy('查看全部', 'Show all items') }}
+        </UiButton>
       </div>
 
-      <button
-        v-for="item in items"
-        :key="item.item_id"
-        type="button"
-        class="inbox-row"
-        :class="{ 'is-unread': !item.read }"
-        :data-testid="`inbox-item-${item.item_id}`"
-        @click="handleOpenItem(item)"
-      >
-        <span class="inbox-row-icon">
-          <AtSign v-if="item.category === 'mentions'" :size="14" aria-hidden="true" />
-          <MessageSquareReply v-else-if="item.category === 'replies'" :size="14" aria-hidden="true" />
-          <ShieldCheck v-else-if="item.category === 'approvals'" :size="14" aria-hidden="true" />
-          <CheckSquare v-else :size="14" aria-hidden="true" />
-        </span>
-        <div class="inbox-row-body">
-          <div class="inbox-row-meta">
+      <article v-for="item in items" :key="item.item_id" class="inbox-row" :class="{ 'is-unread': !item.read }">
+        <button type="button" class="inbox-open" :disabled="!!marking" :data-testid="`inbox-item-${item.item_id}`" @click="open(item)">
+          <span class="inbox-row-icon">
+            <AtSign v-if="item.category === 'mentions'" :size="15" aria-hidden="true" />
+            <MessageSquareReply v-else-if="item.category === 'replies'" :size="15" aria-hidden="true" />
+            <ShieldCheck v-else-if="item.category === 'approvals'" :size="15" aria-hidden="true" />
+            <CheckSquare v-else :size="15" aria-hidden="true" />
+          </span>
+          <span class="inbox-row-body">
+            <span class="inbox-row-meta">
+              <span class="inbox-row-conv">{{ item.conversation_title || item.actor_name || activeChannelEntry?.name }}</span>
+              <time class="inbox-row-time">{{ formatter.format(item.created_at) }}</time>
+            </span>
             <strong class="inbox-row-title">{{ item.title }}</strong>
-            <span v-if="item.conversation_title" class="inbox-row-conv"># {{ item.conversation_title }}</span>
-            <span class="inbox-row-time">{{ formatTime(item.created_at) }}</span>
-          </div>
-          <p class="inbox-row-preview">{{ item.preview }}</p>
-        </div>
-        <span v-if="!item.read" class="inbox-unread-dot" aria-hidden="true" />
-      </button>
+            <span v-if="item.preview" class="inbox-row-preview">{{ item.preview }}</span>
+          </span>
+        </button>
+        <button v-if="!item.read" type="button" class="inbox-mark" :disabled="!!marking || loading"
+          :aria-label="copy('标为已读', 'Mark as read') + ': ' + item.title" :title="copy('标为已读', 'Mark as read')"
+          :aria-busy="marking === item.item_id" :data-testid="`inbox-read-${item.item_id}`" @click="markRead(item)">
+          <Check :size="15" aria-hidden="true" />
+        </button>
+      </article>
+      <UiButton v-if="cursor" class="inbox-more" variant="outline" size="sm" :disabled="loading || !!marking" data-testid="inbox-load-more" @click="loadInbox(true)">
+        {{ loading ? copy('加载中…', 'Loading…') : copy('加载更多', 'Load more') }}
+      </UiButton>
     </div>
   </section>
 </template>
@@ -282,7 +292,9 @@ onMounted(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 14px 18px;
+  container-type: inline-size;
+  min-width: 0;
+  padding: 14px clamp(10px, 3vw, 18px);
   gap: 12px;
   overflow: hidden;
 }
@@ -297,6 +309,8 @@ onMounted(() => {
 }
 
 .inbox-title-row {
+  min-width: 0;
+  max-width: 100%;
   display: inline-flex;
   flex-direction: row;
   flex-wrap: nowrap;
@@ -306,6 +320,7 @@ onMounted(() => {
 }
 
 .inbox-title-row h2 {
+  flex: none;
   margin: 0;
   font-size: 16px;
   font-weight: 700;
@@ -328,8 +343,7 @@ onMounted(() => {
 
 .inbox-actions {
   display: inline-flex;
-  flex-direction: row;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -393,6 +407,10 @@ onMounted(() => {
 }
 
 .inbox-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
   margin: 0;
   font-size: 12px;
   color: var(--text-error, #dc2626);
@@ -408,6 +426,9 @@ onMounted(() => {
 }
 
 .inbox-empty {
+  display: grid;
+  place-items: center;
+  gap: 12px;
   padding: 36px 16px;
   text-align: center;
   font-size: 13px;
@@ -416,20 +437,31 @@ onMounted(() => {
 
 .inbox-row {
   display: flex;
-  flex-direction: row;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
   width: 100%;
-  padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--border-card);
   background: var(--surface-section);
   color: var(--text-primary);
-  text-align: left;
-  font: inherit;
-  cursor: pointer;
   flex-shrink: 0;
 }
+
+.inbox-open, .inbox-mark {
+  display: flex;
+  align-items: center;
+  background: none;
+  color: inherit;
+  border: none;
+  border-radius: 9px;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.inbox-open { flex: 1; min-width: 0; gap: 10px; padding: 12px; }
+.inbox-mark { flex: none; padding: 10px; margin-inline-end: 6px; color: var(--accent-primary); }
+.inbox-mark:hover { background: var(--surface-raised); }
+.inbox-more { align-self: center; flex: none; margin: 8px; }
 
 .inbox-row.is-unread {
   background: var(--surface-raised);
@@ -475,7 +507,10 @@ onMounted(() => {
   white-space: nowrap;
 }
 
-.inbox-row-conv {
+.inbox-workspace, .inbox-row-conv {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-muted);
   font-size: 11.5px;
   white-space: nowrap;
@@ -489,6 +524,7 @@ onMounted(() => {
 }
 
 .inbox-row-preview {
+  overflow-wrap: anywhere;
   margin: 0;
   font-size: 12px;
   color: var(--text-secondary);
@@ -500,12 +536,27 @@ onMounted(() => {
   -webkit-box-orient: vertical;
 }
 
-.inbox-unread-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--accent-primary, #18181b);
-  flex-shrink: 0;
-  margin-top: 6px;
+.is-unread .inbox-row-icon {
+  background: color-mix(in srgb, var(--accent-primary) 12%, transparent);
+  color: var(--accent-primary);
+}
+.is-unread .inbox-row-title::before {
+  display: inline-block;
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  vertical-align: 2px;
+  border-radius: 50%;
+  background: var(--accent-primary);
+}
+.inbox-row-title { font-size: 14px; }
+.inbox-row:not(.is-unread) .inbox-row-title { font-weight: 500; }
+@container (max-width: 460px) {
+  .inbox-tabs { flex-wrap: nowrap; overflow-x: auto; padding-block: 2px; }
+  .inbox-open { gap: 7px; padding: 10px 7px; }
+  .inbox-mark { margin-inline-end: 2px; padding: 12px; }
+  .inbox-row-title { white-space: normal; overflow-wrap: anywhere; }
+  .inbox-tab { min-height: 34px; }
 }
 </style>

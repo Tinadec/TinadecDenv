@@ -20,6 +20,7 @@ import {
 } from '@denv/chat-kit'
 import { UiButton } from '@denv/tinadec-ui/ui'
 import { openBusinessCard } from '../lib/businessCard'
+import { loadToday } from '../lib/home'
 import { formatRecruitmentStatusLabel } from '../lib/labels'
 import {
   activeCompanionStreams,
@@ -80,6 +81,7 @@ async function handleDiffDecision(card: OfficeDiffApprovalDto, action: 'approve'
   const spaceId = card.spaceId || workspace.activeBackendSpaceId || workspace.activeChannelId || ''
   if (!spaceId) return
   diffBusy.value = { ...diffBusy.value, [card.approvalId]: true }
+  decisionError.value = { ...decisionError.value, [card.approvalId]: '' }
   try {
     await decideDiffApproval(spaceId, card.approvalId, {
       action,
@@ -87,7 +89,9 @@ async function handleDiffDecision(card: OfficeDiffApprovalDto, action: 'approve'
       expected_diff_sha256: card.diffSha256,
       nonce: card.nonce,
     })
+    void loadToday(true)
   } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
     decisionError.value = {
       ...decisionError.value,
       [card.approvalId]: err instanceof Error ? err.message : String(err),

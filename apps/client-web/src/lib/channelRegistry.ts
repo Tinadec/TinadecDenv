@@ -231,6 +231,11 @@ export const activeChannelEntry = computed<JoinedChannelEntry | null>(() => {
   return target ?? joinedChannels.value[0] ?? null
 })
 
+/** Token refresh does not change the owner of a workspace request. */
+export function channelScope(entry: JoinedChannelEntry | null): string {
+  return entry ? JSON.stringify([entry.id, entry.userId, entry.baseUrl, entry.channelId]) : ''
+}
+
 export const activeBaseUrl = computed<string>(() => activeChannelEntry.value?.baseUrl ?? '')
 
 export function getActiveBaseUrl(): string {

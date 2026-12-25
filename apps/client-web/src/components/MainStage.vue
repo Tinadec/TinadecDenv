@@ -33,15 +33,18 @@ import type { MessageDto, WorkItemDto } from '@denv/ui-core/generated/contracts.
 import { UiButton, UiInput } from '@denv/tinadec-ui/ui'
 import { useShellLayout } from '../composables/useShellLayout'
 import { openBusinessCard } from '../lib/businessCard'
-import { activeChannelEntry, getActiveBaseUrl } from '../lib/channelRegistry'
+import { activeChannelEntry, channelScope, getActiveBaseUrl, joinedChannels } from '../lib/channelRegistry'
 import { adapterStatus, session } from '../lib/client'
 import { syncedCompanions } from '../lib/officeBridge'
 import { inGrace, readonly } from '../lib/perm'
 import { usePrefs } from '../lib/prefs'
 import {
   downloadAuthenticatedAttachment,
+  listConversations,
+  requestJson,
   resolveAuthenticatedAttachmentUrl,
   searchChannelApi,
+  type ActionInboxItemDto,
   type ConversationNotificationPref,
 } from '../lib/realApi'
 import {
@@ -63,8 +66,8 @@ import {
   unsnoozeServerUpdate,
 } from '../lib/updateReminder'
 import { outboxPending } from '../lib/outbox'
-import { createWorkItem, loadWorkViews, workError, workItems } from '../lib/work'
-import { markActivityRead, type HomeActivity } from '../lib/home'
+import { createWorkItem, workError, workItems } from '../lib/work'
+import { loadToday, markActivityRead, type HomeActivity } from '../lib/home'
 import { useWorkspaceStore } from '../stores/workspace'
 import {
   DenvAvatar,
@@ -81,6 +84,7 @@ import {
   type DenvVoiceRecordingResult,
 } from '@denv/chat-kit'
 import ActionInboxView from './ActionInboxView.vue'
+import InboxReviewDialog from './InboxReviewDialog.vue'
 import CompanionStreamBanner from './CompanionStreamBanner.vue'
 import ComposerDispatchCapsule, { type DirectDispatchSelection } from './ComposerDispatchCapsule.vue'
 import HomeView from './HomeView.vue'
@@ -204,6 +208,9 @@ const workDetailReturnLabel = computed(() => {
   if (workspace.workItemReturnView === 'home') {
     return isZh.value ? '返回主页' : 'Back to Home'
   }
+  if (workspace.workItemReturnView === 'inbox') {
+    return isZh.value ? '返回收件箱' : 'Back to Inbox'
+  }
   return isZh.value ? '返回会话' : 'Back to chat'
 })
 
@@ -305,6 +312,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onMoreKeydown)
   if (serverSearchTimer) clearTimeout(serverSearchTimer)
   serverSearchAbort?.abort()
+  activityAttempt++
+  activityJump?.abort()
 })
 
 // Short enough to stay on one line at the narrowest stage width; the @ / and
@@ -432,38 +441,150 @@ async function connectWorker(entryId?: string): Promise<void> {
   emit('open-new-companion')
 }
 
-async function openActivity(row: HomeActivity): Promise<void> {
-  if (!await workspace.enterWorkspace(row.entryId)) return
-  const { item, conversationId } = row
-  if (item?.work_item_id) {
-    if (!workItems.value.some((work) => work.id === item.work_item_id)) await loadWorkViews()
-    if (workspace.activeSpaceId !== row.entryId) return
-    if (!workItems.value.some((work) => work.id === item.work_item_id)) {
-      workspace.openWorkCenter()
-      return
+const inboxRevision = ref(0)
+const inboxReview = ref<{ item: ActionInboxItemDto; row: HomeActivity }>()
+const activityError = ref('')
+let activityAttempt = 0
+
+let activityJump: AbortController | undefined
+watch(shell.mobileChatEntered, (entered) => {
+  if (!entered && shell.isMobileViewport.value) activityJump?.abort()
+}, { flush: 'sync' })
+
+const activityScope = computed(() => JSON.stringify([
+  workspace.activeSpaceId, workspace.mainView, workspace.activeConvId, channelScope(activeChannelEntry.value),
+]))
+watch(activityScope, () => {
+  inboxReview.value = undefined
+  activityError.value = ''
+}, { flush: 'sync' })
+watch(() => workspace.workspaceError, (error) => {
+  if (error) activityError.value = error
+})
+
+async function readOpenedActivity(row: HomeActivity) {
+  const scope = activityScope.value
+  try {
+    await markActivityRead(row)
+  } catch {
+    if (scope === activityScope.value) {
+      activityError.value = isZh.value ? '未能标为已读，可在收件箱重试。' : 'Could not mark as read. Try again in the inbox.'
     }
-    workspace.openWorkItemDetail(item.work_item_id, 'focus')
-  } else if (conversationId && workspace.conversations.some((conv) => conv.id === conversationId)) {
-    shell.setChannelStageMode('chat')
-    if (item?.thread_id) workspace.openWorkThreadInChat(conversationId, item.thread_id)
-    else if (item?.message_id) {
-      const jump = await workspace.jumpToMessageWithAroundSeq(conversationId, item.message_id, item.message_seq)
-      if (workspace.activeSpaceId !== row.entryId || workspace.activeConvId !== conversationId || jump.state === 'server_gap') return
-      if (jump.state !== 'recalled_or_deleted') await handleInboxJump({ conversationId, messageId: item.message_id })
-    } else workspace.selectConversation(conversationId)
-  } else {
-    workspace.openActionInbox()
-    return
-  }
-  if (row.unread && item) {
-    try { await markActivityRead(row) } catch { workspace.workspaceError = isZh.value ? '未能标为已读' : 'Could not mark activity as read' }
   }
 }
 
-async function handleInboxJump(payload: { conversationId: string; messageId: string; seq?: number }): Promise<void> {
-  manualHighlightId.value = payload.messageId
-  await nextTick()
-  void streamRef.value?.scrollToMessage(payload.messageId)
+function markInboxReviewRead() {
+  if (inboxReview.value) void readOpenedActivity(inboxReview.value.row)
+}
+
+function refreshActivity() {
+  inboxRevision.value++
+  void loadToday(true)
+}
+
+function finishInboxReview() {
+  inboxReview.value = undefined
+  refreshActivity()
+}
+
+function closeFocusedWorkItem() {
+  const activity = workspace.workItemReturnView === 'home' || workspace.workItemReturnView === 'inbox'
+  workspace.closeWorkItemDetail()
+  if (activity) refreshActivity()
+}
+
+async function openActivity(row: HomeActivity): Promise<void> {
+  const entry = joinedChannels.value.find((ch) => channelScope(ch) === row.scope)
+  if (!entry) return
+  const attempt = ++activityAttempt
+  activityJump?.abort()
+  activityError.value = ''
+  const originView = workspace.mainView
+  const current = () => attempt === activityAttempt && workspace.activeSpaceId === entry.id &&
+    channelScope(activeChannelEntry.value) === row.scope
+  if (!await workspace.enterWorkspace(entry.id) || !current() ||
+      workspace.mainView !== (originView === 'home' ? 'members' : originView)) return
+  const { item, conversationId } = row
+  const view = workspace.mainView
+  const returnHome = () => {
+    if (originView === 'home') workspace.selectSpace('home')
+  }
+  if (item?.source_type === 'admission' || item?.source_type === 'diff_approval' || item?.source_type === 'interaction_gate') {
+    returnHome()
+    inboxReview.value = { item, row }
+    return
+  }
+  // The inbox can include a newly joined conversation missing from the hydrated sidebar.
+  if (!item?.work_item_id && conversationId && !workspace.conversations.some((conv) => conv.id === conversationId)) {
+    try {
+      const page = await listConversations({ signal: AbortSignal.timeout(12_000) })
+      if (!current() || workspace.mainView !== view) return
+      const target = page.items?.find((conv) => conv.id === conversationId && conv.channel_id === entry.channelId && !conv.archived)
+      if (target && !workspace.conversations.some((conv) => conv.id === conversationId)) workspace.conversations.push(target)
+    } catch (err) {
+      if (!current() || workspace.mainView !== view) return
+      returnHome()
+      activityError.value = err instanceof Error ? err.message : String(err)
+      return
+    }
+  }
+  if (item?.work_item_id) {
+    // A task can be assigned in another session after the board was hydrated.
+    const id = item.work_item_id
+    let task: WorkItemDto
+    try {
+      task = await requestJson<WorkItemDto>(`/api/v1/work/items/${encodeURIComponent(id)}`, {
+        signal: AbortSignal.timeout(12_000),
+      })
+    } catch (err) {
+      if (!current() || workspace.mainView !== view) return
+      returnHome()
+      activityError.value = err instanceof Error ? err.message : String(err)
+      return
+    }
+    if (!current() || workspace.mainView !== view) return
+    returnHome()
+    if (task.id !== id || task.channel_id !== entry.channelId) {
+      activityError.value = isZh.value ? '此任务已不存在或无权查看。' : 'This task is no longer available.'
+      return
+    }
+    const index = workItems.value.findIndex((work) => work.id === id)
+    if (index < 0) workItems.value.push(task)
+    else workItems.value[index] = task
+    workspace.openWorkItemDetail(id, 'focus')
+  } else if (conversationId && workspace.conversations.some((conv) => conv.id === conversationId)) {
+    shell.setChannelStageMode('chat')
+    shell.closeInChatSearch()
+    manualHighlightId.value = null
+    workspace.closeThread()
+    workspace.selectConversation(conversationId)
+    if (shell.isMobileViewport.value) shell.enterMobileChat()
+    if (item?.message_id) {
+      const controller = new AbortController()
+      activityJump = controller
+      const jump = await workspace.jumpToMessageWithAroundSeq(conversationId, item.message_id, item.message_seq, controller.signal)
+      if (activityJump === controller) activityJump = undefined
+      if (controller.signal.aborted || jump.state === 'cancelled' || !current() ||
+          workspace.mainView !== 'chat' || workspace.activeConvId !== conversationId) return
+      if (jump.state === 'server_gap' || jump.state === 'recalled_or_deleted' || jump.messageId !== item.message_id) {
+        workspace.closeThread()
+        if (originView === 'home') returnHome()
+        else void workspace.openActionInbox()
+        activityError.value = jump.state === 'recalled_or_deleted'
+          ? (isZh.value ? '目标消息已撤回或删除。' : 'The source message was recalled or deleted.')
+          : (isZh.value ? '无法定位原消息，请重试。' : 'Could not locate the source message. Try again.')
+        return
+      }
+      await nextTick()
+      if (!current() || workspace.mainView !== 'chat' || workspace.activeConvId !== conversationId) return
+      manualHighlightId.value = jump.messageId
+    }
+  } else {
+    returnHome()
+    activityError.value = isZh.value ? '无法打开来源，可能已移除或无权访问。' : 'The source has been removed or is no longer accessible.'
+    return
+  }
+  await readOpenedActivity(row)
 }
 
 const activeServerOrigin = computed(() => {
@@ -1022,6 +1143,17 @@ function handleFocusTopicTitle(title: string): void {
 
 <template>
   <main class="region region-main-stage" data-testid="main-stage">
+    <div v-if="activityError" class="auth-error-banner" role="alert">
+      <span>{{ activityError }}</span>
+      <UiButton variant="ghost" size="xs" :aria-label="isZh ? '关闭提示' : 'Dismiss message'" @click="activityError = ''"><X :size="15" /></UiButton>
+    </div>
+    <InboxReviewDialog
+      v-if="inboxReview" :key="inboxReview.row.key" :item="inboxReview.item"
+      @close="inboxReview = undefined"
+      @ready="markInboxReviewRead"
+      @decided="finishInboxReview"
+      @unavailable="refreshActivity"
+    />
     <div
       v-if="adapterStatus === 'auth_error'"
       class="auth-error-banner"
@@ -1053,7 +1185,7 @@ function handleFocusTopicTitle(title: string): void {
           mode="focus"
           :return-label="workDetailReturnLabel"
           :locale="locale"
-          @close="workspace.closeWorkItemDetail"
+          @close="closeFocusedWorkItem"
           @dock-right="workspace.dockWorkItemToDrawer"
         />
       </div>
@@ -1071,6 +1203,7 @@ function handleFocusTopicTitle(title: string): void {
           :title="workspace.activeTopicTitle"
           :root-message="workspace.activeTopicRootMessage"
           :replies="workspace.activeTopicReplies"
+          :highlight-message-id="manualHighlightId"
           :linked-work-items="workspace.activeTopicLinkedWorkItems"
           :has-more="workspace.thread?.has_more ?? false"
           :error="workspace.threadError"
@@ -1881,7 +2014,8 @@ function handleFocusTopicTitle(title: string): void {
           <ActionInboxView
             v-else-if="workspace.mainView === 'inbox'"
             key="inbox"
-            @jump-message="handleInboxJump"
+            :revision="inboxRevision"
+            @open="openActivity"
           />
           <div v-else key="placeholder" class="stage-placeholder" data-testid="stage-placeholder">
             {{ workspace.mainView }}

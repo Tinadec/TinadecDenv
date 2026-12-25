@@ -272,6 +272,20 @@ describe('Track E2 — Denv Unified UI Refactor (Work Threads, 5-View Projects, 
     expect(interactionGates.value.find((g) => g.gate_id === 'gat_agent_question')?.decision).toBe('answered')
   })
 
+  it('does not reopen a gate after a conflicting decision or expiry, even on event replay', async () => {
+    session.saveAuth('tok_gate', 'ref_gate', 'usr_me')
+    for (const [code, status] of [['interaction_gate_expired', 410], ['interaction_gate_already_decided', 409]] as const) {
+      const gate = { gate_id: code, space_id: 'spc_1', conversation_id: 'cnv_eng', nonce: 'nonce', decision: 'pending' }
+      handleNodeBusRealtimeEvent(NodeBusFrame.InteractionGateRequested, gate)
+      globalThis.fetch = vi.fn(async () => Response.json({ code }, { status })) as unknown as typeof fetch
+      await expect(decideInteractionGate(code, { decision: 'approved', nonce: gate.nonce })).rejects.toMatchObject({ code })
+      handleNodeBusRealtimeEvent(NodeBusFrame.InteractionGateRequested, gate)
+      const current = interactionGates.value.find((item) => item.gate_id === code)
+      if (status === 410) expect(current?.decision).toBe('expired')
+      else expect(current).toBeUndefined()
+    }
+  })
+
   it('manages first-class Projects, CNB (cnb.cool) & GitHub SCM bindings, Autopilot rules and Squads', async () => {
     const project = await createProject({
       space_id: 'spc_1',

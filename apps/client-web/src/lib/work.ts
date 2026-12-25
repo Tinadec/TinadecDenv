@@ -10,7 +10,7 @@ import type {
   WorkViewsQueryResponse,
 } from '@denv/ui-core/generated/contracts.gen'
 import { adapter, channelBearer } from './client'
-import { activeChannelEntryId, getActiveBaseUrl } from './channelRegistry'
+import { activeChannelEntry, channelScope } from './channelRegistry'
 import { recordError } from './probe'
 
 export const workItems = ref<WorkItemDto[]>([])
@@ -30,7 +30,7 @@ function resetWorkWorkspaceState(): void {
   workError.value = null
 }
 
-watch([activeChannelEntryId, () => getActiveBaseUrl()], resetWorkWorkspaceState, { flush: 'sync' })
+watch(() => channelScope(activeChannelEntry.value), resetWorkWorkspaceState, { flush: 'sync' })
 
 /** Items with no dates still need a bar, so the Gantt anchors them on created_at. */
 export function itemRange(item: WorkItemDto): { start: number; end: number } {

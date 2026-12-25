@@ -1,46 +1,44 @@
-import type { ExecApprovalDecidedPayload } from '@denv/ui-core/generated/contracts.gen'
-import { adapter } from './client'
-import { recordError } from './probe'
+import { shallowReactive, watch } from 'vue'
+import type { ApprovalDecisionValue, ExecApprovalDecidedPayload } from '@denv/ui-core/generated/contracts.gen'
+import { activeChannelEntry, channelScope } from './channelRegistry'
+import { session } from './client'
+import { ApiRequestError, requestJson } from './realApi'
 
-/** TinadecDenv.Contracts.Generated.WireChannel.Exec */
-const WIRE_CHANNEL_EXEC = 0x02
-/** TinadecDenv.Contracts.Generated.WireFrameKind.JsonEvent */
-const FRAME_KIND_JSON_EVENT = 0x01
-/** TinadecDenv.Contracts.Generated.WireFlag.ExpectAck */
-const FLAG_EXPECT_ACK = 0x0001
-
-let requestSeq = 0
+// Execution cards are immutable messages; the decision endpoint does not edit them.
+export const approvalStates = shallowReactive(new Map<string, ApprovalDecisionValue | 'submitting' | 'resolved'>())
+let generation = 0
+watch([() => channelScope(activeChannelEntry.value), () => session.userId], () => {
+  generation++
+  approvalStates.clear()
+}, { flush: 'sync' })
 
 export function newIdempotencyKey(): string {
   return `apr_dec_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
 }
 
-/**
- * Approval decisions have no REST route in API_ROUTE_SPECS; the gateway handles
- * them on the exec wire channel, so the frame goes out through the worker's
- * channel.send_wire_frame command.
- */
 export async function decideApproval(
-  channelId: string,
   payload: ExecApprovalDecidedPayload,
 ): Promise<void> {
-  requestSeq += 1
+  const id = payload.approval_id
+  const owner = generation
+  if (approvalStates.has(id)) return
+  approvalStates.set(id, 'submitting')
   try {
-    await adapter.command({
-      op: 'channel.send_wire_frame',
-      channel_id: channelId,
-      data: {
-        channel_id: channelId,
-        wire_channel: WIRE_CHANNEL_EXEC,
-        frame_type: FRAME_KIND_JSON_EVENT,
-        flags: FLAG_EXPECT_ACK,
-        request_or_stream_id: requestSeq,
-        op: 'exec.approval_decided',
-        data: payload,
-      },
+    const result = await requestJson<ExecApprovalDecidedPayload>(`/api/v1/exec/approvals/${encodeURIComponent(id)}/decision`, {
+      method: 'POST', body: payload, signal: AbortSignal.timeout(12_000),
     })
-  } catch (err: unknown) {
-    recordError('approval_decide_failed', err instanceof Error ? err.message : String(err))
+    if (owner !== generation) throw new DOMException('Workspace changed', 'AbortError')
+    if (result?.approval_id !== id || result.execution_id !== payload.execution_id || result.decision !== payload.decision) {
+      throw new Error('Invalid approval decision response')
+    }
+    approvalStates.set(id, result.decision)
+  } catch (err) {
+    if (owner !== generation) throw new DOMException('Workspace changed', 'AbortError')
+    if (err instanceof ApiRequestError && err.code === 'approval_already_decided') {
+      approvalStates.set(id, 'resolved')
+      return
+    }
+    approvalStates.delete(id)
     throw err
   }
 }

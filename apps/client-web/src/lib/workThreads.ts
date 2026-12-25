@@ -21,7 +21,7 @@ import {
   type WorkThreadDto,
   type WorkThreadsListResponse,
 } from '@denv/ui-core/generated/contracts.gen'
-import { activeChannelEntry, activeChannelEntryId, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
+import { activeChannelEntry, channelScope, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
 import { fetchWithSession, session } from './client'
 import type { CompanionToolTraceStepDto } from './officeBridge'
 
@@ -63,6 +63,8 @@ export const workThreadsLoading = ref(false)
 export const workThreadsError = ref<string | null>(null)
 
 let workspaceGeneration = 0
+// A conflict tells us the gate is closed, but not what the winning decision was.
+const conflictedGateIds = new Set<string>()
 let catalogLoadGeneration = 0
 let catalogRequestedSpaceId = ''
 let nextThreadLoadId = 0
@@ -71,6 +73,7 @@ const pendingThreadLoads = new Set<number>()
 
 function resetWorkspaceThreadState(): void {
   workspaceGeneration++
+  conflictedGateIds.clear()
   catalogLoadGeneration += 1
   catalogRequestedSpaceId = ''
   threadLoadGenerationByConvId.clear()
@@ -91,7 +94,7 @@ function resetWorkspaceThreadState(): void {
   workThreadsError.value = null
 }
 
-watch([activeChannelEntryId, () => getActiveBaseUrl(), () => session.userId], resetWorkspaceThreadState, { flush: 'sync' })
+watch([() => channelScope(activeChannelEntry.value), () => session.userId], resetWorkspaceThreadState, { flush: 'sync' })
 
 export const catalogNodes = computed<NodeCatalogNodeDto[]>(() => spaceCatalog.value.nodes)
 export const catalogWorkspaces = computed<NodeWorkspaceDto[]>(() => spaceCatalog.value.workspaces)
@@ -167,11 +170,12 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
   } catch {
     parsed = null
   }
-  if (!resp.ok) {
-    const errObj = parsed as { message?: string; error?: string; detail?: string } | null
-    throw new Error(errObj?.message || errObj?.detail || errObj?.error || `HTTP ${resp.status}`)
-  }
   if (generation !== workspaceGeneration) throw new DOMException('Workspace changed', 'AbortError')
+  if (!resp.ok) {
+    const errObj = parsed as { message?: string; error?: string; detail?: string; code?: string } | null
+    const message = errObj?.message || errObj?.detail || errObj?.error || `HTTP ${resp.status}`
+    throw Object.assign(new Error(message), { code: errObj?.code })
+  }
   return parsed as T
 }
 
@@ -188,6 +192,11 @@ export function upsertWorkThread(thread: WorkThreadDto): void {
 
 export function upsertInteractionGate(gate: InteractionGateDto): void {
   const idx = interactionGates.value.findIndex((g) => g.gate_id === gate.gate_id)
+  if (gate.decision === 'pending') {
+    if (conflictedGateIds.has(gate.gate_id) || (idx >= 0 && interactionGates.value[idx]!.decision !== 'pending')) return
+  } else {
+    conflictedGateIds.delete(gate.gate_id)
+  }
   if (idx >= 0) {
     interactionGates.value = interactionGates.value.map((g, i) =>
       i === idx ? { ...g, ...gate } : g,
@@ -451,12 +460,25 @@ export async function decideInteractionGate(
     `/api/v1/office-bridge/gates/${encodeURIComponent(gateId)}/decide`,
     {
       method: 'POST',
+      signal: AbortSignal.timeout(12_000),
       body: JSON.stringify(body),
     },
-  )
-  if (res.gate) {
-    upsertInteractionGate(res.gate)
+  ).catch((err: unknown) => {
+    if (err instanceof Error && 'code' in err) {
+      const gate = interactionGates.value.find((g) => g.gate_id === gateId)
+      if (err.code === 'interaction_gate_expired' && gate?.decision === 'pending') {
+        upsertInteractionGate({ ...gate, decision: 'expired' })
+      } else if (err.code === 'interaction_gate_already_decided' && (!gate || gate.decision === 'pending')) {
+        conflictedGateIds.add(gateId)
+        if (gate) interactionGates.value = interactionGates.value.filter((g) => g.gate_id !== gateId)
+      }
+    }
+    throw err
+  })
+  if (!res?.ok || res.gate?.gate_id !== gateId || res.gate.decision !== input.decision) {
+    throw new Error('Invalid gate decision response')
   }
+  upsertInteractionGate(res.gate)
   return res
 }
 

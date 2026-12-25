@@ -28,7 +28,7 @@ import {
 } from '../lib/chrome'
 import { activeChannelEntry } from '../lib/channelRegistry'
 import { adapterStatus, session } from '../lib/client'
-import { homeBadgeCount } from '../lib/home'
+import { homeBadgeCount, inboxBadgeCount } from '../lib/home'
 import { formatRoleLabel } from '../lib/labels'
 import { resolveMediaAssetUrl } from '../lib/realApi'
 import { currentAuthUser, currentBaseRole } from '../lib/sessionBoot'
@@ -362,11 +362,11 @@ onBeforeUnmount(() => {
         <span class="rail-active-pill" aria-hidden="true" />
         <Inbox class="rail-icon" />
         <span
-          v-if="workspace.globalUnreadSummary.mentionCount > 0"
+          v-if="inboxBadgeCount > 0"
           class="rail-badge rail-badge--mention"
           data-testid="inbox-rail-badge"
         >
-          {{ formatBadgeCount(workspace.globalUnreadSummary.mentionCount) }}
+          {{ formatBadgeCount(inboxBadgeCount) }}
         </span>
       </button>
 

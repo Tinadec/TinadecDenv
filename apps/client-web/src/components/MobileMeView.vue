@@ -15,6 +15,7 @@ import { DenvAvatar } from '@denv/chat-kit'
 import { useShellLayout } from '../composables/useShellLayout'
 import { logout } from '../lib/auth'
 import { activeChannelEntry } from '../lib/channelRegistry'
+import { inboxBadgeCount } from '../lib/home'
 import { session } from '../lib/client'
 import { formatRoleLabel } from '../lib/labels'
 import { resolveMediaAssetUrl } from '../lib/realApi'
@@ -52,16 +53,19 @@ const profile = computed(() => {
 
 const channelSpaces = computed(() => workspace.spaces.filter((s) => s.kind !== 'home'))
 
-function openWorkView(kind: 'inbox' | 'work' | 'canvas' | 'automation'): void {
+async function openWorkView(kind: 'inbox' | 'work' | 'canvas' | 'automation'): Promise<void> {
+  const entry = activeChannelEntry.value
+  if (!entry) return emit('open-join-channel')
+  if (!await workspace.enterWorkspace(entry.id) || workspace.activeSpaceId !== entry.id) return
   shell.selectMobileTab('board')
-  if (kind === 'inbox') workspace.openActionInbox()
+  if (kind === 'inbox') await workspace.openActionInbox()
   else if (kind === 'work') workspace.openWorkCenter()
   else if (kind === 'canvas') workspace.openCanvasView()
   else workspace.openAutomationView()
 }
 
-function selectChannelAndOpenMessages(spaceId: string): void {
-  workspace.selectSpace(spaceId)
+async function selectChannelAndOpenMessages(spaceId: string): Promise<void> {
+  if (!await workspace.enterWorkspace(spaceId) || workspace.activeSpaceId !== spaceId) return
   shell.selectMobileTab('messages')
   workspace.openChatView()
 }
@@ -103,8 +107,8 @@ async function handleSignOut(): Promise<void> {
       <button type="button" class="mobile-me-row" @click="openWorkView('inbox')">
         <Inbox :size="18" aria-hidden="true" />
         <span class="mobile-me-row-label">{{ copy('待我处理与审批', 'Action Inbox') }}</span>
-        <span v-if="workspace.globalUnreadSummary.mentionCount > 0" class="mobile-me-badge">
-          {{ workspace.globalUnreadSummary.mentionCount }}
+        <span v-if="inboxBadgeCount > 0" class="mobile-me-badge">
+          {{ inboxBadgeCount }}
         </span>
         <ChevronRight :size="16" class="mobile-me-chevron" aria-hidden="true" />
       </button>

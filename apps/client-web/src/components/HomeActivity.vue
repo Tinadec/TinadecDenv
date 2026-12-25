@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ArrowUpRight, AtSign, Bot, Check, CheckSquare, ChevronRight, Cloud, MessageSquare, MessageSquareReply, Plus, RefreshCw, Server, ShieldCheck } from '@lucide/vue'
 import { UiSelectField } from '@denv/tinadec-ui/ui'
-import { activeChannelEntry, joinedChannels } from '../lib/channelRegistry'
+import { activeChannelEntry, channelScope, joinedChannels } from '../lib/channelRegistry'
 import { officialAccount } from '../lib/client'
 import { feedLoading, feeds, loadToday, markActivityRead, todayItems, type HomeActivity } from '../lib/home'
 import { requestJson } from '../lib/realApi'
@@ -37,8 +37,9 @@ const nodes = ref<OfficeNodeDto[]>([])
 const nodeState = ref<'loading' | 'ready' | 'error'>('loading')
 const online = computed(() => nodes.value.filter((n) => n.online && !n.paused))
 const actionError = ref('')
+const marking = ref('')
 const revision = ref(0)
-watch([() => selected.value?.id, () => selected.value?.userId, revision], async (_, __, onCleanup) => {
+watch([() => channelScope(selected.value ?? null), revision], async (_, __, onCleanup) => {
   const entry = selected.value
   nodes.value = []
   if (!entry) return
@@ -47,7 +48,8 @@ watch([() => selected.value?.id, () => selected.value?.userId, revision], async 
   nodeState.value = 'loading'
   try {
     const result = await requestJson<{ items: OfficeNodeDto[] }>('/api/v1/office-bridge/nodes', {
-      baseUrl: entry.baseUrl, token: entry.accessToken, channelId: entry.channelId, signal: controller.signal,
+      baseUrl: entry.baseUrl, token: entry.accessToken, channelId: entry.channelId,
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]),
     })
     if (controller.signal.aborted) return
     nodes.value = result.items ?? []
@@ -63,12 +65,13 @@ function refresh() {
   void loadToday()
 }
 
-async function openWorkspace(view: 'connect' | 'members' | 'work' | 'board' | 'automation' | 'canvas') {
+async function openWorkspace(view: 'connect' | 'members' | 'work' | 'board' | 'automation' | 'canvas' | 'inbox') {
   const entry = selected.value
   if (!entry) return
   if (view === 'connect') return emit('connect', entry.id)
-  if (!await workspace.enterWorkspace(entry.id)) return
-  if (view === 'members') workspace.openChannelMembers()
+  if (!await workspace.enterWorkspace(entry.id) || workspace.activeSpaceId !== entry.id || workspace.mainView !== 'members') return
+  if (view === 'inbox') await workspace.openActionInbox()
+  else if (view === 'members') workspace.openChannelMembers()
   else if (view === 'work') workspace.openWorkCenter()
   else if (view === 'board') workspace.openChannelBoard()
   else if (view === 'automation') workspace.openAutomationView()
@@ -76,14 +79,22 @@ async function openWorkspace(view: 'connect' | 'members' | 'work' | 'board' | 'a
 }
 
 async function markRead(row: HomeActivity) {
+  if (marking.value) return
+  actionError.value = ''
+  marking.value = row.key
   try {
     await markActivityRead(row)
   } catch {
-    actionError.value = copy('未能标为已读，请重试。', 'Could not mark as read. Try again.')
+    if (joinedChannels.value.some((ch) => channelScope(ch) === row.scope)) {
+      actionError.value = copy('未能标为已读，请重试。', 'Could not mark as read. Try again.')
+    }
+  } finally {
+    marking.value = ''
   }
 }
 
-watch(() => joinedChannels.value.map((ch) => `${ch.id}:${ch.userId}`).join('\n'), () => {
+watch(() => JSON.stringify(joinedChannels.value.map(channelScope)), () => {
+  actionError.value = ''
   scope.value = selected.value?.id ?? ''
   void loadToday()
 })
@@ -114,7 +125,7 @@ onMounted(loadToday)
         <button v-else class="link" @click="emit('join')">{{ copy('新建或加入工作区', 'Create or join a workspace') }} <ChevronRight :size="14" /></button>
       </div>
       <article v-for="row in activities" :key="row.key" :class="{ unread: row.unread }" :data-testid="`today-item-${row.key}`">
-        <button class="activity-link" @click="emit('open', row)">
+        <button class="activity-link" :disabled="marking === row.key" @click="emit('open', row)">
           <span class="symbol"><component :is="icons[row.item?.category ?? 'messages']" :size="17" /></span>
           <span class="summary">
             <span class="source"><span>{{ names.get(row.entryId) }}<template v-if="row.item?.actor_name"> / {{ row.item.actor_name }}</template></span><time>{{ formatter.format(row.timestamp) }}</time></span>
@@ -122,7 +133,7 @@ onMounted(loadToday)
             <span v-if="row.preview && row.preview !== row.title" class="preview">{{ row.preview }}</span>
           </span>
         </button>
-        <button v-if="row.item && row.unread" class="icon" :title="copy('标为已读', 'Mark as read')" :aria-label="copy('标为已读', 'Mark as read')" @click="markRead(row)"><Check :size="16" /></button>
+        <button v-if="row.item && row.unread" class="icon" :disabled="!!marking" :aria-busy="marking === row.key" :title="copy('标为已读', 'Mark as read')" :aria-label="copy('标为已读', 'Mark as read')" @click="markRead(row)"><Check :size="16" /></button>
       </article>
     </section>
     <aside>
@@ -132,6 +143,7 @@ onMounted(loadToday)
           <UiSelectField v-if="options.length > 1" v-model="scope" :options="options" />
           <button v-else class="link" @click="openWorkspace('members')">{{ selected.name }} <ArrowUpRight :size="14" /></button>
           <p class="location"><Cloud v-if="selected.hostMode === 'official'" :size="14" /><Server v-else :size="14" />{{ selected.hostMode === 'official' ? copy('官方云', 'Official cloud') : copy('自部署', 'Self-hosted') }} / {{ selected.baseUrl || copy('当前站点', 'This site') }}</p>
+          <button class="link" @click="openWorkspace('inbox')">{{ copy('查看完整收件箱', 'Open full inbox') }} <ChevronRight :size="14" /></button>
           <div class="actions">
             <button @click="openWorkspace('members')">{{ copy('成员与群聊', 'People & chats') }}</button>
             <button @click="openWorkspace('work')">{{ copy('项目与任务', 'Projects & tasks') }}</button>
