@@ -2,7 +2,7 @@ import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 import { defineConfig, type Connect, type Plugin } from 'vite'
 import path from 'node:path'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 
 // denv-selfhost defaults to :8090 (services/server/cmd/denv-selfhost/main.go).
 const selfhost = process.env.DENV_SELFHOST_URL ?? 'http://127.0.0.1:8090'
@@ -47,6 +47,15 @@ export default defineConfig({
   },
   plugins: [
     redirectExactAdminPath(),
+    {
+      name: 'denv-realtime-assets',
+      configureServer(server) {
+        const dir = server.config.publicDir
+        if (!['dotnet.js', 'denv-wasm-worker.mjs'].every((name) => existsSync(path.join(dir, '_framework', name)))) {
+          server.config.logger.warn('[Denv] Missing realtime worker. Run bun run build:wasm at the repository root, then reload this page to receive live messages.')
+        }
+      },
+    },
     vue(),
     // Tailwind's optimize pass runs Lightning CSS over the whole bundle even
     // with minify off, and Lightning CSS prints `#ffffff` as `#fff`. The e2e

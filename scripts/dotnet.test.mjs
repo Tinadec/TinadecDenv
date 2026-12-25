@@ -266,6 +266,19 @@ describe("scripts/dotnet.mjs user-local SDK auto-detection", () => {
 });
 
 describe("scripts/bootstrap-dotnet-wasm.mjs", () => {
+  test("bootstrap reuses the launcher's valid SDK and respects an explicit install directory", () => {
+    withTempDir("tinadec-bootstrap-sdk", (root) => {
+      const env = { TINADEC_DOTNET_ROOT: createFakeDotnetRoot(join(root, "sdk-root")), LOCALAPPDATA: root, XDG_DATA_HOME: root };
+      const existing = resolveBootstrapPlan({ env });
+      expect(existing.sdkInstalled).toBe(true);
+      expect(existing.installDir).toBe(env.TINADEC_DOTNET_ROOT);
+      const override = join(root, "override");
+      expect(resolveBootstrapPlan({ env, installDir: override }).installDir).toBe(override);
+      env.TINADEC_DOTNET_ROOT = join(root, "not-an-sdk");
+      expect(resolveBootstrapPlan({ env }).installDir).toBe(join(root, "TinadecDenv", "dotnet"));
+    });
+  });
+
   test("isWasmToolsInstalledOutput parses both en-US and zh-CN workload list outputs accurately", () => {
     const zhOutput = `
 [setup-dotnet-env] Running: dotnet workload list

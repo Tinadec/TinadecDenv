@@ -63,9 +63,15 @@ export function resolveBootstrapPlan(options = {}) {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const sdkVersion = (options.version ?? DEFAULT_SDK_VERSION).trim();
+  // Match the launcher: reuse an explicitly configured SDK, but never install
+  // into an invalid environment path supplied by an unrelated shell.
+  const configured = getEnvInsensitive(env, "TINADEC_DOTNET_ROOT")?.trim();
+  const useConfigured = !options.installDir && !options.force && isValidDotnetRoot(configured, {
+    platform, sdkVersion, existsSync: options.existsSync,
+  });
   const installDir = options.installDir
     ? resolve(options.installDir)
-    : defaultInstallDir(env, platform);
+    : useConfigured ? resolve(configured) : defaultInstallDir(env, platform);
   const dryRun = Boolean(options.dryRun);
   const force = Boolean(options.force);
   const sdkInstalled = isValidDotnetRoot(installDir, {
