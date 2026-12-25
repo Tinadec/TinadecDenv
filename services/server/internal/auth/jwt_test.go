@@ -2,6 +2,12 @@ package auth
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -248,5 +254,72 @@ func TestJWT_RefreshRotation_ReplayRevokesEntireFamily(t *testing.T) {
 		DeviceID:     "dev_phone",
 	}); !errors.Is(err, ErrRefreshTokenReused) {
 		t.Fatalf("expected child refresh token rejected after family revocation, got %v", err)
+	}
+}
+
+func TestVerifyJWT_ES384(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate P-384 key: %v", err)
+	}
+	pad48 := func(b []byte) []byte {
+		out := make([]byte, 48)
+		copy(out[48-len(b):], b)
+		return out
+	}
+	yB64 := base64.RawURLEncoding.EncodeToString(pad48(priv.PublicKey.Y.Bytes()))
+	jwk := JWK{
+		Kty: "EC",
+		Crv: "P-384",
+		Use: "sig",
+		Kid: "kid-es384-test",
+		Alg: "ES384",
+		X:   base64.RawURLEncoding.EncodeToString(pad48(priv.PublicKey.X.Bytes())),
+		Y:   &yB64,
+	}
+
+	now := time.Unix(1_800_000_000, 0).Unix()
+	hdrJSON, _ := json.Marshal(map[string]string{"alg": "ES384", "typ": "JWT", "kid": jwk.Kid})
+	payloadJSON, _ := json.Marshal(map[string]any{
+		"iss": "https://auth.lincube.top/oidc",
+		"aud": "iid12qh4npljbx83zymsi",
+		"sub": "usr_es384_demo",
+		"iat": now,
+		"exp": now + 3600,
+	})
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(payloadJSON)
+	digest := sha512.Sum384([]byte(signingInput))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("sign ES384: %v", err)
+	}
+	sig := append(pad48(r.Bytes()), pad48(s.Bytes())...)
+	token := signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+	claims, err := VerifyJWT(token, []JWK{jwk}, VerifyJWTOpts{
+		ExpectedIss: "https://auth.lincube.top/oidc",
+		ExpectedAud: "iid12qh4npljbx83zymsi",
+		NowSec:      now + 10,
+		RequireExp:  true,
+	})
+	if err != nil {
+		t.Fatalf("expected ES384 token valid, got %v", err)
+	}
+	if claims.Sub != "usr_es384_demo" {
+		t.Fatalf("unexpected sub: %q", claims.Sub)
+	}
+
+	// Tampered signature must fail.
+	sig[0] ^= 0xff
+	tampered := signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	if _, err := VerifyJWT(tampered, []JWK{jwk}, VerifyJWTOpts{NowSec: now + 10}); err == nil {
+		t.Fatal("expected tampered ES384 token rejected")
+	}
+
+	// Wrong curve must fail.
+	wrongCrv := jwk
+	wrongCrv.Crv = "P-256"
+	if _, err := VerifyJWT(token, []JWK{wrongCrv}, VerifyJWTOpts{NowSec: now + 10}); err == nil {
+		t.Fatal("expected wrong curve JWK rejected")
 	}
 }

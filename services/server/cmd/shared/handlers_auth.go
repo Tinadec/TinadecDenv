@@ -166,6 +166,41 @@ func peekJWTSessionID(token string) string {
 	return strings.TrimSpace(obj.SID)
 }
 
+func detectDeviceNameFromUA(ua string) string {
+	lower := strings.ToLower(ua)
+	browser := "Browser"
+	switch {
+	case strings.Contains(lower, "edga") || strings.Contains(lower, "edgios") || strings.Contains(lower, "edg/"):
+		browser = "Edge"
+	case (strings.Contains(lower, "crios") || strings.Contains(lower, "chrome/")) && !strings.Contains(lower, "opr/"):
+		browser = "Chrome"
+	case strings.Contains(lower, "fxios") || strings.Contains(lower, "firefox/"):
+		browser = "Firefox"
+	case strings.Contains(lower, "safari/") && !strings.Contains(lower, "chrome/"):
+		browser = "Safari"
+	case strings.Contains(lower, "micromessenger"):
+		browser = "WeChat"
+	}
+	switch {
+	case strings.Contains(lower, "iphone"):
+		return "iPhone · " + browser
+	case strings.Contains(lower, "ipad"):
+		return "iPad · " + browser
+	case strings.Contains(lower, "android") && strings.Contains(lower, "mobile"):
+		return "Android 手机 · " + browser
+	case strings.Contains(lower, "android"):
+		return "Android 平板 · " + browser
+	case strings.Contains(lower, "windows nt"):
+		return "Windows · " + browser
+	case strings.Contains(lower, "macintosh") || strings.Contains(lower, "mac os x"):
+		return "macOS · " + browser
+	case strings.Contains(lower, "linux"):
+		return "Linux · " + browser
+	default:
+		return "Web · " + browser
+	}
+}
+
 func (s *Server) recordSessionClientInfo(r *http.Request, accessToken string) {
 	sid := peekJWTSessionID(accessToken)
 	if sid == "" {

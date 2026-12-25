@@ -20,12 +20,30 @@ import {
 } from '../lib/perm'
 import { channelBearer } from '../lib/client'
 import { formatAgentStateLabel, formatPermGroupLabel } from '../lib/labels'
+import { patchAgentCard } from '../lib/realApi'
+import AvatarUrlEditor from './settings/AvatarUrlEditor.vue'
 
 const { t, locale } = useI18n()
 const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
 
 const activeAgentId = ref('')
 const instruction = ref('')
+const avatarSaving = ref(false)
+const avatarError = ref('')
+
+async function saveAgentAvatarUrl(url: string): Promise<void> {
+  if (!activeAgent.value || avatarSaving.value) return
+  avatarSaving.value = true
+  avatarError.value = ''
+  try {
+    await patchAgentCard(activeAgent.value.id, { avatar_pet_key: url || 'default' })
+    await loadAgents()
+  } catch (err: unknown) {
+    avatarError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    avatarSaving.value = false
+  }
+}
 
 const activeAgent = computed(() => agents.value.find((agent) => agent.id === activeAgentId.value) ?? null)
 const agentSelectOptions = computed(() =>
@@ -93,6 +111,7 @@ watch(channelBearer, (hasBearer) => {
         <DenvAvatar
           :id="activeAgent.id"
           :name="activeAgent.display_name"
+          :avatar="activeAgent.avatar_pet_key && activeAgent.avatar_pet_key !== 'default' ? activeAgent.avatar_pet_key : null"
           kind="agent"
           rounded="rounded"
           :size="32"
@@ -110,6 +129,19 @@ watch(channelBearer, (hasBearer) => {
           </span>
         </div>
       </div>
+
+      <AvatarUrlEditor
+        v-if="activeAgent"
+        :id="activeAgent.id"
+        :name="activeAgent.display_name"
+        :avatar-url="activeAgent.avatar_pet_key && activeAgent.avatar_pet_key !== 'default' ? activeAgent.avatar_pet_key : ''"
+        kind="agent"
+        rounded="rounded"
+        :size="36"
+        :busy="avatarSaving"
+        :error="avatarError"
+        @save-url="saveAgentAvatarUrl"
+      />
     </template>
 
     <div class="nl-perm">

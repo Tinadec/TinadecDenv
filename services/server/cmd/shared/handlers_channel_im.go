@@ -60,6 +60,7 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			"auth_methods":           []string{"official"},
 			"github_auth_enabled":    false,
 			"avatar_locked":          s.officialAuthRequired(ctx),
+			"avatar_upload_enabled":  true,
 		})
 	})
 
@@ -379,6 +380,58 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			})
 		}
 		WriteJSON(w, http.StatusOK, resp)
+	}))
+
+	mux.HandleFunc("POST /api/v1/channel/transfer-ownership", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		if cctx.Member == nil || cctx.Member.BaseRole != protocol.BaseRoleOwner {
+			WriteProblem(w, http.StatusForbidden, "forbidden", "only the channel owner can transfer ownership", GetRequestID(r.Context()), nil)
+			return
+		}
+		var req struct {
+			NewOwnerUserID string `json:"new_owner_user_id"`
+		}
+		if err := decodeJSONBody(r, &req, 64<<10); err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		targetID := strings.TrimSpace(req.NewOwnerUserID)
+		if targetID == "" || targetID == cctx.Principal.UserID {
+			WriteProblem(w, http.StatusBadRequest, "validation_error", "a different target member user id is required", GetRequestID(r.Context()), nil)
+			return
+		}
+		targetMember, err := s.store.GetChannelMember(r.Context(), cctx.ChannelID, targetID)
+		if err != nil {
+			WriteProblem(w, http.StatusNotFound, "not_found", "target member not found in this channel", GetRequestID(r.Context()), nil)
+			return
+		}
+		if targetMember.BaseRole == protocol.BaseRoleGuest {
+			WriteProblem(w, http.StatusBadRequest, "validation_error", "cannot transfer ownership to a guest", GetRequestID(r.Context()), nil)
+			return
+		}
+		db := s.socialDB()
+		if db == nil {
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "ownership transfer requires SQL store", GetRequestID(r.Context()), nil)
+			return
+		}
+		nowMs := s.clock()
+		if err := s.withSocialTx(r.Context(), func(tx socialQuerier) error {
+			if _, e := tx.ExecContext(r.Context(), `UPDATE channel_members SET base_role = 'owner', updated_at = ? WHERE channel_id = ? AND user_id = ?`, nowMs, cctx.ChannelID, targetID); e != nil {
+				return e
+			}
+			if _, e := tx.ExecContext(r.Context(), `UPDATE channel_members SET base_role = 'admin', updated_at = ? WHERE channel_id = ? AND user_id = ?`, nowMs, cctx.ChannelID, cctx.Principal.UserID); e != nil {
+				return e
+			}
+			return nil
+		}); err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]any{
+			"transferred":       true,
+			"channel_id":        cctx.ChannelID,
+			"previous_owner_id": cctx.Principal.UserID,
+			"new_owner_user_id": targetID,
+		})
 	}))
 
 	mux.HandleFunc("POST /api/v1/channel/invites", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {

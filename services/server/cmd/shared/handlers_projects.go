@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"tinadec.dev/denv/server/internal/perm"
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/work"
 )
@@ -22,6 +23,15 @@ func registerProjectRoutes(mux *http.ServeMux, s *Server) {
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
+		}
+		if len(resp.Items) > 0 {
+			visible := make([]protocol.ProjectDto, 0, len(resp.Items))
+			for _, pr := range resp.Items {
+				if s.canAccessResource(r.Context(), cctx.ChannelID, cctx.Principal.UserID, "project", pr.ID, "project.read", "", "") {
+					visible = append(visible, pr)
+				}
+			}
+			resp.Items = visible
 		}
 		WriteJSON(w, http.StatusOK, resp)
 	}))
@@ -290,7 +300,11 @@ func registerProjectRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("GET /api/v1/projects/{projectId}/knowledge-cards", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
-		resp, err := s.workSvc.ListProjectKnowledgeCards(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("projectId"))
+		pid := r.PathValue("projectId")
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{ResourceKind: "knowledge_card", ResourceID: pid, Action: "doc.read", ParentKind: "project", ParentID: pid}) {
+			return
+		}
+		resp, err := s.workSvc.ListProjectKnowledgeCards(r.Context(), cctx.ChannelID, cctx.Principal.UserID, pid)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
@@ -299,6 +313,10 @@ func registerProjectRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("POST /api/v1/projects/{projectId}/knowledge-cards", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		pid := r.PathValue("projectId")
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{ResourceKind: "knowledge_card", ResourceID: pid, Action: "doc.write", ParentKind: "project", ParentID: pid}) {
+			return
+		}
 		var req protocol.CreateProjectKnowledgeCardRequest
 		if err := decodeJSONBody(r, &req, 1<<20); err != nil {
 			WriteProblemDetails(w, r, err)
@@ -313,6 +331,10 @@ func registerProjectRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("PATCH /api/v1/projects/{projectId}/knowledge-cards/{cardId}", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		pid, cid := r.PathValue("projectId"), r.PathValue("cardId")
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{ResourceKind: "knowledge_card", ResourceID: cid, Action: "doc.write", ParentKind: "project", ParentID: pid}) {
+			return
+		}
 		var req protocol.PatchProjectKnowledgeCardRequest
 		if err := decodeJSONBody(r, &req, 1<<20); err != nil {
 			WriteProblemDetails(w, r, err)
@@ -327,7 +349,10 @@ func registerProjectRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("DELETE /api/v1/projects/{projectId}/knowledge-cards/{cardId}", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
-		cardID := r.PathValue("cardId")
+		pid, cardID := r.PathValue("projectId"), r.PathValue("cardId")
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{ResourceKind: "knowledge_card", ResourceID: cardID, Action: "doc.delete", ParentKind: "project", ParentID: pid}) {
+			return
+		}
 		if err := s.workSvc.DeleteProjectKnowledgeCard(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("projectId"), cardID); err != nil {
 			WriteProblemDetails(w, r, err)
 			return
@@ -336,7 +361,11 @@ func registerProjectRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("GET /api/v1/projects/{projectId}/assets", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
-		resp, err := s.workSvc.ListProjectAssets(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("projectId"))
+		pid := r.PathValue("projectId")
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{ResourceKind: "asset", ResourceID: pid, Action: "asset.read", ParentKind: "project", ParentID: pid}) {
+			return
+		}
+		resp, err := s.workSvc.ListProjectAssets(r.Context(), cctx.ChannelID, cctx.Principal.UserID, pid)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
@@ -345,6 +374,10 @@ func registerProjectRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("POST /api/v1/projects/{projectId}/assets", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		pid := r.PathValue("projectId")
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{ResourceKind: "asset", ResourceID: pid, Action: "asset.write", ParentKind: "project", ParentID: pid}) {
+			return
+		}
 		var req protocol.CreateProjectAssetRequest
 		if err := decodeJSONBody(r, &req, 1<<20); err != nil {
 			WriteProblemDetails(w, r, err)
@@ -359,7 +392,10 @@ func registerProjectRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("DELETE /api/v1/projects/{projectId}/assets/{assetId}", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
-		assetID := r.PathValue("assetId")
+		pid, assetID := r.PathValue("projectId"), r.PathValue("assetId")
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{ResourceKind: "asset", ResourceID: assetID, Action: "asset.delete", ParentKind: "project", ParentID: pid}) {
+			return
+		}
 		if err := s.workSvc.DeleteProjectAsset(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("projectId"), assetID); err != nil {
 			WriteProblemDetails(w, r, err)
 			return

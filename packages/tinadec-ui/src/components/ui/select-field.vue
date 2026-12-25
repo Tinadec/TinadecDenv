@@ -88,7 +88,10 @@ function placeMenu(): void {
 
 function openMenu(): void {
   if (props.disabled) return
-  ownerDialog = trigger.value?.closest<HTMLElement>('dialog[open], [role="dialog"]') ?? null
+  // Only teleport inside a native top-layer <dialog open>. Regular <div role="dialog">
+  // modals often apply backdrop-filter / transform / overflow-y: auto, which turns the
+  // card into a fixed-position containing block and clips or shifts the dropdown off-screen.
+  ownerDialog = trigger.value?.closest<HTMLElement>('dialog[open]') ?? null
   portalTarget.value = ownerDialog ?? 'body'
   if (ownerDialog instanceof HTMLDialogElement) {
     ownerDialog.addEventListener('close', onDialogClose, { once: true })

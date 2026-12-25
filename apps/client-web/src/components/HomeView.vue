@@ -865,7 +865,13 @@ watch(tab, (next) => {
               class="home-card home-discovery-card"
               data-testid="discovery-channel-card"
             >
-              <DenvAvatar :id="channel.id" :name="channel.name" kind="channel" :size="32" />
+              <DenvAvatar
+                :id="channel.id"
+                :name="channel.name"
+                :avatar="(channel as { avatar_url?: string | null }).avatar_url || null"
+                kind="channel"
+                :size="32"
+              />
               <div class="home-friend-copy">
                 <strong class="home-card-title">{{ channel.name }}</strong>
                 <span class="home-card-preview">{{ channel.description }}</span>

@@ -18,6 +18,8 @@ import {
   UiSeparator,
 } from '@denv/tinadec-ui/ui'
 import { DenvAvatar } from '@denv/chat-kit'
+import AvatarUrlEditor from './settings/AvatarUrlEditor.vue'
+import ChannelManageModal from './ChannelManageModal.vue'
 import { useShellLayout } from '../composables/useShellLayout'
 import { logout } from '../lib/auth'
 import {
@@ -107,6 +109,23 @@ const channelMenuPos = ref<{ left: string; top: string }>({ left: '72px', top: '
 const channelMenuRef = ref<HTMLElement | null>(null)
 const channelAvatarInputRef = ref<HTMLInputElement | null>(null)
 const channelAvatarTargetId = ref<string | null>(null)
+const channelAvatarModalOpen = ref(false)
+const channelAvatarBusy = ref(false)
+const channelAvatarError = ref('')
+const channelManageOpen = ref(false)
+const channelManageName = ref('')
+
+async function openChannelManage(spaceId: string, name: string): Promise<void> {
+  closeChannelMenu()
+  if (!await workspace.enterWorkspace(spaceId)) return
+  channelManageName.value = name
+  channelManageOpen.value = true
+}
+const channelAvatarTargetSpace = computed(() =>
+  channelAvatarTargetId.value
+    ? channelSpaces.value.find((s) => s.id === channelAvatarTargetId.value) ?? null
+    : null,
+)
 
 const channelMenuSpace = computed(() =>
   channelMenuSpaceId.value
@@ -132,7 +151,46 @@ function closeChannelMenu(): void {
 function triggerChannelAvatarUpload(spaceId: string): void {
   closeChannelMenu()
   channelAvatarTargetId.value = spaceId
-  channelAvatarInputRef.value?.click()
+  channelAvatarError.value = ''
+  channelAvatarModalOpen.value = true
+}
+
+function closeChannelAvatarModal(): void {
+  channelAvatarModalOpen.value = false
+  channelAvatarTargetId.value = null
+  channelAvatarError.value = ''
+}
+
+async function handleChannelAvatarUrlSave(url: string): Promise<void> {
+  const target = channelAvatarTargetId.value
+  if (!target || channelAvatarBusy.value) return
+  channelAvatarBusy.value = true
+  channelAvatarError.value = ''
+  try {
+    if (!await workspace.enterWorkspace(target)) return
+    await workspace.updateActiveChannelIconUrl(url)
+    closeChannelAvatarModal()
+  } catch (err: unknown) {
+    channelAvatarError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    channelAvatarBusy.value = false
+  }
+}
+
+async function handleChannelAvatarFileUpload(file: File): Promise<void> {
+  const target = channelAvatarTargetId.value
+  if (!target || channelAvatarBusy.value) return
+  channelAvatarBusy.value = true
+  channelAvatarError.value = ''
+  try {
+    if (!await workspace.enterWorkspace(target)) return
+    await workspace.uploadActiveChannelIcon(file, file.type)
+    closeChannelAvatarModal()
+  } catch (err: unknown) {
+    channelAvatarError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    channelAvatarBusy.value = false
+  }
 }
 
 async function handleRailChannelAvatarSelected(event: Event): Promise<void> {
@@ -571,6 +629,18 @@ onBeforeUnmount(() => {
           type="button"
           role="menuitem"
           class="user-menu-row"
+          data-testid="rail-ctx-manage-channel"
+          @click="openChannelManage(channelMenuSpace.id, channelMenuSpace.name)"
+        >
+          <span class="user-menu-row-left">
+            <Settings class="ui-icon-sm" aria-hidden="true" />
+            <span>{{ copy('频道管理', 'Channel management') }}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="user-menu-row"
           @click="workspace.selectSpace(channelMenuSpace.id); workspace.openContactsHub(); closeChannelMenu()"
         >
           <span class="user-menu-row-left">
@@ -580,6 +650,49 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </Teleport>
+
+    <!-- Channel Icon Editor Modal (URL + optional file upload) -->
+    <Teleport to="body">
+      <div
+        v-if="channelAvatarModalOpen && channelAvatarTargetSpace"
+        style="position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.45);padding:16px;"
+        data-testid="rail-channel-avatar-modal"
+        @click.self="closeChannelAvatarModal"
+      >
+        <div
+          style="width:100%;max-width:460px;background:var(--bg-primary);color:var(--text-primary);border:1px solid var(--border-default, var(--border-card));border-radius:12px;padding:18px 20px;box-shadow:0 24px 60px rgba(0,0,0,0.35);display:flex;flex-direction:column;gap:14px;"
+        >
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <strong style="font-size:15px;">{{ copy('设置频道图标', 'Set channel icon') }}</strong>
+            <button
+              type="button"
+              style="border:0;background:transparent;color:var(--text-muted);cursor:pointer;font-size:13px;"
+              @click="closeChannelAvatarModal"
+            >
+              {{ copy('关闭', 'Close') }}
+            </button>
+          </div>
+          <AvatarUrlEditor
+            :id="channelAvatarTargetSpace.id"
+            :name="channelAvatarTargetSpace.name"
+            :avatar-url="channelAvatarTargetSpace.avatarUrl || ''"
+            kind="channel"
+            rounded="rounded"
+            :size="44"
+            :busy="channelAvatarBusy"
+            :error="channelAvatarError"
+            @save-url="handleChannelAvatarUrlSave"
+            @upload-file="handleChannelAvatarFileUpload"
+          />
+        </div>
+      </div>
+    </Teleport>
+
+    <ChannelManageModal
+      :open="channelManageOpen"
+      :channel-name="channelManageName"
+      @close="channelManageOpen = false"
+    />
   </nav>
 </template>
 

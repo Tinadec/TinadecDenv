@@ -23,6 +23,8 @@ import {
   type DepartmentVisibilityMode,
 } from '@denv/ui-core/generated/contracts.gen'
 import { UiButton, UiInput, UiSelectField } from '@denv/tinadec-ui/ui'
+import UnifiedPolicyPanel from './UnifiedPolicyPanel.vue'
+import { useWorkspaceStore } from '../stores/workspace'
 import {
   activeDepartment,
   activeDepartmentId,
@@ -59,6 +61,28 @@ const props = withDefaults(
 
 const isZh = computed(() => props.locale.toLowerCase().startsWith('zh'))
 const copy = (zh: string, en: string) => (isZh.value ? zh : en)
+const workspace = useWorkspaceStore()
+
+const directoryMemberOptions = computed(() =>
+  workspace.directoryMembers.map((m) => ({
+    value: m.user_id,
+    label: m.display_name && m.handle ? `${m.display_name} (@${m.handle})` : (m.display_name || m.handle || m.user_id),
+  })),
+)
+
+function deptRoleLabel(role: string): string {
+  if (role === 'head') return copy('部门负责人', 'Dept Head')
+  if (role === 'sub_admin') return copy('部门子管理员', 'Sub-Admin')
+  return copy('普通成员', 'Member')
+}
+
+function baseRoleLabel(role?: string): string {
+  const r = (role || '').toLowerCase()
+  if (r === 'owner') return copy('拥有者', 'Owner')
+  if (r === 'admin') return copy('管理员', 'Admin')
+  if (r === 'guest') return copy('访客', 'Guest')
+  return copy('正式成员', 'Member')
+}
 
 // New department form
 const newDeptName = ref('')
@@ -115,6 +139,7 @@ const memberRoleOptions = computed(() =>
 
 onMounted(async () => {
   await Promise.all([
+    workspace.refreshDirectory(),
     loadOrgDepartments(),
     loadDelegatedRoles(),
     loadPermissionSchemes(),
@@ -288,8 +313,15 @@ function deptNameById(id: string): string {
           </header>
 
           <form class="org-inline-row" data-testid="org-assign-member-form" @submit.prevent="submitAssignMember">
-            <UiInput v-model="memberUserId" data-testid="org-member-uid-input" :placeholder="copy('成员 ID (如 usr_alice)', 'User ID')" />
-            <UiSelectField :value="memberRole" :options="memberRoleOptions" data-testid="org-member-role-select" @change="memberRole = $event as DepartmentMemberRole" />
+            <UiSelectField
+              v-if="directoryMemberOptions.length > 0"
+              v-model="memberUserId"
+              :options="directoryMemberOptions"
+              :placeholder="copy('选择成员…', 'Select member…')"
+              data-testid="org-member-uid-input"
+            />
+            <UiInput v-else v-model="memberUserId" data-testid="org-member-uid-input" :placeholder="copy('成员 ID (如 usr_alice)', 'User ID')" />
+            <UiSelectField v-model="memberRole" :options="memberRoleOptions" data-testid="org-member-role-select" />
             <UiInput v-model="memberTitle" :placeholder="copy('岗位/头衔 (可选)', 'Title (optional)')" />
             <UiButton type="submit" variant="default" size="xs" data-testid="org-member-add-btn" :disabled="!memberUserId.trim()">
               <UserPlus :size="12" aria-hidden="true" />
@@ -299,11 +331,11 @@ function deptNameById(id: string): string {
 
           <div class="org-chip-list">
             <div v-for="m in activeDepartment.members" :key="m.user_id" class="org-member-row">
-              <strong>{{ m.user_id }}</strong>
-              <span class="org-pill">{{ m.role }}</span>
+              <strong>{{ directoryMemberOptions.find((o) => o.value === m.user_id)?.label ?? m.user_id }}</strong>
+              <span class="org-pill">{{ deptRoleLabel(m.role) }}</span>
               <span v-if="m.title" class="org-muted">{{ m.title }}</span>
               <span v-if="m.is_primary" class="org-pill">{{ copy('主部门', 'Primary') }}</span>
-              <button type="button" class="org-icon-btn" @click="removeDepartmentMember(activeDepartment.id, m.user_id)">
+              <button type="button" class="org-icon-btn" :aria-label="copy('移除成员', 'Remove member')" @click="removeDepartmentMember(activeDepartment.id, m.user_id)">
                 <Trash2 :size="11" aria-hidden="true" />
               </button>
             </div>
@@ -323,9 +355,9 @@ function deptNameById(id: string): string {
 
           <form v-if="activeDepartment" class="org-form" data-testid="org-create-role-form" @submit.prevent="submitCreateDelegatedRole">
             <div class="org-inline-row org-inline-row--3">
-              <UiInput v-model="roleName" data-testid="org-role-name-input" :placeholder="copy('分级角色名（如：研发中心管理员）', 'Delegated role name')" />
-              <UiInput v-model="roleMemberIdsRaw" data-testid="org-role-members-input" :placeholder="copy('授予成员 ID (逗号分隔)', 'Member user IDs (CSV)')" />
-              <UiSelectField :value="roleParentId" :options="parentRoleOptions" data-testid="org-role-parent-select" @change="roleParentId = $event" />
+              <UiInput v-model="roleName" data-testid="org-role-name-input" :placeholder="copy('角色名（如：研发管理员）', 'Delegated role name')" />
+              <UiInput v-model="roleMemberIdsRaw" data-testid="org-role-members-input" :placeholder="copy('成员 ID（逗号分隔）', 'Member IDs (CSV)')" />
+              <UiSelectField v-model="roleParentId" :options="parentRoleOptions" data-testid="org-role-parent-select" />
             </div>
 
             <div class="org-cap-grid">
@@ -432,7 +464,7 @@ function deptNameById(id: string): string {
                 <Shield :size="15" aria-hidden="true" />
                 <strong>{{ copy('我的有效权限溯源', 'My Effective Permissions') }}</strong>
               </div>
-              <span class="org-pill">{{ effectivePermissions.base_role }}</span>
+              <span class="org-pill">{{ baseRoleLabel(effectivePermissions.base_role) }}</span>
             </header>
             <p class="org-muted">
               {{ copy('管辖部门数', 'Governed Depts') }}: {{ effectivePermissions.governed_department_ids.length }}
@@ -446,21 +478,26 @@ function deptNameById(id: string): string {
         </div>
       </div>
     </div>
+
+    <UnifiedPolicyPanel :locale="props.locale" />
   </section>
 </template>
 
 <style scoped>
 .org-root {
   display: flex;
+  flex-direction: column;
+  gap: 12px;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 4px 2px 16px;
+  padding: 4px 2px 24px;
+  container-type: inline-size;
 }
 
 .org-shell {
   display: grid;
-  grid-template-columns: 270px minmax(0, 1fr);
+  grid-template-columns: 224px minmax(0, 1fr);
   gap: 12px;
   width: 100%;
   align-items: start;
@@ -661,12 +698,12 @@ function deptNameById(id: string): string {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   cursor: pointer;
 }
 
@@ -685,6 +722,16 @@ function deptNameById(id: string): string {
   margin: 0;
   font-size: 12px;
   color: var(--accent-primary);
+}
+
+@container (max-width: 820px) {
+  .org-shell,
+  .org-inline-row,
+  .org-inline-row--3,
+  .org-cap-grid,
+  .org-bottom-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 960px) {

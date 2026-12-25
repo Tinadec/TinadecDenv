@@ -191,6 +191,19 @@ func registerPermRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		if req.AvatarPetKey != nil {
+			raw := strings.TrimSpace(*req.AvatarPetKey)
+			if raw != "" && (strings.Contains(raw, ":") || strings.Contains(raw, "/")) {
+				cleanAvatar, vErr := validateProfileAvatarURL(raw)
+				if vErr != nil {
+					WriteProblemDetails(w, r, vErr)
+					return
+				}
+				req.AvatarPetKey = &cleanAvatar
+			} else {
+				req.AvatarPetKey = &raw
+			}
+		}
 		dto, err := s.permSvc.PatchAgentCard(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"), req)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
@@ -226,31 +239,12 @@ func registerPermRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("DELETE /api/v1/roles/{id}", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
-		canManage, err := s.permSvc.Evaluator().CanManageRoles(r.Context(), cctx.ChannelID, cctx.Principal.UserID)
+		res, err := s.permSvc.DeleteRoleTag(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"))
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if !canManage {
-			WriteProblem(w, http.StatusForbidden, "forbidden", "role management permission required", GetRequestID(r.Context()), nil)
-			return
-		}
-		roleID := r.PathValue("id")
-		db := s.sqlDB()
-		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "role deletion requires SQLite store", GetRequestID(r.Context()), nil)
-			return
-		}
-		res, err := db.ExecContext(r.Context(), `DELETE FROM role_tags WHERE channel_id = ? AND id = ?`, cctx.ChannelID, roleID)
-		if err != nil {
-			WriteProblemDetails(w, r, err)
-			return
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			WriteProblem(w, http.StatusNotFound, "not_found", "role not found", GetRequestID(r.Context()), nil)
-			return
-		}
-		WriteJSON(w, http.StatusOK, protocol.DeleteResult{Deleted: true, ID: roleID})
+		WriteJSON(w, http.StatusOK, res)
 	}))
 
 	mux.HandleFunc("GET /api/v1/admin/rbac/matrix", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {

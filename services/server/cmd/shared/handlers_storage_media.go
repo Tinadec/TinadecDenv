@@ -617,8 +617,8 @@ func (s *Server) handleUploadConversationAvatar(w http.ResponseWriter, r *http.R
 		WriteProblemDetails(w, r, err)
 		return
 	}
-	if cctx.Member.BaseRole == protocol.BaseRoleGuest {
-		WriteProblem(w, http.StatusForbidden, "forbidden", "guests cannot update conversation avatar", GetRequestID(ctx), nil)
+	if !s.canManageConversation(ctx, cctx, convID) {
+		WriteProblem(w, http.StatusForbidden, "forbidden", "only the group creator, group admin, or channel admin can update conversation avatar", GetRequestID(ctx), nil)
 		return
 	}
 

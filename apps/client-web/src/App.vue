@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Monitor, Phone, PhoneOff, Video } from '@lucide/vue'
 import { usePanelStyles } from '@denv/tinadec-ui/composables/usePanelStyles.ts'
@@ -11,6 +11,8 @@ import { closeBusinessCard } from './lib/businessCard'
 import {
   buildRegistryEntryId,
   joinedChannels,
+  normalizeServerBaseUrl,
+  removeJoinedChannel,
   setActiveChannelEntry,
   upsertJoinedChannel,
 } from './lib/channelRegistry'
@@ -71,11 +73,12 @@ import NewCompanionModal from './components/NewCompanionModal.vue'
 import P2pTransferTray from './components/P2pTransferTray.vue'
 import QuickSwitcherModal from './components/QuickSwitcherModal.vue'
 import RtcCallOverlay from './components/RtcCallOverlay.vue'
-import SettingsPage from './components/SettingsPage.vue'
 import ShuttleMemberPickerModal from './components/ShuttleMemberPickerModal.vue'
 import SpaceRail from './components/SpaceRail.vue'
 import TopBar from './components/TopBar.vue'
 import UpdateReminderIsland from './components/UpdateReminderIsland.vue'
+
+const SettingsPage = defineAsyncComponent(() => import('./components/SettingsPage.vue'))
 
 // Initialize theme & accent on the root shell so Monochrome Zinc (or a user-selected
 // override) applies immediately on first load and stays synced on every Light/Dark toggle.
@@ -328,13 +331,17 @@ async function syncOfficialCloudWorkspacesToSidebar(): Promise<void> {
   if (!isOfficialHubHost.value || !authClientSession.accessToken) return
   try {
     const baseUrl = authClientSession.baseUrl
+    const normBase = normalizeServerBaseUrl(baseUrl)
     const res = await getOfficialMyChannels({ baseUrl, token: authClientSession.accessToken })
     const user = currentAuthUser.value
+    const liveIds = new Set<string>()
     for (const ch of res.channels ?? []) {
       if (ch.host_mode !== 'official_cloud' && ch.host_mode !== 'official') continue
       if (ch.status === 'paused' || ch.status === 'suspended') continue
+      const entryId = buildRegistryEntryId('official', baseUrl, ch.id)
+      liveIds.add(entryId)
       upsertJoinedChannel({
-        id: buildRegistryEntryId('official', baseUrl, ch.id),
+        id: entryId,
         name: ch.name || ch.id,
         description: ch.description || '',
         avatarUrl: ch.avatar_url || '',
@@ -351,6 +358,12 @@ async function syncOfficialCloudWorkspacesToSidebar(): Promise<void> {
         lastError: null,
         unreadCount: 0,
       })
+    }
+    const staleEntries = joinedChannels.value.filter(
+      (c) => c.hostMode === 'official' && normalizeServerBaseUrl(c.baseUrl) === normBase && !liveIds.has(c.id),
+    )
+    for (const stale of staleEntries) {
+      removeJoinedChannel(stale.id)
     }
   } catch {
     // Non-fatal: Home and already-joined selfhost channels remain available.

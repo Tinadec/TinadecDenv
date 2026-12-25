@@ -1,14 +1,42 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { UiButton, UiInput, UiSelectField, UiSwitch } from '@denv/tinadec-ui/ui'
 import type { GuestVisibilityDto } from '@denv/ui-core/generated/contracts.gen'
 import { adapter } from '../../lib/client'
 import { usePrefs, type DmPolicy, type HighRiskToolPolicy } from '../../lib/prefs'
 import { settingsFailed, settingsSaved } from '../../lib/settings'
+import { loadWorkViews, workItems, workMilestones } from '../../lib/work'
+import { useWorkspaceStore } from '../../stores/workspace'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
+const copy = (zh: string, en: string) => (isZh.value ? zh : en)
 const { prefs, setPref } = usePrefs()
+const workspace = useWorkspaceStore()
+
+const guestOptions = computed(() =>
+  workspace.directoryMembers
+    .filter((m) => (m.base_role || '').toLowerCase() === 'guest' || true)
+    .map((m) => ({
+      value: m.user_id,
+      label: m.display_name && m.handle ? `${m.display_name} (@${m.handle})` : (m.display_name || m.handle || m.user_id),
+    })),
+)
+
+const conversationOptions = computed(() =>
+  workspace.visibleConversations.filter((c) => !c.archived).map((c) => ({ id: c.id, label: c.title || c.id })),
+)
+
+onMounted(() => {
+  void workspace.refreshDirectory()
+  void loadWorkViews()
+})
+
+function toggleCsvToken(current: string, id: string): string {
+  const list = splitList(current)
+  return list.includes(id) ? list.filter((x) => x !== id).join(', ') : [...list, id].join(', ')
+}
 
 const dmPolicyOptions = computed(() => [
   { value: 'everyone', label: t('settings.dmPolicyEveryone') },
@@ -199,11 +227,19 @@ async function saveGuestVisibility(): Promise<void> {
       <div class="settings-field-grid guest-grid">
         <div class="settings-field-col">
           <label class="settings-field-label" for="denv-guest-user">{{ t('settings.guestUser') }}</label>
+          <UiSelectField
+            v-if="guestOptions.length > 0"
+            v-model="guestUserId"
+            :options="guestOptions"
+            :placeholder="copy('选择访客成员…', 'Select guest…')"
+            data-testid="settings-guest-user"
+          />
           <UiInput
+            v-else
             id="denv-guest-user"
             v-model="guestUserId"
             data-testid="settings-guest-user"
-            placeholder="usr_guest_01"
+            :placeholder="copy('输入访客 ID…', 'Enter guest user ID…')"
           />
         </div>
         <div class="settings-field-col">
@@ -212,8 +248,18 @@ async function saveGuestVisibility(): Promise<void> {
             id="denv-guest-convs"
             v-model="guestConversations"
             data-testid="settings-guest-conversations"
-            placeholder="cnv_a, cnv_b"
+            :placeholder="copy('点选下方群聊或输入 ID', 'Pick rooms below or enter IDs')"
           />
+          <div v-if="conversationOptions.length" class="guest-chip-picker">
+            <button
+              v-for="c in conversationOptions.slice(0, 8)"
+              :key="c.id"
+              type="button"
+              class="guest-chip"
+              :class="{ 'is-selected': splitList(guestConversations).includes(c.id) }"
+              @click="guestConversations = toggleCsvToken(guestConversations, c.id)"
+            >{{ c.label }}</button>
+          </div>
         </div>
         <div class="settings-field-col">
           <label class="settings-field-label" for="denv-guest-work">{{ t('settings.guestWorkItems') }}</label>
@@ -221,8 +267,18 @@ async function saveGuestVisibility(): Promise<void> {
             id="denv-guest-work"
             v-model="guestWorkItems"
             data-testid="settings-guest-work"
-            placeholder="wrk_1, wrk_2"
+            :placeholder="copy('点选下方工作项或输入 ID', 'Pick work items below or enter IDs')"
           />
+          <div v-if="workItems.length" class="guest-chip-picker">
+            <button
+              v-for="w in workItems.slice(0, 8)"
+              :key="w.id"
+              type="button"
+              class="guest-chip"
+              :class="{ 'is-selected': splitList(guestWorkItems).includes(w.id) }"
+              @click="guestWorkItems = toggleCsvToken(guestWorkItems, w.id)"
+            >{{ w.title }}</button>
+          </div>
         </div>
         <div class="settings-field-col">
           <label class="settings-field-label" for="denv-guest-ms">{{ t('settings.guestMilestones') }}</label>
@@ -230,8 +286,18 @@ async function saveGuestVisibility(): Promise<void> {
             id="denv-guest-ms"
             v-model="guestMilestones"
             data-testid="settings-guest-milestones"
-            placeholder="mls_1"
+            :placeholder="copy('点选下方里程碑或输入 ID', 'Pick milestones below or enter IDs')"
           />
+          <div v-if="workMilestones.length" class="guest-chip-picker">
+            <button
+              v-for="ms in workMilestones.slice(0, 8)"
+              :key="ms.id"
+              type="button"
+              class="guest-chip"
+              :class="{ 'is-selected': splitList(guestMilestones).includes(ms.id) }"
+              @click="guestMilestones = toggleCsvToken(guestMilestones, ms.id)"
+            >{{ ms.title }}</button>
+          </div>
         </div>
       </div>
 
@@ -257,6 +323,30 @@ async function saveGuestVisibility(): Promise<void> {
 
 .guest-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.guest-chip-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.guest-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-card);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.guest-chip.is-selected {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 @media (max-width: 600px) {

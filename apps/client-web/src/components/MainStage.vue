@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useDocumentVisibility } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import {
@@ -81,18 +81,19 @@ import {
   type DenvVoiceRecordingResult,
 } from '@denv/chat-kit'
 import ActionInboxView from './ActionInboxView.vue'
-import AutomationNodesView from './AutomationNodesView.vue'
-import CanvasWorkspaceView from './CanvasWorkspaceView.vue'
-import ChannelAgentBoard from './ChannelAgentBoard.vue'
-import ChannelMembersView from './ChannelMembersView.vue'
 import CompanionStreamBanner from './CompanionStreamBanner.vue'
 import ComposerDispatchCapsule, { type DirectDispatchSelection } from './ComposerDispatchCapsule.vue'
 import HomeView from './HomeView.vue'
 import SemanticCard from './SemanticCard.vue'
 import AgentDispatchStatus from './AgentDispatchStatus.vue'
-import WorkCenterView from './WorkCenterView.vue'
 import WorkItemDetailPanel from './WorkItemDetailPanel.vue'
 import WorkThreadLivePanel from './WorkThreadLivePanel.vue'
+
+const AutomationNodesView = defineAsyncComponent(() => import('./AutomationNodesView.vue'))
+const CanvasWorkspaceView = defineAsyncComponent(() => import('./CanvasWorkspaceView.vue'))
+const ChannelAgentBoard = defineAsyncComponent(() => import('./ChannelAgentBoard.vue'))
+const ChannelMembersView = defineAsyncComponent(() => import('./ChannelMembersView.vue'))
+const WorkCenterView = defineAsyncComponent(() => import('./WorkCenterView.vue'))
 import {
   allWorkThreads,
   createConversationWorkThread,

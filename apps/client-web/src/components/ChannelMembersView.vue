@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings,
   Star,
   UserPlus,
   Users,
@@ -28,6 +29,7 @@ import { resolveMediaAssetUrl, type DirectoryMemberDto } from '../lib/realApi'
 import { currentBaseRole } from '../lib/sessionBoot'
 import { hasAdminPermission } from '../lib/settings'
 import { useWorkspaceStore } from '../stores/workspace'
+import ChannelManageModal from './ChannelManageModal.vue'
 
 const emit = defineEmits<{
   (event: 'open-invite'): void
@@ -79,6 +81,7 @@ const activeChannelAvatarUrl = computed(() => {
 
 const channelIconInputRef = ref<HTMLInputElement | null>(null)
 const uploadingChannelIcon = ref(false)
+const channelManageOpen = ref(false)
 
 function triggerChannelIconPicker(): void {
   if (!isAdmin.value || uploadingChannelIcon.value) return
@@ -329,6 +332,17 @@ onMounted(() => {
           </div>
         </div>
         <div class="cmv-header-actions">
+          <UiButton
+            v-if="isAdmin"
+            variant="outline"
+            size="sm"
+            class="cmv-inline-btn"
+            data-testid="cmv-manage-channel-btn"
+            @click="channelManageOpen = true"
+          >
+            <Settings :size="13" aria-hidden="true" />
+            <span>{{ copy('频道管理', 'Manage') }}</span>
+          </UiButton>
           <a
             v-if="isAdmin"
             :href="adminMembersHref"
@@ -584,20 +598,30 @@ onMounted(() => {
         </button>
       </section>
     </div>
+
+    <ChannelManageModal
+      :open="channelManageOpen"
+      :channel-name="activeChannelName"
+      @close="channelManageOpen = false"
+    />
   </section>
 </template>
 
 <style scoped>
 .cmv-shell {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 20px 24px 32px;
   color: var(--text-primary);
 }
 
 .cmv-container {
   max-width: 980px;
+  min-width: 0;
+  width: 100%;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -1086,6 +1110,7 @@ onMounted(() => {
 .cmv-rooms-block {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   gap: 8px;
 }
 
@@ -1107,6 +1132,7 @@ onMounted(() => {
 .cmv-rooms-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  min-width: 0;
   gap: 8px;
 }
 
@@ -1114,6 +1140,8 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--border-card);
@@ -1121,6 +1149,7 @@ onMounted(() => {
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
+  overflow: hidden;
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 
@@ -1144,8 +1173,10 @@ onMounted(() => {
 .cmv-room-copy {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   min-width: 0;
   gap: 2px;
+  overflow: hidden;
 }
 
 .cmv-room-title {
@@ -1171,5 +1202,67 @@ onMounted(() => {
   border: 1px dashed var(--border-dashed, var(--border-default));
   font-size: 12px;
   color: var(--text-muted);
+}
+
+@media (max-width: 768px) {
+  .cmv-shell {
+    padding: 14px 12px 28px;
+  }
+
+  .cmv-container {
+    gap: 14px;
+  }
+
+  .cmv-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .cmv-title {
+    font-size: 18px;
+  }
+
+  .cmv-subtitle {
+    white-space: normal;
+    line-height: 1.45;
+  }
+
+  .cmv-header-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .cmv-inline-btn {
+    min-height: 32px;
+  }
+
+  .cmv-rooms-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .cmv-row {
+    gap: 8px;
+    padding: 8px 6px;
+  }
+
+  .cmv-status {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .cmv-ghost-row {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding: 10px 12px;
+    text-align: left;
+  }
+
+  .cmv-ghost-sub {
+    width: 100%;
+    padding-left: 22px;
+  }
 }
 </style>

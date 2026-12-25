@@ -40,6 +40,7 @@ import { useUserProfile } from '../lib/userProfile'
 import { loadWorkViews, workItems } from '../lib/work'
 import { useWorkspaceStore } from '../stores/workspace'
 import AgentPermPanel from './AgentPermPanel.vue'
+import AvatarUrlEditor from './settings/AvatarUrlEditor.vue'
 import SemanticCard from './SemanticCard.vue'
 import AgentDispatchStatus from './AgentDispatchStatus.vue'
 import WorkItemDetailPanel from './WorkItemDetailPanel.vue'
@@ -92,13 +93,32 @@ function triggerGroupAvatarPicker(): void {
   groupAvatarInputRef.value?.click()
 }
 
-async function handleGroupAvatarSelected(event: Event): Promise<void> {
+const groupAvatarError = ref('')
+
+async function handleGroupAvatarUrlSave(url: string): Promise<void> {
   const conv = workspace.activeConversation
-  const input = event.target as HTMLInputElement | null
-  const file = input?.files?.[0]
-  if (input) input.value = ''
-  if (!conv || !file) return
+  if (!conv) return
   uploadingGroupAvatar.value = true
+  groupAvatarError.value = ''
+  groupSettingsSavedMsg.value = ''
+  try {
+    await workspace.updateConversationSettings(conv.id, { avatar_url: url })
+    groupSettingsSavedMsg.value = isZh.value ? '群头像已更新' : 'Group avatar updated'
+    setTimeout(() => {
+      groupSettingsSavedMsg.value = ''
+    }, 2000)
+  } catch (err: unknown) {
+    groupAvatarError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    uploadingGroupAvatar.value = false
+  }
+}
+
+async function handleGroupAvatarFile(file: File): Promise<void> {
+  const conv = workspace.activeConversation
+  if (!conv) return
+  uploadingGroupAvatar.value = true
+  groupAvatarError.value = ''
   groupSettingsSavedMsg.value = ''
   try {
     await workspace.uploadGroupAvatar(conv.id, file, file.type)
@@ -106,9 +126,19 @@ async function handleGroupAvatarSelected(event: Event): Promise<void> {
     setTimeout(() => {
       groupSettingsSavedMsg.value = ''
     }, 2000)
+  } catch (err: unknown) {
+    groupAvatarError.value = err instanceof Error ? err.message : String(err)
   } finally {
     uploadingGroupAvatar.value = false
   }
+}
+
+async function handleGroupAvatarSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  if (!file) return
+  await handleGroupAvatarFile(file)
 }
 const groupSettingsOpen = ref(false)
 watch(
@@ -596,33 +626,18 @@ onMounted(() => {
                   <div v-if="groupSettingsOpen" class="group-settings-card">
                     <div class="group-field">
                       <label class="group-field-label">{{ isZh ? '群头像' : 'Group icon' }}</label>
-                      <div class="group-avatar-row">
-                        <DenvAvatar
-                          :id="workspace.activeConversation?.id || 'group'"
-                          :name="workspace.activeConversation?.title || 'Group'"
-                          :avatar="workspace.activeConversation?.avatar_url || null"
-                          kind="channel"
-                          :size="36"
-                          rounded="rounded"
-                        />
-                        <UiButton
-                          variant="outline"
-                          size="sm"
-                          :disabled="uploadingGroupAvatar"
-                          data-testid="inspector-group-avatar-btn"
-                          @click="triggerGroupAvatarPicker"
-                        >
-                          {{ uploadingGroupAvatar ? (isZh ? '上传中…' : 'Uploading…') : (isZh ? '更换群头像' : 'Change icon') }}
-                        </UiButton>
-                        <input
-                          ref="groupAvatarInputRef"
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp,image/gif"
-                          class="sr-only-file-input"
-                          data-testid="inspector-group-avatar-input"
-                          @change="handleGroupAvatarSelected"
-                        />
-                      </div>
+                      <AvatarUrlEditor
+                        :id="workspace.activeConversation?.id || 'group'"
+                        :name="workspace.activeConversation?.title || 'Group'"
+                        :avatar-url="workspace.activeConversation?.avatar_url || ''"
+                        kind="channel"
+                        rounded="rounded"
+                        :size="36"
+                        :busy="uploadingGroupAvatar"
+                        :error="groupAvatarError"
+                        @save-url="handleGroupAvatarUrlSave"
+                        @upload-file="handleGroupAvatarFile"
+                      />
                     </div>
                     <div class="group-field">
                       <label class="group-field-label" for="insp-group-title">{{ isZh ? '群名称' : 'Group name' }}</label>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BookOpen,
@@ -44,10 +44,11 @@ import {
 } from '../lib/work'
 import { allWorkThreads, loadSpaceCatalog } from '../lib/workThreads'
 import { useWorkspaceStore } from '../stores/workspace'
-import OrgGovernanceView from './OrgGovernanceView.vue'
-import ProjectKnowledgeAssetsView from './ProjectKnowledgeAssetsView.vue'
-import ProjectPrCiFlowView from './ProjectPrCiFlowView.vue'
 import ProjectSidebarPanel from './ProjectSidebarPanel.vue'
+
+const OrgGovernanceView = defineAsyncComponent(() => import('./OrgGovernanceView.vue'))
+const ProjectKnowledgeAssetsView = defineAsyncComponent(() => import('./ProjectKnowledgeAssetsView.vue'))
+const ProjectPrCiFlowView = defineAsyncComponent(() => import('./ProjectPrCiFlowView.vue'))
 
 const { t, locale } = useI18n()
 const workspace = useWorkspaceStore()
@@ -351,6 +352,7 @@ watch(channelBearer, async (hasBearer) => {
   <section class="work-center" data-testid="work-center">
     <div class="work-workbench-shell">
       <ProjectSidebarPanel
+        v-show="tab !== 'org'"
         :locale="locale"
         @open-automation="workspace.openAutomationView"
         @open-knowledge="tab = 'knowledge'"
@@ -358,8 +360,8 @@ watch(channelBearer, async (hasBearer) => {
       />
 
       <div class="work-workbench-main">
-        <header class="work-header">
-          <label class="work-filter" :title="t('work.filterHint')">
+        <header class="work-header" :class="{ 'is-org-mode': tab === 'org' }">
+          <label v-if="tab !== 'org' && tab !== 'knowledge' && tab !== 'canvas'" class="work-filter" :title="t('work.filterHint')">
             <Funnel class="ui-icon-sm" />
             <input
               v-model="filter"
@@ -442,7 +444,7 @@ watch(channelBearer, async (hasBearer) => {
             </button>
           </nav>
 
-          <div class="work-new">
+          <div v-if="tab !== 'org' && tab !== 'knowledge' && tab !== 'canvas'" class="work-new">
             <input
               v-model="newTitle"
               class="shell-control work-new-input"
@@ -698,13 +700,22 @@ watch(channelBearer, async (hasBearer) => {
 .work-tabs {
   display: inline-flex;
   flex: none;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: 2px;
   padding: 2px;
   border-radius: var(--radius-control-md);
   background: var(--surface-button);
 }
 
+.work-tabs::-webkit-scrollbar {
+  display: none;
+}
+
 .work-tabs .shell-button {
+  white-space: nowrap;
+  flex-shrink: 0;
   height: 26px;
   padding: 0 9px;
   background: transparent;
@@ -974,8 +985,20 @@ watch(channelBearer, async (hasBearer) => {
 }
 
 @media (max-width: 920px) {
+  .work-center {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
   .work-workbench-shell {
     flex-direction: column;
+    flex: 0 0 auto;
+    min-height: auto;
+  }
+
+  .work-workbench-main {
+    flex: 0 0 auto;
+    min-height: auto;
   }
 }
 </style>

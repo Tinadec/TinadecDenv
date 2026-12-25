@@ -1193,8 +1193,8 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if cctx.Member.BaseRole == protocol.BaseRoleGuest {
-			WriteProblem(w, http.StatusForbidden, "forbidden", "guests cannot update conversation settings", GetRequestID(ctx), nil)
+		if !s.canManageConversation(ctx, cctx, convID) {
+			WriteProblem(w, http.StatusForbidden, "forbidden", "only the group creator, group admin, or channel admin can update group settings", GetRequestID(ctx), nil)
 			return
 		}
 		var req struct {
@@ -1239,7 +1239,17 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			avatar = *cur.AvatarURL
 		}
 		if req.AvatarURL != nil {
-			avatar = strings.TrimSpace(*req.AvatarURL)
+			trimmedAvatar := strings.TrimSpace(*req.AvatarURL)
+			if trimmedAvatar == "" {
+				avatar = ""
+			} else {
+				cleanAvatar, vErr := validateProfileAvatarURL(trimmedAvatar)
+				if vErr != nil {
+					WriteProblemDetails(w, r, vErr)
+					return
+				}
+				avatar = cleanAvatar
+			}
 		}
 		vis := cur.Visibility
 		if req.Visibility != nil && req.Visibility.Valid() {
@@ -1341,8 +1351,8 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if cctx.Member.BaseRole == protocol.BaseRoleGuest {
-			WriteProblem(w, http.StatusForbidden, "forbidden", "guests cannot add conversation members", GetRequestID(ctx), nil)
+		if !s.canManageConversation(ctx, cctx, convID) {
+			WriteProblem(w, http.StatusForbidden, "forbidden", "only the group creator, group admin, or channel admin can add conversation members", GetRequestID(ctx), nil)
 			return
 		}
 		var req struct {
@@ -1549,8 +1559,8 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if cctx.Member.BaseRole == protocol.BaseRoleGuest && memberID != cctx.Principal.UserID {
-			WriteProblem(w, http.StatusForbidden, "forbidden", "guests cannot remove other members", GetRequestID(ctx), nil)
+		if memberID != cctx.Principal.UserID && !s.canManageConversation(ctx, cctx, convID) {
+			WriteProblem(w, http.StatusForbidden, "forbidden", "only the group creator, group admin, or channel admin can remove other members", GetRequestID(ctx), nil)
 			return
 		}
 		db := s.socialDB()
@@ -2275,6 +2285,74 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 	}))
+
+	mux.HandleFunc("DELETE /api/v1/conversations/{id}", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		ctx := r.Context()
+		convID := strings.TrimSpace(r.PathValue("id"))
+		if convID == "" {
+			WriteProblem(w, http.StatusBadRequest, "validation_error", "conversation id is required", GetRequestID(ctx), nil)
+			return
+		}
+		if _, err := s.store.GetConversation(ctx, cctx.ChannelID, convID, cctx.Principal.UserID); err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		if !s.canManageConversation(ctx, cctx, convID) {
+			WriteProblem(w, http.StatusForbidden, "forbidden", "only the group creator, group admin, or channel admin can delete this group", GetRequestID(ctx), nil)
+			return
+		}
+		db := s.socialDB()
+		if db == nil {
+			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "conversation deletion requires SQL store", GetRequestID(ctx), nil)
+			return
+		}
+		var kind string
+		if err := db.QueryRowContext(ctx, `SELECT kind FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID).Scan(&kind); err != nil {
+			WriteProblem(w, http.StatusNotFound, "not_found", "conversation not found", GetRequestID(ctx), nil)
+			return
+		}
+		if kind == string(protocol.ConversationKindAgentDM) || kind == string(protocol.ConversationKindMemberDM) {
+			WriteProblem(w, http.StatusBadRequest, "validation_error", "direct message conversations cannot be dissolved", GetRequestID(ctx), nil)
+			return
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID); err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		if s.hub != nil {
+			s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.deleted", map[string]any{
+				"conversation_id": convID,
+			})
+		}
+		WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "conversation_id": convID})
+	}))
+}
+
+func (s *Server) canManageConversation(ctx context.Context, cctx ChannelContext, convID string) bool {
+	if cctx.Member != nil && (cctx.Member.BaseRole == protocol.BaseRoleOwner || cctx.Member.BaseRole == protocol.BaseRoleAdmin) {
+		return true
+	}
+	if cctx.Member == nil || cctx.Member.BaseRole == protocol.BaseRoleGuest {
+		return false
+	}
+	db := s.socialDB()
+	if db == nil {
+		return false
+	}
+	var createdBy string
+	if err := db.QueryRowContext(ctx, `SELECT created_by FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID).Scan(&createdBy); err == nil {
+		if createdBy != "" && createdBy == cctx.Principal.UserID {
+			return true
+		}
+	}
+	var memberRole string
+	if err := db.QueryRowContext(ctx, `SELECT role FROM conversation_members WHERE conversation_id = ? AND member_kind = 'user' AND member_id = ?`, convID, cctx.Principal.UserID).Scan(&memberRole); err == nil {
+		mr := strings.ToLower(strings.TrimSpace(memberRole))
+		if mr == "owner" || mr == "admin" {
+			return true
+		}
+	}
+	return false
 }
 
 type adminMemberUserDeleter interface {

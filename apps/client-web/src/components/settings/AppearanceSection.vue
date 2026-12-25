@@ -168,12 +168,19 @@ onMounted(() => {
           :aria-label="t(preset.labelKey)"
           :style="
             preset.swatchSplit
-              ? { background: `linear-gradient(135deg, ${preset.swatchSplit[0]} 50%, ${preset.swatchSplit[1]} 50%)` }
+              ? { background: `linear-gradient(135deg, ${preset.swatchSplit[0]} 49%, ${preset.swatchSplit[1]} 51%)` }
               : { background: resolvedTheme === 'dark' ? preset.dark.accentPrimary : preset.light.accentPrimary }
           "
           @click="selectAccentPreset(preset.key)"
         >
-          <Check v-if="accentKey === preset.key" :size="13" class="accent-swatch-check" />
+          <span
+            v-if="accentKey === preset.key && preset.swatchSplit"
+            class="accent-swatch-check-badge"
+            aria-hidden="true"
+          >
+            <Check :size="10" :stroke-width="3" />
+          </span>
+          <Check v-else-if="accentKey === preset.key" :size="13" :stroke-width="2.6" class="accent-swatch-check" />
         </button>
       </div>
 
@@ -269,15 +276,20 @@ onMounted(() => {
 }
 
 .accent-swatch {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 30px;
   height: 30px;
+  padding: 0;
   border-radius: 999px;
-  border: 2px solid var(--border-card);
+  border: 0;
+  background-clip: padding-box;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.28);
   cursor: pointer;
-  transition: transform 130ms ease, box-shadow 130ms ease, border-color 130ms ease;
+  transition: transform 130ms ease, box-shadow 130ms ease;
 }
 
 .accent-swatch:hover {
@@ -285,13 +297,27 @@ onMounted(() => {
 }
 
 .accent-swatch.active {
-  border-color: var(--bg-primary);
-  box-shadow: 0 0 0 2px var(--accent-primary);
+  box-shadow:
+    inset 0 0 0 1px rgba(128, 128, 128, 0.22),
+    0 0 0 2px var(--bg-primary),
+    0 0 0 4px var(--accent-primary);
 }
 
 .accent-swatch-check {
   color: #ffffff;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+}
+
+.accent-swatch-check-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
 }
 
 .accent-custom-row {

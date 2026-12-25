@@ -101,6 +101,7 @@ import {
   listDirectoryMembers,
   listSpaces,
   patchConversation,
+  patchChannelProfile,
   patchMessage,
   pinMessage,
   postConversationMessage,
@@ -1300,6 +1301,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       title?: string
       topic?: string
       description?: string
+      avatar_url?: string
       allowed_companion_ids?: string[]
       companion_policy?: CompanionPolicy
     },
@@ -3431,6 +3433,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return res.avatar_url
   }
 
+  async function updateActiveChannelIconUrl(avatarUrl: string): Promise<string> {
+    const res = await patchChannelProfile({ avatar_url: avatarUrl })
+    if (res.channel) {
+      applyChannelDtoUpdate(res.channel)
+    }
+    return res.channel?.avatar_url ?? avatarUrl
+  }
+
   async function uploadGroupAvatar(convId: string, file: Blob, mimeType?: string): Promise<string> {
     const res = await uploadConversationAvatar(convId, file, mimeType)
     const updated = res.conversation
@@ -3602,6 +3612,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     jumpToSearchResult,
     applyChannelDtoUpdate,
     uploadActiveChannelIcon,
+    updateActiveChannelIconUrl,
     uploadGroupAvatar,
   }
 })

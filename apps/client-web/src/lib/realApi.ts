@@ -39,6 +39,7 @@ export interface SetupStatusDto {
   auth_methods?: string[]
   github_auth_enabled?: boolean
   avatar_locked?: boolean
+  avatar_upload_enabled?: boolean
 }
 
 export interface ChannelPreviewDto {
@@ -273,6 +274,35 @@ export class ApiRequestError extends Error {
 }
 
 const DEVICE_NAME = 'TinadecDenv Web'
+
+export function detectClientDeviceName(): string {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return 'TinadecDenv Web'
+  }
+  const win = window as unknown as { denvDesktop?: unknown }
+  if (win.denvDesktop) {
+    return 'TinadecDenv Desktop'
+  }
+  const ua = navigator.userAgent || ''
+  const maxTouch = typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0
+
+  let browser = 'Browser'
+  if (/EdgA|EdgiOS|Edg\//i.test(ua)) browser = 'Edge'
+  else if (/CriOS|Chrome\//i.test(ua) && !/OPR|Opera|Edg/i.test(ua)) browser = 'Chrome'
+  else if (/FxiOS|Firefox\//i.test(ua)) browser = 'Firefox'
+  else if (/Safari\//i.test(ua) && !/Chrome|Chromium|CriOS/i.test(ua)) browser = 'Safari'
+  else if (/MicroMessenger/i.test(ua)) browser = 'WeChat'
+
+  if (/iPhone/i.test(ua)) return `iPhone · ${browser}`
+  if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && maxTouch > 1)) return `iPad · ${browser}`
+  if (/Android/i.test(ua)) {
+    return /Mobile/i.test(ua) ? `Android 手机 · ${browser}` : `Android 平板 · ${browser}`
+  }
+  if (/Windows NT/i.test(ua)) return `Windows · ${browser}`
+  if (/Macintosh|Mac OS X/i.test(ua)) return `macOS · ${browser}`
+  if (/Linux/i.test(ua)) return `Linux · ${browser}`
+  return `Web · ${browser}`
+}
 
 function resolveApiUrl(path: string, baseUrl?: string): string {
   const base = baseUrl !== undefined ? normalizeServerBaseUrl(baseUrl) : getActiveBaseUrl()
@@ -1513,6 +1543,23 @@ export function patchChannelProfile(
     token: opts.token,
     channelId: opts.channelId,
   })
+}
+
+export function patchAgentCard(
+  agentId: string,
+  payload: { display_name?: string; avatar_pet_key?: string },
+  opts: RequestTargetOpts = {},
+): Promise<Record<string, unknown>> {
+  return requestJson<Record<string, unknown>>(
+    `/api/v1/agents/${encodeURIComponent(agentId)}/card`,
+    {
+      method: 'PATCH',
+      body: payload,
+      baseUrl: opts.baseUrl,
+      token: opts.token,
+      channelId: opts.channelId,
+    },
+  )
 }
 
 export function uploadConversationAttachment(

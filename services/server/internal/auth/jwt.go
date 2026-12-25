@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -29,7 +30,7 @@ import (
 )
 
 // JWK represents a JSON Web Key supporting EdDSA (OKP/Ed25519), ES256 (EC/P-256),
-// and RS256 (RSA) for both internal issuance and external OIDC IdP verification.
+// ES384 (EC/P-384), and RS256 (RSA) for both internal issuance and external OIDC IdP verification.
 type JWK struct {
 	Kty string  `json:"kty"`
 	Crv string  `json:"crv,omitempty"`
@@ -284,7 +285,7 @@ func VerifyJWTWithDtos(token string, keys []protocol.JwkDto, opts VerifyJWTOpts)
 	return VerifyJWT(token, JWKsFromDtos(keys), opts)
 }
 
-// VerifyJWT verifies a compact JWS/JWT (EdDSA, ES256, or RS256) against candidate JWKs.
+// VerifyJWT verifies a compact JWS/JWT (EdDSA, ES256, ES384, or RS256) against candidate JWKs.
 // Signature and temporal claims (exp, nbf, iss) are validated before audience (aud)
 // so callers can distinguish ErrUnauthorized from ErrInvalidTicketAudience.
 func VerifyJWT(token string, keys []JWK, opts VerifyJWTOpts) (TokenClaims, error) {
@@ -312,7 +313,7 @@ func VerifyJWT(token string, keys []JWK, opts VerifyJWTOpts) (TokenClaims, error
 	if hdr.Alg == "" || strings.EqualFold(hdr.Alg, "none") {
 		return TokenClaims{}, newAuthError(ErrUnauthorized.HTTPStatus, ErrUnauthorized.Code, "unsupported or none JWT algorithm", nil)
 	}
-	if hdr.Alg != "EdDSA" && hdr.Alg != "ES256" && hdr.Alg != "RS256" {
+	if hdr.Alg != "EdDSA" && hdr.Alg != "ES256" && hdr.Alg != "ES384" && hdr.Alg != "RS256" {
 		return TokenClaims{}, newAuthError(ErrUnauthorized.HTTPStatus, ErrUnauthorized.Code, "unsupported JWT algorithm: "+hdr.Alg, nil)
 	}
 
@@ -406,12 +407,40 @@ func verifyWithJWK(alg string, k JWK, signingInput, sigBytes []byte) bool {
 			X:     new(big.Int).SetBytes(xBytes),
 			Y:     new(big.Int).SetBytes(yBytes),
 		}
-		if !isValidP256PublicKey(pub) {
+		if !isValidECPublicKey(pub) {
 			return false
 		}
 		r := new(big.Int).SetBytes(sigBytes[:32])
 		s := new(big.Int).SetBytes(sigBytes[32:])
 		digest := sha256.Sum256(signingInput)
+		return ecdsa.Verify(pub, digest[:], r, s)
+
+	case "ES384":
+		if k.Kty != "EC" || k.Crv != "P-384" || k.Y == nil {
+			return false
+		}
+		xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
+		if err != nil || len(xBytes) == 0 || len(xBytes) > 48 {
+			return false
+		}
+		yBytes, err := base64.RawURLEncoding.DecodeString(*k.Y)
+		if err != nil || len(yBytes) == 0 || len(yBytes) > 48 {
+			return false
+		}
+		if len(sigBytes) != 96 {
+			return false
+		}
+		pub := &ecdsa.PublicKey{
+			Curve: elliptic.P384(),
+			X:     new(big.Int).SetBytes(xBytes),
+			Y:     new(big.Int).SetBytes(yBytes),
+		}
+		if !isValidECPublicKey(pub) {
+			return false
+		}
+		r := new(big.Int).SetBytes(sigBytes[:48])
+		s := new(big.Int).SetBytes(sigBytes[48:])
+		digest := sha512.Sum384(signingInput)
 		return ecdsa.Verify(pub, digest[:], r, s)
 
 	case "RS256":
@@ -442,7 +471,7 @@ func verifyWithJWK(alg string, k JWK, signingInput, sigBytes []byte) bool {
 	}
 }
 
-func isValidP256PublicKey(pub *ecdsa.PublicKey) bool {
+func isValidECPublicKey(pub *ecdsa.PublicKey) bool {
 	if pub == nil || pub.X == nil || pub.Y == nil {
 		return false
 	}

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"tinadec.dev/denv/server/internal/perm"
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/work"
 )
@@ -46,6 +47,19 @@ func registerWorkRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		if len(resp.Items) > 0 {
+			filtered := make([]protocol.WorkItemDto, 0, len(resp.Items))
+			for _, it := range resp.Items {
+				parentID := ""
+				if it.ProjectID != nil {
+					parentID = *it.ProjectID
+				}
+				if s.canAccessResource(r.Context(), cctx.ChannelID, cctx.Principal.UserID, "work_item", it.ID, "issue.read", "project", parentID) {
+					filtered = append(filtered, it)
+				}
+			}
+			resp.Items = filtered
+		}
 		WriteJSON(w, http.StatusOK, resp)
 	}))
 
@@ -72,6 +86,19 @@ func registerWorkRoutes(mux *http.ServeMux, s *Server) {
 		dto, err := s.workSvc.GetWorkItem(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"))
 		if err != nil {
 			WriteProblemDetails(w, r, err)
+			return
+		}
+		parentID := ""
+		if dto.ProjectID != nil {
+			parentID = *dto.ProjectID
+		}
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{
+			ResourceKind: "work_item",
+			ResourceID:   dto.ID,
+			Action:       "issue.read",
+			ParentKind:   "project",
+			ParentID:     parentID,
+		}) {
 			return
 		}
 		WriteJSON(w, http.StatusOK, dto)
@@ -113,6 +140,57 @@ func registerWorkRoutes(mux *http.ServeMux, s *Server) {
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
+		}
+		existing, getErr := s.workSvc.GetWorkItem(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"))
+		if getErr == nil {
+			projID := ""
+			if existing.ProjectID != nil {
+				projID = *existing.ProjectID
+			}
+			if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{
+				ResourceKind: "work_item",
+				ResourceID:   existing.ID,
+				Action:       "issue.write",
+				ParentKind:   "project",
+				ParentID:     projID,
+			}) {
+				return
+			}
+			if req.Status != nil && *req.Status != existing.Status {
+				presentFields := []string{}
+				if req.Title != nil || existing.Title != "" {
+					presentFields = append(presentFields, "title")
+				}
+				if req.AssigneeID != nil || (existing.AssigneeID != nil && *existing.AssigneeID != "") {
+					presentFields = append(presentFields, "assignee_id")
+				}
+				if req.Priority != nil || existing.Priority != "" {
+					presentFields = append(presentFields, "priority")
+				}
+				tDec := s.permSvc.CheckWorkflowTransition(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, string(existing.Status), string(*req.Status), presentFields)
+				if !tDec.Allowed {
+					WriteProblem(w, http.StatusForbidden, tDec.ReasonCode, tDec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": tDec})
+					return
+				}
+			}
+			if req.Priority != nil {
+				if fDec := s.permSvc.CheckFieldEditAllowed(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, "priority"); !fDec.Allowed {
+					WriteProblem(w, http.StatusForbidden, fDec.ReasonCode, fDec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": fDec})
+					return
+				}
+			}
+			if req.AssigneeID != nil {
+				if fDec := s.permSvc.CheckFieldEditAllowed(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, "assignee_id"); !fDec.Allowed {
+					WriteProblem(w, http.StatusForbidden, fDec.ReasonCode, fDec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": fDec})
+					return
+				}
+			}
+			if req.DueAt != nil {
+				if fDec := s.permSvc.CheckFieldEditAllowed(r.Context(), cctx.ChannelID, cctx.Principal.UserID, projID, "due_at"); !fDec.Allowed {
+					WriteProblem(w, http.StatusForbidden, fDec.ReasonCode, fDec.Explanation, GetRequestID(r.Context()), map[string]any{"decision": fDec})
+					return
+				}
+			}
 		}
 		dto, err := s.workSvc.PatchWorkItem(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"), req)
 		if err != nil {

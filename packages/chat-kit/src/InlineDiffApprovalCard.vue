@@ -203,7 +203,7 @@ const lockedSummary = computed(() => {
         <Lock :size="12" aria-hidden="true" />
         <span>{{ lockedSummary }}</span>
         <span v-if="applyStatusLabel" class="diff-apply-tag">
-          {{ isZh ? `，${applyStatusLabel}` : `, ${applyStatusLabel}` }}
+          {{ applyStatusLabel }}
         </span>
       </div>
 
@@ -451,7 +451,10 @@ const lockedSummary = computed(() => {
 .diff-apply-tag {
   font-family: var(--font-mono, 'JetBrains Mono Variable', ui-monospace, monospace);
   font-size: 10.5px;
-  opacity: 0.85;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  opacity: 0.92;
 }
 
 .diff-actions {

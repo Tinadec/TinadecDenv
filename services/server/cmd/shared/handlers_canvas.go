@@ -13,6 +13,7 @@ import (
 	"github.com/coder/websocket"
 
 	"tinadec.dev/denv/server/internal/canvas"
+	"tinadec.dev/denv/server/internal/perm"
 	"tinadec.dev/denv/server/internal/protocol"
 )
 
@@ -168,6 +169,15 @@ func registerCanvasRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblem(w, http.StatusForbidden, "forbidden", "board does not belong to this channel", GetRequestID(r.Context()), nil)
 			return
 		}
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{
+			ResourceKind: "canvas_board",
+			ResourceID:   snap.BoardID,
+			Action:       "board.read",
+			ParentKind:   "project",
+			ParentID:     snap.ProjectID,
+		}) {
+			return
+		}
 		WriteJSON(w, http.StatusOK, snap)
 	}))
 
@@ -183,6 +193,13 @@ func registerCanvasRoutes(mux *http.ServeMux, s *Server) {
 			return
 		}
 		boardID := strings.TrimSpace(r.PathValue("boardId"))
+		if !s.enforcePolicy(w, r, cctx, perm.PolicyRequest{
+			ResourceKind: "canvas_board",
+			ResourceID:   boardID,
+			Action:       "board.edit",
+		}) {
+			return
+		}
 		var req canvas.OpsRequest
 		if err := decodeJSONBody(r, &req, 4<<20); err != nil {
 			WriteProblemDetails(w, r, err)

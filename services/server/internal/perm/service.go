@@ -33,10 +33,12 @@ type Service struct {
 	gate     LicenseWriteGate
 	clock    func() int64
 
-	orgDBMu       sync.Mutex
-	orgDB         *orgDBHandle
-	orgSchemaOnce sync.Once
-	orgSchemaErr  error
+	orgDBMu          sync.Mutex
+	orgDB            *orgDBHandle
+	orgSchemaOnce    sync.Once
+	orgSchemaErr     error
+	policySchemaOnce sync.Once
+	policySchemaErr  error
 }
 
 func NewService(
@@ -191,6 +193,9 @@ func (s *Service) CreateRole(ctx context.Context, channelID, actorID string, req
 		sortOrder = *req.SortOrder
 	}
 
+	if err := s.enforceRoleHierarchy(ctx, channelID, actorID, sortOrder); err != nil {
+		return protocol.RoleTagDto{}, err
+	}
 	return s.perms.CreateRoleTag(ctx, store.RoleTagRecord{
 		ID:          protocol.NewID(protocol.IdPrefixRoleTag),
 		ChannelID:   channelID,
@@ -212,6 +217,14 @@ func (s *Service) PatchRole(ctx context.Context, channelID, actorID, roleID stri
 	}
 	if !canManage {
 		return protocol.RoleTagDto{}, ErrForbidden
+	}
+	if err := s.enforceRoleTargetEditable(ctx, channelID, actorID, roleID); err != nil {
+		return protocol.RoleTagDto{}, err
+	}
+	if req.SortOrder != nil {
+		if err := s.enforceRoleHierarchy(ctx, channelID, actorID, *req.SortOrder); err != nil {
+			return protocol.RoleTagDto{}, err
+		}
 	}
 	patch := store.RoleTagPatch{
 		Name:      req.Name,
@@ -261,8 +274,95 @@ func (s *Service) AssignMemberRoleTags(ctx context.Context, channelID, actorID, 
 		if _, ok := validIDs[rid]; !ok {
 			return newPermError(ErrNotFound.HTTPStatus, ErrNotFound.Code, "role_tag not found in channel: "+rid, nil)
 		}
+		if err := s.enforceRoleTargetEditable(ctx, channelID, actorID, rid); err != nil {
+			return err
+		}
 	}
 	return s.perms.AssignMemberRoleTags(ctx, channelID, targetUserID, roleIDs)
+}
+
+// DeleteRoleTag deletes a role_tag on both SQLite and PostgreSQL with anti-escalation checks.
+func (s *Service) DeleteRoleTag(ctx context.Context, channelID, actorID, roleID string) (protocol.DeleteResult, error) {
+	if err := s.checkWrite(ctx); err != nil {
+		return protocol.DeleteResult{}, err
+	}
+	canManage, err := s.eval.CanManageRoles(ctx, channelID, actorID)
+	if err != nil {
+		return protocol.DeleteResult{}, err
+	}
+	if !canManage {
+		return protocol.DeleteResult{}, ErrForbidden
+	}
+	if err := s.enforceRoleTargetEditable(ctx, channelID, actorID, roleID); err != nil {
+		return protocol.DeleteResult{}, err
+	}
+	h := s.orgDBHandle()
+	if h == nil {
+		return protocol.DeleteResult{}, newPermError(500, "store_unsupported", "SQLite or PostgreSQL store required", nil)
+	}
+	_, _ = h.db.ExecContext(ctx, h.q(`DELETE FROM member_role_tags WHERE channel_id = ? AND role_id = ?`), channelID, roleID)
+	res, err := h.db.ExecContext(ctx, h.q(`DELETE FROM role_tags WHERE channel_id = ? AND id = ?`), channelID, roleID)
+	if err != nil {
+		return protocol.DeleteResult{}, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return protocol.DeleteResult{}, ErrNotFound
+	}
+	return protocol.DeleteResult{Deleted: true, ID: roleID}, nil
+}
+
+// enforceRoleHierarchy prevents non-owner members from creating/promoting roles above their own highest tag.
+func (s *Service) enforceRoleHierarchy(ctx context.Context, channelID, actorID string, targetOrder int32) error {
+	member, err := s.channels.GetChannelMember(ctx, channelID, actorID)
+	if err != nil {
+		return ErrForbidden
+	}
+	if member.BaseRole == protocol.BaseRoleOwner || member.BaseRole == protocol.BaseRoleAdmin {
+		return nil
+	}
+	if len(member.RoleTagIDs) == 0 {
+		return ErrForbidden
+	}
+	roles, err := s.perms.ListRoleTags(ctx, channelID)
+	if err != nil {
+		return err
+	}
+	actorTop := int32(-1 << 30)
+	for _, r := range roles {
+		if slices.Contains(member.RoleTagIDs, r.ID) && r.SortOrder > actorTop {
+			actorTop = r.SortOrder
+		}
+	}
+	if targetOrder >= actorTop {
+		return newPermError(ErrForbidden.HTTPStatus, "role_hierarchy_violation", "cannot manage or place role at or above your own highest role position", nil)
+	}
+	return nil
+}
+
+func (s *Service) enforceRoleTargetEditable(ctx context.Context, channelID, actorID, roleID string) error {
+	member, err := s.channels.GetChannelMember(ctx, channelID, actorID)
+	if err != nil {
+		return ErrForbidden
+	}
+	if member.BaseRole == protocol.BaseRoleOwner || member.BaseRole == protocol.BaseRoleAdmin {
+		return nil
+	}
+	roles, err := s.perms.ListRoleTags(ctx, channelID)
+	if err != nil {
+		return err
+	}
+	var target *protocol.RoleTagDto
+	for i := range roles {
+		if roles[i].ID == roleID {
+			target = &roles[i]
+			break
+		}
+	}
+	if target == nil {
+		return ErrNotFound
+	}
+	return s.enforceRoleHierarchy(ctx, channelID, actorID, target.SortOrder)
 }
 
 // --- Zero-Visibility Guests ---

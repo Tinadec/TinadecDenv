@@ -19,6 +19,7 @@ func registerOrgRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		resp.Items = s.permSvc.FilterVisibleDepartments(r.Context(), cctx.ChannelID, cctx.Principal.UserID, resp.Items)
 		WriteJSON(w, http.StatusOK, resp)
 	}))
 
