@@ -83,22 +83,34 @@ const currentHandle = computed(() => {
   return raw.startsWith('@') ? raw : `@${raw}`
 })
 
+const isOfficialHubHost = computed(
+  () =>
+    setupStatus.value?.host_mode === 'official_cloud' ||
+    setupStatus.value?.host_mode === 'official',
+)
+
+const isOfficialMode = computed(
+  () =>
+    activeChannelEntry.value?.hostMode === 'official' ||
+    isOfficialHubHost.value ||
+    officialBaseUrl() !== '',
+)
+
 const activeChannelName = computed(
   () =>
     activeChannelEntry.value?.name ||
     workspace.channels[0]?.name ||
-    copy('当前频道', 'Current channel'),
+    (isOfficialHubHost.value
+      ? copy('Tinadec 官方云', 'Tinadec Official Cloud')
+      : copy('当前频道', 'Current channel')),
 )
 
-const isOfficialMode = computed(
-  () => activeChannelEntry.value?.hostMode === 'official' || officialBaseUrl() !== '',
-)
-
-const serverModeLabel = computed(() =>
-  activeChannelEntry.value?.hostMode === 'official'
-    ? copy('官方', 'Official')
-    : copy('自托管', 'Self-host'),
-)
+const serverModeLabel = computed(() => {
+  const effectiveOfficial = activeChannelEntry.value
+    ? activeChannelEntry.value.hostMode === 'official'
+    : isOfficialMode.value
+  return effectiveOfficial ? copy('官方云', 'Official') : copy('自托管', 'Self-host')
+})
 
 const roleBadgeLabel = computed(() =>
   formatRoleLabel(currentBaseRole.value || 'member', isZh.value),

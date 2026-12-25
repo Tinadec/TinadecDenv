@@ -98,7 +98,10 @@ const isOfficialHubHost = computed(
     setupStatus.value?.host_mode === 'official',
 )
 const isOfficialActive = computed(
-  () => Boolean(officialAccount.value) || activeChannelEntry.value?.hostMode === 'official',
+  () =>
+    Boolean(officialAccount.value) ||
+    isOfficialHubHost.value ||
+    activeChannelEntry.value?.hostMode === 'official',
 )
 const mixedContentLanUrl = ref('')
 const canUseOfficialOneClickJoin = computed(

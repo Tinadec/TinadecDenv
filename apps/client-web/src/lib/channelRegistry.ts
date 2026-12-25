@@ -185,7 +185,9 @@ function readStoredChannels(): JoinedChannelEntry[] {
       if (!item || typeof item !== 'object') continue
       const rec = item as Partial<JoinedChannelEntry>
       if (typeof rec.id !== 'string' || !rec.id) continue
-      const hostMode: ChannelHostMode = rec.hostMode === 'official' ? 'official' : 'selfhost'
+      const rawHostMode: string = typeof rec.hostMode === 'string' ? rec.hostMode : ''
+      const hostMode: ChannelHostMode =
+        rawHostMode === 'official' || rawHostMode === 'official_cloud' ? 'official' : 'selfhost'
       const channelId = typeof rec.channelId === 'string' ? rec.channelId.trim() : ''
       // Prune legacy phantom official-hub entries created before channel selection (empty channelId).
       if (hostMode === 'official' && !channelId) continue

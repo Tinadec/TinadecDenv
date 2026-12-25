@@ -44,7 +44,7 @@ import {
 import { useWorkspaceStore } from '../stores/workspace'
 import './settings/settings.css'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const emit = defineEmits<{ (event: 'close'): void }>()
 
 const workspace = useWorkspaceStore()
@@ -66,6 +66,13 @@ const isAdmin = computed(() => {
 
 const adminConsoleHref = computed(() =>
   isOfficialHubHost.value ? '/ops/' : resolveActiveAdminUrl(),
+)
+const adminConsoleHint = computed(() =>
+  isOfficialHubHost.value
+    ? String(locale.value).toLowerCase().startsWith('zh')
+      ? '打开官方运营控制台 (/ops/)'
+      : 'Open Official Ops Console (/ops/)'
+    : t('settings.adminConsoleHint'),
 )
 
 const { getPanelStyle, getPanelDataAttributes } = usePanelStyles()
@@ -322,7 +329,7 @@ onBeforeUnmount(() => {
               target="_blank"
               rel="noopener noreferrer"
               class="settings-admin-link"
-              :title="t('settings.adminConsoleHint')"
+              :title="adminConsoleHint"
               data-testid="settings-admin-link"
             >
               <ShieldCheck :size="15" aria-hidden="true" />
@@ -335,7 +342,7 @@ onBeforeUnmount(() => {
               target="_blank"
               rel="noopener noreferrer"
               class="settings-admin-link"
-              :title="t('settings.adminConsoleHint')"
+              :title="adminConsoleHint"
               data-testid="settings-admin-link"
             >
               <ShieldCheck :size="15" aria-hidden="true" />
