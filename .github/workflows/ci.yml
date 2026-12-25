@@ -68,6 +68,35 @@ jobs:
       - name: Run contract & tooling tests
         run: bun test packages/contracts/tests scripts/dotnet.test.mjs scripts/pack-denv-bundle.test.mjs
 
+  native-client:
+    name: MyGO desktop & Go SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CGO_ENABLED: "0"
+      GOWORK: "off"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go for the native client
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/client-mygo/go.mod
+          cache-dependency-path: |
+            apps/client-mygo/go.sum
+            packages/denv-go/go.sum
+
+      - name: Test Go SDK and local storage
+        working-directory: packages/denv-go
+        run: go test -mod=readonly ./...
+
+      - name: Test native UI and build the desktop executable
+        working-directory: apps/client-mygo
+        run: |
+          go test -mod=readonly ./...
+          go build -mod=readonly -o "$RUNNER_TEMP/denv-mygo" .
+
   denv-server-ci:
     name: Denv Server (go vet & go test -race)
     runs-on: ubuntu-24.04
