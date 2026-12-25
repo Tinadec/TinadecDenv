@@ -119,13 +119,8 @@ func startMockOfficialAndSelfHost(t *testing.T) (officialSrv *httptest.Server, s
 				"payload_json":    map[string]any{"edited_at": 1700000001},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/messages/msg_2/reactions":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":              "msg_2",
-				"conversation_id": "cnv_eng",
-				"seq":             2,
-				"sender_id":       "usr_ada",
-				"body_text":       "已编辑消息",
-				"payload_json":    map[string]any{"reactions": map[string]any{"👍": []string{"usr_ada"}}},
+			_ = json.NewEncoder(w).Encode(protocol.ReactionToggleDto{
+				MessageID: "msg_2", UserID: "usr_ada", Emoji: "👍", Added: true, Counts: map[string]int32{"👍": 1},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/messages/msg_2/pin":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -185,7 +180,7 @@ func startMockOfficialAndSelfHost(t *testing.T) (officialSrv *httptest.Server, s
 					{"id": "agt_coder", "handle": "codex", "display_name": "Codex Partner", "state": "online"},
 				},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/work/views":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/work/views/query":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []map[string]any{
 					{"id": "wi_1", "title": "无边框自绘标题栏与 GitHub 登录", "status": protocol.WorkItemStatusInProgress, "priority": protocol.WorkItemPriorityHigh},
@@ -309,6 +304,9 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	if err := m.ToggleReactionSync(context.Background(), "msg_2", "👍"); err != nil {
 		t.Fatalf("ToggleReactionSync failed: %v", err)
 	}
+	if reactions := MessageReactions(m.Messages[1]); len(reactions) != 1 || reactions[0].Count != 1 || m.Messages[1].BodyText != "已编辑消息" {
+		t.Fatalf("reaction replaced the message: %+v", m.Messages[1])
+	}
 	if err := m.TogglePinMessageSync(context.Background(), m.Messages[1]); err != nil || len(m.PinnedMessages()) != 1 {
 		t.Fatalf("TogglePinMessageSync failed: err=%v pinned=%d", err, len(m.PinnedMessages()))
 	}
@@ -423,17 +421,30 @@ func TestPlanAMessageGroupingDateDividersApprovalCardAndQuickSwitcher(t *testing
 
 	aprMsg := protocol.MessageDto{
 		ID:         "m_apr",
+		Kind:       protocol.MessageKindApprovalCard,
 		SenderID:   "agt_1",
 		SenderKind: protocol.MessageSenderKindAgent,
 		BodyText:   "执行数据库迁移脚本",
 		PayloadJSON: map[string]json.RawMessage{
-			"approval_id": json.RawMessage(`"apr_99"`),
-			"tool_name":   json.RawMessage(`"pg_migrate"`),
-			"risk_level":  json.RawMessage(`"high"`),
+			"approval_id":           json.RawMessage(`"apr_99"`),
+			"eligible_approver_ids": json.RawMessage(`["usr_ada"]`),
+			"tool_name":             json.RawMessage(`"pg_migrate"`),
+			"risk_level":            json.RawMessage(`"high"`),
 		},
 	}
 	card := extractInlineApprovalCard(aprMsg)
 	if card == nil || card.ApprovalID != "apr_99" || card.ToolName != "pg_migrate" {
 		t.Fatalf("expected inline approval card extracted, got %+v", card)
+	}
+	if !card.canDecide(&protocol.UserDto{ID: "usr_ada"}) || card.canDecide(&protocol.UserDto{ID: "usr_other"}) {
+		t.Fatal("approval actions must be limited to the eligible user")
+	}
+	aprMsg.SenderKind = protocol.MessageSenderKindUser
+	if extractInlineApprovalCard(aprMsg) != nil {
+		t.Fatal("a user's payload must not turn into an execution approval")
+	}
+	aprMsg.SenderKind, aprMsg.Kind = protocol.MessageSenderKindAgent, protocol.MessageKindText
+	if extractInlineApprovalCard(aprMsg) != nil {
+		t.Fatal("a text message must not turn into an execution approval")
 	}
 }

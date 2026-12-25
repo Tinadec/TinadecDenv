@@ -2,6 +2,7 @@ package sdk
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -66,11 +67,12 @@ type LoopbackAuthSession struct {
 	StartURL    string
 	CallbackURL string
 
-	ln      net.Listener
-	srv     *http.Server
-	codeCh  chan string
-	errCh   chan error
-	once    sync.Once
+	ln     net.Listener
+	srv    *http.Server
+	codeCh chan string
+	errCh  chan error
+	closed chan struct{}
+	once   sync.Once
 }
 
 const loopbackSuccessHTML = `<!doctype html>
@@ -98,13 +100,16 @@ const loopbackSuccessHTML = `<!doctype html>
 func StartDesktopGitHubLogin(officialBaseURL string) (*LoopbackAuthSession, error) {
 	norm, err := NormalizeServerURL(officialBaseURL)
 	if err != nil {
-		norm = DefaultOfficialHubURL
+		return nil, err
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("start local auth callback listener: %w", err)
 	}
-	callbackURL := fmt.Sprintf("http://%s/auth/callback", ln.Addr().String())
+	// A subsequent attempt can reuse the same ephemeral port. Only accept the
+	// return URL issued for this browser login.
+	callbackPath := "/auth/callback/" + rand.Text()
+	callbackURL := "http://" + ln.Addr().String() + callbackPath
 	startURL := fmt.Sprintf(
 		"%s/api/v1/auth/github/start?intent=desktop_login&return_to=%s",
 		norm,
@@ -117,11 +122,16 @@ func StartDesktopGitHubLogin(officialBaseURL string) (*LoopbackAuthSession, erro
 		ln:          ln,
 		codeCh:      make(chan string, 1),
 		errCh:       make(chan error, 1),
+		closed:      make(chan struct{}),
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/auth/callback", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+callbackPath, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		if r.Host != ln.Addr().String() || (q.Get("official_intent") != "" && q.Get("official_intent") != "desktop_login") {
+			http.Error(w, "Invalid desktop callback", http.StatusBadRequest)
+			return
+		}
 		if errMsg := strings.TrimSpace(q.Get("error")); errMsg != "" {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
@@ -173,6 +183,8 @@ func (s *LoopbackAuthSession) WaitForCode(ctx context.Context) (string, error) {
 		return code, nil
 	case err := <-s.errCh:
 		return "", err
+	case <-s.closed:
+		return "", context.Canceled
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
@@ -181,6 +193,7 @@ func (s *LoopbackAuthSession) WaitForCode(ctx context.Context) (string, error) {
 // Close shuts down the temporary loopback callback server.
 func (s *LoopbackAuthSession) Close() {
 	s.once.Do(func() {
+		close(s.closed)
 		if s.srv != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = s.srv.Shutdown(ctx)
@@ -195,9 +208,7 @@ func (s *LoopbackAuthSession) Close() {
 // ExchangeDesktopLoginCode exchanges a one-time `ohc_...` code from Official GitHub OAuth
 // for official JWT access/refresh tokens (`POST /api/v1/official/handoff/exchange`).
 func (c *Client) ExchangeDesktopLoginCode(ctx context.Context, code string) (*OfficialAuthExchangeResponse, error) {
-	c.mu.RLock()
-	devID := c.deviceID
-	c.mu.RUnlock()
+	attempt, devID := c.beginLogin()
 
 	var res OfficialAuthExchangeResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/official/handoff/exchange", false, map[string]any{
@@ -210,23 +221,76 @@ func (c *Client) ExchangeDesktopLoginCode(ctx context.Context, code string) (*Of
 	if err != nil {
 		return nil, err
 	}
-	if res.AccessToken == "" {
-		return nil, errors.New("official handoff exchange returned empty access_token")
+	if err := c.finishLogin(ctx, attempt, res.AccessToken, res.RefreshToken); err != nil {
+		return nil, err
 	}
-	c.SetAuth(res.AccessToken, res.RefreshToken, c.ChannelID())
 	return &res, nil
 }
 
 // ListOfficialMyChannels fetches the signed-in user's Official Cloud workspaces
 // (`GET /api/v1/official/my-channels`).
 func (c *Client) ListOfficialMyChannels(ctx context.Context) ([]OfficialChannelSummary, error) {
-	var res struct {
-		Channels []OfficialChannelSummary `json:"channels"`
+	type registryItem struct {
+		OfficialChannelSummary
+		ReportedMembers int `json:"reported_members"`
 	}
-	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/official/my-channels", true, nil, &res); err != nil {
+	var res struct {
+		Channels []registryItem `json:"channels"`
+		Members  []registryItem `json:"member_channels"`
+	}
+	scope := c.authSnapshot()
+	scope.channelID = ""
+	if err := c.doJSONWith(ctx, http.MethodGet, "/api/v1/official/my-channels", &scope, nil, &res); err != nil {
 		return nil, err
 	}
-	return res.Channels, nil
+	if res.Channels == nil && res.Members == nil {
+		return nil, errors.New("missing official channel directory")
+	}
+	// The registry also lists self-hosts owned by this account. They must
+	// complete a separate handoff and must never receive the Hub bearer.
+	seen := make(map[string]bool, len(res.Channels)+len(res.Members))
+	cloud := make([]OfficialChannelSummary, 0, len(res.Channels)+len(res.Members))
+	for _, group := range [][]registryItem{res.Channels, res.Members} {
+		for _, item := range group {
+			ch := item.OfficialChannelSummary
+			if ch.ID == "" || seen[ch.ID] || (ch.HostMode != "" && ch.HostMode != "official" && ch.HostMode != string(protocol.HostModeOfficialCloud)) {
+				continue
+			}
+			seen[ch.ID] = true
+			ch.ServerURL = c.BaseURL()
+			if ch.MemberCount == 0 {
+				ch.MemberCount = item.ReportedMembers
+			}
+			cloud = append(cloud, ch)
+		}
+	}
+	return cloud, nil
+}
+
+// Compare normalized server roots without conflating different reverse-proxy
+// path prefixes served from the same origin.
+func sameServer(a, b string) bool {
+	if a == b {
+		return true
+	}
+	x, err := url.Parse(a)
+	if err != nil {
+		return false
+	}
+	y, err := url.Parse(b)
+	if err != nil || x.Scheme != y.Scheme || !strings.EqualFold(x.Hostname(), y.Hostname()) || x.EscapedPath() != y.EscapedPath() {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return port(x) == port(y)
 }
 
 // JoinSelfHostViaOfficial authorizes entry into a self-hosted TinadecDenv instance
@@ -240,7 +304,12 @@ func (c *Client) JoinSelfHostViaOfficial(
 	rawSelfHostURL string,
 	inviteCode string,
 ) (*JoinedSelfHostChannel, error) {
-	if officialClient == nil || officialClient.AccessToken() == "" {
+	if officialClient == nil {
+		return nil, errors.New("请先登录 Tinadec 官方账号后再接入自部署频道")
+	}
+	hub := officialClient.authSnapshot()
+	hub.channelID = ""
+	if hub.tokens.access == "" || hub.session.ctx.Err() != nil {
 		return nil, errors.New("请先登录 Tinadec 官方账号后再接入自部署频道")
 	}
 	normURL, err := NormalizeServerURL(rawSelfHostURL)
@@ -248,6 +317,9 @@ func (c *Client) JoinSelfHostViaOfficial(
 		return nil, err
 	}
 
+	if sameServer(normURL, officialClient.BaseURL()) {
+		return nil, errors.New("请使用已初始化的自部署频道地址")
+	}
 	selfClient := NewClient(normURL)
 	probe := selfClient.ProbeServer(ctx, normURL)
 	if !probe.OK || probe.Status == nil {
@@ -258,32 +330,38 @@ func (c *Client) JoinSelfHostViaOfficial(
 		return nil, errors.New(msg)
 	}
 
+	cid := strings.TrimSpace(probe.Status.ChannelID)
+	if !probe.Status.Initialized || probe.Status.HostMode != string(protocol.HostModeSelfhost) || cid == "" {
+		return nil, errors.New("请使用已初始化的自部署频道地址")
+	}
+	if probe.Status.OfficialURL != "" {
+		issuer, err := NormalizeServerURL(probe.Status.OfficialURL)
+		if err != nil || !sameServer(issuer, officialClient.BaseURL()) {
+			return nil, errors.New("自部署频道绑定的官方中心与当前账号不一致")
+		}
+	}
+	// The invite is redeemed at the self-host only. The Hub's invite_code
+	// field just appends it to a browser redirect that native clients don't use.
 	handoffReq := map[string]any{
-		"intent":    "channel_login",
-		"return_to": normURL,
-	}
-	if probe.Status.ChannelID != "" {
-		handoffReq["channel_id"] = probe.Status.ChannelID
-	}
-	if strings.TrimSpace(inviteCode) != "" {
-		handoffReq["invite_code"] = strings.TrimSpace(inviteCode)
+		"intent":     "channel_login",
+		"return_to":  normURL,
+		"channel_id": cid,
 	}
 
 	var handoff OfficialHandoffCreateResponse
-	if err := officialClient.doJSON(ctx, http.MethodPost, "/api/v1/official/handoff/create", true, handoffReq, &handoff); err != nil {
+	if err := officialClient.doJSONWith(ctx, http.MethodPost, "/api/v1/official/handoff/create", &hub, handoffReq, &handoff); err != nil {
 		return nil, fmt.Errorf("官方渠道授权失败: %w", err)
 	}
-	if handoff.Code == "" {
+	if strings.TrimSpace(handoff.Code) == "" || handoff.Intent != "channel_login" {
 		return nil, errors.New("官方中心未签发有效授权码")
 	}
-
-	selfClient.mu.RLock()
-	devID := selfClient.deviceID
-	selfClient.mu.RUnlock()
+	if err := hub.session.ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	exReq := map[string]any{
 		"code":        handoff.Code,
-		"device_id":   devID,
+		"device_id":   hub.deviceID,
 		"device_name": "TinadecDenv Native Client",
 		"client_kind": "desktop_aot",
 	}
@@ -296,6 +374,19 @@ func (c *Client) JoinSelfHostViaOfficial(
 		return nil, fmt.Errorf("自部署实例校验官方凭证失败: %w", err)
 	}
 
+	if err := hub.session.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ex.Channel != nil && ex.Channel.ID != cid {
+		return nil, errors.New("自部署频道与授权目标不一致")
+	}
+	pending := ex.Status == "pending_approval"
+	ex.AccessToken, ex.RefreshToken = strings.TrimSpace(ex.AccessToken), strings.TrimSpace(ex.RefreshToken)
+	if pending {
+		ex.AccessToken, ex.RefreshToken = "", ""
+	} else if ex.AccessToken == "" || ex.RefreshToken == "" {
+		return nil, errors.New("自部署实例未返回完整的登录凭证")
+	}
 	name := probe.Status.ChannelName
 	if name == "" {
 		name = probe.Status.WorkspaceName
@@ -305,10 +396,6 @@ func (c *Client) JoinSelfHostViaOfficial(
 	}
 	if name == "" {
 		name = normURL
-	}
-	cid := probe.Status.ChannelID
-	if ex.Channel != nil && ex.Channel.ID != "" {
-		cid = ex.Channel.ID
 	}
 	spaceID := ex.SpaceID
 	if spaceID == "" {
@@ -328,6 +415,6 @@ func (c *Client) JoinSelfHostViaOfficial(
 		SpaceID:      spaceID,
 		AccessToken:  ex.AccessToken,
 		RefreshToken: ex.RefreshToken,
-		Pending:      ex.Status == "pending_approval",
+		Pending:      pending,
 	}, nil
 }

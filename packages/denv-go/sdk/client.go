@@ -3,7 +3,6 @@ package sdk
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,28 +77,28 @@ type ProbeResult struct {
 
 // AuthMeResponse mirrors GET /api/v1/auth/me.
 type AuthMeResponse struct {
-	User        protocol.UserDto     `json:"user"`
-	ChannelID   string               `json:"channel_id"`
-	BaseRole    string               `json:"base_role"`
-	RoleTagIDs  []string             `json:"role_tag_ids,omitempty"`
-	Status      string               `json:"status,omitempty"`
-	Channel     *protocol.ChannelDto `json:"channel,omitempty"`
-	IsOpsAdmin  bool                 `json:"is_ops_admin,omitempty"`
+	User       protocol.UserDto     `json:"user"`
+	ChannelID  string               `json:"channel_id"`
+	BaseRole   string               `json:"base_role"`
+	RoleTagIDs []string             `json:"role_tag_ids,omitempty"`
+	Status     string               `json:"status,omitempty"`
+	Channel    *protocol.ChannelDto `json:"channel,omitempty"`
+	IsOpsAdmin bool                 `json:"is_ops_admin,omitempty"`
 }
 
 // DirectoryMember mirrors an entry returned by GET /api/v1/directory/members.
 type DirectoryMember struct {
-	UserID      string   `json:"user_id"`
-	ChannelID   string   `json:"channel_id"`
-	Handle      string   `json:"handle"`
-	Email       string   `json:"email,omitempty"`
-	DisplayName string   `json:"display_name"`
-	AvatarURL   string   `json:"avatar_url,omitempty"`
-	StatusText  string   `json:"status_text,omitempty"`
-	BaseRole    string   `json:"base_role"`
-	Online      bool     `json:"online,omitempty"`
-	Starred     bool     `json:"starred,omitempty"`
-	IsFriend    bool     `json:"is_friend,omitempty"`
+	UserID      string `json:"user_id"`
+	ChannelID   string `json:"channel_id"`
+	Handle      string `json:"handle"`
+	Email       string `json:"email,omitempty"`
+	DisplayName string `json:"display_name"`
+	AvatarURL   string `json:"avatar_url,omitempty"`
+	StatusText  string `json:"status_text,omitempty"`
+	BaseRole    string `json:"base_role"`
+	Online      bool   `json:"online,omitempty"`
+	Starred     bool   `json:"starred,omitempty"`
+	IsFriend    bool   `json:"is_friend,omitempty"`
 }
 
 // SpaceSummary mirrors GET /api/v1/spaces items.
@@ -135,11 +134,12 @@ func NormalizeServerURL(raw string) (string, error) {
 		return "", errors.New("server URL must start with http:// or https://")
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" || u.User != nil {
 		return "", errors.New("invalid server URL")
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawQuery = ""
+	u.ForceQuery = false
 	u.Fragment = ""
 	return strings.TrimRight(u.String(), "/"), nil
 }
@@ -147,77 +147,185 @@ func NormalizeServerURL(raw string) (string, error) {
 // Client is a pure-Go, zero-CGO TinadecDenv REST API client shared by
 // desktop and mobile MyGo clients.
 type Client struct {
-	mu           sync.RWMutex
+	mu           *sync.RWMutex // shared by the owner and all its channel views
+	session      *clientSession
+	scoped       bool
+	loginAttempt uint64
+	channelRev   uint64
 	baseURL      string
-	accessToken  string
-	refreshToken string
 	channelID    string
-	deviceID     string
 	httpClient   *http.Client
+}
+
+type clientSession struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	deviceID  string
+	onRefresh func()
+	tokens    *tokenRotation
+	wireCtx   context.Context
+	stopWires context.CancelFunc
+}
+
+// All requests sent with this pair share one refresh result, including failures
+// and 401s that arrive after the exchange finished. Tokens never change in place.
+type tokenRotation struct {
+	access, refresh string
+	done            chan struct{}
+	result          *protocol.AuthResponse
+	err             error
+}
+
+type requestAuth struct {
+	session    *clientSession
+	tokens     *tokenRotation
+	channelID  string
+	deviceID   string
+	channelRev uint64
+}
+
+func (c *Client) authSnapshot() requestAuth {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return requestAuth{c.session, c.session.tokens, c.channelID, c.session.deviceID, c.channelRev}
+}
+
+// A channel view can be retargeted or detached without cancelling the parent
+// session. Don't accept a late response solely because that login is alive.
+func (c *Client) current(scope requestAuth) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.session == scope.session && c.channelRev == scope.channelRev &&
+		c.session.deviceID == scope.deviceID && c.session.ctx.Err() == nil
+}
+
+// ForChannel shares this login's rotation, not its channel or a subsequent login.
+func (c *Client) ForChannel(channelID string) *Client {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return &Client{
+		mu: c.mu, session: c.session, scoped: true, baseURL: c.baseURL,
+		channelID: strings.TrimSpace(channelID), httpClient: c.httpClient,
+	}
+}
+
+// OnRefresh binds persistence to the login, including rotations initiated by channel views.
+func (c *Client) OnRefresh(persist func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.session.onRefresh = persist
 }
 
 // NewClient constructs a Client pointing at baseURL.
 func NewClient(baseURL string) *Client {
 	norm, err := NormalizeServerURL(baseURL)
 	if err != nil {
-		norm = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+		norm = ""
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
-		baseURL:  norm,
-		deviceID: fmt.Sprintf("mygo-%d", time.Now().UnixNano()),
+		mu:      &sync.RWMutex{},
+		baseURL: norm,
+		session: &clientSession{
+			ctx: ctx, cancel: cancel, tokens: &tokenRotation{},
+			deviceID: fmt.Sprintf("mygo-%d", time.Now().UnixNano()),
+		},
 		httpClient: &http.Client{
 			Timeout: 18 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				// Handoff codes and refresh tokens also travel in request bodies.
+				if len(via) >= 10 || req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) || req.URL.User != nil {
+					return http.ErrUseLastResponse
+				}
+				return nil
+			},
 		},
 	}
 }
 
-// SetBaseURL updates the target server URL.
-func (c *Client) SetBaseURL(raw string) error {
-	norm, err := NormalizeServerURL(raw)
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	c.baseURL = norm
-	c.mu.Unlock()
-	return nil
-}
-
 // BaseURL returns the currently configured server base URL.
 func (c *Client) BaseURL() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
 	return c.baseURL
 }
 
 // SetAuth configures Bearer credentials and optional active X-Channel-Id scope.
 func (c *Client) SetAuth(accessToken, refreshToken, channelID string) {
 	c.mu.Lock()
-	c.accessToken = strings.TrimSpace(accessToken)
-	c.refreshToken = strings.TrimSpace(refreshToken)
+	c.replaceAuthLocked(strings.TrimSpace(accessToken), strings.TrimSpace(refreshToken))
 	c.channelID = strings.TrimSpace(channelID)
 	c.mu.Unlock()
+}
+
+func (c *Client) replaceAuthLocked(access, refresh string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	next := &clientSession{
+		ctx: ctx, cancel: cancel, deviceID: c.session.deviceID,
+		tokens: &tokenRotation{access: access, refresh: refresh},
+	}
+	if !c.scoped {
+		c.session.cancel()
+		next.onRefresh = c.session.onRefresh
+	}
+	// Explicitly authenticating a view makes it an independent owner.
+	c.scoped = false
+	c.session = next
+	c.loginAttempt++
+}
+
+func (c *Client) beginLogin() (uint64, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.loginAttempt++
+	return c.loginAttempt, c.session.deviceID
+}
+
+func (c *Client) finishLogin(ctx context.Context, attempt uint64, access, refresh string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if attempt != c.loginAttempt || c.session.ctx.Err() != nil {
+		return context.Canceled
+	}
+	if strings.TrimSpace(access) == "" || strings.TrimSpace(refresh) == "" {
+		return errors.New("incomplete login response")
+	}
+	c.replaceAuthLocked(strings.TrimSpace(access), strings.TrimSpace(refresh))
+	return nil
 }
 
 // SetChannelID updates the active X-Channel-Id header for multi-tenant Official Cloud workspaces.
 func (c *Client) SetChannelID(channelID string) {
+	channelID = strings.TrimSpace(channelID)
 	c.mu.Lock()
-	c.channelID = strings.TrimSpace(channelID)
+	if c.channelID != channelID {
+		c.channelID = channelID
+		c.channelRev++
+	}
 	c.mu.Unlock()
+}
+
+// AuthTokens returns one matching credential pair for persistence.
+func (c *Client) AuthTokens() (accessToken, refreshToken string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.session.ctx.Err() != nil {
+		return "", ""
+	}
+	return c.session.tokens.access, c.session.tokens.refresh
 }
 
 // AccessToken returns the current Bearer token.
 func (c *Client) AccessToken() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.accessToken
+	access, _ := c.AuthTokens()
+	return access
 }
 
 // RefreshToken returns the current refresh token.
 func (c *Client) RefreshToken() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.refreshToken
+	_, refresh := c.AuthTokens()
+	return refresh
 }
 
 // ChannelID returns the active channel scope ID.
@@ -231,14 +339,14 @@ func (c *Client) ChannelID() string {
 func (c *Client) DeviceID() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.deviceID
+	return c.session.deviceID
 }
 
 // SetDeviceID overrides the device identifier for this client instance.
 func (c *Client) SetDeviceID(id string) {
 	if trimmed := strings.TrimSpace(id); trimmed != "" {
 		c.mu.Lock()
-		c.deviceID = trimmed
+		c.session.deviceID = trimmed
 		c.mu.Unlock()
 	}
 }
@@ -289,13 +397,15 @@ func (c *Client) ProbeServer(ctx context.Context, rawURL string) ProbeResult {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, auth bool, body any, out any) error {
-	c.mu.RLock()
-	base := c.baseURL
-	token := c.accessToken
-	cid := c.channelID
-	c.mu.RUnlock()
+	if !auth {
+		return c.doJSONWith(ctx, method, path, nil, body, out)
+	}
+	scope := c.authSnapshot()
+	return c.doJSONWith(ctx, method, path, &scope, body, out)
+}
 
-	if base == "" {
+func (c *Client) doJSONWith(ctx context.Context, method, path string, scope *requestAuth, body any, out any) error {
+	if c.baseURL == "" {
 		return errors.New("server URL is not configured")
 	}
 
@@ -308,7 +418,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, auth bool, bod
 		reader = bytes.NewReader(buf)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, base+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
 		return err
 	}
@@ -316,14 +426,10 @@ func (c *Client) doJSON(ctx context.Context, method, path string, auth bool, bod
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if auth && token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if scope != nil && strings.HasPrefix(path, "/api/v1/channels/chn_") {
+		scope.channelID = ""
 	}
-	if cid != "" && !strings.HasPrefix(path, "/api/v1/channels/chn_") {
-		req.Header.Set("X-Channel-Id", cid)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doRequest(req, scope)
 	if err != nil {
 		return err
 	}
@@ -333,29 +439,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, auth bool, bod
 	if err != nil {
 		return err
 	}
+	if scope != nil && !c.current(*scope) {
+		return context.Canceled
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var errPayload struct {
-			Error   string `json:"error"`
-			Message string `json:"message"`
-			Detail  string `json:"detail"`
-			Code    string `json:"code"`
-		}
-		_ = json.Unmarshal(raw, &errPayload)
-		msg := errPayload.Message
-		if msg == "" {
-			msg = errPayload.Detail
-		}
-		if msg == "" {
-			msg = errPayload.Error
-		}
-		if msg == "" {
-			msg = strings.TrimSpace(string(raw))
-		}
-		return &APIError{
-			StatusCode: resp.StatusCode,
-			Code:       errPayload.Code,
-			Message:    msg,
-		}
+		return parseAPIError(resp.StatusCode, raw)
 	}
 
 	if out == nil || len(bytes.TrimSpace(raw)) == 0 {
@@ -366,9 +454,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, auth bool, bod
 
 // Login authenticates with handle/email + password and saves the returned JWT tokens.
 func (c *Client) Login(ctx context.Context, identifier, password string) (*protocol.AuthResponse, error) {
-	c.mu.RLock()
-	devID := c.deviceID
-	c.mu.RUnlock()
+	attempt, devID := c.beginLogin()
 
 	payload := map[string]any{
 		"identifier":  strings.TrimSpace(identifier),
@@ -381,29 +467,132 @@ func (c *Client) Login(ctx context.Context, identifier, password string) (*proto
 	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/auth/login", false, payload, &res); err != nil {
 		return nil, err
 	}
-	c.SetAuth(res.AccessToken, res.RefreshToken, c.ChannelID())
+	if err := c.finishLogin(ctx, attempt, res.AccessToken, res.RefreshToken); err != nil {
+		return nil, err
+	}
 	return &res, nil
+}
+
+// Retry a 401 once, retaining the request's original channel and replayable body.
+func (c *Client) doRequest(req *http.Request, scope *requestAuth) (*http.Response, error) {
+	if scope == nil {
+		return c.httpClient.Do(req)
+	}
+	if scope.channelID != "" {
+		req.Header.Set("X-Channel-Id", scope.channelID)
+	}
+	for attempt := 0; ; attempt++ {
+		if !c.current(*scope) {
+			return nil, context.Canceled
+		}
+		if scope.tokens.access != "" {
+			req.Header.Set("Authorization", "Bearer "+scope.tokens.access)
+		}
+		response, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if !c.current(*scope) {
+			response.Body.Close()
+			return nil, context.Canceled
+		}
+		if attempt != 0 || response.StatusCode != http.StatusUnauthorized || scope.tokens.access == "" || scope.tokens.refresh == "" ||
+			(req.Body != nil && req.GetBody == nil) {
+			return response, nil
+		}
+		response.Body.Close()
+		if err := c.refresh(req.Context(), *scope); err != nil {
+			return nil, err
+		}
+		c.mu.RLock()
+		scope.tokens = scope.session.tokens
+		c.mu.RUnlock()
+		req = req.Clone(req.Context())
+		if req.GetBody != nil {
+			req.Body, err = req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 }
 
 // RefreshAuth exchanges the refresh token for a fresh access token.
 func (c *Client) RefreshAuth(ctx context.Context) (*protocol.AuthResponse, error) {
-	c.mu.RLock()
-	rt := c.refreshToken
-	devID := c.deviceID
-	c.mu.RUnlock()
-	if rt == "" {
-		return nil, errors.New("no refresh token")
-	}
-	var res protocol.AuthResponse
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/auth/refresh", false, map[string]any{
-		"refresh_token": rt,
-		"device_id":     devID,
-	}, &res)
-	if err != nil {
+	scope := c.authSnapshot()
+	if err := c.refresh(ctx, scope); err != nil {
 		return nil, err
 	}
-	c.SetAuth(res.AccessToken, res.RefreshToken, c.ChannelID())
+	res := *scope.tokens.result
 	return &res, nil
+}
+
+func (c *Client) refresh(ctx context.Context, scope requestAuth) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s, pair := scope.session, scope.tokens
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if pair.refresh == "" {
+		return errors.New("no refresh token")
+	}
+	c.mu.Lock()
+	if pair.done == nil {
+		pair.done = make(chan struct{})
+		// The server consumes the refresh token once. A cancelled workspace
+		// must not discard the new pair for the other views of this login.
+		go c.rotate(scope)
+	}
+	c.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ctx.Done():
+		return context.Canceled
+	case <-pair.done:
+		if !c.current(scope) {
+			return context.Canceled
+		}
+		return pair.err
+	}
+}
+
+func (c *Client) rotate(scope requestAuth) {
+	s, pair := scope.session, scope.tokens
+	defer close(pair.done)
+	var res protocol.AuthResponse
+	err := c.doJSON(s.ctx, http.MethodPost, "/api/v1/auth/refresh", false, protocol.RefreshRequest{
+		RefreshToken: pair.refresh, DeviceID: scope.deviceID,
+	}, &res)
+	if err == nil && (strings.TrimSpace(res.AccessToken) == "" || strings.TrimSpace(res.RefreshToken) == "") {
+		err = errors.New("incomplete refresh response")
+	}
+	c.mu.Lock()
+	if s.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	if err != nil {
+		pair.err = err
+		// Only requests started after this failure may try again.
+		s.tokens = &tokenRotation{access: pair.access, refresh: pair.refresh}
+		c.mu.Unlock()
+		return
+	}
+	pair.result = &res
+	s.tokens = &tokenRotation{access: res.AccessToken, refresh: res.RefreshToken}
+	// Tickets and authenticated sockets carry the old server session ID.
+	if s.stopWires != nil {
+		s.stopWires()
+		s.wireCtx, s.stopWires = nil, nil
+	}
+	onRefresh := s.onRefresh
+	c.mu.Unlock()
+	if onRefresh != nil && s.ctx.Err() == nil {
+		onRefresh()
+	}
 }
 
 // GetMe fetches the authenticated user profile and active channel scope.
@@ -411,9 +600,6 @@ func (c *Client) GetMe(ctx context.Context) (*AuthMeResponse, error) {
 	var res AuthMeResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/auth/me", true, nil, &res); err != nil {
 		return nil, err
-	}
-	if res.ChannelID != "" && c.ChannelID() == "" {
-		c.SetChannelID(res.ChannelID)
 	}
 	return &res, nil
 }
@@ -463,8 +649,13 @@ type SendMessageOptions struct {
 
 // CreateWSTicket requests a single-use WebSocket upgrade ticket for /ws/v1.
 func (c *Client) CreateWSTicket(ctx context.Context) (*WSTicketResponse, error) {
+	scope := c.authSnapshot()
+	return c.createWSTicket(ctx, &scope)
+}
+
+func (c *Client) createWSTicket(ctx context.Context, scope *requestAuth) (*WSTicketResponse, error) {
 	var res WSTicketResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/ws/ticket", true, nil, &res); err != nil {
+	if err := c.doJSONWith(ctx, http.MethodPost, "/api/v1/ws/ticket", scope, nil, &res); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(res.Ticket) == "" {
@@ -493,13 +684,8 @@ func (c *Client) PatchChannel(ctx context.Context, patch protocol.ChannelPatchRe
 
 // UploadChannelAvatar uploads a channel icon image via POST /api/v1/channel/avatar (owner/admin only).
 func (c *Client) UploadChannelAvatar(ctx context.Context, data []byte, mimeType string) (*ChannelAvatarUploadResponse, error) {
-	c.mu.RLock()
-	base := c.baseURL
-	token := c.accessToken
-	cid := c.channelID
-	c.mu.RUnlock()
-
-	if base == "" {
+	scope := c.authSnapshot()
+	if c.baseURL == "" {
 		return nil, errors.New("server URL is not configured")
 	}
 	if len(data) == 0 {
@@ -509,20 +695,14 @@ func (c *Client) UploadChannelAvatar(ctx context.Context, data []byte, mimeType 
 	if ct == "" {
 		ct = http.DetectContentType(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/v1/channel/avatar", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/channel/avatar", bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", ct)
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if cid != "" {
-		req.Header.Set("X-Channel-Id", cid)
-	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doRequest(req, &scope)
 	if err != nil {
 		return nil, err
 	}
@@ -593,6 +773,7 @@ type InboxItem struct {
 	ConversationTitle string `json:"conversation_title,omitempty"`
 	MessageID         string `json:"message_id,omitempty"`
 	MessageSeq        int64  `json:"message_seq,omitempty"`
+	WorkItemID        string `json:"work_item_id,omitempty"`
 	ApprovalID        string `json:"approval_id,omitempty"`
 	Title             string `json:"title"`
 	Preview           string `json:"preview"`
@@ -627,7 +808,13 @@ func dmMessageToMessageDto(dm protocol.DmMessageDto, fallbackConvID string) prot
 	if convID == "" {
 		convID = fallbackConvID
 	}
+	var reply string
+	var replyID *string
+	if json.Unmarshal(dm.BodyJSON["reply_to_id"], &reply) == nil && reply != "" {
+		replyID = &reply
+	}
 	return protocol.MessageDto{
+		ReplyToID:      replyID,
 		ID:             dm.ID,
 		ConversationID: convID,
 		Seq:            dm.Seq,
@@ -665,7 +852,9 @@ func dmConversationToConversationDto(dm protocol.DmConversationDto, selfUserID s
 		title = "私信会话"
 	}
 	var preview *string
+	var sentAt *int64
 	if dm.LastMessage != nil {
+		sentAt = &dm.LastMessage.CreatedAt
 		if t := extractDMBodyText(dm.LastMessage.BodyJSON); t != "" {
 			preview = &t
 		}
@@ -678,6 +867,7 @@ func dmConversationToConversationDto(dm protocol.DmConversationDto, selfUserID s
 		LastSeq:         dm.LastSeq,
 		ReadSeq:         readSeq,
 		LastPreviewText: preview,
+		LastMessageAt:   sentAt,
 		CreatedAt:       dm.CreatedAt,
 		UpdatedAt:       dm.UpdatedAt,
 	}
@@ -709,13 +899,8 @@ type ConversationAvatarUploadResponse struct {
 
 // UploadConversationAvatar uploads a group chat icon via POST /api/v1/conversations/{id}/avatar.
 func (c *Client) UploadConversationAvatar(ctx context.Context, conversationID string, data []byte, mimeType string) (*ConversationAvatarUploadResponse, error) {
-	c.mu.RLock()
-	base := c.baseURL
-	token := c.accessToken
-	cid := c.channelID
-	c.mu.RUnlock()
-
-	if base == "" {
+	scope := c.authSnapshot()
+	if c.baseURL == "" {
 		return nil, errors.New("server URL is not configured")
 	}
 	if len(data) == 0 {
@@ -725,20 +910,14 @@ func (c *Client) UploadConversationAvatar(ctx context.Context, conversationID st
 	if ct == "" {
 		ct = http.DetectContentType(data)
 	}
-	reqURL := fmt.Sprintf("%s/api/v1/conversations/%s/avatar", base, url.PathEscape(conversationID))
+	reqURL := fmt.Sprintf("%s/api/v1/conversations/%s/avatar", c.baseURL, url.PathEscape(conversationID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", ct)
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if cid != "" {
-		req.Header.Set("X-Channel-Id", cid)
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doRequest(req, &scope)
 	if err != nil {
 		return nil, err
 	}
@@ -782,7 +961,7 @@ func (c *Client) PatchConversation(ctx context.Context, conversationID string, p
 }
 
 // ListInbox fetches actionable mentions, replies, and approvals from GET /api/v1/inbox.
-func (c *Client) ListInbox(ctx context.Context, filter string, unreadOnly bool, limit int) (*InboxResponse, error) {
+func (c *Client) ListInbox(ctx context.Context, filter string, unreadOnly bool, limit int, cursor string) (*InboxResponse, error) {
 	if limit <= 0 {
 		limit = 30
 	}
@@ -794,6 +973,9 @@ func (c *Client) ListInbox(ctx context.Context, filter string, unreadOnly bool, 
 	if unreadOnly {
 		q.Set("unread_only", "1")
 	}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
 	var res InboxResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/inbox?"+q.Encode(), true, nil, &res); err != nil {
 		return nil, err
@@ -802,11 +984,31 @@ func (c *Client) ListInbox(ctx context.Context, filter string, unreadOnly bool, 
 }
 
 // MarkInboxRead marks specific inbox items (or all items) as read via POST /api/v1/inbox/read.
-func (c *Client) MarkInboxRead(ctx context.Context, itemIDs []string, markAll bool) error {
-	return c.doJSON(ctx, http.MethodPost, "/api/v1/inbox/read", true, map[string]any{
-		"item_ids": itemIDs,
-		"mark_all": markAll,
-	}, nil)
+func (c *Client) MarkInboxRead(ctx context.Context, itemIDs []string, markAll bool) (int, error) {
+	return c.markInbox(ctx, itemIDs, markAll, "")
+}
+
+// MarkInboxCategoryRead includes notifications beyond the loaded page.
+func (c *Client) MarkInboxCategoryRead(ctx context.Context, category string) (int, error) {
+	if strings.TrimSpace(category) == "" {
+		return 0, errors.New("missing inbox category")
+	}
+	return c.markInbox(ctx, nil, true, category)
+}
+
+func (c *Client) markInbox(ctx context.Context, itemIDs []string, markAll bool, category string) (int, error) {
+	var res struct {
+		UnreadCount int `json:"unread_count"`
+	}
+	body := map[string]any{"mark_all": markAll}
+	if category != "" {
+		body["category"] = category
+	}
+	if len(itemIDs) != 0 {
+		body["item_ids"] = itemIDs
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/inbox/read", true, body, &res)
+	return res.UnreadCount, err
 }
 
 // CreateConversation creates a new channel group or room conversation.
@@ -836,6 +1038,19 @@ func (c *Client) ListMessages(ctx context.Context, conversationID string, limit 
 
 // ListMessagesAfterSeq fetches messages incrementally after afterSeq (or latest when afterSeq <= 0).
 func (c *Client) ListMessagesAfterSeq(ctx context.Context, conversationID string, afterSeq int64, limit int) ([]protocol.MessageDto, error) {
+	page, err := c.MessagePage(ctx, conversationID, 0, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	return page.Items, nil
+}
+
+// MessagePage returns messages in sequence order. Cursors are exclusive;
+// omit both to read the live tail. Group chats and DMs share this view.
+func (c *Client) MessagePage(ctx context.Context, conversationID string, beforeSeq, afterSeq int64, limit int) (*protocol.MessagesPageResponse, error) {
+	if beforeSeq > 0 && afterSeq > 0 {
+		return nil, errors.New("choose either before_seq or after_seq")
+	}
 	if limit <= 0 {
 		limit = 50
 	}
@@ -845,12 +1060,18 @@ func (c *Client) ListMessagesAfterSeq(ctx context.Context, conversationID string
 		prefix = "/api/v1/dms/"
 	}
 	path := fmt.Sprintf("%s%s/messages?limit=%d", prefix, url.PathEscape(conversationID), limit)
-	if afterSeq > 0 {
+	if beforeSeq > 0 {
+		path += fmt.Sprintf("&before_seq=%d", beforeSeq)
+	} else if afterSeq > 0 {
 		path += fmt.Sprintf("&after_seq=%d", afterSeq)
 	}
+	var page protocol.MessagesPageResponse
 	if isDM {
 		var raw struct {
-			Items []json.RawMessage `json:"items"`
+			Items         []json.RawMessage `json:"items"`
+			HasMore       bool              `json:"has_more"`
+			NextBeforeSeq *int64            `json:"next_before_seq"`
+			NextAfterSeq  *int64            `json:"next_after_seq"`
 		}
 		if err := c.doJSON(ctx, http.MethodGet, path, true, nil, &raw); err != nil {
 			return nil, err
@@ -870,15 +1091,23 @@ func (c *Client) ListMessagesAfterSeq(ctx context.Context, conversationID string
 				out = append(out, msg)
 			}
 		}
-		return out, nil
-	}
-	var res struct {
-		Items []protocol.MessageDto `json:"items"`
-	}
-	if err := c.doJSON(ctx, http.MethodGet, path, true, nil, &res); err != nil {
+		page.Items, page.HasMore = out, raw.HasMore
+		page.NextBeforeSeq, page.NextAfterSeq = raw.NextBeforeSeq, raw.NextAfterSeq
+	} else if err := c.doJSON(ctx, http.MethodGet, path, true, nil, &page); err != nil {
 		return nil, err
 	}
-	return res.Items, nil
+	return &page, nil
+}
+
+// MessagesAround returns a bounded context for a search or inbox result without
+// advancing the read cursor or replacing the live conversation window.
+func (c *Client) MessagesAround(ctx context.Context, conversationID string, seq int64) (*protocol.MessagesPageResponse, error) {
+	path := fmt.Sprintf("/api/v1/conversations/%s/messages?around_seq=%d&limit=41", url.PathEscape(conversationID), seq)
+	var page protocol.MessagesPageResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, true, nil, &page); err != nil {
+		return nil, err
+	}
+	return &page, nil
 }
 
 // SendMessage posts a text message to conversationID (supporting both cnv_* and dm_*).
@@ -895,25 +1124,29 @@ func (c *Client) SendMessageWithOptions(ctx context.Context, conversationID stri
 	}
 
 	var path string
-	body := map[string]any{
-		"body_text":     opts.BodyText,
-		"client_msg_id": clientMsgID,
-	}
+	body := map[string]any{"client_msg_id": clientMsgID, "kind": "text"}
 	if isDM {
 		path = fmt.Sprintf("/api/v1/dms/%s/messages", url.PathEscape(conversationID))
-		body["body"] = opts.BodyText
+		if opts.ThreadRootID != "" || len(opts.PayloadJSON) != 0 {
+			return nil, errors.New("私信不支持话题或附件")
+		}
+		if opts.ReplyToID == "" {
+			body["body"] = opts.BodyText
+		} else {
+			body["body_json"] = map[string]string{"text": opts.BodyText, "reply_to_id": opts.ReplyToID}
+		}
 	} else {
 		path = fmt.Sprintf("/api/v1/conversations/%s/messages", url.PathEscape(conversationID))
-		body["kind"] = "text"
-	}
-	if strings.TrimSpace(opts.ReplyToID) != "" {
-		body["reply_to_id"] = strings.TrimSpace(opts.ReplyToID)
-	}
-	if strings.TrimSpace(opts.ThreadRootID) != "" {
-		body["thread_root_id"] = strings.TrimSpace(opts.ThreadRootID)
-	}
-	if len(opts.PayloadJSON) > 0 {
-		body["payload_json"] = opts.PayloadJSON
+		body["body_text"] = opts.BodyText
+		if id := strings.TrimSpace(opts.ReplyToID); id != "" {
+			body["reply_to_id"] = id
+		}
+		if id := strings.TrimSpace(opts.ThreadRootID); id != "" {
+			body["thread_root_id"] = id
+		}
+		if len(opts.PayloadJSON) > 0 {
+			body["payload_json"] = opts.PayloadJSON
+		}
 	}
 
 	var raw json.RawMessage
@@ -952,15 +1185,19 @@ func (c *Client) MarkReadAck(ctx context.Context, conversationID string, readSeq
 	if strings.TrimSpace(conversationID) == "" || readSeq <= 0 {
 		return nil
 	}
-	prefix := "/api/v1/conversations/"
+	scope := c.authSnapshot()
+	payload := struct {
+		Seq    int64  `json:"read_seq"`
+		Device string `json:"source_device_id,omitempty"`
+	}{Seq: readSeq}
+	collection := "conversations"
 	if IsGlobalDMID(conversationID) {
-		prefix = "/api/v1/dms/"
+		collection = "dms"
+	} else {
+		payload.Device = scope.deviceID
 	}
-	path := fmt.Sprintf("%s%s/read-ack", prefix, url.PathEscape(conversationID))
-	return c.doJSON(ctx, http.MethodPost, path, true, map[string]any{
-		"read_seq":         readSeq,
-		"source_device_id": c.DeviceID(),
-	}, nil)
+	path := "/api/v1/" + collection + "/" + url.PathEscape(conversationID) + "/read-ack"
+	return c.doJSONWith(ctx, http.MethodPost, path, &scope, payload, nil)
 }
 
 // EditMessage edits an existing message's text content.
@@ -986,9 +1223,9 @@ func (c *Client) RecallMessage(ctx context.Context, conversationID, messageID st
 }
 
 // ToggleReaction adds or removes an emoji reaction on a message.
-func (c *Client) ToggleReaction(ctx context.Context, messageID, emoji string) (*protocol.MessageDto, error) {
+func (c *Client) ToggleReaction(ctx context.Context, messageID, emoji string) (*protocol.ReactionToggleDto, error) {
 	path := fmt.Sprintf("/api/v1/messages/%s/reactions", url.PathEscape(messageID))
-	var res protocol.MessageDto
+	var res protocol.ReactionToggleDto
 	if err := c.doJSON(ctx, http.MethodPost, path, true, map[string]any{
 		"emoji": strings.TrimSpace(emoji),
 	}, &res); err != nil {
@@ -1037,10 +1274,19 @@ func (c *Client) SearchMessages(ctx context.Context, query, conversationID strin
 
 // GetThread fetches a message thread (root + replies).
 func (c *Client) GetThread(ctx context.Context, conversationID, rootMessageID string, limit int) (*protocol.ThreadResponse, error) {
+	return c.GetThreadAfterSeq(ctx, conversationID, rootMessageID, 0, limit)
+}
+
+// GetThreadAfterSeq continues from the last reply returned by the server, not
+// a newer reply that may have arrived by push or a search deep link.
+func (c *Client) GetThreadAfterSeq(ctx context.Context, conversationID, rootMessageID string, afterSeq int64, limit int) (*protocol.ThreadResponse, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	path := fmt.Sprintf("/api/v1/conversations/%s/threads/%s?limit=%d", url.PathEscape(conversationID), url.PathEscape(rootMessageID), limit)
+	if afterSeq > 0 {
+		path += fmt.Sprintf("&after_seq=%d", afterSeq)
+	}
 	var res protocol.ThreadResponse
 	if err := c.doJSON(ctx, http.MethodGet, path, true, nil, &res); err != nil {
 		return nil, err
@@ -1048,26 +1294,52 @@ func (c *Client) GetThread(ctx context.Context, conversationID, rootMessageID st
 	return &res, nil
 }
 
-// UploadAttachment uploads a file attachment via POST /api/v1/attachments/upload.
-func (c *Client) UploadAttachment(ctx context.Context, scopeKind protocol.AttachmentScopeKind, scopeID, fileName, mimeType string, data []byte) (*protocol.AttachmentDto, error) {
-	if scopeKind == "" {
-		scopeKind = protocol.AttachmentScopeKindConversation
+// UploadAttachment sends raw file bytes, without expanding them to base64. A
+// section reader lets the one authenticated retry start at offset zero.
+func (c *Client) UploadAttachment(ctx context.Context, convID, name, mime string, file io.ReaderAt, size int64) (*protocol.AttachmentDto, error) {
+	if size <= 0 || size > 64<<20 {
+		return nil, errors.New("请选择非空且不超过 64 MiB 的文件")
 	}
-	if strings.TrimSpace(mimeType) == "" {
-		mimeType = http.DetectContentType(data)
-	}
-	var res protocol.AttachmentDto
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/attachments/upload", true, map[string]any{
-		"file_name":   fileName,
-		"mime_type":   mimeType,
-		"scope_kind":  scopeKind,
-		"scope_id":    scopeID,
-		"content_b64": base64.StdEncoding.EncodeToString(data),
-	}, &res)
+	scope := c.authSnapshot()
+	q := url.Values{"scope_kind": {string(protocol.AttachmentScopeKindConversation)}, "scope_id": {convID}, "file_name": {name}, "mime_type": {mime}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/attachments/upload?"+q.Encode(), io.NewSectionReader(file, 0, size))
 	if err != nil {
 		return nil, err
 	}
-	return &res, nil
+	req.ContentLength = size
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(io.NewSectionReader(file, 0, size)), nil }
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := c.doRequest(req, &scope)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, parseAPIError(resp.StatusCode, raw)
+	}
+	var att protocol.AttachmentDto
+	if err := json.NewDecoder(resp.Body).Decode(&att); err != nil {
+		return nil, err
+	}
+	if att.ID == "" {
+		return nil, errors.New("服务器未返回附件标识")
+	}
+	return &att, nil
+}
+
+// AttachmentDownloadURL requests a fresh, resource-specific browser link.
+func (c *Client) AttachmentDownloadURL(ctx context.Context, id string) (string, error) {
+	var result struct {
+		Token string `json:"media_token"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/attachments/"+url.PathEscape(id)+"/media-token", true, nil, &result); err != nil {
+		return "", err
+	}
+	if result.Token == "" {
+		return "", errors.New("服务器未返回下载凭证")
+	}
+	return c.BaseURL() + "/api/v1/media/attachments/" + url.PathEscape(id) + "?download=1&mt=" + url.QueryEscape(result.Token), nil
 }
 
 // ListDirectoryMembers fetches human contacts in the current channel.
@@ -1100,11 +1372,8 @@ func (c *Client) CreateDirectDM(ctx context.Context, targetUserID string, selfUs
 	if len(selfUserID) > 0 {
 		selfID = strings.TrimSpace(selfUserID[0])
 	}
-	body := map[string]any{
-		"kind":            "direct",
-		"member_user_ids": []string{targetUserID},
-		"target_user_id":  targetUserID,
-	}
+	kind := protocol.DmKindDirect
+	body := protocol.CreateDmRequest{Kind: &kind, MemberUserIds: []string{strings.TrimSpace(targetUserID)}}
 	var raw json.RawMessage
 	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/dms", true, body, &raw); err != nil {
 		return nil, err
@@ -1124,7 +1393,7 @@ func (c *Client) CreateDirectDM(ctx context.Context, targetUserID string, selfUs
 // QueryWorkViews fetches kanban work items for the active channel.
 func (c *Client) QueryWorkViews(ctx context.Context) (*protocol.WorkViewsQueryResponse, error) {
 	var res protocol.WorkViewsQueryResponse
-	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/work/views", true, nil, &res); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/work/views/query", true, nil, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil

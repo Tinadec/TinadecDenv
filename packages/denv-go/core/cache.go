@@ -1,16 +1,18 @@
 package core
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"tinadec.dev/denv/go-sdk/internal/atomicfile"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
 )
@@ -69,15 +71,16 @@ func (o OutboxItem) ToOptimisticMessage() protocol.MessageDto {
 
 // ScopeSnapshot is the persisted local-first cache for one (serverURL, channelID, userID) scope.
 type ScopeSnapshot struct {
-	Version        int                               `json:"version"`
-	UpdatedAt      int64                             `json:"updated_at"`
-	Conversations  []protocol.ConversationDto        `json:"conversations,omitempty"`
-	MessagesByConv map[string][]protocol.MessageDto  `json:"messages_by_conv,omitempty"`
-	Outbox         []OutboxItem                      `json:"outbox,omitempty"`
-	Members        []sdk.DirectoryMember             `json:"members,omitempty"`
-	Agents         []protocol.AgentProfileDto        `json:"agents,omitempty"`
-	WorkItems      []protocol.WorkItemDto            `json:"work_items,omitempty"`
-	WorkThreads    []protocol.WorkThreadDto          `json:"work_threads,omitempty"`
+	Version        int                              `json:"version"`
+	UpdatedAt      int64                            `json:"updated_at"`
+	Conversations  []protocol.ConversationDto       `json:"conversations,omitempty"`
+	MessagesByConv map[string][]protocol.MessageDto `json:"messages_by_conv,omitempty"`
+	Outbox         []OutboxItem                     `json:"outbox,omitempty"`
+	Drafts         map[string]string                `json:"drafts,omitempty"`
+	Members        []sdk.DirectoryMember            `json:"members,omitempty"`
+	Agents         []protocol.AgentProfileDto       `json:"agents,omitempty"`
+	WorkItems      []protocol.WorkItemDto           `json:"work_items,omitempty"`
+	WorkThreads    []protocol.WorkThreadDto         `json:"work_threads,omitempty"`
 }
 
 // LocalStore provides QQNT/Feishu-style local-first storage for instant 0ms cold open,
@@ -144,29 +147,58 @@ func (s *LocalStore) SwitchScope(scopeKey string) ScopeSnapshot {
 			if loaded.MessagesByConv == nil {
 				loaded.MessagesByConv = make(map[string][]protocol.MessageDto)
 			}
-			// Any item that was mid-flight when the process exited becomes retryable failed.
-			for i := range loaded.Outbox {
-				if loaded.Outbox[i].Status == OutboxSending {
-					loaded.Outbox[i].Status = OutboxFailed
-					if loaded.Outbox[i].Error == "" {
-						loaded.Outbox[i].Error = "上次未完成发送，请点击重试"
-					}
+			s.snap = loaded
+			// A restart cannot resume in-flight HTTP requests. Keep their IDs for an idempotent retry.
+			for i := range s.snap.Outbox {
+				item := &s.snap.Outbox[i]
+				if item.Status == OutboxSending {
+					item.Status = OutboxFailed
+					item.Error = "上次未完成发送，请点击重试"
+					s.dirty = true
 				}
 			}
-			s.snap = loaded
+			if s.dirty {
+				s.persistLocked()
+			}
 		}
 	}
 	return s.cloneSnapshotLocked()
+}
+
+// SaveDraft persists only text. Edit targets, quote references and local paths
+// must not follow the composer into another conversation.
+func (s *LocalStore) SaveDraft(convID, text string) {
+	if convID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if text == s.snap.Drafts[convID] {
+		return
+	}
+	if text == "" {
+		delete(s.snap.Drafts, convID)
+	} else {
+		if s.snap.Drafts == nil {
+			s.snap.Drafts = make(map[string]string)
+		}
+		s.snap.Drafts[convID] = text
+	}
+	s.persistLocked()
+}
+
+func (s *LocalStore) Draft(convID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snap.Drafts[convID]
 }
 
 // SaveConversations updates cached conversations and persists.
 func (s *LocalStore) SaveConversations(convs []protocol.ConversationDto) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snap.Conversations = append([]protocol.ConversationDto(nil), convs...)
-	s.snap.UpdatedAt = time.Now().UnixMilli()
-	s.dirty = true
-	_ = s.flushLocked()
+	s.snap.Conversations = slices.Clone(convs)
+	s.persistLocked()
 }
 
 // SaveWorkspaceMeta updates cached members, agents, work items, and work threads.
@@ -190,185 +222,217 @@ func (s *LocalStore) SaveWorkspaceMeta(
 	if threads != nil {
 		s.snap.WorkThreads = append([]protocol.WorkThreadDto(nil), threads...)
 	}
+	s.persistLocked()
+}
+
+func (s *LocalStore) persistLocked() {
 	s.snap.UpdatedAt = time.Now().UnixMilli()
 	s.dirty = true
 	_ = s.flushLocked()
 }
 
-// MergeMessages merges incoming server messages into the conversation cache,
-// reconciling any matching optimistic outbox items by ClientMsgID.
+// Both group and direct messages scope the client's idempotency key to a sender
+// within a conversation. The same ID from a peer is not our delivery receipt.
+type deliveryKey struct{ sender, client string }
+
+// StaleRevision protects a newer edit or recall against a delayed response
+// describing the same message, in both the cache and open history windows.
+func StaleRevision(current, incoming *protocol.MessageDto) bool {
+	return incoming.RecalledAt == nil && (current.RecalledAt != nil ||
+		(current.EditedAt != nil && (incoming.EditedAt == nil || *current.EditedAt > *incoming.EditedAt)))
+}
+
 func (s *LocalStore) MergeMessages(convID string, incoming []protocol.MessageDto, replaceWindow bool) []protocol.MessageDto {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.mergeLocked(convID, incoming, replaceWindow)
+}
+
+func (s *LocalStore) mergeLocked(convID string, incoming []protocol.MessageDto, replaceWindow bool) []protocol.MessageDto {
 	if convID == "" {
 		return nil
 	}
-	if s.snap.MessagesByConv == nil {
-		s.snap.MessagesByConv = make(map[string][]protocol.MessageDto)
+	if len(incoming) == 0 {
+		return s.timelineWithOutboxLocked(convID)
 	}
-
-	byID := make(map[string]protocol.MessageDto)
-	ackedClientIDs := make(map[string]struct{})
-	if !replaceWindow {
-		for _, m := range s.snap.MessagesByConv[convID] {
-			byID[m.ID] = m
-		}
+	valid := func(m *protocol.MessageDto) bool {
+		return m.ID != "" && !strings.HasPrefix(m.ID, "local_") && (m.ConversationID == "" || m.ConversationID == convID)
 	}
-	for _, m := range incoming {
-		if m.ID == "" {
-			continue
-		}
-		byID[m.ID] = m
-		if m.ClientMsgID != "" {
-			ackedClientIDs[m.ClientMsgID] = struct{}{}
-		}
-	}
-
-	// Remove acked outbox entries
-	if len(ackedClientIDs) > 0 && len(s.snap.Outbox) > 0 {
-		kept := s.snap.Outbox[:0]
-		for _, item := range s.snap.Outbox {
-			if item.ConvID == convID {
-				if _, ok := ackedClientIDs[item.ClientMsgID]; ok {
-					continue
+	// A REST page owns only its sequence interval, not earlier history or later pushes.
+	var first, last int64
+	if replaceWindow {
+		for i := range incoming {
+			m := &incoming[i]
+			if m.Seq > 0 && valid(m) {
+				if first == 0 || m.Seq < first {
+					first = m.Seq
 				}
+				last = max(last, m.Seq)
 			}
-			kept = append(kept, item)
 		}
-		s.snap.Outbox = kept
 	}
-
-	merged := make([]protocol.MessageDto, 0, len(byID))
-	for _, m := range byID {
-		merged = append(merged, m)
+	old := s.snap.MessagesByConv[convID]
+	list := old[:0]
+	byID := make(map[string]int, len(old)+len(incoming))
+	byClient := make(map[deliveryKey]int, len(old)+len(incoming))
+	put := func(msg protocol.MessageDto) {
+		key := deliveryKey{msg.SenderID, msg.ClientMsgID}
+		idx, ok := byID[msg.ID]
+		if !ok && key.client != "" {
+			idx, ok = byClient[key]
+		}
+		if ok {
+			prev := &list[idx]
+			if prev.Seq > msg.Seq || StaleRevision(prev, &msg) {
+				return
+			}
+			if msg.SenderID == "" {
+				msg.SenderID = prev.SenderID
+			}
+			if msg.ClientMsgID == "" {
+				msg.ClientMsgID = prev.ClientMsgID
+			}
+			delete(byID, prev.ID)
+			delete(byClient, deliveryKey{prev.SenderID, prev.ClientMsgID})
+			*prev = msg
+		} else {
+			idx = len(list)
+			list = append(list, msg)
+		}
+		byID[msg.ID] = idx
+		if msg.ClientMsgID != "" {
+			byClient[deliveryKey{msg.SenderID, msg.ClientMsgID}] = idx
+		}
 	}
-	sortMessagesChronologically(merged)
-	if len(merged) > maxCachedMessagesPerConv {
-		merged = merged[len(merged)-maxCachedMessagesPerConv:]
+	for i := range old {
+		m := &old[i]
+		if first == 0 || m.Seq < first || m.Seq > last || m.EditedAt != nil || m.RecalledAt != nil {
+			put(*m)
+		}
 	}
-	s.snap.MessagesByConv[convID] = merged
-	s.snap.UpdatedAt = time.Now().UnixMilli()
-	s.dirty = true
-	_ = s.flushLocked()
-
+	for i := range incoming {
+		if valid(&incoming[i]) {
+			msg := incoming[i]
+			msg.ConversationID = convID
+			put(msg)
+		}
+	}
+	s.snap.Outbox = slices.DeleteFunc(s.snap.Outbox, func(o OutboxItem) bool {
+		_, delivered := byClient[deliveryKey{o.SenderID, o.ClientMsgID}]
+		return o.ConvID == convID && delivered
+	})
+	slices.SortFunc(list, func(a, b protocol.MessageDto) int {
+		if a.Seq != b.Seq {
+			return cmp.Compare(a.Seq, b.Seq)
+		}
+		if a.CreatedAt != b.CreatedAt {
+			return cmp.Compare(a.CreatedAt, b.CreatedAt)
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	if n := len(list) - maxCachedMessagesPerConv; n > 0 {
+		list = slices.Delete(list, 0, n)
+	}
+	s.snap.MessagesByConv[convID] = list
+	s.persistLocked()
 	return s.timelineWithOutboxLocked(convID)
 }
 
-// GetMessages returns cached server messages + pending/failed optimistic outbox messages for convID.
 func (s *LocalStore) GetMessages(convID string) []protocol.MessageDto {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.timelineWithOutboxLocked(convID)
 }
 
-// EnqueueOutbox records an optimistic outgoing message immediately before network I/O.
+// EnqueueOutbox retries the original delivery in place, never resurrecting an acknowledged send.
 func (s *LocalStore) EnqueueOutbox(item OutboxItem) []protocol.MessageDto {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	replaced := false
-	for i := range s.snap.Outbox {
-		if s.snap.Outbox[i].LocalID == item.LocalID || (item.ClientMsgID != "" && s.snap.Outbox[i].ClientMsgID == item.ClientMsgID) {
-			s.snap.Outbox[i] = item
-			replaced = true
-			break
+	if item.ClientMsgID != "" {
+		for _, m := range s.snap.MessagesByConv[item.ConvID] {
+			if m.SenderID == item.SenderID && m.ClientMsgID == item.ClientMsgID {
+				return s.timelineWithOutboxLocked(item.ConvID)
+			}
 		}
 	}
-	if !replaced {
+	idx := slices.IndexFunc(s.snap.Outbox, func(o OutboxItem) bool {
+		return o.ConvID == item.ConvID && o.SenderID == item.SenderID &&
+			((item.LocalID != "" && o.LocalID == item.LocalID) || (item.ClientMsgID != "" && o.ClientMsgID == item.ClientMsgID))
+	})
+	if idx >= 0 {
+		s.snap.Outbox[idx] = item
+	} else {
 		s.snap.Outbox = append(s.snap.Outbox, item)
 	}
-	s.snap.UpdatedAt = time.Now().UnixMilli()
-	s.dirty = true
-	_ = s.flushLocked()
+	s.persistLocked()
 	return s.timelineWithOutboxLocked(item.ConvID)
 }
 
-// MarkOutboxFailed marks an optimistic message as failed with an error reason.
-func (s *LocalStore) MarkOutboxFailed(localID, errMsg string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.snap.Outbox {
-		if s.snap.Outbox[i].LocalID == localID {
-			s.snap.Outbox[i].Status = OutboxFailed
-			s.snap.Outbox[i].Error = errMsg
-			break
-		}
-	}
-	s.dirty = true
-	_ = s.flushLocked()
+func (s *LocalStore) pendingIndex(convID, localID string) int {
+	return slices.IndexFunc(s.snap.Outbox, func(o OutboxItem) bool {
+		return o.ConvID == convID && o.LocalID == localID && localID != ""
+	})
 }
 
-// AckOutbox replaces a local optimistic entry with the server-confirmed message.
-func (s *LocalStore) AckOutbox(localID string, confirmed protocol.MessageDto) []protocol.MessageDto {
+// MarkOutboxFailed reports false if a push has already acknowledged this attempt.
+func (s *LocalStore) MarkOutboxFailed(convID, localID, reason string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	convID := confirmed.ConversationID
-	kept := s.snap.Outbox[:0]
-	for _, item := range s.snap.Outbox {
-		if item.LocalID == localID || (confirmed.ClientMsgID != "" && item.ClientMsgID == confirmed.ClientMsgID) {
-			if convID == "" {
-				convID = item.ConvID
-			}
+	i := s.pendingIndex(convID, localID)
+	if i < 0 {
+		return false
+	}
+	item := &s.snap.Outbox[i]
+	item.Status, item.Error = OutboxFailed, reason
+	s.persistLocked()
+	return true
+}
+
+// AckOutbox accepts a direct HTTP receipt. Only a unique matching send can
+// supply missing routing or author fields; a push never gets this inference.
+func (s *LocalStore) AckOutbox(localID string, msg protocol.MessageDto) []protocol.MessageDto {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var match *OutboxItem
+	for i := range s.snap.Outbox {
+		o := &s.snap.Outbox[i]
+		if (msg.ConversationID != "" && o.ConvID != msg.ConversationID) || (msg.SenderID != "" && o.SenderID != msg.SenderID) {
 			continue
 		}
-		kept = append(kept, item)
+		if localID != "" && o.LocalID != localID || msg.ClientMsgID != "" && o.ClientMsgID != msg.ClientMsgID || localID == "" && msg.ClientMsgID == "" {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = o
 	}
-	s.snap.Outbox = kept
-	if convID != "" && confirmed.ID != "" {
-		list := s.snap.MessagesByConv[convID]
-		replaced := false
-		for i := range list {
-			if list[i].ID == confirmed.ID {
-				list[i] = confirmed
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			list = append(list, confirmed)
-		}
-		sortMessagesChronologically(list)
-		if len(list) > maxCachedMessagesPerConv {
-			list = list[len(list)-maxCachedMessagesPerConv:]
-		}
-		s.snap.MessagesByConv[convID] = list
+	if match != nil {
+		msg.ConversationID, msg.SenderID, msg.ClientMsgID = match.ConvID, match.SenderID, match.ClientMsgID
 	}
-	s.dirty = true
-	_ = s.flushLocked()
+	return s.mergeLocked(msg.ConversationID, []protocol.MessageDto{msg}, false)
+}
+
+// DiscardOutbox can only remove a failed send from the requested conversation.
+func (s *LocalStore) DiscardOutbox(convID, localID string) []protocol.MessageDto {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i := s.pendingIndex(convID, localID); i >= 0 && s.snap.Outbox[i].Status == OutboxFailed {
+		s.snap.Outbox = slices.Delete(s.snap.Outbox, i, i+1)
+		s.persistLocked()
+	}
 	return s.timelineWithOutboxLocked(convID)
 }
 
-// DiscardOutbox removes a failed optimistic message from the local outbox.
-func (s *LocalStore) DiscardOutbox(localID string) (string, []protocol.MessageDto) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var convID string
-	kept := s.snap.Outbox[:0]
-	for _, item := range s.snap.Outbox {
-		if item.LocalID == localID {
-			convID = item.ConvID
-			continue
-		}
-		kept = append(kept, item)
-	}
-	s.snap.Outbox = kept
-	s.dirty = true
-	_ = s.flushLocked()
-	return convID, s.timelineWithOutboxLocked(convID)
-}
-
-// FindOutbox looks up an outbox entry by LocalID.
-func (s *LocalStore) FindOutbox(localID string) (OutboxItem, bool) {
+func (s *LocalStore) FindOutbox(convID, localID string) (OutboxItem, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, item := range s.snap.Outbox {
-		if item.LocalID == localID {
-			return item, true
-		}
+	if i := s.pendingIndex(convID, localID); i >= 0 {
+		return s.snap.Outbox[i], true
 	}
 	return OutboxItem{}, false
 }
 
-// OutboxMapForConv returns a map[localID]OutboxItem for quick inline status rendering.
 func (s *LocalStore) OutboxMapForConv(convID string) map[string]OutboxItem {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -382,32 +446,16 @@ func (s *LocalStore) OutboxMapForConv(convID string) map[string]OutboxItem {
 }
 
 func (s *LocalStore) timelineWithOutboxLocked(convID string) []protocol.MessageDto {
-	if convID == "" {
-		return nil
-	}
 	base := s.snap.MessagesByConv[convID]
-	out := make([]protocol.MessageDto, 0, len(base)+4)
-	out = append(out, base...)
+	out := slices.Clone(base)
+	// Pending sends have no server sequence. Keep insertion order even if the
+	// device clock runs behind the server or moves backwards between sends.
 	for _, item := range s.snap.Outbox {
 		if item.ConvID == convID {
 			out = append(out, item.ToOptimisticMessage())
 		}
 	}
-	sortMessagesChronologically(out)
 	return out
-}
-
-func sortMessagesChronologically(msgs []protocol.MessageDto) {
-	sort.SliceStable(msgs, func(i, j int) bool {
-		a, b := msgs[i], msgs[j]
-		if a.Seq > 0 && b.Seq > 0 && a.Seq != b.Seq {
-			return a.Seq < b.Seq
-		}
-		if a.CreatedAt != b.CreatedAt {
-			return a.CreatedAt < b.CreatedAt
-		}
-		return a.ID < b.ID
-	})
 }
 
 func (s *LocalStore) cloneSnapshotLocked() ScopeSnapshot {
@@ -422,6 +470,12 @@ func (s *LocalStore) cloneSnapshotLocked() ScopeSnapshot {
 		WorkItems:      append([]protocol.WorkItemDto(nil), s.snap.WorkItems...),
 		WorkThreads:    append([]protocol.WorkThreadDto(nil), s.snap.WorkThreads...),
 	}
+	if len(s.snap.Drafts) > 0 {
+		cp.Drafts = make(map[string]string, len(s.snap.Drafts))
+		for id, draft := range s.snap.Drafts {
+			cp.Drafts[id] = draft
+		}
+	}
 	for k, v := range s.snap.MessagesByConv {
 		cp.MessagesByConv[k] = append([]protocol.MessageDto(nil), v...)
 	}
@@ -432,22 +486,11 @@ func (s *LocalStore) flushLocked() error {
 	if s.scopeKey == "" {
 		return nil
 	}
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return err
-	}
 	raw, err := json.Marshal(s.snap)
 	if err != nil {
 		return err
 	}
-	target := filepath.Join(s.dir, scopeFilename(s.scopeKey))
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	s.dirty = false
-	return nil
+	err = atomicfile.Write(filepath.Join(s.dir, scopeFilename(s.scopeKey)), raw)
+	s.dirty = err != nil
+	return err
 }

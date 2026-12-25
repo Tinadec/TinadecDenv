@@ -8,6 +8,7 @@ import (
 	tinadecui "github.com/Tinadec/TinadecUI/mygo"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
 )
@@ -16,6 +17,26 @@ import (
 // wrapped in our custom frameless in-window titlebar & monochrome window controls.
 func (m *AppModel) Render() {
 	c := ui.Current()
+	viewport := c.Size()
+	var width, height float32
+	ui.Effect(func() {
+		size := viewport.Get()
+		if width == size.Width && height == size.Height {
+			return
+		}
+		width, height = size.Width, size.Height
+		// TrackScroll keeps an absolute offset. Reflow changes row heights,
+		// so retain the tail only for a reader who was already following it.
+		follow := m.ActiveConvID != "" && m.readable(m.ActiveConvID)
+		narrow := width < 760
+		if m.narrow != narrow {
+			m.narrow = narrow
+			m.syncLayout()
+		}
+		if follow {
+			m.scrollToEnd()
+		}
+	})
 	// Global Slack/Feishu/Discord keyboard shortcuts (mounted once at root).
 	openQuickSwitch := func() {
 		if !m.Authenticated {
@@ -28,6 +49,8 @@ func (m *AppModel) Render() {
 		if !m.Authenticated {
 			return
 		}
+		m.ShellState.SelectSection("messages")
+		m.StageMode, m.MobileTab, m.MobileInChat = "chat", "messages", m.MobileMode
 		m.SearchOpen = !m.SearchOpen
 		m.bumpLocked()
 	}
@@ -35,6 +58,25 @@ func (m *AppModel) Render() {
 	ui.Shortcut(ui.Ctrl, ui.KeyK, openQuickSwitch)
 	ui.Shortcut(ui.Cmd, ui.KeyF, toggleSearch)
 	ui.Shortcut(ui.Ctrl, ui.KeyF, toggleSearch)
+	for i, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5} {
+		section := []string{"messages", "inbox", "board", "contacts", "channels"}[i]
+		selectSection := func() {
+			if !m.Authenticated {
+				return
+			}
+			if m.MobileMode {
+				tab := section
+				if tab == "channels" {
+					tab = "me"
+				}
+				m.SelectMobileTab(tab)
+			} else {
+				m.selectSection(section)
+			}
+		}
+		ui.Shortcut(ui.Ctrl, key, selectSection)
+		ui.Shortcut(ui.Cmd, key, selectSection)
+	}
 
 	// Key ONLY on ShellKeySig (Authenticated | MobileMode | ThemeMode) so tinadecui.Shell,
 	// NavRail Match capsules, SpringPanel sidebar/inspector slides, and Composer focus NEVER tear down!
@@ -50,7 +92,9 @@ func (m *AppModel) Render() {
 		).Children(func() {
 			// Custom frameless in-window TitleBar on desktop (never OS native chrome)
 			if runtime.GOOS != "ios" && runtime.GOOS != "android" {
-				m.renderCustomWindowTitleBar(c, tokens)
+				ui.DynamicOn(func() bool { return viewport.Get().Width < 840 }, func(compact bool) {
+					m.renderCustomWindowTitleBar(c, tokens, compact)
+				})
 			}
 
 			ui.Column().Style(
@@ -65,7 +109,7 @@ func (m *AppModel) Render() {
 					return
 				}
 				if m.MobileMode {
-					ui.DynamicOn(m.Rev.Get, func(int) {
+					ui.DynamicOn(m.StageKeySig.Get, func(string) {
 						m.renderMobileShell(c, tokens)
 					})
 					return
@@ -122,7 +166,7 @@ func renderBrandMark(c *ui.Context, t tinadecui.Tokens, height float32, showBadg
 
 // renderCustomWindowTitleBar renders an immersive in-window monochrome titlebar
 // with native drag region + brand identity + custom Minimize / Maximize / Close controls.
-func (m *AppModel) renderCustomWindowTitleBar(c *ui.Context, t tinadecui.Tokens) {
+func (m *AppModel) renderCustomWindowTitleBar(c *ui.Context, t tinadecui.Tokens, compact bool) {
 	bar := ui.Row().Style(
 		style.Width(style.Fill),
 		style.Height(40),
@@ -140,8 +184,8 @@ func (m *AppModel) renderCustomWindowTitleBar(c *ui.Context, t tinadecui.Tokens)
 			style.Gap(tinadecui.Space(2)),
 			style.Height(style.Fill),
 		).DragWindow().Children(func() {
-			renderBrandMark(c, t, 17, true)
-			if m.Authenticated {
+			renderBrandMark(c, t, 17, !compact)
+			if m.Authenticated && !compact {
 				ui.Box().Style(
 					style.Padding(2, 8),
 					style.Radius(tinadecui.RadiusPill),
@@ -149,7 +193,11 @@ func (m *AppModel) renderCustomWindowTitleBar(c *ui.Context, t tinadecui.Tokens)
 					style.BorderWidth(1),
 					style.BorderColor(t.BorderCard),
 				).Children(func() {
-					ui.Text(m.ActiveChannelName()).Style(
+					ui.Text(func() string {
+						m.SidebarRev.Get()
+						return m.ActiveChannelName()
+					}).Style(
+						style.MaxWidth(110),
 						style.FontSize(11),
 						style.FontWeight(style.Medium),
 						style.TextColor(t.TextSecondary),
@@ -161,7 +209,13 @@ func (m *AppModel) renderCustomWindowTitleBar(c *ui.Context, t tinadecui.Tokens)
 
 		// Flexible drag area + centered Slack/Feishu Quick Switcher floating pill (Ctrl+K)
 		ui.Box().Style(style.Grow(1), style.Height(style.Fill)).DragWindow()
-		if m.Authenticated {
+		openSwitch := func() {
+			m.QuickSwitcherQuery.Set("")
+			m.QuickSwitcherOpen.Set(true)
+		}
+		if m.Authenticated && compact {
+			m.renderTitleBarBtn(c, t, tinadecui.IconSearch, "搜索或跳转", false, openSwitch)
+		} else if m.Authenticated {
 			ui.Row().
 				Style(
 					style.Width(284),
@@ -179,10 +233,7 @@ func (m *AppModel) renderCustomWindowTitleBar(c *ui.Context, t tinadecui.Tokens)
 				).
 				Role(ui.RoleButton).
 				Focusable().
-				OnClick(func() {
-					m.QuickSwitcherQuery.Set("")
-					m.QuickSwitcherOpen.Set(true)
-				}).
+				OnClick(openSwitch).
 				Children(func() {
 					ui.Icon(tinadecui.IconSearch).Style(style.Width(12), style.Height(12), style.TextColor(t.TextMuted))
 					ui.Text("搜索或跳转…").Style(style.FontSize(11.5), style.TextColor(t.TextMuted), style.Grow(1))
@@ -197,7 +248,9 @@ func (m *AppModel) renderCustomWindowTitleBar(c *ui.Context, t tinadecui.Tokens)
 			themeIcon = tinadecui.IconSun
 		}
 		m.renderTitleBarBtn(c, t, themeIcon, "切换浅色/深色主题", false, m.ToggleTheme)
-		m.renderTitleBarBtn(c, t, iconPhone, "切换手机/桌面布局预览", false, m.ToggleMobilePreview)
+		if !compact {
+			m.renderTitleBarBtn(c, t, iconPhone, "切换手机/桌面布局预览", false, m.ToggleMobilePreview)
+		}
 
 		// Custom in-window window controls (Minimize / Maximize-Restore / Close)
 		if m.windowControls != nil {
@@ -212,17 +265,21 @@ func (m *AppModel) renderCustomWindowTitleBar(c *ui.Context, t tinadecui.Tokens)
 					m.windowControls.Minimize()
 				}
 			})
-			maxIcon := iconWinMaximize
-			maxTip := "最大化"
-			if m.windowControls.IsMaximized != nil && m.windowControls.IsMaximized() {
-				maxIcon = iconWinRestore
-				maxTip = "还原窗口"
-			}
-			m.renderTitleBarBtn(c, t, maxIcon, maxTip, false, func() {
-				if m.windowControls.ToggleMax != nil {
-					m.windowControls.ToggleMax()
-					m.bumpLocked()
+			ui.DynamicOn(func() bool {
+				m.Rev.Get()
+				c.Size().Get()
+				return m.windowControls.IsMaximized != nil && m.windowControls.IsMaximized()
+			}, func(maximized bool) {
+				icon, tip := iconWinMaximize, "最大化"
+				if maximized {
+					icon, tip = iconWinRestore, "还原窗口"
 				}
+				m.renderTitleBarBtn(c, t, icon, tip, false, func() {
+					if m.windowControls.ToggleMax != nil {
+						m.windowControls.ToggleMax()
+						m.bumpLocked()
+					}
+				})
 			})
 			m.renderTitleBarBtn(c, t, iconWinClose, "关闭", true, func() {
 				if m.windowControls.Close != nil {
@@ -378,7 +435,7 @@ func (m *AppModel) renderOfficialLanding(c *ui.Context, t tinadecui.Tokens) {
 							Icon:    GitHubMarkSVG,
 							OnClick: func() { m.StartOfficialGitHubLogin(c) },
 						})
-						ui.Text("官方统一认证通道：" + m.officialURL + " · 自部署实例请在登录后由官方通道一键接入").Style(
+						ui.Text("官方统一认证通道："+m.officialURL+" · 自部署实例请在登录后由官方通道一键接入").Style(
 							style.FontSize(11.5),
 							style.TextColor(t.TextMuted),
 							style.TextAlign(style.Center),
@@ -389,18 +446,18 @@ func (m *AppModel) renderOfficialLanding(c *ui.Context, t tinadecui.Tokens) {
 						tinadecui.Badge(c, m.StatusMessage, tinadecui.ToneSuccess)
 					}
 					if typingLabel := m.ActiveTypingLabel(); typingLabel != "" {
-					ui.Row().Style(
-						style.Width(style.Fill),
-						style.Padding(tinadecui.Space(1), tinadecui.Space(3), 0),
-						style.Align(style.Center),
-					).Children(func() {
-						ui.Text(typingLabel).Style(
-							style.FontSize(11.5),
-							style.TextColor(t.TextMuted),
-						)
-					})
-				}
-				if m.ErrorMessage != "" {
+						ui.Row().Style(
+							style.Width(style.Fill),
+							style.Padding(tinadecui.Space(1), tinadecui.Space(3), 0),
+							style.Align(style.Center),
+						).Children(func() {
+							ui.Text(typingLabel).Style(
+								style.FontSize(11.5),
+								style.TextColor(t.TextMuted),
+							)
+						})
+					}
+					if m.ErrorMessage != "" {
 						tinadecui.Badge(c, m.ErrorMessage, tinadecui.ToneDanger)
 					}
 				})
@@ -472,22 +529,22 @@ func (m *AppModel) renderDesktopShell(c *ui.Context, t tinadecui.Tokens) {
 	// - Reactive SpringPanel (300ms GPU spring) for Sidebar collapse/expand & Inspector slide-in/out
 	// - Built-in invisible edge ResizeHandles for silky 0ms island resizing
 	tinadecui.Shell(c, tinadecui.ShellProps{
-		Gap:                 tinadecui.Space(2),
-		Padding:             tinadecui.Space(2),
-		SidebarCollapsedFn:  m.SidebarCollapsedSig.Get,
-		SidebarWidthFn:      m.SidebarWidth.Get,
-		SidebarMinWidth:     212,
-		SidebarMaxWidth:     360,
-		SidebarDefaultWidth: 252,
-		OnSidebarResize:     func(w float32) { m.SidebarWidth.Set(w) },
-		OnSidebarReset:      func() { m.SidebarWidth.Set(252) },
-		InspectorOpenFn:     m.InspectorOpenSig.Get,
-		InspectorWidthFn:    m.InspectorWidth.Get,
-		InspectorMinWidth:   268,
-		InspectorMaxWidth:   420,
+		Gap:                   tinadecui.Space(2),
+		Padding:               tinadecui.Space(2),
+		SidebarCollapsedFn:    m.SidebarCollapsedSig.Get,
+		SidebarWidthFn:        m.SidebarWidth.Get,
+		SidebarMinWidth:       212,
+		SidebarMaxWidth:       360,
+		SidebarDefaultWidth:   252,
+		OnSidebarResize:       func(w float32) { m.SidebarWidth.Set(w) },
+		OnSidebarReset:        func() { m.SidebarWidth.Set(252) },
+		InspectorOpenFn:       m.InspectorOpenSig.Get,
+		InspectorWidthFn:      m.InspectorWidth.Get,
+		InspectorMinWidth:     268,
+		InspectorMaxWidth:     420,
 		InspectorDefaultWidth: 312,
-		OnInspectorResize:   func(w float32) { m.InspectorWidth.Set(w) },
-		OnInspectorReset:    func() { m.InspectorWidth.Set(312) },
+		OnInspectorResize:     func(w float32) { m.InspectorWidth.Set(w) },
+		OnInspectorReset:      func() { m.InspectorWidth.Set(312) },
 		Rail: func() {
 			// Floating Island NavRail with Match-morphed sliding selection capsule (ActiveIDFn!)
 			tinadecui.NavRail(c, tinadecui.NavRailProps{
@@ -501,15 +558,7 @@ func (m *AppModel) renderDesktopShell(c *ui.Context, t tinadecui.Tokens) {
 					{ID: "contacts", Label: "通讯录与伙伴", Icon: iconContacts, Shortcut: "Ctrl+4"},
 					{ID: "channels", Label: "官方频道与自部署", Icon: tinadecui.IconCloud, Shortcut: "Ctrl+5"},
 				},
-				OnSelect: func(id string) {
-					m.ShellState.SelectSection(id)
-					if id == "board" {
-						m.RefreshBoardAsync()
-					} else if id == "inbox" {
-						m.RefreshInboxAsync()
-					}
-					m.bumpLocked()
-				},
+				OnSelect: m.selectSection,
 				Bottom: func() {
 					// Real Channel Icons inside the floating Rail island with spring hover + right-click menu
 					ui.DynamicOn(m.SidebarRev.Get, func(int) {
@@ -569,6 +618,9 @@ func (m *AppModel) renderDesktopShell(c *ui.Context, t tinadecui.Tokens) {
 										})
 									})
 								btn.Children(func() {
+									if !isActive && ch.ServerURL != m.activeClient.BaseURL() {
+										avURL = core.ResolveMediaURL(avURL, ch.ServerURL)
+									}
 									m.renderRealAvatar(c, t, avURL, ch.Name, 32, false)
 								})
 							}
@@ -648,7 +700,9 @@ func (m *AppModel) renderDesktopSidebar(c *ui.Context, t tinadecui.Tokens) {
 
 			// Scrollable Conversation List (tactile floating pills with SpringMicro hover/press)
 			ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
-				ui.DynamicOn(m.SidebarRev.Get, func(int) {
+				ui.Dynamic(func() {
+					m.SidebarRev.Get()
+					m.SearchInput.Get()
 					convs := m.FilteredConversations()
 					ui.Column().Style(
 						style.Width(style.Fill),
@@ -673,7 +727,7 @@ func (m *AppModel) renderDesktopSidebar(c *ui.Context, t tinadecui.Tokens) {
 							unread := ConversationUnreadCount(conv)
 							isCircle := conv.Kind == protocol.ConversationKindMemberDM
 							row := ui.Row().
-								Key("conv-" + conv.ID).
+								Key("conv-"+conv.ID).
 								Style(
 									style.Width(style.Fill),
 									style.Padding(8, 10),
@@ -740,6 +794,20 @@ func (m *AppModel) renderDesktopSidebar(c *ui.Context, t tinadecui.Tokens) {
 	}).Style(style.Width(style.Fill), style.Height(style.Fill))
 }
 
+func (m *AppModel) selectSection(section string) {
+	m.ShellState.SelectSection(section)
+	switch section {
+	case "board":
+		m.RefreshBoardAsync()
+	case "inbox":
+		m.RefreshInboxAsync()
+	case "messages":
+		m.StageMode = "chat"
+		m.RefreshActiveMessagesAsync()
+	}
+	m.bumpLocked()
+}
+
 func (m *AppModel) renderMobileShell(c *ui.Context, t tinadecui.Tokens) {
 	ui.Column().Style(
 		style.Width(style.Fill),
@@ -752,22 +820,34 @@ func (m *AppModel) renderMobileShell(c *ui.Context, t tinadecui.Tokens) {
 			style.MinHeight(0),
 		).Children(func() {
 			if m.MobileInChat {
-				m.renderMainStage(c, t, true)
+				if m.ActiveThreadRoot != nil {
+					ui.DynamicOn(m.InspectorRev.Get, func(int) {
+						if m.ActiveThreadRoot == nil {
+							return
+						}
+						tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{Title: "话题回复", Leading: func() { tinadecui.IconButton(c, tinadecui.IconArrowLeft, "返回对话", m.CloseThread) }})
+						ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() { m.renderThread(c, t) })
+					})
+				} else {
+					m.renderMainStage(c, t, true)
+				}
 			} else {
 				switch m.MobileTab {
 				case "board":
 					m.renderBoardView(c, t, true)
+				case "inbox":
+					m.renderInboxView(c, t, true)
 				case "contacts":
-					m.renderContactsView(c, t, true)
+					ui.DynamicOn(m.Rev.Get, func(int) { m.renderContactsView(c, t, true) })
 				case "me":
-					m.renderChannelsAndAccountView(c, t, true)
+					ui.DynamicOn(m.Rev.Get, func(int) { m.renderChannelsAndAccountView(c, t, true) })
 				default:
 					m.renderMobileConversationList(c, t)
 				}
 			}
 		})
 
-		// Native-feel 4-Tab Bottom Navigation Bar (hidden during full-screen chat)
+		// Hide navigation during full-screen chat.
 		if !m.MobileInChat {
 			m.renderMobileBottomTabBar(c, t)
 		}
@@ -801,70 +881,74 @@ func (m *AppModel) renderMobileConversationList(c *ui.Context, t tinadecui.Token
 			style.Padding(tinadecui.Space(2), tinadecui.Space(3)),
 			style.Gap(tinadecui.Space(2)),
 		).Children(func() {
-			convs := m.FilteredConversations()
-			if len(convs) == 0 {
-				tinadecui.EmptyState(c, tinadecui.EmptyStateProps{
-					Icon:        tinadecui.IconMessage,
-					Title:       "暂无会话",
-					Description: "前往「通讯录」向成员或 AI 伙伴发起对话，或在「我」页切换官方云 / 接入自部署频道。",
-					ActionLabel: "刷新会话",
-					OnAction:    m.RefreshWorkspaceAsync,
-				})
-				return
-			}
-			for _, conv := range convs {
-				conv := conv
-				isCircle := conv.Kind == protocol.ConversationKindMemberDM
-				tinadecui.IslandWith(c, tinadecui.IslandOptions{
-					Radius:     tinadecui.RadiusIsland,
-					Background: t.Panel,
-				}, func() {
-					ui.Row().
+			ui.Dynamic(func() {
+				m.SidebarRev.Get()
+				m.SearchInput.Get()
+				convs := m.FilteredConversations()
+				if len(convs) == 0 {
+					tinadecui.EmptyState(c, tinadecui.EmptyStateProps{
+						Icon:        tinadecui.IconMessage,
+						Title:       "暂无会话",
+						Description: "前往「通讯录」向成员或 AI 伙伴发起对话，或在「我」页切换官方云 / 接入自部署频道。",
+						ActionLabel: "刷新会话",
+						OnAction:    m.RefreshWorkspaceAsync,
+					})
+					return
+				}
+				for _, conv := range convs {
+					conv := conv
+					isCircle := conv.Kind == protocol.ConversationKindMemberDM
+					tinadecui.IslandWith(c, tinadecui.IslandOptions{
+						Radius:     tinadecui.RadiusIsland,
+						Background: t.Panel,
+					}, func() {
+						ui.Row().
+							Style(
+								style.Width(style.Fill),
+								style.MinHeight(58),
+								style.Padding(tinadecui.Space(2)+2, tinadecui.Space(3)),
+								style.Gap(tinadecui.Space(3)),
+								style.Align(style.Center),
+							).
+							Children(func() {
+								m.renderRealAvatar(c, t, m.ConversationAvatarURL(conv), conv.Title, 38, isCircle)
+								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+									ui.Text(conv.Title).Style(
+										style.FontSize(t.Type.Body+1),
+										style.FontWeight(style.Semibold),
+										style.TextColor(t.TextPrimary),
+										style.MaxLines(1),
+									)
+									preview := ""
+									if conv.LastPreviewText != nil {
+										preview = strings.TrimSpace(*conv.LastPreviewText)
+									}
+									if preview == "" {
+										preview = "点击进入实时会话与 Agent 看板"
+									}
+									ui.Text(preview).Style(
+										style.FontSize(t.Type.Meta),
+										style.TextColor(t.TextMuted),
+										style.MaxLines(1),
+									)
+								})
+								if unread := ConversationUnreadCount(conv); unread > 0 {
+									tinadecui.CountBadge(c, unread)
+								}
+							})
+					}).
 						Style(
 							style.Width(style.Fill),
-							style.MinHeight(58),
-							style.Padding(tinadecui.Space(2)+2, tinadecui.Space(3)),
-							style.Gap(tinadecui.Space(3)),
-							style.Align(style.Center),
+							style.Cursor(style.CursorPointer),
+							style.Hover(style.Y(-1)),
+							style.Pressed(style.Scale(0.985)),
+							ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
 						).
-						Children(func() {
-							m.renderRealAvatar(c, t, m.ConversationAvatarURL(conv), conv.Title, 38, isCircle)
-							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
-								ui.Text(conv.Title).Style(
-									style.FontSize(t.Type.Body+1),
-									style.FontWeight(style.Semibold),
-									style.TextColor(t.TextPrimary),
-									style.MaxLines(1),
-								)
-								preview := ""
-								if conv.LastPreviewText != nil {
-									preview = strings.TrimSpace(*conv.LastPreviewText)
-								}
-								if preview == "" {
-									preview = "点击进入实时会话与 Agent 看板"
-								}
-								ui.Text(preview).Style(
-									style.FontSize(t.Type.Meta),
-									style.TextColor(t.TextMuted),
-									style.MaxLines(1),
-								)
-							})
-							if unread := ConversationUnreadCount(conv); unread > 0 {
-								tinadecui.CountBadge(c, unread)
-							}
-						})
-				}).
-					Style(
-						style.Width(style.Fill),
-						style.Cursor(style.CursorPointer),
-						style.Hover(style.Y(-1)),
-						style.Pressed(style.Scale(0.985)),
-						ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
-					).
-					Role(ui.RoleButton).
-					Focusable().
-					OnClick(func() { m.SelectConversation(conv.ID) })
-			}
+						Role(ui.RoleButton).
+						Focusable().
+						OnClick(func() { m.SelectConversation(conv.ID) })
+				}
+			})
 		})
 	})
 }
@@ -877,6 +961,7 @@ func (m *AppModel) renderMobileBottomTabBar(c *ui.Context, t tinadecui.Tokens) {
 	}
 	tabs := []tabDef{
 		{id: "messages", label: "消息", icon: tinadecui.IconMessage},
+		{id: "inbox", label: "收件箱", icon: tinadecui.IconSparkles},
 		{id: "board", label: "看板", icon: iconKanban},
 		{id: "contacts", label: "通讯录", icon: iconContacts},
 		{id: "me", label: "我", icon: tinadecui.IconUser},
@@ -930,7 +1015,15 @@ func (m *AppModel) renderMobileBottomTabBar(c *ui.Context, t tinadecui.Tokens) {
 						OnClick(func() { m.SelectMobileTab(tb.id) }).
 						Children(func() {
 							ui.Icon(tb.icon).Style(style.Width(20), style.Height(20), style.TextColor(fg))
-							ui.Text(tb.label).Style(
+							ui.Text(func() string {
+								if tb.id == "inbox" {
+									m.SidebarRev.Get()
+									if m.InboxUnreadCount > 0 {
+										return fmt.Sprintf("%s %d", tb.label, m.InboxUnreadCount)
+									}
+								}
+								return tb.label
+							}).Style(
 								style.FontSize(11),
 								style.FontWeight(weight),
 								style.TextColor(fg),
@@ -952,67 +1045,75 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 			m.renderBoardView(c, t, false)
 			return
 		case "contacts":
-			m.renderContactsView(c, t, false)
+			ui.DynamicOn(m.Rev.Get, func(int) { m.renderContactsView(c, t, false) })
 			return
 		case "channels":
-			m.renderChannelsAndAccountView(c, t, false)
+			ui.DynamicOn(m.Rev.Get, func(int) { m.renderChannelsAndAccountView(c, t, false) })
 			return
 		}
 	}
 
 	conv := m.ActiveConversation()
-	title := m.ActiveChannelName()
-	if conv != nil {
-		title = conv.Title
-	}
-	sub := m.ActiveChannelBadge()
-	if m.WSConnected {
-		sub = sub + " · 实时已连接"
-	}
-
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-		tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
-			Title:             title,
-			Subtitle:          sub,
-			ShowSidebarToggle: !isMobile,
-			SidebarCollapsed:  m.ShellState.SidebarCollapsed,
-			OnToggleSidebar: func() {
-				m.ShellState.ToggleSidebar()
-				m.bumpLocked()
-			},
-			Leading: func() {
-				if isMobile {
-					tinadecui.IconButton(c, tinadecui.IconArrowLeft, "返回会话列表", func() {
-						m.MobileInChat = false
-						m.bumpLocked()
-					})
-				}
-			},
-			Trailing: func() {
-				tinadecui.IconButton(c, tinadecui.IconSearch, "全文搜索消息", func() {
-					m.SearchOpen = !m.SearchOpen
+		type heading struct {
+			title, subtitle string
+			collapsed       bool
+		}
+		ui.DynamicOn(func() heading {
+			m.SidebarRev.Get()
+			h := heading{m.ActiveChannelName(), m.ActiveChannelBadge(), m.ShellState.SidebarCollapsed}
+			if current := m.ActiveConversation(); current != nil {
+				h.title = current.Title
+			}
+			if m.WSConnected {
+				h.subtitle += " · 实时已连接"
+			}
+			return h
+		}, func(h heading) {
+			tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
+				Title:             h.title,
+				Subtitle:          h.subtitle,
+				ShowSidebarToggle: !isMobile,
+				SidebarCollapsed:  h.collapsed,
+				OnToggleSidebar: func() {
+					m.ShellState.ToggleSidebar()
 					m.bumpLocked()
-				})
-				activeIdx := 0
-				if m.StageMode == "board" {
-					activeIdx = 1
-				}
-				tinadecui.SegmentedTabsControlled(c, activeIdx, []string{"对话", "看板"}, func(idx int) {
-					if idx == 1 {
-						m.StageMode = "board"
-						m.RefreshBoardAsync()
-					} else {
-						m.StageMode = "chat"
+				},
+				Leading: func() {
+					if isMobile {
+						tinadecui.IconButton(c, tinadecui.IconArrowLeft, "返回会话列表", func() {
+							m.MobileInChat = false
+							m.bumpLocked()
+						})
 					}
-					m.bumpLocked()
-				})
-				if !isMobile {
-					tinadecui.IconButton(c, tinadecui.IconPanelRight, "切换右侧检查器", func() {
-						m.ShellState.ToggleInspector()
+				},
+				Trailing: func() {
+					tinadecui.IconButton(c, tinadecui.IconSearch, "全文搜索消息", func() {
+						m.StageMode = "chat"
+						m.SearchOpen = !m.SearchOpen
 						m.bumpLocked()
 					})
-				}
-			},
+					activeIdx := 0
+					if m.StageMode == "board" {
+						activeIdx = 1
+					}
+					tinadecui.SegmentedTabsControlled(c, activeIdx, []string{"对话", "看板"}, func(idx int) {
+						if idx == 1 {
+							m.StageMode = "board"
+							m.RefreshBoardAsync()
+						} else {
+							m.StageMode = "chat"
+						}
+						m.bumpLocked()
+					})
+					if !isMobile {
+						tinadecui.IconButton(c, tinadecui.IconPanelRight, "切换右侧检查器", func() {
+							m.ShellState.ToggleInspector()
+							m.bumpLocked()
+						})
+					}
+				},
+			})
 		})
 
 		if m.StageMode == "board" {
@@ -1097,44 +1198,42 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 						})
 						if len(m.SearchResults) > 0 {
 							ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(1))).Children(func() {
-								maxShow := len(m.SearchResults)
-								if maxShow > 5 {
-									maxShow = 5
-								}
-								for _, hit := range m.SearchResults[:maxShow] {
-									hit := hit
-									ui.Row().
-										Style(
-											style.Width(style.Fill),
-											style.Padding(tinadecui.Space(1)+2, tinadecui.Space(2)),
-											style.Gap(tinadecui.Space(2)),
-											style.Align(style.Center),
-											style.Radius(tinadecui.RadiusControl),
-											style.Background(t.Canvas),
-											style.Cursor(style.CursorPointer),
-											style.Hover(style.Background(t.Hover)),
-											ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
-										).
-										Role(ui.RoleButton).
-										Focusable().
-										OnClick(func() {
-											m.SearchOpen = false
-											m.SelectConversation(hit.ConversationID)
-										}).
-										Children(func() {
-											ui.Text(m.AuthorDisplayName(hit.SenderID)+":").Style(
-												style.FontSize(11.5),
-												style.FontWeight(style.Semibold),
-												style.TextColor(t.TextPrimary),
-											)
-											ui.Text(hit.BodyText).Style(
-												style.FontSize(11.5),
-												style.TextColor(t.TextSecondary),
-												style.MaxLines(1),
-												style.Grow(1),
-											)
-										})
-								}
+								ui.ScrollView().Style(style.MaxHeight(160), style.Width(style.Fill)).Children(func() {
+									for _, hit := range m.SearchResults {
+										hit := hit
+										ui.Row().
+											Style(
+												style.Width(style.Fill),
+												style.Padding(tinadecui.Space(1)+2, tinadecui.Space(2)),
+												style.Gap(tinadecui.Space(2)),
+												style.Align(style.Center),
+												style.Radius(tinadecui.RadiusControl),
+												style.Background(t.Canvas),
+												style.Cursor(style.CursorPointer),
+												style.Hover(style.Background(t.Hover)),
+												ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
+											).
+											Role(ui.RoleButton).
+											Focusable().
+											OnClick(func() {
+												m.SearchOpen = false
+												m.locateMessage(hit.ConversationID, hit.ID, hit.Seq)
+											}).
+											Children(func() {
+												ui.Text(m.AuthorDisplayName(hit.SenderID)+":").Style(
+													style.FontSize(11.5),
+													style.FontWeight(style.Semibold),
+													style.TextColor(t.TextPrimary),
+												)
+												ui.Text(hit.BodyText).Style(
+													style.FontSize(11.5),
+													style.TextColor(t.TextSecondary),
+													style.MaxLines(1),
+													style.Grow(1),
+												)
+											})
+									}
+								})
 							})
 						}
 					}).Style(style.Width(style.Fill))
@@ -1198,198 +1297,6 @@ func (m *AppModel) renderMiniMsgAction(c *ui.Context, t tinadecui.Tokens, label 
 				style.TextColor(t.TextSecondary),
 			)
 		})
-}
-
-func (m *AppModel) renderBoardView(c *ui.Context, t tinadecui.Tokens, isMobile bool) {
-	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-		tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
-			Title:    "频道 Agent 任务看板",
-			Subtitle: fmt.Sprintf("%s · 共 %d 项任务", m.ActiveChannelName(), len(m.WorkItems)),
-			Trailing: func() {
-				tinadecui.IconButton(c, tinadecui.IconRefresh, "刷新看板", m.RefreshBoardAsync)
-			},
-		})
-		m.renderBoardBody(c, t, isMobile)
-	})
-}
-
-func (m *AppModel) renderBoardBody(c *ui.Context, t tinadecui.Tokens, isMobile bool) {
-	ui.Row().Style(
-		style.Width(style.Fill),
-		style.Padding(tinadecui.Space(2), tinadecui.Space(4)),
-		style.Gap(tinadecui.Space(2)),
-		style.Align(style.Center),
-		style.Shrink(0),
-	).Children(func() {
-		ui.TextInput(m.QuickTaskInput).
-			Placeholder("输入新任务或 Agent 执行目标，回车创建…").
-			OnSubmit(m.CreateQuickTaskAsync).
-			Style(style.Grow(1), style.Height(36))
-		tinadecui.ButtonWith(c, "新建任务", tinadecui.ButtonOptions{
-			Variant: tinadecui.ButtonPrimary,
-			Size:    tinadecui.SizeSM,
-			Icon:    tinadecui.IconPlus,
-			OnClick: m.CreateQuickTaskAsync,
-		})
-	})
-
-	queue, running, review, done := m.partitionBoardItems()
-
-	if isMobile {
-		ui.Row().Style(
-			style.Width(style.Fill),
-			style.Padding(0, tinadecui.Space(3), tinadecui.Space(2)),
-			style.Gap(tinadecui.Space(2)),
-			style.Shrink(0),
-		).Children(func() {
-			tinadecui.TagPill(c, fmt.Sprintf("执行中 %d", len(running)+len(m.WorkThreads)), m.BoardColMobile == "running", func() {
-				m.BoardColMobile = "running"
-				m.bumpLocked()
-			})
-			tinadecui.TagPill(c, fmt.Sprintf("待确认 %d", len(review)), m.BoardColMobile == "review", func() {
-				m.BoardColMobile = "review"
-				m.bumpLocked()
-			})
-			tinadecui.TagPill(c, fmt.Sprintf("待派发 %d", len(queue)), m.BoardColMobile == "queue", func() {
-				m.BoardColMobile = "queue"
-				m.bumpLocked()
-			})
-			tinadecui.TagPill(c, fmt.Sprintf("已完成 %d", len(done)), m.BoardColMobile == "done", func() {
-				m.BoardColMobile = "done"
-				m.bumpLocked()
-			})
-		})
-
-		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
-			ui.Column().Style(style.Width(style.Fill), style.Padding(tinadecui.Space(2), tinadecui.Space(3)), style.Gap(tinadecui.Space(2))).Children(func() {
-				switch m.BoardColMobile {
-				case "queue":
-					m.renderBoardColumnCards(c, t, queue, protocol.WorkItemStatusInProgress, "开始执行")
-				case "review":
-					m.renderBoardColumnCards(c, t, review, protocol.WorkItemStatusDone, "确认完成")
-				case "done":
-					m.renderBoardColumnCards(c, t, done, "", "")
-				default:
-					m.renderBoardColumnCards(c, t, running, protocol.WorkItemStatusInReview, "送人工确认")
-				}
-			})
-		})
-		return
-	}
-
-	ui.Row().Style(
-		style.Width(style.Fill),
-		style.Grow(1),
-		style.MinHeight(0),
-		style.Padding(tinadecui.Space(2), tinadecui.Space(4), tinadecui.Space(4)),
-		style.Gap(tinadecui.Space(3)),
-	).Children(func() {
-		m.renderDesktopBoardColumn(c, t, "待派发", tinadecui.ToneNeutral, queue, protocol.WorkItemStatusInProgress, "开始执行")
-		m.renderDesktopBoardColumn(c, t, "Agent 执行中", tinadecui.ToneInfo, running, protocol.WorkItemStatusInReview, "送人工确认")
-		m.renderDesktopBoardColumn(c, t, "待人确认", tinadecui.ToneWarning, review, protocol.WorkItemStatusDone, "确认完成")
-		m.renderDesktopBoardColumn(c, t, "已完成", tinadecui.ToneSuccess, done, "", "")
-	})
-}
-
-func (m *AppModel) partitionBoardItems() (queue, running, review, done []protocol.WorkItemDto) {
-	for _, item := range m.WorkItems {
-		switch item.Status {
-		case protocol.WorkItemStatusBacklog, protocol.WorkItemStatusTodo:
-			queue = append(queue, item)
-		case protocol.WorkItemStatusInProgress:
-			running = append(running, item)
-		case protocol.WorkItemStatusInReview:
-			review = append(review, item)
-		default:
-			done = append(done, item)
-		}
-	}
-	return queue, running, review, done
-}
-
-func (m *AppModel) renderDesktopBoardColumn(
-	c *ui.Context,
-	t tinadecui.Tokens,
-	title string,
-	tone tinadecui.Tone,
-	items []protocol.WorkItemDto,
-	nextStatus protocol.WorkItemStatus,
-	actionLabel string,
-) {
-	ui.Column().Style(
-		style.Grow(1),
-		style.Basis(0),
-		style.Height(style.Fill),
-		style.MinWidth(0),
-		style.Padding(tinadecui.Space(3)),
-		style.Gap(tinadecui.Space(2)),
-		style.Radius(tinadecui.RadiusIsland),
-		style.Background(t.Panel),
-		style.BorderWidth(1),
-		style.BorderColor(t.BorderCard),
-	).Children(func() {
-		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
-			tinadecui.StatusDot(c, tone)
-			ui.Text(title).Style(
-				style.FontSize(t.Type.Compact),
-				style.FontWeight(style.Semibold),
-				style.TextColor(t.TextPrimary),
-			)
-			ui.Spacer()
-			tinadecui.CountBadge(c, len(items))
-		})
-		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
-			ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
-				m.renderBoardColumnCards(c, t, items, nextStatus, actionLabel)
-			})
-		})
-	})
-}
-
-func (m *AppModel) renderBoardColumnCards(
-	c *ui.Context,
-	t tinadecui.Tokens,
-	items []protocol.WorkItemDto,
-	nextStatus protocol.WorkItemStatus,
-	actionLabel string,
-) {
-	if len(items) == 0 {
-		ui.Text("暂无任务").Style(
-			style.FontSize(t.Type.Meta),
-			style.TextColor(t.TextMuted),
-			style.Padding(tinadecui.Space(3), 0),
-		)
-		return
-	}
-	for _, item := range items {
-		item := item
-		ui.Column().Style(
-			style.Width(style.Fill),
-			style.Padding(tinadecui.Space(3)),
-			style.Gap(tinadecui.Space(2)),
-			style.Radius(tinadecui.RadiusCard),
-			style.Background(t.Canvas),
-			style.BorderWidth(1),
-			style.BorderColor(t.BorderCard),
-		).Children(func() {
-			ui.Text(item.Title).Style(
-				style.FontSize(t.Type.Body),
-				style.FontWeight(style.Semibold),
-				style.TextColor(t.TextPrimary),
-			)
-			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
-				tinadecui.Badge(c, string(item.Priority), tinadecui.ToneNeutral)
-				ui.Spacer()
-				if nextStatus != "" && actionLabel != "" {
-					tinadecui.ButtonWith(c, actionLabel, tinadecui.ButtonOptions{
-						Variant: tinadecui.ButtonOutline,
-						Size:    tinadecui.SizeSM,
-						OnClick: func() { m.AdvanceWorkItemAsync(item.ID, nextStatus) },
-					})
-				}
-			})
-		})
-	}
 }
 
 func (m *AppModel) renderContactsView(c *ui.Context, t tinadecui.Tokens, isMobile bool) {
@@ -1484,6 +1391,7 @@ func (m *AppModel) renderChannelsAndAccountView(c *ui.Context, t tinadecui.Token
 		tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
 			Title:    "官方频道与自部署接入",
 			Subtitle: fmt.Sprintf("官方账号 %s", handle),
+			Trailing: func() { tinadecui.IconButton(c, tinadecui.IconRefresh, "刷新频道", m.RefreshWorkspaceAsync) },
 		})
 		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
 			ui.Column().Style(
@@ -1607,19 +1515,7 @@ func (m *AppModel) renderChannelsAndAccountView(c *ui.Context, t tinadecui.Token
 							if m.StatusMessage != "" {
 								tinadecui.Badge(c, m.StatusMessage, tinadecui.ToneSuccess)
 							}
-							if typingLabel := m.ActiveTypingLabel(); typingLabel != "" {
-					ui.Row().Style(
-						style.Width(style.Fill),
-						style.Padding(tinadecui.Space(1), tinadecui.Space(3), 0),
-						style.Align(style.Center),
-					).Children(func() {
-						ui.Text(typingLabel).Style(
-							style.FontSize(11.5),
-							style.TextColor(t.TextMuted),
-						)
-					})
-				}
-				if m.ErrorMessage != "" {
+							if m.ErrorMessage != "" {
 								tinadecui.Badge(c, m.ErrorMessage, tinadecui.ToneDanger)
 							}
 							cta := "通过官方身份授权接入"
@@ -1649,108 +1545,6 @@ func (m *AppModel) renderChannelsAndAccountView(c *ui.Context, t tinadecui.Token
 	})
 }
 
-func (m *AppModel) renderInboxView(c *ui.Context, t tinadecui.Tokens, isMobile bool) {
-	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-		tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
-			Title:    "收件箱与 @我",
-			Subtitle: fmt.Sprintf("%d 条未读通知（提及 / 回复 / 审批）", m.InboxUnreadCount),
-			Trailing: func() {
-				if m.InboxUnreadCount > 0 {
-					tinadecui.ButtonWith(c, "全部已读", tinadecui.ButtonOptions{
-						Variant: tinadecui.ButtonSecondary,
-						Size:    tinadecui.SizeSM,
-						OnClick: m.MarkAllInboxReadAsync,
-					})
-				}
-				tinadecui.IconButton(c, tinadecui.IconRefresh, "刷新收件箱", m.RefreshInboxAsync)
-			},
-		})
-		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
-			ui.Column().Style(
-				style.Width(style.Fill),
-				style.Padding(tinadecui.Space(3), tinadecui.Space(4)),
-				style.Gap(tinadecui.Space(2)),
-			).Children(func() {
-				if len(m.InboxItems) == 0 {
-					tinadecui.EmptyState(c, tinadecui.EmptyStateProps{
-						Icon:        tinadecui.IconSparkles,
-						Title:       "收件箱已清空",
-						Description: "所有 @提及、话题回复和 Agent 审批通知都会实时汇总在这里。",
-						ActionLabel: "刷新收件箱",
-						OnAction:    m.RefreshInboxAsync,
-					})
-					return
-				}
-				for _, item := range m.InboxItems {
-					item := item
-					tone := tinadecui.ToneNeutral
-					if !item.Read {
-						tone = tinadecui.ToneInfo
-					}
-					ui.Column().
-						Style(
-							style.Width(style.Fill),
-							style.Padding(tinadecui.Space(3)),
-							style.Gap(tinadecui.Space(1)+2),
-							style.Radius(tinadecui.RadiusCard),
-							style.Background(t.Panel),
-							style.BorderWidth(1),
-							style.BorderColor(t.BorderCard),
-							style.Cursor(style.CursorPointer),
-						).
-						Role(ui.RoleButton).
-						Focusable().
-						OnClick(func() {
-							if item.ConversationID != "" {
-								m.SelectConversation(item.ConversationID)
-							}
-						}).
-						Children(func() {
-							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
-								tinadecui.Badge(c, item.Category, tone)
-								title := item.Title
-								if title == "" {
-									title = item.ConversationTitle
-								}
-								ui.Text(title).Style(
-									style.FontSize(t.Type.Compact),
-									style.FontWeight(style.Semibold),
-									style.TextColor(t.TextPrimary),
-									style.Grow(1),
-									style.MaxLines(1),
-								)
-								if !item.Read {
-									tinadecui.StatusDot(c, tinadecui.ToneInfo)
-								}
-							})
-							if item.Preview != "" {
-								ui.Text(item.Preview).Style(
-									style.FontSize(12),
-									style.TextColor(t.TextSecondary),
-									style.MaxLines(2),
-								)
-							}
-							if !item.Read && (item.Category == "approvals" || item.SourceType == "approval" || item.ApprovalID != "") {
-								ui.Row().Style(style.Gap(tinadecui.Space(2)), style.Align(style.Center)).Children(func() {
-									tinadecui.ButtonWith(c, "批准执行", tinadecui.ButtonOptions{
-										Variant: tinadecui.ButtonPrimary,
-										Size:    tinadecui.SizeSM,
-										OnClick: func() { m.DecideInboxApprovalAsync(item, true) },
-									})
-									tinadecui.ButtonWith(c, "拒绝", tinadecui.ButtonOptions{
-										Variant: tinadecui.ButtonDanger,
-										Size:    tinadecui.SizeSM,
-										OnClick: func() { m.DecideInboxApprovalAsync(item, false) },
-									})
-								})
-							}
-						})
-				}
-			})
-		})
-	})
-}
-
 func (m *AppModel) renderInspector(c *ui.Context, t tinadecui.Tokens) {
 	tinadecui.InspectorPanel(c, tinadecui.InspectorPanelProps{
 		Title:    m.ActiveChannelName(),
@@ -1758,53 +1552,13 @@ func (m *AppModel) renderInspector(c *ui.Context, t tinadecui.Tokens) {
 		OpenFn:   m.InspectorOpenSig.Get,
 		WidthFn:  m.InspectorWidth.Get,
 		OnClose: func() {
-			m.ActiveThreadRoot = nil
 			m.ShellState.CloseInspector()
-			m.bumpLocked()
+			m.CloseThread()
 		},
 		Body: func() {
 			ui.DynamicOn(m.InspectorRev.Get, func(int) {
 				if m.ActiveThreadRoot != nil {
-					root := *m.ActiveThreadRoot
-					ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(3))).Children(func() {
-						tinadecui.SectionCard(c, m.AuthorDisplayName(root.SenderID), fmt.Sprintf("话题主消息 · %d 条回复", len(m.ThreadReplies)), nil, func() {
-							tinadecui.RichMarkdown(c, root.BodyText)
-						})
-						for _, rep := range m.ThreadReplies {
-							rep := rep
-							tinadecui.IslandWith(c, tinadecui.IslandOptions{
-								Padding:    tinadecui.Space(2) + 2,
-								Gap:        tinadecui.Space(1),
-								Radius:     tinadecui.RadiusControlMD,
-								Background: t.Canvas,
-							}, func() {
-								ui.Text(m.AuthorDisplayName(rep.SenderID)).Style(
-									style.FontSize(11.5),
-									style.FontWeight(style.Semibold),
-									style.TextColor(t.TextPrimary),
-								)
-								tinadecui.RichMarkdown(c, rep.BodyText)
-							}).Style(style.Width(style.Fill))
-						}
-						ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(2))).Children(func() {
-							ui.TextInput(m.ThreadReplyInput).
-								Placeholder("回复此话题，回车发送…").
-								OnSubmit(m.SendThreadReplyAsync).
-								Style(style.Width(style.Fill), style.Height(34))
-							ui.Row().Style(style.Gap(tinadecui.Space(2))).Children(func() {
-								tinadecui.ButtonWith(c, "发送回复", tinadecui.ButtonOptions{
-									Variant: tinadecui.ButtonPrimary,
-									Size:    tinadecui.SizeSM,
-									OnClick: m.SendThreadReplyAsync,
-								})
-								tinadecui.ButtonWith(c, "返回面板", tinadecui.ButtonOptions{
-									Variant: tinadecui.ButtonGhost,
-									Size:    tinadecui.SizeSM,
-									OnClick: m.CloseThread,
-								})
-							})
-						})
-					})
+					m.renderThread(c, t)
 					return
 				}
 

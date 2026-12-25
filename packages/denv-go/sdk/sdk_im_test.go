@@ -175,10 +175,8 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 				PayloadJSON:    map[string]json.RawMessage{"recalled": json.RawMessage(`true`)},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/messages/msg_101/reactions":
-			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
-				ID:             "msg_101",
-				ConversationID: "cnv_1",
-				PayloadJSON:    map[string]json.RawMessage{"reactions": json.RawMessage(`{"👍":["usr_1"]}`)},
+			_ = json.NewEncoder(w).Encode(protocol.ReactionToggleDto{
+				MessageID: "msg_101", UserID: "usr_1", Emoji: "👍", Added: true, Counts: map[string]int32{"👍": 1},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/messages/msg_101/pin":
 			_ = json.NewEncoder(w).Encode(protocol.MessageDto{
@@ -239,10 +237,10 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 	if patched, err := c.PatchConversation(ctx, "cnv_1", ConversationPatch{Title: &newTitle}); err != nil || patched.Title != "Renamed Group" {
 		t.Fatalf("PatchConversation failed: %+v %v", patched, err)
 	}
-	if inbox, err := c.ListInbox(ctx, "all", false, 20); err != nil || inbox.UnreadCount != 1 || len(inbox.Items) != 1 {
+	if inbox, err := c.ListInbox(ctx, "all", false, 20, ""); err != nil || inbox.UnreadCount != 1 || len(inbox.Items) != 1 {
 		t.Fatalf("ListInbox failed: %+v %v", inbox, err)
 	}
-	if err := c.MarkInboxRead(ctx, nil, true); err != nil {
+	if _, err := c.MarkInboxRead(ctx, nil, true); err != nil {
 		t.Fatalf("MarkInboxRead failed: %v", err)
 	}
 
@@ -250,7 +248,7 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 	if edited, err := c.EditMessage(ctx, "cnv_1", "msg_101", "edited body"); err != nil || edited.BodyText != "edited body" {
 		t.Fatalf("EditMessage failed: %+v %v", edited, err)
 	}
-	if reacted, err := c.ToggleReaction(ctx, "msg_101", "👍"); err != nil || reacted.PayloadJSON["reactions"] == nil {
+	if reacted, err := c.ToggleReaction(ctx, "msg_101", "👍"); err != nil || !reacted.Added || reacted.MessageID != "msg_101" || reacted.Counts["👍"] != 1 {
 		t.Fatalf("ToggleReaction failed: %+v %v", reacted, err)
 	}
 	if pinned, err := c.PinMessage(ctx, "msg_101"); err != nil || string(pinned.PayloadJSON["pinned"]) != "true" {

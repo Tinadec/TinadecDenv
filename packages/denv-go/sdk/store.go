@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"tinadec.dev/denv/go-sdk/internal/atomicfile"
 )
 
 // SavedChannelEntry records an Official Cloud workspace or an Official-authorized
@@ -31,6 +33,7 @@ type PersistentState struct {
 	RefreshToken         string              `json:"refresh_token,omitempty"`
 	ChannelID            string              `json:"channel_id,omitempty"`
 	UserID               string              `json:"user_id,omitempty"`
+	DeviceID             string              `json:"device_id,omitempty"` // Shared by Hub login, self-host handoff and reconnect.
 	DisplayName          string              `json:"display_name,omitempty"`
 	Handle               string              `json:"handle,omitempty"`
 	ThemeMode            string              `json:"theme_mode,omitempty"` // "light" | "dark"
@@ -62,7 +65,10 @@ func LoadState(path string) PersistentState {
 	if err != nil {
 		return st
 	}
-	_ = json.Unmarshal(raw, &st)
+	defaults := st
+	if json.Unmarshal(raw, &st) != nil {
+		return defaults
+	}
 	if st.OfficialURL == "" {
 		st.OfficialURL = DefaultOfficialHubURL
 	}
@@ -80,16 +86,9 @@ func SaveState(path string, st PersistentState) error {
 	if path == "" {
 		path = DefaultStatePath()
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return atomicfile.Write(path, data)
 }

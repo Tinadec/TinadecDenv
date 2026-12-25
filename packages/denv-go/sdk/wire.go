@@ -177,10 +177,12 @@ type WireClient struct {
 	subsFn     func() []protocol.ConversationSyncCursor
 	reqCounter atomic.Uint32
 
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	mu        sync.Mutex
+	cancel    context.CancelFunc
+	conn      *websocket.Conn
+	connCtx   context.Context
+	connScope requestAuth
+	writeMu   sync.Mutex
 }
 
 // NewWireClient constructs a WebSocket listener bound to client.
@@ -200,38 +202,43 @@ func (w *WireClient) SetSubscriptionsProvider(fn func() []protocol.ConversationS
 	w.mu.Unlock()
 }
 
-// Start begins the background reconnect loop until Stop is called or parent ctx ends.
+// Start reconnects within the current login and channel until Stop or cancellation.
 func (w *WireClient) Start(parent context.Context) {
-	w.Stop()
+	scope := w.client.authSnapshot()
 	ctx, cancel := context.WithCancel(parent)
-	w.mu.Lock()
-	w.cancel = cancel
-	w.mu.Unlock()
-	go w.loop(ctx)
+	w.swapLoop(cancel)
+	go func() {
+		defer cancel()
+		stop := context.AfterFunc(scope.session.ctx, cancel)
+		defer stop()
+		w.loop(ctx, scope)
+	}()
 }
 
 // Stop terminates the WebSocket loop cleanly.
 func (w *WireClient) Stop() {
+	w.swapLoop(nil)
+}
+
+func (w *WireClient) swapLoop(cancel context.CancelFunc) {
 	w.mu.Lock()
-	cancel := w.cancel
-	w.cancel = nil
-	conn := w.conn
-	w.conn = nil
-	w.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if stop := w.cancel; stop != nil {
+		stop()
 	}
-	if conn != nil {
-		_ = conn.Close(websocket.StatusNormalClosure, "stop")
+	prior := w.conn
+	w.cancel, w.conn, w.connCtx, w.connScope = cancel, nil, nil, requestAuth{}
+	w.mu.Unlock()
+	if prior != nil {
+		_ = prior.CloseNow()
 	}
 }
 
 // SendJSON sends an outbound binary JSON frame on the active WebSocket connection.
 func (w *WireClient) SendJSON(ctx context.Context, channelID uint8, op string, data any, expectAck bool) error {
 	w.mu.Lock()
-	conn := w.conn
+	conn, connCtx, scope := w.conn, w.connCtx, w.connScope
 	w.mu.Unlock()
-	if conn == nil {
+	if conn == nil || !w.active(connCtx, scope) {
 		return errors.New("wire connection is not active")
 	}
 	flags := protocol.WireFlagNone
@@ -242,6 +249,9 @@ func (w *WireClient) SendJSON(ctx context.Context, channelID uint8, op string, d
 	raw, err := EncodeWireJSONFrame(channelID, protocol.WireFrameKindJSONEvent, reqID, flags, op, data)
 	if err != nil {
 		return err
+	}
+	if !w.active(connCtx, scope) {
+		return context.Canceled
 	}
 	return w.writeBinary(ctx, conn, raw)
 }
@@ -254,7 +264,7 @@ func (w *WireClient) writeBinary(ctx context.Context, conn *websocket.Conn, raw 
 	return conn.Write(writeCtx, websocket.MessageBinary, raw)
 }
 
-func (w *WireClient) buildWSURL(ticket string) string {
+func (w *WireClient) buildWSURL(ticket, channelID string) string {
 	base := w.client.BaseURL()
 	if base == "" {
 		return ""
@@ -273,168 +283,35 @@ func (w *WireClient) buildWSURL(ticket string) string {
 	if strings.TrimSpace(ticket) != "" {
 		q.Set("ws_ticket", strings.TrimSpace(ticket))
 	}
-	if cid := w.client.ChannelID(); cid != "" {
-		q.Set("channel_id", cid)
+	if channelID != "" {
+		q.Set("channel_id", channelID)
 	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }
 
-func (w *WireClient) loop(ctx context.Context) {
-	backoff := 1 * time.Second
-	for {
-		if ctx.Err() != nil {
+// A loop belongs to the login and channel seen at Start. Refreshing tokens
+// keeps that login alive; changing accounts or replacing the loop does not.
+func (w *WireClient) active(ctx context.Context, scope requestAuth) bool {
+	return ctx.Err() == nil && w.client.current(scope)
+}
+
+func (w *WireClient) loop(ctx context.Context, initial requestAuth) {
+	backoff := time.Second
+	for w.active(ctx, initial) {
+		scope := initial
+		w.client.mu.RLock()
+		scope.tokens = initial.session.tokens
+		w.client.mu.RUnlock()
+		if scope.tokens.access != "" && w.client.BaseURL() != "" && w.connect(ctx, scope) {
+			backoff = time.Second
+		}
+		if !w.active(ctx, initial) {
 			return
 		}
-		if w.client.BaseURL() == "" || w.client.AccessToken() == "" {
-			w.notifyStatus(false)
-			if !sleepOrDone(ctx, 2*time.Second) {
-				return
-			}
-			continue
+		if w.onStatus != nil {
+			w.onStatus(false)
 		}
-
-		// Step 1: Request single-use ws_ticket via POST /api/v1/ws/ticket
-		tktCtx, tktCancel := context.WithTimeout(ctx, 10*time.Second)
-		tktResp, err := w.client.CreateWSTicket(tktCtx)
-		tktCancel()
-		if err != nil || tktResp == nil || tktResp.Ticket == "" {
-			w.notifyStatus(false)
-			if !sleepOrDone(ctx, backoff) {
-				return
-			}
-			backoff = nextBackoff(backoff)
-			continue
-		}
-
-		wsURL := w.buildWSURL(tktResp.Ticket)
-		if wsURL == "" {
-			w.notifyStatus(false)
-			if !sleepOrDone(ctx, backoff) {
-				return
-			}
-			continue
-		}
-
-		headers := http.Header{}
-		if cid := w.client.ChannelID(); cid != "" {
-			headers.Set("X-Channel-Id", cid)
-		}
-
-		dialCtx, dialCancel := context.WithTimeout(ctx, 12*time.Second)
-		conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-			HTTPHeader: headers,
-		})
-		dialCancel()
-		if err != nil {
-			w.notifyStatus(false)
-			if !sleepOrDone(ctx, backoff) {
-				return
-			}
-			backoff = nextBackoff(backoff)
-			continue
-		}
-
-		conn.SetReadLimit(int64(protocol.WireProtocolMaxPayloadBytes) + int64(protocol.WireProtocolHeaderSize) + 1024)
-
-		// Step 2: Send mandatory binary ctrl.hello handshake frame
-		w.mu.Lock()
-		subsFn := w.subsFn
-		w.mu.Unlock()
-		var subs []protocol.ConversationSyncCursor
-		if subsFn != nil {
-			subs = subsFn()
-		}
-		if subs == nil {
-			subs = []protocol.ConversationSyncCursor{}
-		}
-
-		helloReqID := w.reqCounter.Add(1)
-		helloBytes, err := EncodeWireJSONFrame(
-			protocol.WireChannelCtrl,
-			protocol.WireFrameKindJSONEvent,
-			helloReqID,
-			protocol.WireFlagExpectACK,
-			protocol.WireOpCtrlHello,
-			protocol.CtrlHelloPayload{
-				Token:         w.client.AccessToken(),
-				ClientKind:    protocol.ClientKindDesktopAot,
-				DeviceID:      w.client.DeviceID(),
-				DeviceRole:    protocol.DeviceRoleViewer,
-				Subscriptions: subs,
-				ExecCursor:    0,
-			},
-		)
-		if err != nil || w.writeBinary(ctx, conn, helloBytes) != nil {
-			_ = conn.Close(websocket.StatusInternalError, "hello_write_failed")
-			w.notifyStatus(false)
-			if !sleepOrDone(ctx, backoff) {
-				return
-			}
-			backoff = nextBackoff(backoff)
-			continue
-		}
-
-		w.mu.Lock()
-		w.conn = conn
-		w.mu.Unlock()
-
-		// Start keepalive ping loop for this connection
-		pingCtx, pingCancel := context.WithCancel(ctx)
-		go func(c *websocket.Conn) {
-			ticker := time.NewTicker(20 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-pingCtx.Done():
-					return
-				case <-ticker.C:
-					pingRaw := EncodeWireControlFrame(protocol.WireChannelCtrl, protocol.WireFrameKindPing, w.reqCounter.Add(1))
-					_ = w.writeBinary(pingCtx, c, pingRaw)
-				}
-			}
-		}(conn)
-
-		authenticated := false
-		for {
-			msgType, raw, err := conn.Read(ctx)
-			if err != nil {
-				break
-			}
-			if msgType != websocket.MessageBinary {
-				continue
-			}
-			ev, err := DecodeWireFrame(raw)
-			if err != nil || ev == nil {
-				continue
-			}
-			if ev.FrameType == protocol.WireFrameKindPing {
-				pongRaw := EncodeWireControlFrame(protocol.WireChannelCtrl, protocol.WireFrameKindPong, ev.ReqID)
-				_ = w.writeBinary(ctx, conn, pongRaw)
-				continue
-			}
-			if ev.FrameType == protocol.WireFrameKindPong {
-				continue
-			}
-			if ev.Op == protocol.WireOpCtrlHelloOk && !authenticated {
-				authenticated = true
-				backoff = 1 * time.Second
-				w.notifyStatus(true)
-			}
-			if ev.Op != "" && w.onEvent != nil {
-				w.onEvent(*ev)
-			}
-		}
-
-		pingCancel()
-		w.mu.Lock()
-		if w.conn == conn {
-			w.conn = nil
-		}
-		w.mu.Unlock()
-		_ = conn.Close(websocket.StatusNormalClosure, "reconnect")
-		w.notifyStatus(false)
-
 		if !sleepOrDone(ctx, backoff) {
 			return
 		}
@@ -442,9 +319,178 @@ func (w *WireClient) loop(ctx context.Context) {
 	}
 }
 
-func (w *WireClient) notifyStatus(connected bool) {
-	if w.onStatus != nil {
-		w.onStatus(connected)
+// A refresh changes the session ID, even for the same account. Never pair a
+// ticket issued before that rotation with a hello using the new access token.
+func (c *Client) ticketLifetime(scope requestAuth) context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := scope.session
+	if s.ctx.Err() != nil || s.tokens.access != scope.tokens.access || s.tokens.refresh != scope.tokens.refresh {
+		return nil
+	}
+	if s.wireCtx == nil {
+		s.wireCtx, s.stopWires = context.WithCancel(s.ctx)
+	}
+	return s.wireCtx
+}
+
+func (w *WireClient) connect(parent context.Context, scope requestAuth) bool {
+	tktCtx, tktCancel := context.WithTimeout(parent, 10*time.Second)
+	ticket, err := w.client.createWSTicket(tktCtx, &scope)
+	tktCancel()
+	if err != nil || !w.active(parent, scope) {
+		return false
+	}
+	lifetime := w.client.ticketLifetime(scope)
+	if lifetime == nil {
+		return false
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	stop := context.AfterFunc(lifetime, cancel)
+	defer stop()
+
+	headers := http.Header{}
+	if scope.channelID != "" {
+		headers.Set("X-Channel-Id", scope.channelID)
+	}
+	// A redirect would send the single-use ticket or the subsequent hello
+	// to an endpoint other than the one that authenticated the ticket.
+	upgrade := &http.Client{
+		Transport:     w.client.httpClient.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	dialCtx, dialCancel := context.WithTimeout(ctx, 12*time.Second)
+	conn, _, err := websocket.Dial(dialCtx, w.buildWSURL(ticket.Ticket, scope.channelID), &websocket.DialOptions{
+		HTTPClient: upgrade,
+		HTTPHeader: headers,
+	})
+	dialCancel()
+	if err != nil {
+		return false
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(int64(protocol.WireProtocolMaxPayloadBytes) + int64(protocol.WireProtocolHeaderSize) + 1024)
+
+	w.mu.Lock()
+	subsFn := w.subsFn
+	w.mu.Unlock()
+	if !w.active(ctx, scope) || lifetime.Err() != nil {
+		return false
+	}
+	var subs []protocol.ConversationSyncCursor
+	if subsFn != nil {
+		subs = subsFn()
+	}
+	if subs == nil {
+		subs = []protocol.ConversationSyncCursor{}
+	}
+	if !w.active(ctx, scope) || lifetime.Err() != nil {
+		return false
+	}
+	helloReqID := w.reqCounter.Add(1)
+	hello, err := EncodeWireJSONFrame(
+		protocol.WireChannelCtrl, protocol.WireFrameKindJSONEvent, helloReqID,
+		protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
+			Token:         scope.tokens.access,
+			ClientKind:    protocol.ClientKindDesktopAot,
+			DeviceID:      scope.deviceID,
+			DeviceRole:    protocol.DeviceRoleViewer,
+			Subscriptions: subs,
+		},
+	)
+	if err != nil || w.writeBinary(ctx, conn, hello) != nil {
+		return false
+	}
+
+	// Don't publish a writable connection or deliver events until the matching
+	// hello ACK arrives. A silent peer must not stall reconnection forever.
+	helloCtx, helloCancel := context.WithTimeout(ctx, 12*time.Second)
+	defer helloCancel()
+	readCtx := helloCtx
+	authenticated := false
+	defer func() {
+		w.mu.Lock()
+		if w.conn == conn {
+			w.conn, w.connCtx, w.connScope = nil, nil, requestAuth{}
+		}
+		w.mu.Unlock()
+	}()
+	for {
+		msgType, raw, err := conn.Read(readCtx)
+		if err != nil || !w.active(ctx, scope) || lifetime.Err() != nil {
+			return authenticated
+		}
+		if msgType != websocket.MessageBinary {
+			continue
+		}
+		ev, err := DecodeWireFrame(raw)
+		if err != nil {
+			continue
+		}
+		if ev.FrameType == protocol.WireFrameKindPing {
+			pong := EncodeWireControlFrame(protocol.WireChannelCtrl, protocol.WireFrameKindPong, ev.ReqID)
+			if w.writeBinary(ctx, conn, pong) != nil {
+				return authenticated
+			}
+			continue
+		}
+		if ev.FrameType == protocol.WireFrameKindPong {
+			continue
+		}
+		if authenticated && ev.Op == protocol.WireOpCtrlHelloOk {
+			continue
+		}
+		if !authenticated {
+			if ev.ChannelID != protocol.WireChannelCtrl || ev.FrameType != protocol.WireFrameKindACK || ev.ReqID != helloReqID {
+				continue
+			}
+			if ev.Flags&protocol.WireFlagError != 0 || ev.Op != protocol.WireOpCtrlHelloOk {
+				return false
+			}
+			var ack struct {
+				ChannelID string `json:"channel_id"`
+			}
+			if len(ev.Data) != 0 && json.Unmarshal(ev.Data, &ack) != nil {
+				return false
+			}
+			if ack.ChannelID != "" && scope.channelID != "" && ack.ChannelID != scope.channelID {
+				return false
+			}
+			helloCancel()
+			readCtx = ctx
+			w.mu.Lock()
+			if !w.active(ctx, scope) || lifetime.Err() != nil {
+				w.mu.Unlock()
+				return false
+			}
+			w.conn, w.connCtx, w.connScope = conn, ctx, scope
+			w.mu.Unlock()
+			authenticated = true
+			go w.ping(ctx, conn)
+			if w.onStatus != nil && w.active(ctx, scope) {
+				w.onStatus(true)
+			}
+		}
+		if ev.Op != "" && w.onEvent != nil && w.active(ctx, scope) && lifetime.Err() == nil {
+			w.onEvent(*ev)
+		}
+	}
+}
+
+func (w *WireClient) ping(ctx context.Context, conn *websocket.Conn) {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			raw := EncodeWireControlFrame(protocol.WireChannelCtrl, protocol.WireFrameKindPing, w.reqCounter.Add(1))
+			if w.writeBinary(ctx, conn, raw) != nil {
+				return
+			}
+		}
 	}
 }
 
@@ -460,8 +506,5 @@ func sleepOrDone(ctx context.Context, d time.Duration) bool {
 }
 
 func nextBackoff(cur time.Duration) time.Duration {
-	if cur < 15*time.Second {
-		return cur * 2
-	}
-	return 15 * time.Second
+	return min(cur*2, 15*time.Second)
 }

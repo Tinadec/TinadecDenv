@@ -16,7 +16,7 @@ import (
 // inside Tinadec's authentic Floating Island + Borderless Tonal Card + 120fps GPU Spring Motion system:
 //   - Immersive Canvas message stream with 5-minute same-author grouping & floating Date Pills
 //   - Zero permanent button clutter & zero signal rebuilds on hover: uses native MyGo Group() + GroupHover()
-//     + tinadecui.SpringMicro to smoothly glide in the floating island action pill at 120fps!
+//   - tinadecui.SpringMicro to smoothly glide in the floating island action pill at 120fps!
 //   - Native Right-Click ContextMenu on every message row
 //   - Real ui.Image avatars & rounded hover-lifting inline image cards (click -> Apple-style LightboxOverlay)
 //   - Borderless tonal Island cards for inline Hifox HITL approvals & floating Island multiline Composer
@@ -71,7 +71,23 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 		})
 
 		// Region-scoped message timeline (rebuilds ONLY when TimelineRev changes — composer stays focused!)
-		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
+		ui.DynamicOn(m.TimelineRev.Get, func(int) {
+			if m.contextView.historical() {
+				ui.Row().Style(style.Width(style.Fill), style.Padding(6, 12), style.Align(style.Center)).Children(func() {
+					label := "历史消息"
+					if len(m.contextView.items) == 0 {
+						label = "未能定位消息"
+						if m.contextView.locating {
+							label = "正在定位消息…"
+						}
+					}
+					tinadecui.Badge(c, label, tinadecui.ToneInfo)
+					ui.Spacer()
+					m.renderMiniMsgAction(c, t, "回到最新消息", func() { m.SelectConversation(m.ActiveConvID) })
+				})
+			}
+		})
+		ui.ScrollView().TrackScroll(m.chatScroll).Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
 			ui.DynamicOn(m.TimelineRev.Get, func(int) {
 				ui.Column().Style(
 					style.Width(style.Fill),
@@ -86,7 +102,11 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 						})
 						return
 					}
-					if len(m.Messages) == 0 {
+					items := m.visibleMessages()
+					if m.contextView.historical() && len(items) == 0 {
+						return
+					}
+					if len(items) == 0 {
 						tinadecui.EmptyState(c, tinadecui.EmptyStateProps{
 							Icon:        tinadecui.IconSparkles,
 							Title:       "开始新对话",
@@ -95,15 +115,21 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 						return
 					}
 
+					if !m.contextView.atStart && items[0].Seq > 1 {
+						m.renderPageButton(c, false)
+					}
 					var prevDay string
-					for idx, msg := range m.Messages {
+					for idx, msg := range items {
 						curDay := calendarDayKey(msg.CreatedAt)
 						if curDay != "" && curDay != prevDay {
 							m.renderDateDividerPlanA(c, t, formatDateDividerLabel(msg.CreatedAt))
 							prevDay = curDay
 						}
-						grouped := idx > 0 && shouldGroupWithPrev(m.Messages[idx-1], msg)
+						grouped := idx > 0 && shouldGroupWithPrev(items[idx-1], msg)
 						m.renderMessageRowPlanA(c, t, msg, grouped, isMobile)
+					}
+					if m.contextView.historical() && !m.contextView.atEnd {
+						m.renderPageButton(c, true)
 					}
 				})
 			})
@@ -113,6 +139,19 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 		if conv != nil {
 			m.renderComposerPlanA(c, t, conv)
 		}
+	})
+}
+
+func (m *AppModel) renderPageButton(c *ui.Context, newer bool) {
+	label := "加载更早消息"
+	if newer {
+		label = "加载更新消息"
+	}
+	if m.contextView.paging {
+		label = "加载消息中…"
+	}
+	ui.Row().Style(style.Width(style.Fill), style.Justify(style.Center)).Children(func() {
+		tinadecui.ButtonWith(c, label, tinadecui.ButtonOptions{Variant: tinadecui.ButtonGhost, Size: tinadecui.SizeSM, Disabled: m.contextView.paging, OnClick: func() { m.loadHistory(newer) }})
 	})
 }
 
@@ -176,6 +215,18 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 				Pose:      true,
 			}),
 		)
+
+	if msg.ID == m.contextView.anchor {
+		row.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center, NearestContainer: true})
+		m.contextView.anchor = ""
+	}
+	if msg.ID == m.contextView.target {
+		row.Style(style.Background(t.Selected))
+		if m.contextView.locating {
+			row.ScrollIntoView(ui.ScrollIntoViewOptions{Align: style.Center, NearestContainer: true})
+			m.contextView.locating = false
+		}
+	}
 
 	// Native Right-Click Context Menu on EVERY non-recalled message
 	if !recalled && !isOutbox {
@@ -291,7 +342,7 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 			if !recalled && msg.ReplyToID != nil && strings.TrimSpace(*msg.ReplyToID) != "" {
 				quoteText := "引用消息"
 				if parent := m.MessageByID(*msg.ReplyToID); parent != nil {
-					quoteText = m.AuthorDisplayName(parent.SenderID) + ": " + parent.BodyText
+					quoteText = m.AuthorDisplayName(parent.SenderID) + ": " + quotedText(*parent)
 				}
 				ui.Row().Style(
 					style.Padding(4, 10),
@@ -312,6 +363,8 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 					style.FontSize(12.5),
 					style.TextColor(t.TextMuted),
 				)
+			} else if id := boardCardID(msg); id != "" {
+				m.renderBoardMessageCard(c, t, msg, id)
 			} else if approvalCard != nil {
 				m.renderInlineApprovalCardPlanA(c, t, approvalCard)
 			} else {
@@ -323,6 +376,18 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 				}
 			}
 
+			if isMobile && !recalled && !isOutbox {
+				ui.Row().Style(style.Gap(8)).Children(func() {
+					m.renderMiniMsgAction(c, t, "引用", func() { m.BeginReply(msg) })
+					if !sdk.IsGlobalDMID(msg.ConversationID) {
+						m.renderMiniMsgAction(c, t, "话题", func() { m.OpenThreadAsync(msg) })
+						m.renderMiniMsgAction(c, t, "转任务", func() { m.CreateTaskFromMessageAsync(msg) })
+						if isOwn {
+							m.renderMiniMsgAction(c, t, "编辑", func() { m.BeginEdit(msg) })
+						}
+					}
+				})
+			}
 			// Compact Emoji Reaction Pills
 			if !recalled && len(reactions) > 0 {
 				ui.Row().Style(style.Gap(5), style.Align(style.Center), style.Padding(2, 0, 0, 0)).Children(func() {
@@ -406,7 +471,11 @@ func (m *AppModel) renderAttachmentsPlanA(c *ui.Context, t tinadecui.Tokens, att
 					tinadecui.Badge(c, "图片: "+att.Name, tinadecui.ToneNeutral)
 				})
 			} else {
-				tinadecui.Badge(c, "附件: "+att.Name, tinadecui.ToneNeutral)
+				if att.ID != "" {
+					m.renderMiniMsgAction(c, t, "下载 · "+att.Name, func() { m.downloadAttachment(c, att) })
+				} else {
+					tinadecui.Badge(c, "附件: "+att.Name, tinadecui.ToneNeutral)
+				}
 			}
 		}
 	})
@@ -435,19 +504,13 @@ func (m *AppModel) renderInlineApprovalCardPlanA(c *ui.Context, t tinadecui.Toke
 			style.FontWeight(style.Medium),
 			style.TextColor(t.TextPrimary),
 		)
-		if card.Decision == "" || card.Decision == "pending" {
-			ui.Row().Style(style.Gap(tinadecui.Space(2)), style.Align(style.Center)).Children(func() {
-				tinadecui.ButtonWith(c, "批准执行", tinadecui.ButtonOptions{
-					Variant: tinadecui.ButtonPrimary,
-					Size:    tinadecui.SizeSM,
-					OnClick: func() { m.DecideInlineApprovalAsync(card.ApprovalID, true) },
-				})
-				tinadecui.ButtonWith(c, "拒绝", tinadecui.ButtonOptions{
-					Variant: tinadecui.ButtonSecondary,
-					Size:    tinadecui.SizeSM,
-					OnClick: func() { m.DecideInlineApprovalAsync(card.ApprovalID, false) },
-				})
-			})
+		if card.ParamsSummary != "" {
+			ui.Text(card.ParamsSummary).Style(style.FontSize(12), style.TextColor(t.TextSecondary))
+		}
+		if card.canDecide(m.SelfUser) {
+			m.renderApprovalActions(c, card.ApprovalID)
+		} else if card.Decision == "" || card.Decision == "pending" {
+			ui.Text("仅指定审批人可处理").Style(style.FontSize(12), style.TextColor(t.TextMuted))
 		}
 	}).Style(
 		style.Width(style.Fill),
@@ -455,6 +518,13 @@ func (m *AppModel) renderInlineApprovalCardPlanA(c *ui.Context, t tinadecui.Toke
 		style.Hover(style.Y(-1)),
 		ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
 	)
+}
+
+func quotedText(msg protocol.MessageDto) string {
+	if IsMessageRecalled(msg) {
+		return "此消息已撤回"
+	}
+	return msg.BodyText
 }
 
 func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *protocol.ConversationDto) {
@@ -501,7 +571,7 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 				}, func() {
 					ui.Row().Style(style.Width(style.Fill), style.Padding(5, 10), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
 						tinadecui.Badge(c, "回复 "+m.AuthorDisplayName(m.ReplyToMessage.SenderID), tinadecui.ToneNeutral)
-						ui.Text(m.ReplyToMessage.BodyText).Style(style.FontSize(11.5), style.TextColor(t.TextMuted), style.MaxLines(1), style.Grow(1))
+						ui.Text(quotedText(*m.ReplyToMessage)).Style(style.FontSize(11.5), style.TextColor(t.TextMuted), style.MaxLines(1), style.Grow(1))
 						m.renderMiniMsgAction(c, t, "取消", m.CancelReply)
 					})
 				}).Style(
@@ -520,8 +590,8 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 			Background: t.Panel,
 		}, func() {
 			placeholder := fmt.Sprintf("发消息到 %s（Enter 发送，Shift+Enter 换行，拖入文件上传）", conv.Title)
-			if m.EditingMessage != nil {
-				placeholder = "修改消息内容，Enter 保存，Esc 取消…"
+			if sdk.IsGlobalDMID(conv.ID) || m.MobileMode {
+				placeholder = "发消息到 " + conv.Title
 			}
 			ta := ui.TextArea(m.ComposerInput).
 				Lines(1, 6).
@@ -544,10 +614,11 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 							return true
 						}
 					}
-					if k.Key == ui.KeyUp && strings.TrimSpace(k.Text()) == "" && m.SelfUser != nil {
-						for i := len(m.Messages) - 1; i >= 0; i-- {
-							if m.Messages[i].SenderID == m.SelfUser.ID && !IsMessageRecalled(m.Messages[i]) {
-								m.BeginEdit(m.Messages[i])
+					if k.Key == ui.KeyUp && strings.TrimSpace(k.Text()) == "" && m.EditingMessage == nil && m.ReplyToMessage == nil {
+						items := m.visibleMessages()
+						for i := len(items) - 1; i >= 0; i-- {
+							if m.canEdit(items[i]) {
+								m.BeginEdit(items[i])
 								return true
 							}
 						}
@@ -576,15 +647,12 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 					m.QuickSwitcherOpen.Set(true)
 				})
 				ui.Spacer()
-				cta := "发送"
-				if m.EditingMessage != nil {
-					cta = "保存"
-				}
-				tinadecui.ButtonWith(c, cta, tinadecui.ButtonOptions{
-					Variant: tinadecui.ButtonPrimary,
-					Size:    tinadecui.SizeSM,
-					Icon:    tinadecui.IconSend,
-					OnClick: m.SendMessageAsync,
+				ui.DynamicOn(m.TimelineRev.Get, func(int) {
+					cta := "发送"
+					if m.EditingMessage != nil {
+						cta = "保存"
+					}
+					tinadecui.ButtonWith(c, cta, tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, Icon: tinadecui.IconSend, Disabled: m.SendBusy, OnClick: m.SendMessageAsync})
 				})
 			})
 		}).Style(

@@ -3,8 +3,10 @@ package sdk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -20,9 +22,9 @@ func TestClientEndToEndMockServer(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/setup/status":
 			_ = json.NewEncoder(w).Encode(SetupStatus{
-				Initialized:   true,
-				HostMode:      "official_cloud",
-				WorkspaceName: "Tinadec Cloud",
+				Initialized:    true,
+				HostMode:       "official_cloud",
+				WorkspaceName:  "Tinadec Cloud",
 				AllowLocalAuth: true,
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/login":
@@ -122,6 +124,7 @@ func TestPersistentStateRoundTrip(t *testing.T) {
 	in := PersistentState{
 		ServerURL:    "https://denv.lincube.top",
 		AccessToken:  "tok_1",
+		DeviceID:     "device_1",
 		RefreshToken: "ref_1",
 		ChannelID:    "chn_1",
 		DisplayName:  "Ada",
@@ -131,7 +134,46 @@ func TestPersistentStateRoundTrip(t *testing.T) {
 		t.Fatalf("SaveState failed: %v", err)
 	}
 	out := LoadState(p)
-	if out.ServerURL != in.ServerURL || out.AccessToken != in.AccessToken || out.ThemeMode != "dark" {
+	if out.ServerURL != in.ServerURL || out.AccessToken != in.AccessToken || out.ThemeMode != "dark" || out.DeviceID != in.DeviceID {
 		t.Fatalf("LoadState mismatch: got %+v want %+v", out, in)
+	}
+	if err := os.WriteFile(p, []byte(`{"access_token":"old-user","channels":"invalid"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if LoadState(p).AccessToken != "" {
+		t.Fatal("loaded credentials from a corrupted session")
+	}
+}
+
+func TestRetargetingViewRetiresInflightResponse(t *testing.T) {
+	for _, changeLogin := range []bool{false, true} {
+		started, finish := make(chan struct{}), make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			select {
+			case <-finish:
+			case <-r.Context().Done():
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"channel_id": "first"})
+		}))
+		owner := NewClient(srv.URL)
+		owner.SetAuth("owner", "refresh", "")
+		view := owner.ForChannel("first")
+		done := make(chan error, 1)
+		go func() { _, err := view.GetMe(t.Context()); done <- err }()
+		<-started
+		if changeLogin {
+			view.SetAuth("other", "refresh2", "second")
+		} else {
+			view.SetChannelID("second")
+			view.SetChannelID("first")
+		}
+		close(finish)
+		err := <-done
+		srv.Close()
+		if !errors.Is(err, context.Canceled) || owner.AccessToken() != "owner" {
+			t.Fatalf("retired response escaped or parent invalidated (login=%v): %v", changeLogin, err)
+		}
 	}
 }

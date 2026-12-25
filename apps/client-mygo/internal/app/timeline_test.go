@@ -1,0 +1,228 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"tinadec.dev/denv/go-sdk/protocol"
+	"tinadec.dev/denv/go-sdk/sdk"
+)
+
+// Deliver each network completion on the test thread, so navigation can happen
+// before the response is applied without sleeping or racing the model.
+func newChatTestModel(t *testing.T, serverURL string) (*AppModel, func()) {
+	t.Helper()
+	posted := make(chan func(), 2)
+	m := NewAppModel(Options{
+		StatePath: "memory", CacheDir: t.TempDir(), OfficialURL: serverURL,
+		PostToUI: func(fn func()) { posted <- fn },
+	})
+	t.Cleanup(m.Close)
+	m.SelfUser = &protocol.UserDto{ID: "usr_ada"}
+	m.Conversations = []protocol.ConversationDto{{ID: "cnv_eng"}, {ID: "cnv_other"}}
+	m.showConversation("cnv_eng")
+	return m, func() {
+		t.Helper()
+		select {
+		case fn := <-posted:
+			fn()
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing chat response")
+		}
+	}
+}
+
+func TestEditCompletionDoesNotReplaceAnotherDraft(t *testing.T) {
+	official, selfHost := startMockOfficialAndSelfHost(t)
+	defer official.Close()
+	defer selfHost.Close()
+	m, deliver := newChatTestModel(t, official.URL)
+	quote := protocol.MessageDto{ID: "msg_1", ConversationID: "cnv_eng", SenderID: "usr_other"}
+	own := protocol.MessageDto{ID: "msg_2", ConversationID: "cnv_eng", SenderID: "usr_ada", BodyText: "original"}
+	m.BeginReply(quote)
+	m.ComposerInput.Set("unsent reply")
+	m.BeginEdit(own)
+	m.ComposerInput.Set("first edit")
+	// Finish the first HTTP request, but leave its UI callback queued until the
+	// second edit starts. The two responses cannot arrive in the opposite order.
+	if err := m.SendMessageSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.CancelEdit()
+	if m.ComposerInput.Peek() != "unsent reply" || m.ReplyToMessage == nil || m.ReplyToMessage.ID != quote.ID {
+		t.Fatal("cancelling the edit lost the original reply")
+	}
+	m.BeginEdit(own)
+	m.ComposerInput.Set("second edit")
+	m.SendMessageAsync()
+	deliver()
+	if !m.SendBusy || m.ComposerInput.Peek() != "second edit" || m.EditingMessage == nil {
+		t.Fatal("the first completion unlocked or replaced the second edit")
+	}
+	deliver()
+	if m.SendBusy || m.EditingMessage != nil || m.ComposerInput.Peek() != "unsent reply" || m.ReplyToMessage == nil || m.ReplyToMessage.ID != quote.ID {
+		t.Fatal("saving the edit lost the original reply")
+	}
+	m.BeginEdit(own)
+	m.ComposerInput.Set("unfinished edit")
+	m.showConversation("cnv_other")
+	if m.ComposerInput.Peek() != "" || m.EditingMessage != nil || m.ReplyToMessage != nil {
+		t.Fatal("composer state leaked into the other conversation")
+	}
+	m.showConversation("cnv_eng")
+	if m.ComposerInput.Peek() != "unsent reply" || m.EditingMessage != nil || m.ReplyToMessage != nil {
+		t.Fatal("conversation switch should restore only the unsent text")
+	}
+}
+
+func TestInboxReplyBeyondFirstThreadPage(t *testing.T) {
+	root := protocol.MessageDto{ID: "msg_root", ConversationID: "cnv_eng", Seq: 1}
+	target := protocol.MessageDto{ID: "msg_target", ConversationID: "cnv_eng", ThreadRootID: &root.ID, Seq: 150}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/conversations/cnv_eng/messages":
+			if r.URL.Query().Get("around_seq") != "150" {
+				t.Error("opening an inbox item fetched the live tail instead of its context")
+			}
+			_ = json.NewEncoder(w).Encode(protocol.MessagesPageResponse{Items: []protocol.MessageDto{target}})
+		case "/api/v1/conversations/cnv_eng/threads/msg_root":
+			if cursor := r.URL.Query().Get("after_seq"); cursor != "" {
+				if cursor != "2" {
+					t.Errorf("skipped intervening replies using cursor %q", cursor)
+				}
+				middle := protocol.MessageDto{ID: "msg_middle", ConversationID: "cnv_eng", ThreadRootID: &root.ID, Seq: 90}
+				_ = json.NewEncoder(w).Encode(protocol.ThreadResponse{RootMessage: root, Replies: []protocol.MessageDto{middle, target}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.ThreadResponse{
+				RootMessage: root, HasMore: true,
+				Replies: []protocol.MessageDto{{ID: "msg_old", ConversationID: "cnv_eng", ThreadRootID: &root.ID, Seq: 2}},
+			})
+		default:
+			t.Errorf("unexpected request while viewing history: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	m, deliver := newChatTestModel(t, server.URL)
+	m.MobileMode = true
+	m.Messages = []protocol.MessageDto{{ID: "msg_latest", ConversationID: "cnv_eng", Seq: 300}}
+	item := sdk.InboxItem{ConversationID: root.ConversationID, MessageID: target.ID, MessageSeq: target.Seq}
+	m.openInboxItem(item)
+	deliver()
+	m.showConversation(root.ConversationID)
+	deliver()
+	if m.ActiveThreadRoot != nil || m.visibleMessages()[0].ID != "msg_latest" {
+		t.Fatal("a late thread response reopened history after returning to the live chat")
+	}
+	m.openInboxItem(item)
+	deliver()
+	deliver()
+	if m.ActiveThreadRoot == nil || len(m.ThreadReplies) != 2 || m.ThreadReplies[1].ID != target.ID {
+		t.Fatal("the mobile thread did not contain the selected inbox reply")
+	}
+	if m.Messages[0].ID != "msg_latest" || m.readable(root.ConversationID) {
+		t.Fatal("historical navigation replaced or marked the live tail readable")
+	}
+	m.ThreadReplyInput.Set("unfinished thread reply")
+	m.loadMoreReplies()
+	m.showConversation("cnv_other")
+	deliver()
+	if len(m.ThreadReplies) != 0 || m.ActiveThreadRoot != nil {
+		t.Fatal("late replies reopened a closed thread")
+	}
+	if m.ThreadReplyInput.Peek() != "" || m.ComposerInput.Peek() != "" {
+		t.Fatal("thread draft leaked into another conversation")
+	}
+	m.openInboxItem(item)
+	deliver()
+	deliver()
+	if m.ThreadReplyInput.Peek() != "unfinished thread reply" || m.ComposerInput.Peek() != "" {
+		t.Fatal("reopening the same thread lost or misplaced its draft")
+	}
+	m.upsertMessageLocked(protocol.MessageDto{ID: "pushed", ConversationID: root.ConversationID, ThreadRootID: &root.ID, Seq: 350})
+	m.loadMoreReplies()
+	deliver()
+	if len(m.ThreadReplies) != 4 || m.ThreadReplies[1].ID != "msg_middle" || m.ThreadReplies[2].ID != target.ID || m.ThreadReplies[3].ID != "pushed" || m.threadPage.after != 0 || m.ThreadReplyInput.Peek() != "unfinished thread reply" {
+		t.Fatalf("pagination skipped replies, duplicated the selected result, or discarded live updates: %+v", m.ThreadReplies)
+	}
+}
+
+func TestHistoryWindowFollowsServerCursorWithoutTouchingLiveTail(t *testing.T) {
+	messages := func(start, end int64) []protocol.MessageDto {
+		var result []protocol.MessageDto
+		for i := start; i <= end; i++ {
+			result = append(result, protocol.MessageDto{ID: fmt.Sprint("msg_", i), ConversationID: "cnv_eng", Seq: i, BodyText: fmt.Sprint("message ", i)})
+		}
+		return result
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		var page protocol.MessagesPageResponse
+		switch {
+		case r.URL.Path == "/api/v1/dms/dmc_direct/messages" && q.Get("before_seq") == "2":
+			fmt.Fprint(w, `{"items":[{"id":"dmm_1","dm_id":"dmc_direct","seq":1,"body_json":{"text":"private history"}}],"has_more":false}`)
+			return
+		case r.URL.Path != "/api/v1/conversations/cnv_eng/messages":
+			t.Errorf("history caused unrelated request: %s", r.URL)
+		case q.Get("before_seq") == "151":
+			page.Items = messages(101, 150)
+			page.HasMore = true
+		case q.Get("before_seq") == "101":
+			page.Items = messages(51, 100)
+			page.HasMore = true
+		case q.Get("after_seq") == "150":
+			page.Items = messages(151, 200)
+			page.HasMore = true
+		default:
+			t.Errorf("wrong history boundary: %s", r.URL)
+		}
+		_ = json.NewEncoder(w).Encode(page)
+	}))
+	defer srv.Close()
+	m, deliver := newChatTestModel(t, srv.URL)
+	m.Messages = m.localStore.MergeMessages("cnv_eng", append(messages(1, 10), messages(151, 250)...), false)
+	m.liveStart = 151
+	m.ComposerInput.Set("draft in progress")
+	m.loadHistory(false)
+	m.loadHistory(false)
+	stamp := int64(99)
+	m.upsertMessageLocked(protocol.MessageDto{ID: "msg_152", ConversationID: "cnv_eng", Seq: 152, RecalledAt: &stamp})
+	m.upsertMessageLocked(messages(251, 251)[0])
+	deliver()
+	if got := m.visibleMessages(); len(got) != 100 || got[0].Seq != 101 || got[51].RecalledAt == nil || got[99].Seq != 200 || m.readable("cnv_eng") {
+		t.Fatalf("wrong older window or recall resurrected: first=%v last=%v", got[0], got[len(got)-1])
+	}
+	m.loadHistory(false)
+	deliver()
+	if got := m.visibleMessages(); len(got) != 100 || got[0].Seq != 51 || got[99].Seq != 150 {
+		t.Fatal("did not advance to bounded older page")
+	}
+	m.loadHistory(true)
+	deliver()
+	if got := m.visibleMessages(); len(got) != 100 || got[0].Seq != 101 || got[51].RecalledAt == nil || got[99].Seq != 200 {
+		t.Fatal("returning to newer history lost an in-flight recall")
+	}
+	m.showConversation("cnv_eng")
+	if got := m.visibleMessages(); got[len(got)-1].Seq != 251 || m.ComposerInput.Peek() != "draft in progress" || m.conversation("cnv_eng").ReadSeq != 0 {
+		t.Fatal("history replaced a push, dropped a draft or advanced the read cursor")
+	}
+	m.loadHistory(false)
+	m.Conversations = append(m.Conversations, protocol.ConversationDto{ID: "dmc_direct"})
+	m.showConversation("dmc_direct")
+	deliver()
+	if m.contextView.historical() || m.contextView.paging {
+		t.Fatal("old page crossed conversation boundary")
+	}
+	m.Messages = []protocol.MessageDto{{ID: "dmm_2", ConversationID: "dmc_direct", Seq: 2}}
+	m.loadHistory(false)
+	deliver()
+	if got := m.visibleMessages(); len(got) != 2 || got[0].BodyText != "private history" || !m.contextView.atStart {
+		t.Fatal("private history did not use the DM cursor or body")
+	}
+}

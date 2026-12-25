@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
+	"tinadec.dev/denv/go-sdk/sdk"
 )
 
 // ShowToast displays a brief non-intrusive status pill at the bottom center.
@@ -57,38 +59,27 @@ func (m *AppModel) GetOrFetchBitmap(rawURL string) *ui.Bitmap {
 	if fullURL == "" {
 		return nil
 	}
-	m.bitmapMu.RLock()
 	if bmp, ok := m.bitmaps[fullURL]; ok {
-		m.bitmapMu.RUnlock()
 		return bmp
 	}
-	m.bitmapMu.RUnlock()
-
 	if m.mediaCache == nil {
 		return nil
 	}
-	if data, ok := m.mediaCache.Get(fullURL); ok {
-		if bmp, err := ui.DecodeBitmap(data); err == nil && bmp != nil {
-			m.bitmapMu.Lock()
-			m.bitmaps[fullURL] = bmp
-			m.bitmapMu.Unlock()
-			return bmp
-		}
-	}
-
-	m.mediaCache.FetchAsync(m.bgCtx, rawURL, m.activeClient.BaseURL(), m.activeClient.AccessToken(), func(resolved string, data []byte) {
+	client := m.activeClient
+	m.mediaCache.FetchAsync(m.workspaceCtx, rawURL, client.BaseURL(), client.AccessToken(), func(resolved string, data []byte) {
 		bmp, err := ui.DecodeBitmap(data)
 		if err != nil || bmp == nil {
 			return
 		}
-		m.bitmapMu.Lock()
-		m.bitmaps[resolved] = bmp
-		m.bitmapMu.Unlock()
-		m.post(func() {
+		m.onClient(client, func() {
+			if m.bitmaps[resolved] != nil {
+				return
+			}
+			m.bitmaps[resolved] = bmp
 			m.MediaRev.Set(m.MediaRev.Peek() + 1)
 		})
 	})
-	return nil
+	return m.bitmaps[fullURL]
 }
 
 // AuthorAvatarURL resolves a sender's avatar URL from self profile or member directory.
@@ -139,183 +130,126 @@ func (m *AppModel) renderRealAvatar(c *ui.Context, t tinadecui.Tokens, rawURL, f
 	})
 }
 
-// CreateTaskFromMessageAsync converts a chat message into a Kanban work item (Hifox / Feishu workflow).
-func (m *AppModel) CreateTaskFromMessageAsync(msg protocol.MessageDto) {
-	text := strings.TrimSpace(msg.BodyText)
-	if text == "" {
-		return
-	}
-	firstLine := strings.TrimSpace(strings.Split(text, "\n")[0])
-	if len([]rune(firstLine)) > 64 {
-		firstLine = string([]rune(firstLine)[:64]) + "…"
-	}
-	convID := msg.ConversationID
-	if convID == "" {
-		convID = m.ActiveConvID
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
-		defer cancel()
-		item, err := m.activeClient.CreateWorkItem(ctx, firstLine, convID)
-		if err != nil {
-			m.ShowToast("转为看板任务失败: " + err.Error())
-			return
-		}
-		m.post(func() {
-			if item != nil {
-				m.WorkItems = append([]protocol.WorkItemDto{*item}, m.WorkItems...)
-			}
-			m.bumpLocked()
-		})
-		m.ShowToast("已转为看板任务: " + firstLine)
-	}()
-}
-
-// DecideInlineApprovalAsync approves or denies an inline HITL approval card directly from chat.
-func (m *AppModel) DecideInlineApprovalAsync(approvalID string, approve bool) {
-	if strings.TrimSpace(approvalID) == "" {
-		return
-	}
-	decision := protocol.ApprovalDecisionValueRejected
-	label := "已拒绝审批请求"
-	if approve {
-		decision = protocol.ApprovalDecisionValueApproved
-		label = "已批准审批请求"
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(m.bgCtx, 10*time.Second)
-		defer cancel()
-		if err := m.activeClient.DecideApproval(ctx, approvalID, decision, ""); err != nil {
-			m.ShowToast("审批操作失败: " + err.Error())
-			return
-		}
-		m.ShowToast(label)
-		m.RefreshActiveMessagesAsync()
-		m.RefreshInboxAsync()
-	}()
-}
-
-// PickAndUploadAttachmentAsync opens the native OS file picker and uploads selected files to chat.
 func (m *AppModel) PickAndUploadAttachmentAsync() {
-	if m.pickFiles == nil {
-		m.AttachOpen = !m.AttachOpen
-		m.bumpLocked()
-		return
-	}
-	go func() {
-		paths, err := m.pickFiles("选择要发送的图片或文件", false)
-		if err != nil || len(paths) == 0 {
-			return
-		}
-		m.UploadFilesFromPathsAsync(paths)
-	}()
+	m.pickUpload("选择图片或文件", false, false)
 }
+func (m *AppModel) PickAndUploadChannelAvatarAsync() { m.pickUpload("选择频道图标", true, true) }
+func (m *AppModel) PickAndUploadGroupAvatarAsync()   { m.pickUpload("选择群聊头像", true, false) }
 
-// UploadFilesFromPathsAsync uploads one or more local files (from file picker or drag-and-drop).
-func (m *AppModel) UploadFilesFromPathsAsync(paths []string) {
-	if len(paths) == 0 || m.ActiveConvID == "" {
+func (m *AppModel) pickUpload(title string, avatar, channel bool) {
+	picker := m.pickFiles
+	if picker == nil {
+		m.ShowToast("当前环境不支持文件选择器")
 		return
 	}
+	client, id := m.activeClient, m.ActiveConvID
 	go func() {
-		for _, p := range paths {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
+		paths, err := picker(title, avatar)
+		m.onClient(client, func() {
+			if err != nil {
+				m.ShowToast(err.Error())
+				return
 			}
-			m.post(func() {
-				m.AttachPathInput.Set(p)
-			})
-			ctx, cancel := context.WithTimeout(m.bgCtx, 25*time.Second)
-			err := m.SendAttachmentFileSync(ctx)
-			cancel()
-			if err == nil {
-				m.ShowToast("已发送文件: " + filepath.Base(p))
+			if len(paths) == 0 || (!channel && m.ActiveConvID != id) {
+				return
 			}
-		}
-	}()
-}
-
-// PickAndUploadChannelAvatarAsync opens the native OS image picker and updates the active channel icon.
-func (m *AppModel) PickAndUploadChannelAvatarAsync() {
-	if m.pickFiles == nil {
-		m.ShowToast("当前环境不支持系统文件选择器")
-		return
-	}
-	go func() {
-		paths, err := m.pickFiles("选择频道图标 (PNG/JPG/WebP/GIF)", true)
-		if err != nil || len(paths) == 0 {
-			return
-		}
-		path := strings.TrimSpace(paths[0])
-		if path == "" {
-			return
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			m.ShowToast("读取图标失败: " + err.Error())
-			return
-		}
-		mime := mimeFromFileExt(path)
-		ctx, cancel := context.WithTimeout(m.bgCtx, 15*time.Second)
-		defer cancel()
-		upRes, err := m.activeClient.UploadChannelAvatar(ctx, raw, mime)
-		if err != nil {
-			m.ShowToast("上传频道图标失败: " + err.Error())
-			return
-		}
-		m.post(func() {
-			if upRes != nil && upRes.Channel != nil {
-				m.applyChannelUpdateLocked(*upRes.Channel)
-				m.ChannelAvatarInput.Set(upRes.AvatarURL)
+			if !avatar {
+				m.UploadFilesFromPathsAsync(paths)
+				return
 			}
-			m.saveStateLocked()
-			m.bumpLocked()
-		})
-		m.ShowToast("频道图标已同步至所有端")
-	}()
-}
-
-// PickAndUploadGroupAvatarAsync opens the native OS image picker and updates the active group avatar.
-func (m *AppModel) PickAndUploadGroupAvatarAsync() {
-	convID := m.ActiveConvID
-	if convID == "" || m.pickFiles == nil {
-		return
-	}
-	go func() {
-		paths, err := m.pickFiles("选择群聊头像 (PNG/JPG/WebP/GIF)", true)
-		if err != nil || len(paths) == 0 {
-			return
-		}
-		path := strings.TrimSpace(paths[0])
-		if path == "" {
-			return
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			m.ShowToast("读取群头像失败: " + err.Error())
-			return
-		}
-		mime := mimeFromFileExt(path)
-		ctx, cancel := context.WithTimeout(m.bgCtx, 15*time.Second)
-		defer cancel()
-		upRes, err := m.activeClient.UploadConversationAvatar(ctx, convID, raw, mime)
-		if err != nil {
-			m.ShowToast("上传群头像失败: " + err.Error())
-			return
-		}
-		m.post(func() {
-			if upRes != nil && upRes.Conversation != nil {
-				for i := range m.Conversations {
-					if m.Conversations[i].ID == convID {
-						m.Conversations[i] = *upRes.Conversation
-						break
-					}
+			path := paths[0]
+			_ = m.request(nil, true, "上传图标", func(ctx context.Context, client *sdk.Client) error {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					return err
 				}
-			}
-			m.bumpLocked()
+				if channel {
+					res, err := client.UploadChannelAvatar(ctx, raw, mimeFromFileExt(path))
+					if err != nil {
+						return err
+					}
+					m.onClient(client, func() {
+						if res.Channel != nil {
+							m.applyChannelUpdateLocked(*res.Channel)
+						}
+						m.ChannelAvatarInput.Set(res.AvatarURL)
+						m.saveStateLocked()
+						m.bumpLocked()
+					})
+				} else {
+					res, err := client.UploadConversationAvatar(ctx, id, raw, mimeFromFileExt(path))
+					if err != nil {
+						return err
+					}
+					m.onClient(client, func() {
+						if conv := m.conversation(id); conv != nil {
+							conv.AvatarURL = &res.AvatarURL
+						}
+						m.localStore.SaveConversations(m.Conversations)
+						m.bumpLocked()
+					})
+				}
+				return nil
+			})
 		})
-		m.ShowToast("群聊头像已同步")
 	}()
+}
+
+func (m *AppModel) UploadFilesFromPathsAsync(paths []string) {
+	id := m.ActiveConvID
+	if len(paths) == 0 || id == "" || sdk.IsGlobalDMID(id) {
+		return
+	}
+	client, parent := m.activeClient, m.workspaceCtx
+	go func() {
+		for _, path := range paths {
+			if parent.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(parent, 45*time.Second)
+			msg, err := sendAttachment(ctx, client, id, path)
+			cancel()
+			m.onClient(client, func() {
+				if err != nil {
+					m.ShowToast(filepath.Base(path) + " 发送失败: " + err.Error())
+					return
+				}
+				m.upsertMessageLocked(*msg)
+				m.bumpLocked()
+			})
+		}
+	}()
+}
+
+func sendAttachment(ctx context.Context, client *sdk.Client, id, path string) (*protocol.MessageDto, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !stat.Mode().IsRegular() {
+		return nil, fmt.Errorf("请选择普通文件")
+	}
+	att, err := client.UploadAttachment(ctx, id, stat.Name(), mimeFromFileExt(path), f, stat.Size())
+	if err != nil {
+		return nil, err
+	}
+	meta := map[string]any{"id": att.ID, "name": stat.Name(), "mimeType": att.MimeType, "size": att.SizeBytes, "url": "/api/v1/media/attachments/" + att.ID}
+	return client.SendMessageWithOptions(ctx, id, sdk.SendMessageOptions{BodyText: stat.Name(), PayloadJSON: map[string]any{"attachments": []any{meta}}})
+}
+
+func (m *AppModel) downloadAttachment(c *ui.Context, att AttachmentSummary) {
+	_ = m.request(nil, true, "下载附件", func(ctx context.Context, client *sdk.Client) error {
+		link, err := client.AttachmentDownloadURL(ctx, att.ID)
+		if err == nil {
+			m.onClient(client, func() { m.openExternalURL(c, link) })
+		}
+		return err
+	})
 }
 
 func mimeFromFileExt(path string) string {
@@ -344,15 +278,21 @@ func isImageAttachment(att AttachmentSummary) bool {
 
 // InlineApprovalCardView parses an approval_card payload for Hifox-style inline HITL interaction.
 type InlineApprovalCardView struct {
-	ApprovalID string
-	Title      string
-	ToolName   string
-	RiskLevel  string
-	Decision   string
+	ApprovalID        string
+	Title             string
+	ToolName          string
+	RiskLevel         string
+	Decision          string
+	ParamsSummary     string
+	eligibleApprovers []string
+}
+
+func (card *InlineApprovalCardView) canDecide(user *protocol.UserDto) bool {
+	return user != nil && (card.Decision == "" || card.Decision == "pending") && slices.Contains(card.eligibleApprovers, user.ID)
 }
 
 func extractInlineApprovalCard(msg protocol.MessageDto) *InlineApprovalCardView {
-	if msg.PayloadJSON == nil {
+	if msg.Kind != protocol.MessageKindApprovalCard || msg.SenderKind != protocol.MessageSenderKindAgent || sdk.IsGlobalDMID(msg.ConversationID) || IsMessageRecalled(msg) {
 		return nil
 	}
 	var approvalID string
@@ -365,6 +305,13 @@ func extractInlineApprovalCard(msg protocol.MessageDto) *InlineApprovalCardView 
 	card := &InlineApprovalCardView{
 		ApprovalID: approvalID,
 		Title:      strings.TrimSpace(msg.BodyText),
+	}
+	var eligible []string
+	if json.Unmarshal(msg.PayloadJSON["eligible_approver_ids"], &eligible) == nil {
+		card.eligibleApprovers = eligible
+	}
+	if raw := msg.PayloadJSON["params_summary"]; len(raw) > 0 && string(raw) != "{}" && string(raw) != "null" {
+		card.ParamsSummary = string(raw)
 	}
 	if raw, ok := msg.PayloadJSON["tool_name"]; ok {
 		_ = json.Unmarshal(raw, &card.ToolName)

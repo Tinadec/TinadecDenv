@@ -113,9 +113,7 @@ func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
 						shown++
 						m.renderQuickSwitchRow(c, t, "任务", item.Title, string(item.Status), func() {
 							m.QuickSwitcherOpen.Set(false)
-							m.ShellState.SelectSection("board")
-							m.StageMode = "board"
-							m.bumpLocked()
+							m.openBoardItem(item.ID)
 						})
 						if shown >= 22 {
 							break
