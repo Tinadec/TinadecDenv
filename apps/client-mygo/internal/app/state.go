@@ -402,7 +402,7 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			(msg.ReplyToID != nil || msg.ThreadRootID != nil || msg.PayloadJSON["mentions"] != nil || strings.Contains(msg.BodyText, "@")) {
 			m.invalidateInbox()
 		}
-		if m.readable(msg.ConversationID) {
+		if m.SelfUser != nil && msg.SenderID != m.SelfUser.ID && m.readable(msg.ConversationID) {
 			m.queueRead(msg.ConversationID, msg.Seq)
 		}
 	case "channel.updated":
@@ -504,8 +504,13 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			protocol.ImReadAckPayload
 			LastReadSeq int64 `json:"last_read_seq"`
 		}
-		if json.Unmarshal(ev.Data, &ack) == nil && (ack.UserID == nil || (m.SelfUser != nil && *ack.UserID == m.SelfUser.ID)) {
-			m.advanceRead(ack.ConversationID, max(ack.ReadSeq, ack.LastReadSeq))
+		if json.Unmarshal(ev.Data, &ack) != nil || m.SelfUser == nil || (ack.UserID != nil && *ack.UserID != m.SelfUser.ID) {
+			return
+		}
+		if ev.Op == protocol.WireOpReadACKSync {
+			m.advanceRead(ack.ConversationID, ack.LastReadSeq)
+		} else if ack.UserID != nil {
+			m.advanceRead(ack.ConversationID, ack.ReadSeq)
 		}
 	case protocol.WireOpExecApprovalRequested:
 		var req protocol.ExecApprovalRequestedPayload

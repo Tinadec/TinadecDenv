@@ -87,6 +87,24 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 				})
 			}
 		})
+		if conv != nil {
+			id := conv.ID
+			wasAway := false
+			ui.Effect(func() {
+				away := m.chatScroll.MaxY()-m.chatScroll.Y() >= 48
+				returned := wasAway && !away
+				wasAway = away
+				if returned && m.readable(id) {
+					// Do not acknowledge a newer sidebar snapshot we haven't loaded.
+					for i := len(m.Messages) - 1; i >= 0; i-- {
+						if msg := &m.Messages[i]; msg.Seq > 0 {
+							m.queueRead(id, msg.Seq)
+							break
+						}
+					}
+				}
+			})
+		}
 		ui.ScrollView().TrackScroll(m.chatScroll).Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
 			ui.DynamicOn(m.TimelineRev.Get, func(int) {
 				ui.Column().Style(

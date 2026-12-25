@@ -108,7 +108,10 @@ type sqliteMigration struct {
 	Apply   func(ctx context.Context, tx *sql.Conn) error
 }
 
-var sqliteVersionedMigrations = []sqliteMigration{{Version: 1, Apply: migrateSQLiteV1}}
+var sqliteVersionedMigrations = []sqliteMigration{
+	{Version: 1, Apply: migrateSQLiteV1},
+	{Version: 2, Apply: migrateSQLiteV2},
+}
 
 // Migrate records every applied version in schema_migrations and runs only the versions missing
 // from it. A database created before versions were tracked has no schema_migrations table, so the
@@ -151,6 +154,22 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+// Older servers accepted acknowledgements past the end of a DM or an empty room.
+// Left untouched, these cursors would silently consume future messages.
+func migrateSQLiteV2(ctx context.Context, tx *sql.Conn) error {
+	for _, stmt := range []string{
+		`UPDATE conversation_members SET read_seq = c.last_seq FROM conversations AS c
+		 WHERE conversation_members.conversation_id = c.id AND conversation_members.read_seq > c.last_seq`,
+		`UPDATE dm_members SET read_seq = d.last_seq FROM dm_conversations AS d
+		 WHERE dm_members.dm_id = d.id AND dm_members.read_seq > d.last_seq`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("repair invalid read cursors: %w", err)
+		}
+	}
+	return nil
 }
 
 func migrateSQLiteV1(ctx context.Context, tx *sql.Conn) error {

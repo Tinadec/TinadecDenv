@@ -931,6 +931,15 @@ func (s *PGStore) InsertDmMessageIdempotent(ctx context.Context, msg store.DMMes
 		return protocol.DmMessageDto{}, false, mapPGErr(err)
 	}
 
+	// Sending only reads our own message if there was no unread gap.
+	if _, err := tx.Exec(ctx, `
+		UPDATE dm_members SET read_seq = $1
+		WHERE dm_id = $2 AND user_id = $3 AND read_seq = $4`,
+		nextSeq, msg.DMID, msg.SenderID, lastSeq,
+	); err != nil {
+		return protocol.DmMessageDto{}, false, mapPGErr(err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return protocol.DmMessageDto{}, false, mapPGErr(err)
 	}
@@ -1018,11 +1027,12 @@ func (s *PGStore) ListDmMessages(ctx context.Context, dmID string, afterSeq, bef
 	return resp, nil
 }
 
-func (s *PGStore) UpdateDmReadAck(ctx context.Context, dmID, userID string, readSeq int64) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE dm_members SET read_seq = GREATEST(read_seq, $1)
-		WHERE dm_id = $2 AND user_id = $3`, readSeq, dmID, userID)
-	return mapPGErr(err)
+func (s *PGStore) UpdateDmReadAck(ctx context.Context, dmID, userID string, readSeq int64) (int64, error) {
+	var saved int64
+	err := s.pool.QueryRow(ctx, `
+		UPDATE dm_members SET read_seq = GREATEST(read_seq, LEAST($1, (SELECT last_seq FROM dm_conversations WHERE id = $2)))
+		WHERE dm_id = $2 AND user_id = $3 RETURNING read_seq`, readSeq, dmID, userID).Scan(&saved)
+	return saved, mapPGErr(err)
 }
 
 func scanPGRegisteredChannel(row pgx.Row) (store.RegisteredChannelRecord, error) {

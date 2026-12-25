@@ -293,6 +293,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const hydrating = ref(false)
   const homeTab = ref<'today' | 'directory' | 'friends' | 'discovery'>('today')
   const messageLoads = new Map<string, Promise<void>>()
+  const pendingReads = new Map<string, number>()
+  // A confirmed send may arrive before its predecessor, or behind an unseen peer.
+  const ownReceipts = new Map<string, Set<number>>()
+  // The timeline and each topic are sparse views of the same conversation sequence.
+  const seenMessages = new Map<string, Set<number>>()
   const messageStates = ref<Record<string, 'loading' | 'loaded' | 'error'>>({})
   const messagesLoading = computed(() => messageStates.value[activeConvId.value] === 'loading')
   const messagesFailed = computed(() => messageStates.value[activeConvId.value] === 'error')
@@ -635,12 +640,81 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
   }
 
+  function advanceRead(conv: ConversationDetailDto, seq: number): void {
+    conv.read_seq = Math.max(conv.read_seq, seq)
+    const own = ownReceipts.get(conv.id)
+    if (own) {
+      while (own.delete(conv.read_seq + 1)) conv.read_seq++
+      if (!own.size || conv.read_seq >= conv.last_seq) ownReceipts.delete(conv.id)
+      else if (seq > 0) for (const n of own) if (n <= conv.read_seq) own.delete(n)
+    }
+    const seen = seenMessages.get(conv.id)
+    if (seen) {
+      for (const n of seen) if (n <= conv.read_seq) seen.delete(n)
+      if (!seen.size) seenMessages.delete(conv.id)
+      else if (conv.read_seq < conv.last_seq && seen.has(conv.read_seq + 1)) requestRead(conv, conv.read_seq + 1)
+    }
+    if (conv.read_seq >= conv.last_seq) conv.mention_unread = 0
+  }
+
+  function observeReceipt(conv: ConversationDetailDto, msg: MessageDto): void {
+    if (msg.conversation_id !== conv.id || msg.id.startsWith('local_') || msg.seq <= 0) return
+    if (msg.seq >= conv.last_seq) {
+      conv.last_seq = msg.seq
+      conv.last_message_at = msg.created_at
+      if (msg.recalled_at || msg.payload_json?.recalled) conv.last_preview_text = '消息已撤回'
+      else if (msg.body_text) conv.last_preview_text = `${principalName(msg.sender_id)}: ${msg.body_text}`
+    }
+    if (msg.sender_kind !== 'user' || !isSelfSender(msg.sender_id) || msg.seq <= conv.read_seq) return
+    if (msg.seq === conv.read_seq + 1) {
+      advanceRead(conv, msg.seq)
+    } else {
+      let pending = ownReceipts.get(conv.id)
+      if (!pending) ownReceipts.set(conv.id, pending = new Set())
+      pending.add(msg.seq)
+    }
+  }
+
+  // A list/detail request can finish after a push or a read on another device.
+  function mergeProgress(next: ConversationDetailDto, current?: ConversationDetailDto): ConversationDetailDto {
+    if (!current) return next
+    if (current.last_seq > next.last_seq) {
+      next.last_seq = current.last_seq
+      next.last_message_at = current.last_message_at
+      next.last_preview_text = current.last_preview_text
+      next.mention_unread = current.mention_unread
+    }
+    advanceRead(next, current.read_seq)
+    return next
+  }
+
+  function replaceConversationList(items: ConversationDetailDto[]): void {
+    const previous = new Map(conversations.value.map((conv) => [conv.id, conv]))
+    const next = items.filter((conv) => !conv.archived).map((conv) => {
+      const current = previous.get(conv.id)
+      previous.delete(conv.id)
+      return mergeProgress(conv, current)
+    })
+    // Global direct messages are not part of the channel list endpoint.
+    for (const conv of previous.values()) {
+      if (conv.id.startsWith('dmc_')) next.push(conv)
+      else {
+        ownReceipts.delete(conv.id)
+        seenMessages.delete(conv.id)
+      }
+    }
+    conversations.value = next
+  }
+
   function mergeMessagesForConversation(convId: string, remoteItems: readonly MessageDto[], fromCache = false): void {
     if (remoteItems.length === 0) return
     const topLevelIncoming: MessageDto[] = []
     const replies = new Map<string, MessageDto[]>()
+    const conv = conversations.value.find((c) => c.id === convId)
     for (const item of remoteItems) {
+      if (item.conversation_id !== convId) continue
       reconcileMessageDelivery(item)
+      if (conv && !fromCache) observeReceipt(conv, item)
       const rootId = item.thread_root_id
       if (!rootId) {
         topLevelIncoming.push(item)
@@ -870,7 +944,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (gen !== switchGeneration) return null
       const idx = conversations.value.findIndex((c) => c.id === convId)
       if (idx >= 0) {
-        conversations.value[idx] = { ...conversations.value[idx]!, ...detail }
+        const current = conversations.value[idx]!
+        conversations.value[idx] = mergeProgress({ ...current, ...detail, channel_id: detail.channel_id || current.channel_id }, current)
       }
       if (detail.members) {
         conversationMembersByConvId.value = {
@@ -957,6 +1032,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!session.accessToken) return
     const gen = expectedGen ?? ++switchGeneration
     messageLoads.clear()
+    pendingReads.clear()
     messageStates.value = {}
     hydrating.value = true
     workspaceError.value = null
@@ -998,6 +1074,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         const cachedConvs = await getScopedConversations(initialScope).catch(() => [])
         if (cachedConvs.length > 0 && gen === switchGeneration) {
           conversations.value = cachedConvs as ConversationDetailDto[]
+          for (const conv of conversations.value) conv.read_seq = Math.min(conv.read_seq, conv.last_seq)
         }
       }
 
@@ -1072,7 +1149,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         spaces.value = realSpaces
       }
 
-      conversations.value = (convsRes.items ?? []).filter((c) => !c.archived)
+      replaceConversationList(convsRes.items ?? [])
       hydratedEntryId.value = entry?.id ?? ''
       const hydratedScope = getActiveCacheScope({
         serverOrigin: targetBaseUrl,
@@ -1163,6 +1240,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function clearChannelState(): void {
     messageLoads.clear()
+    ownReceipts.clear()
+    seenMessages.clear()
+    pendingReads.clear()
     messageStates.value = {}
     hasMoreBeforeByConvId.value = {}
     loadingOlderByConvId.value = {}
@@ -1256,6 +1336,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function createRealSpace(name: string, description = ''): Promise<DenvSpace> {
+    const gen = switchGeneration
     const created = await createSpace({ name: name.trim(), description: description.trim() || undefined })
     const space: DenvSpace = {
       id: created.id,
@@ -1263,17 +1344,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       kind: 'channel',
       description: created.description,
     }
+    if (gen !== switchGeneration) return space
     if (!spaces.value.some((s) => s.id === space.id)) {
       spaces.value.push(space)
     }
     // Reload conversations in case the server auto-created a default conversation for this space
     try {
       const convRes = await listConversations()
-      conversations.value = (convRes.items ?? []).filter((c) => !c.archived)
+      if (gen === switchGeneration) replaceConversationList(convRes.items ?? [])
     } catch {
       // Non-fatal.
     }
-    selectSpace(space.id)
+    if (gen === switchGeneration) selectSpace(space.id)
     return space
   }
 
@@ -1530,7 +1612,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         merged.push(item)
       }
     }
-    return merged.sort((a, b) => a.created_at - b.created_at || a.seq - b.seq)
+    return merged.sort((a, b) => {
+      const aLocal = a.id.startsWith('local_')
+      const bLocal = b.id.startsWith('local_')
+      if (aLocal !== bLocal) return aLocal ? 1 : -1
+      return a.seq - b.seq || a.created_at - b.created_at
+    })
   }
 
   const topicSummariesByMsgId = computed<Record<string, ChatTopicSummary>>(() => {
@@ -1739,15 +1826,64 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return conv.muted
   }
 
-  function markConversationRead(convId: string): void {
+  function markConversationRead(convId: string, through?: number): void {
     const conv = conversations.value.find((c) => c.id === convId)
-    if (!conv) return
-    const nextSeq = Math.max(conv.read_seq, conv.last_seq)
-    conv.read_seq = nextSeq
-    conv.mention_unread = 0
-    if (session.accessToken && nextSeq > 0) {
-      void postConversationReadAck(convId, nextSeq).catch(() => {})
+    if (conv) requestRead(conv, through ?? conv.last_seq)
+  }
+
+  function requestRead(conv: ConversationDetailDto, through: number): void {
+    const convId = conv.id
+    let seq = Math.min(through, conv.last_seq)
+    const seen = seenMessages.get(convId)
+    const own = ownReceipts.get(convId)
+    while (seq < conv.last_seq && (seen?.has(seq + 1) || own?.has(seq + 1))) seq++
+    if (seq < conv.read_seq || (seq === conv.read_seq && !conv.mention_unread)) return
+    if (!session.accessToken || seq === 0) {
+      advanceRead(conv, seq)
+      return
     }
+    const pending = pendingReads.get(convId)
+    if (pending !== undefined) {
+      if (seq > pending) pendingReads.set(convId, seq)
+      return
+    }
+    pendingReads.set(convId, seq)
+    const gen = switchGeneration
+    void postConversationReadAck(convId, seq).then((ack) => {
+      if (gen === switchGeneration && ack.conversation_id === convId) {
+        applyReadAckSync({ conversation_id: convId, last_read_seq: ack.read_seq })
+      }
+    }).catch((err) => {
+      if (gen === switchGeneration) recordError('read_ack_failed', err instanceof Error ? err.message : String(err))
+    }).finally(() => {
+      if (gen !== switchGeneration) return
+      const next = pendingReads.get(convId)
+      pendingReads.delete(convId)
+      if (next && next > seq) markConversationRead(convId, next)
+    })
+  }
+
+  function markVisibleRead(last: MessageDto): void {
+    const conv = activeConversation.value
+    const root = last.thread_root_id
+    if (!conv || last.conversation_id !== conv.id || (root && root !== threadRootId.value) ||
+        last.id.startsWith('local_') || last.seq > conv.last_seq) return
+    const rows = root ? activeTopicReplies.value : activeMessages.value
+    if (rows.at(-1)?.id !== last.id) return
+    if (last.seq <= conv.read_seq + 1) {
+      if (last.seq > conv.read_seq || (last.seq === conv.last_seq && conv.mention_unread)) requestRead(conv, last.seq)
+      return
+    }
+    // Only include rows from the visible stream. A newer main message is not
+    // evidence that the user opened the topic between it and the last read.
+    let seen = seenMessages.get(conv.id)
+    if (!seen) seenMessages.set(conv.id, seen = new Set())
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]!
+      if (row.seq <= conv.read_seq) break
+      if (row.conversation_id === conv.id && !row.id.startsWith('local_')) seen.add(row.seq)
+    }
+    if (seen.has(conv.read_seq + 1)) requestRead(conv, conv.read_seq + 1)
   }
 
   function renameConversation(convId: string, nextTitle: string): boolean {
@@ -2008,18 +2144,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }): void {
     const convId = (payload.conversation_id || '').trim()
     const nextSeq = Number(payload.last_read_seq ?? 0)
-    if (!convId || !Number.isFinite(nextSeq) || nextSeq <= 0) return
+    if (!convId || !Number.isSafeInteger(nextSeq) || nextSeq <= 0) return
     if (payload.source_device_id && payload.source_device_id === deviceId()) return
     const conv = conversations.value.find((c) => c.id === convId)
-    if (!conv) return
-    const monotonicSeq = Math.max(conv.read_seq ?? 0, nextSeq)
-    conv.read_seq = monotonicSeq
-    if (monotonicSeq >= conv.last_seq) {
-      conv.mention_unread = 0
-    }
+    if (!conv || nextSeq < conv.read_seq) return
+    advanceRead(conv, nextSeq)
     const scope = currentScope()
     if (scope.userId && scope.channelId) {
-      void putScopedSyncCursor({ ...scope, conversationId: convId }, { lastReadSeq: monotonicSeq }).catch(() => {})
+      void putScopedSyncCursor({ ...scope, conversationId: convId }, { lastReadSeq: conv.read_seq }).catch(() => {})
     }
   }
 
@@ -2107,6 +2239,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (acknowledged.length) {
       const rootId = remote.root_message.id
       localThreadReplies.value[rootId] = mergeScopedMessages(localThreadReplies.value[rootId] ?? [], acknowledged)
+      const conv = conversations.value.find((c) => c.id === remote.root_message.conversation_id)
+      if (conv) for (const message of acknowledged) observeReceipt(conv, message)
     }
   }
 
@@ -2921,10 +3055,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       created_at: Date.now(),
     }
     messages.value.push(created)
-    conv.last_preview_text = `${principalName(selfUserId.value)}: ${previewText}`
-    conv.last_message_at = created.created_at
-    conv.last_seq = Math.max(conv.last_seq, seq)
-    conv.read_seq = Math.max(conv.read_seq, seq)
+    // A local sequence is for rendering only. Only the server can assign it to this send.
+    if (!session.accessToken) {
+      conv.last_preview_text = `${principalName(selfUserId.value)}: ${previewText}`
+      conv.last_message_at = created.created_at
+      conv.last_seq = Math.max(conv.last_seq, seq)
+      advanceRead(conv, seq)
+    }
     quotedMessage.value = null
 
     if (session.accessToken) {
@@ -3202,11 +3339,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       localThreadReplies.value[message.id] = mergeScopedMessages(localThreadReplies.value[message.id] ?? [], moved)
     }
     if (entry.topicTitle) setTopicTitle(message.id, entry.topicTitle)
-    const conv = conversations.value.find((c) => c.id === entry.conversationId)
-    if (conv) {
-      conv.last_seq = Math.max(conv.last_seq, message.seq)
-      conv.read_seq = Math.max(conv.read_seq, message.seq)
-    }
     return true
   }
 
@@ -3218,15 +3350,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       thread.value = { ...thread.value, root_message: message }
     }
 
-    const conv = conversations.value.find((c) => c.id === message.conversation_id)
-    if (conv) {
-      conv.last_seq = Math.max(conv.last_seq, message.seq)
-      conv.last_message_at = Math.max(conv.last_message_at ?? 0, message.created_at)
-      if (message.seq === conv.last_seq) {
-        if (message.recalled_at || message.payload_json?.recalled) conv.last_preview_text = '消息已撤回'
-        else if (message.body_text) conv.last_preview_text = `${principalName(message.sender_id)}: ${message.body_text}`
-      }
-    }
     return true
   }
 
@@ -3276,7 +3399,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         try {
           const result = await listConversations()
           if (gen !== switchGeneration || scopeKey !== buildScopePrefix(currentScope())) continue
-          conversations.value = (result.items ?? []).filter((c) => !c.archived)
+          replaceConversationList(result.items ?? [])
           void putScopedConversations(scope, conversations.value).catch((err) => {
             recordError('conversation_cache_write_failed', err instanceof Error ? err.message : String(err))
           })
@@ -3359,6 +3482,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }),
     onWireEvent('typing.update', (_op, data) => handleTypingWirePayload(data)),
     onWireEvent(WireOp.SignalTyping, (_op, data) => handleTypingWirePayload(data)),
+    onWireEvent(WireOp.ImReadAck, (_op, data) => {
+      // Membership broadcasts include other readers; only our own cursor belongs in the sidebar.
+      if (!isRecord(data) || data.user_id !== selfUserId.value || typeof data.conversation_id !== 'string') return
+      if (typeof data.read_seq === 'number') applyReadAckSync({ conversation_id: data.conversation_id, last_read_seq: data.read_seq })
+    }),
     onWireEvent('read_ack.sync', (_op, data) => {
       if (isRecord(data)) {
         applyReadAckSync(data as { conversation_id?: string; last_read_seq?: number; source_device_id?: string })
@@ -3382,7 +3510,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       const idx = conversations.value.findIndex((c) => c.id === conv.id)
       if (idx >= 0) {
-        conversations.value[idx] = { ...conversations.value[idx], ...conv }
+        const current = conversations.value[idx]!
+        conversations.value[idx] = mergeProgress({ ...current, ...conv }, current)
       } else {
         conversations.value = [conv, ...conversations.value]
       }
@@ -3567,6 +3696,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     togglePinConversation,
     toggleMuteConversation,
     markConversationRead,
+    markVisibleRead,
     renameConversation,
     leaveConversation,
     openAgentDm,

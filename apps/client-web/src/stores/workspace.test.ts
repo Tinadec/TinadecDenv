@@ -199,6 +199,122 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(store.conversations[0]?.last_seq).toBe(3)
   })
 
+  it('joins out-of-order self sends across topics without treating peer receipts as ours', () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const conv = store.activeConversation!
+    const emit = (op: string, data: unknown) => {
+      for (const handler of realtime.events) handler({ type: 'channel.wire_event', payload: { op, data } })
+    }
+    const mine = { ...store.messages[1]!, sender_id: store.selfUserId, sender_kind: 'user' as const }
+    emit('im.event', { message: { ...mine, id: 'reply', client_msg_id: 'reply', thread_root_id: 'msg_1', seq: 4 } })
+    expect(conv).toMatchObject({ last_seq: 4, read_seq: 2 })
+    emit('im.event', { message: { ...mine, id: 'prior', client_msg_id: 'prior', seq: 3 } })
+    expect(conv.read_seq).toBe(4)
+    emit('im.event', { message: { ...mine, id: 'another', sender_id: 'usr_peer', client_msg_id: 'another', seq: 5 } })
+    const ack = { conversation_id: conv.id, read_seq: 5, user_id: 'usr_peer' }
+    emit('im.read_ack', ack)
+    expect(conv.read_seq).toBe(4)
+    emit('im.read_ack', { ...ack, user_id: store.selfUserId })
+    expect(conv.read_seq).toBe(5)
+    emit('conversation.updated', { ...conv, title: 'renamed', read_seq: 2, last_seq: 3 })
+    expect(store.activeConversation).toMatchObject({ title: 'renamed', last_seq: 5, read_seq: 5 })
+  })
+
+  it('retains seen topic replies across a covered main message without crossing an unseen thread', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    await store.openThread('msg_2', 'drawer')
+    const conv = store.activeConversation!
+    const peer = store.messages[0]!
+    const push = (seq: number, root?: string) => {
+      const message = { ...peer, id: `msg_` + seq, client_msg_id: `cli_` + seq, seq, created_at: 100 - seq, thread_root_id: root }
+      store.ingestPublishedMessage(message)
+      return message
+    }
+    push(3)
+    push(4, 'msg_2')
+    push(5, 'msg_1')
+    const last = push(6, 'msg_2')
+    expect(store.activeTopicReplies.map((m) => m.seq)).toEqual([4, 6])
+    store.markVisibleRead(last)
+    expect(conv.read_seq).toBe(2)
+    store.closeThread()
+    store.markVisibleRead(store.activeMessages.at(-1)!)
+    expect(conv.read_seq).toBe(4)
+    store.applyReadAckSync({ conversation_id: conv.id, last_read_seq: 5 })
+    expect(conv.read_seq).toBe(6)
+    const unopened = push(7, 'msg_2')
+    store.markVisibleRead(unopened)
+    expect(conv.read_seq).toBe(6)
+  })
+
+  it('holds a visible main message behind an unopened reply while a previous HTTP read is in flight', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'reader'
+    const conv = store.activeConversation!
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof realApi.postConversationReadAck>>>()
+    const post = vi.spyOn(realApi, 'postConversationReadAck')
+      .mockReturnValueOnce(first.promise)
+      .mockImplementation(async (conversation_id, read_seq) => ({ conversation_id, read_seq }))
+    const push = (seq: number, root?: string) => {
+      const message = { ...store.messages[0]!, id: 'msg_' + seq, client_msg_id: 'cli_' + seq, seq, thread_root_id: root }
+      store.ingestPublishedMessage(message)
+      return message
+    }
+    store.markVisibleRead(push(3))
+    const reply = push(4, 'msg_2')
+    store.markVisibleRead(push(5))
+    first.resolve({ conversation_id: conv.id, read_seq: 3 })
+    await vi.waitFor(() => expect(conv.read_seq).toBe(3))
+    expect(post.mock.calls).toEqual([[conv.id, 3]])
+    await store.openThread('msg_2', 'drawer')
+    store.markVisibleRead(reply)
+    store.closeThread()
+    await vi.waitFor(() => expect(conv.read_seq).toBe(5))
+    expect(post.mock.calls).toEqual([[conv.id, 3], [conv.id, 5]])
+
+    push(6, 'msg_1')
+    store.markVisibleRead(push(7))
+    expect(post).toHaveBeenCalledTimes(2)
+    store.markConversationRead(conv.id)
+    await vi.waitFor(() => expect(conv.read_seq).toBe(7))
+  })
+  it('coalesces visible reads and ignores failures, a mismatched receipt and a previous workspace', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'reader'
+    const conv = store.activeConversation!
+    Object.assign(conv, { last_seq: 9, read_seq: 2, mention_unread: 1 })
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof realApi.postConversationReadAck>>>()
+    const late = Promise.withResolvers<Awaited<ReturnType<typeof realApi.postConversationReadAck>>>()
+    const post = vi.spyOn(realApi, 'postConversationReadAck')
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce({ conversation_id: conv.id, read_seq: 7 })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ conversation_id: 'cnv_dm_1', read_seq: 9 })
+      .mockReturnValueOnce(late.promise)
+    for (const n of [4, 5, 6, 9]) store.markConversationRead(conv.id, n)
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(conv.read_seq).toBe(2)
+    first.resolve({ conversation_id: conv.id, read_seq: 4 })
+    await vi.waitFor(() => expect(conv.read_seq).toBe(7))
+    expect(post.mock.calls).toEqual([[conv.id, 4], [conv.id, 9]])
+    for (let attempt = 0; attempt < 2; attempt++) {
+      store.markConversationRead(conv.id)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(conv).toMatchObject({ read_seq: 7, mention_unread: 1 })
+    }
+    store.markConversationRead(conv.id)
+    expect(post).toHaveBeenCalledTimes(5)
+    store.resetWorkspace()
+    hydrateTestFixtures(store)
+    late.resolve({ conversation_id: conv.id, read_seq: 9 })
+    await late.promise
+    expect(store.activeConversation?.read_seq).toBe(2)
+  })
+
   it('applies message.updated only when the adapter and the message belong to this channel', () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
@@ -236,6 +352,7 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     const first = Promise.withResolvers<Awaited<ReturnType<typeof realApi.postConversationMessage>>>()
     const post = vi.spyOn(realApi, 'postConversationMessage').mockReturnValueOnce(first.promise)
     const local = store.sendMessage('mine')!
+    expect(store.activeConversation).toMatchObject({ last_seq: 2, read_seq: 2 })
     const peer = { ...local, id: 'peer', sender_id: 'usr_peer', body_text: 'theirs', payload_json: {} }
     const emit = (message: typeof peer) => {
       for (const handler of realtime.events) handler({ type: 'channel.wire_event', payload: { op: 'im.event', data: { message } } })
@@ -258,6 +375,9 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(post.mock.calls[1]?.[1].client_msg_id).toBe(local.client_msg_id)
     expect(store.messageDeliveryById[local.id]).toBeUndefined()
     expect(store.activeMessages.map((m) => m.id)).toEqual(['msg_1', 'msg_2', peer.id, ack.id])
+    expect(store.activeConversation).toMatchObject({ last_seq: 4, read_seq: 2 })
+    store.applyReadAckSync({ conversation_id: local.conversation_id, last_read_seq: 3 })
+    expect(store.activeConversation?.read_seq).toBe(4)
     expect(await refreshOutbox()).toEqual([])
   })
 
@@ -387,6 +507,7 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
       expect(store.activeMessages.some((m) => m.id === recovered.id)).toBe(true)
       expect(store.messageDeliveryById.local_recovered).toBeUndefined()
       expect(store.conversations[0]?.title).toBe('Recovered title')
+      expect(store.conversations[0]?.read_seq).toBe(3)
     })
     expect(listing).toHaveBeenCalled()
     expect(messages).toHaveBeenCalledWith(recovered.conversation_id, expect.objectContaining({ after_seq: 2 }))

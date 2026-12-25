@@ -247,34 +247,19 @@ func (h *Hub) routeIM(ctx context.Context, c *connState, frame protocol.Frame, e
 		if req.Scope != nil {
 			scope = *req.Scope
 		}
+		var clamped int64
+		var err error
 		if scope == protocol.WireMessageScopeDM {
-			dmDisp := h.getDM()
-			if dmDisp == nil {
-				if frame.HasFlag(protocol.WireFlagExpectACK) {
-					c.sendErrorAck(protocol.WireChannelIM, frame.ReqID, ErrNotImplemented)
-				}
-				return
+			if dmDisp := h.getDM(); dmDisp != nil {
+				clamped, err = dmDisp.UpdateDMReadAck(ctx, userID, req.ConversationID, req.ReadSeq)
+			} else {
+				err = ErrNotImplemented
 			}
-			if err := dmDisp.UpdateDMReadAck(ctx, userID, req.ConversationID, req.ReadSeq); err != nil {
-				if frame.HasFlag(protocol.WireFlagExpectACK) {
-					c.sendErrorAck(protocol.WireChannelIM, frame.ReqID, err)
-				}
-				return
-			}
-			if frame.HasFlag(protocol.WireFlagExpectACK) {
-				c.sendAck(protocol.WireChannelIM, frame.ReqID, protocol.WireOpIMReadACK, req)
-			}
-			return
+		} else if imDisp := h.getIM(); imDisp != nil {
+			clamped, err = imDisp.UpdateReadAck(ctx, channelID, userID, req.ConversationID, req.ReadSeq)
+		} else {
+			err = ErrNotImplemented
 		}
-
-		imDisp := h.getIM()
-		if imDisp == nil {
-			if frame.HasFlag(protocol.WireFlagExpectACK) {
-				c.sendErrorAck(protocol.WireChannelIM, frame.ReqID, ErrNotImplemented)
-			}
-			return
-		}
-		clamped, err := imDisp.UpdateReadAck(ctx, channelID, userID, req.ConversationID, req.ReadSeq)
 		if err != nil {
 			if frame.HasFlag(protocol.WireFlagExpectACK) {
 				c.sendErrorAck(protocol.WireChannelIM, frame.ReqID, err)

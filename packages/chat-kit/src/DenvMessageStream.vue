@@ -143,6 +143,29 @@ const emit = defineEmits<{
 }>()
 
 const scrollEl = ref<HTMLElement | null>(null)
+// Virtual overscan and the scroll-to-bottom pill are not proof a reader reached the tail.
+const tailMarker = ref<HTMLElement | null>(null)
+const visibleTailId = ref('')
+watch(tailMarker, (marker, _previous, onCleanup) => {
+  if (!marker || typeof IntersectionObserver === 'undefined') return
+  let inView = false
+  const sync = () => {
+    if (tailMarker.value !== marker) return
+    visibleTailId.value = inView && document.visibilityState === 'visible' ? marker.dataset.tailId ?? '' : ''
+  }
+  const observer = new IntersectionObserver(([entry]) => {
+    inView = Boolean(entry?.isIntersecting && entry.intersectionRect.height > 0)
+    sync()
+  }, { threshold: [0, 1] })
+  observer.observe(marker)
+  document.addEventListener('visibilitychange', sync)
+  onCleanup(() => {
+    observer.disconnect()
+    document.removeEventListener('visibilitychange', sync)
+    visibleTailId.value = ''
+  })
+}, { flush: 'post' })
+
 const isAwayFromBottom = ref(false)
 const unreadBelowCount = ref(0)
 const pinnedExpanded = ref(false)
@@ -293,6 +316,16 @@ const virtualizer = useVirtualizer(virtualizerOptions)
 
 const virtualItems = computed(() => virtualizer.value.getVirtualItems())
 const totalVirtualHeight = computed(() => virtualizer.value.getTotalSize())
+
+// An existing row can grow without appending a message (first reply, media).
+// Follow that growth only if the user was already at the bottom before it.
+watch(totalVirtualHeight, (height, previous) => {
+  const el = scrollEl.value
+  if (!el || height <= previous || activePrependAnchor || props.highlightMessageId ||
+      !visibleTailId.value || visibleTailId.value !== props.messages.at(-1)?.id) return
+  const gap = el.scrollHeight - el.clientHeight - el.scrollTop
+  if (gap > 0 && gap <= Math.ceil(height - previous) + 2) el.scrollTop = el.scrollHeight
+}, { flush: 'post' })
 
 const scrollButtonLabel = computed(() => {
   if (unreadBelowCount.value > 0) {
@@ -627,6 +660,7 @@ function setScrollTop(top: number): void {
 
 defineExpose({
   scrollEl,
+  visibleTailId,
   getScrollTop,
   setScrollTop,
   scrollToBottom,
@@ -834,6 +868,14 @@ defineExpose({
             </template>
           </DenvMessageItem>
         </div>
+        <span
+          v-if="virtualItems.at(-1)?.index === renderedRows.length - 1"
+          :key="messages.at(-1)?.id"
+          ref="tailMarker"
+          :data-tail-id="messages.at(-1)?.id"
+          class="denv-tail-marker"
+          aria-hidden="true"
+        />
       </div>
 
       <p v-else class="message-empty">
@@ -1073,6 +1115,15 @@ defineExpose({
   position: relative;
   width: 100%;
   flex-shrink: 0;
+}
+
+.denv-tail-marker {
+  position: absolute;
+  bottom: 0;
+  inset-inline-start: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
 }
 
 .denv-virtual-row {

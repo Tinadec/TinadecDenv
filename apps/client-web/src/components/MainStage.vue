@@ -192,13 +192,15 @@ const visibility = useDocumentVisibility()
 watch(() => {
   const conv = workspace.activeConversation
   if (!conv || !streamRef.value || activeStageKey.value !== 'chat' || visibility.value !== 'visible' ||
-      shell.channelStageMode.value !== 'chat' || workspace.messagesFailed || workspace.messagesLoading ||
-      (shell.isMobileViewport.value && !shell.mobileChatEntered.value)) return
-  if (conv.read_seq >= conv.last_seq && !conv.mention_unread) return
-  if (!workspace.activeMessages.some((msg) => msg.seq >= conv.last_seq && !msg.id.startsWith('local_'))) return
-  return `${conv.id}:${conv.last_seq}`
+      !shell.chatTimelineVisible.value || workspace.messagesFailed || workspace.messagesLoading) return
+  const rows = workspace.activeMessages
+  const last = rows.at(-1)
+  if (!last || last.id.startsWith('local_') || streamRef.value.visibleTailId !== last.id || last.seq > conv.last_seq) return
+  if (last.seq <= conv.read_seq && !(last.seq === conv.last_seq && conv.mention_unread)) return
+  return rows
 }, (visible) => {
-  if (visible) workspace.markConversationRead(workspace.activeConvId)
+  const last = visible?.at(-1)
+  if (last) workspace.markVisibleRead(last)
 }, { flush: 'post' })
 
 const workDetailReturnLabel = computed(() => {
@@ -1201,6 +1203,8 @@ function handleFocusTopicTitle(title: string): void {
           :title="workspace.activeTopicTitle"
           :root-message="workspace.activeTopicRootMessage"
           :replies="workspace.activeTopicReplies"
+          :can-mark-read="!shell.hasOpenOverlay.value && (!shell.isMobileViewport.value || shell.mobileChatEntered.value)"
+          @reply-seen="workspace.markVisibleRead"
           :highlight-message-id="manualHighlightId"
           :linked-work-items="workspace.activeTopicLinkedWorkItems"
           :has-more="workspace.thread?.has_more ?? false"

@@ -548,6 +548,15 @@ func (s *SQLiteStore) InsertDmMessageIdempotent(ctx context.Context, msg store.D
 			return mapSQLiteErr(err)
 		}
 
+		// Sending only reads our own message if there was no unread gap.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE dm_members SET read_seq = ?
+			WHERE dm_id = ? AND user_id = ? AND read_seq = ?`,
+			nextSeq, msg.DMID, msg.SenderID, nextSeq-1,
+		); err != nil {
+			return mapSQLiteErr(err)
+		}
+
 		out = protocol.DmMessageDto{
 			ID:          msg.ID,
 			DMID:        msg.DMID,
@@ -639,18 +648,12 @@ func (s *SQLiteStore) ListDmMessages(ctx context.Context, dmID string, afterSeq,
 	return resp, nil
 }
 
-func (s *SQLiteStore) UpdateDmReadAck(ctx context.Context, dmID, userID string, readSeq int64) error {
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE dm_members
-		SET read_seq = CASE WHEN ? > read_seq THEN ? ELSE read_seq END
-		WHERE dm_id = ? AND user_id = ?`,
-		readSeq, readSeq, dmID, userID,
-	)
-	if err != nil {
-		return mapSQLiteErr(err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return store.ErrNotFound
-	}
-	return nil
+func (s *SQLiteStore) UpdateDmReadAck(ctx context.Context, dmID, userID string, readSeq int64) (int64, error) {
+	var saved int64
+	err := s.db.QueryRowContext(ctx, `
+		UPDATE dm_members SET read_seq = MAX(read_seq, MIN(?, (SELECT last_seq FROM dm_conversations WHERE id = ?)))
+		WHERE dm_id = ? AND user_id = ? RETURNING read_seq`,
+		readSeq, dmID, dmID, userID,
+	).Scan(&saved)
+	return saved, mapSQLiteErr(err)
 }

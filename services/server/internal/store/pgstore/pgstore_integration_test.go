@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -73,14 +74,14 @@ func TestMigrateRecordsVersionOnce(t *testing.T) {
 	ctx := context.Background()
 	st := openTestPGStore(t)
 
-	wantVersions := []int{1, 2, 3}
-	if versions := appliedPGVersions(t, ctx, st); len(versions) != len(wantVersions) || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 {
+	wantVersions := []int{1, 2, 3, 4}
+	if versions := appliedPGVersions(t, ctx, st); !slices.Equal(versions, wantVersions) {
 		t.Fatalf("expected versions %v to be recorded, got %v", wantVersions, versions)
 	}
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatalf("second Migrate failed: %v", err)
 	}
-	if versions := appliedPGVersions(t, ctx, st); len(versions) != len(wantVersions) || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 {
+	if versions := appliedPGVersions(t, ctx, st); !slices.Equal(versions, wantVersions) {
 		t.Fatalf("second Migrate changed the recorded versions: %v", versions)
 	}
 }
@@ -93,6 +94,11 @@ func TestMigrateUpgradesUnversionedDatabaseInPlace(t *testing.T) {
 	for _, stmt := range []string{
 		`CREATE TABLE keep_probe (id bigserial PRIMARY KEY, v text NOT NULL)`,
 		`INSERT INTO keep_probe (v) VALUES ('x')`,
+		`INSERT INTO users (id,handle,email,display_name,created_at,updated_at) VALUES ('usr_cursor','cursor','cursor@example.com','Cursor',1,1)`,
+		`INSERT INTO conversations (id,channel_id,kind,title,created_by,created_at,updated_at) VALUES ('cnv_empty','chn_test','group','empty','usr_cursor',1,1)`,
+		`INSERT INTO conversation_members (conversation_id,member_kind,member_id,read_seq,joined_at) VALUES ('cnv_empty','user','usr_cursor',999,1)`,
+		`INSERT INTO dm_conversations (id,last_seq,created_at,updated_at) VALUES ('dmc_over',5,1,1), ('dmc_gap',5,1,1)`,
+		`INSERT INTO dm_members (dm_id,user_id,read_seq,joined_at) VALUES ('dmc_over','usr_cursor',999,1), ('dmc_gap','usr_cursor',3,1)`,
 	} {
 		if _, err := st.Pool().Exec(ctx, stmt); err != nil {
 			t.Fatalf("prepare unversioned database failed on %q: %v", stmt, err)
@@ -114,8 +120,15 @@ func TestMigrateUpgradesUnversionedDatabaseInPlace(t *testing.T) {
 	if tablesAfter := pgTableCount(t, ctx, st); tablesAfter != tablesBefore {
 		t.Fatalf("table count changed: %d before, %d after re-migrating", tablesBefore, tablesAfter)
 	}
-	if versions := appliedPGVersions(t, ctx, st); len(versions) != 3 || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 {
-		t.Fatalf("expected versions [1 2 3] to be recorded for the upgraded database, got %v", versions)
+	if versions := appliedPGVersions(t, ctx, st); !slices.Equal(versions, []int{1, 2, 3, 4}) {
+		t.Fatalf("unexpected versions for the upgraded database: %v", versions)
+	}
+	var empty, over, gap int64
+	if err := st.Pool().QueryRow(ctx, `SELECT
+		(SELECT read_seq FROM conversation_members WHERE conversation_id='cnv_empty'),
+		(SELECT read_seq FROM dm_members WHERE dm_id='dmc_over'),
+		(SELECT read_seq FROM dm_members WHERE dm_id='dmc_gap')`).Scan(&empty, &over, &gap); err != nil || empty != 0 || over != 5 || gap != 3 {
+		t.Fatalf("read cursor repair: empty=%d over=%d gap=%d err=%v", empty, over, gap, err)
 	}
 }
 
@@ -369,6 +382,28 @@ func TestPGStoreLiveIntegration(t *testing.T) {
 	}); !errors.Is(err, store.ErrPayloadTooLarge) {
 		t.Fatalf("expected ErrPayloadTooLarge on 16385B DM, got %v", err)
 	}
+
+	assertRead := func(user string, requested, want int64) {
+		t.Helper()
+		if got, err := st.UpdateDmReadAck(ctx, dm1.ID, user, requested); err != nil || got != want {
+			t.Fatalf("DM read %s requested=%d: got %d want %d, err=%v", user, requested, got, want, err)
+		}
+	}
+	assertRead(uA, 0, 1)
+	assertRead(uB, 0, 0)
+	reply := store.DMMessageRecord{
+		ID: protocol.NewID(protocol.IdPrefixDMMessage), DMID: dm1.ID, SenderID: uB, ClientMsgID: "reply",
+		Kind: protocol.DmMessageKindText, BodyJSON: map[string]json.RawMessage{"text": json.RawMessage(`"reply"`)}, CreatedAt: now + 2,
+	}
+	for _, replay := range []bool{false, true} {
+		if msg, dup, err := st.InsertDmMessageIdempotent(ctx, reply); err != nil || dup != replay || msg.Seq != 2 {
+			t.Fatalf("DM reply: got seq=%d dup=%v err=%v", msg.Seq, dup, err)
+		}
+		assertRead(uB, 0, 0) // own reply cannot acknowledge the unread first message
+	}
+	assertRead(uB, 999, 2)
+	assertRead(uB, 1, 2)
+	assertRead(uA, 0, 1)
 
 	// Block prevents new direct DM & friend request
 	if _, err := st.UpdateFriendRequest(ctx, fr1.ID, uB, protocol.FriendRequestActionBlock, now+20); err != nil {

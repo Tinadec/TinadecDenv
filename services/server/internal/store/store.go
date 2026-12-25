@@ -42,7 +42,8 @@ type HubStore interface {
 	IsDmMember(ctx context.Context, dmID, userID string) (bool, error)
 	InsertDmMessageIdempotent(ctx context.Context, msg DMMessageRecord) (protocol.DmMessageDto, bool, error)
 	ListDmMessages(ctx context.Context, dmID string, afterSeq, beforeSeq *int64, limit int) (protocol.DmMessagesPageResponse, error)
-	UpdateDmReadAck(ctx context.Context, dmID, userID string, readSeq int64) error
+	// UpdateDmReadAck returns the persisted cursor, bounded by the committed DM tail.
+	UpdateDmReadAck(ctx context.Context, dmID, userID string, readSeq int64) (int64, error)
 	RegisterChannel(ctx context.Context, rec RegisteredChannelRecord) (RegisteredChannelRecord, error)
 	GetRegisteredChannel(ctx context.Context, channelID string) (RegisteredChannelRecord, error)
 	UpdateChannelHeartbeat(ctx context.Context, channelID, instancePubkeyHex string, reportedMembers, reportedWorkers int32, now int64) (RegisteredChannelRecord, error)

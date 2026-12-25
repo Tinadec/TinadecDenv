@@ -261,8 +261,8 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 	if err != nil || len(dms) != 1 || dms[0].ID != "dmc_1" || dms[0].Title != "Bob Dev" || dms[0].ReadSeq != 1 || dms[0].LastPreviewText == nil || *dms[0].LastPreviewText != "hello dm" {
 		t.Fatalf("ListGlobalDMs failed: dms=%+v err=%v", dms, err)
 	}
-	if err := c.MarkReadAck(ctx, "dmc_1", 2); err != nil || !hitDMReadAck.Load() {
-		t.Fatalf("MarkReadAck dmc_1 failed: err=%v hit=%v", err, hitDMReadAck.Load())
+	if saved, err := c.MarkReadAck(ctx, "dmc_1", 999); err != nil || !hitDMReadAck.Load() || saved != 2 {
+		t.Fatalf("MarkReadAck dmc_1 failed: saved=%d err=%v hit=%v", saved, err, hitDMReadAck.Load())
 	}
 	if grpAv, err := c.UploadConversationAvatar(ctx, "cnv_1", []byte{0x89, 0x50, 0x4E, 0x47}, "image/png"); err != nil || grpAv.AvatarURL == "" {
 		t.Fatalf("UploadConversationAvatar failed: %+v %v", grpAv, err)

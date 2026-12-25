@@ -138,15 +138,22 @@ func (m *AppModel) readable(id string) bool {
 		!m.contextView.paging && m.chatScroll.MaxY()-m.chatScroll.Y() < 48
 }
 
+func (m *AppModel) includeConfirmedSends(c *protocol.ConversationDto) {
+	if m.SelfUser != nil && c.ReadSeq < c.LastSeq {
+		c.ReadSeq = m.localStore.ReadThroughOwn(c.ID, m.SelfUser.ID, c.ReadSeq)
+	}
+	if c.ReadSeq >= c.LastSeq {
+		c.MentionUnread = 0
+	}
+}
+
 func (m *AppModel) advanceRead(id string, seq int64) {
 	c := m.conversation(id)
 	if c == nil || seq <= c.ReadSeq {
 		return
 	}
 	c.ReadSeq = seq
-	if c.ReadSeq >= c.LastSeq {
-		c.MentionUnread = 0
-	}
+	m.includeConfirmedSends(c)
 	m.localStore.SaveConversations(m.Conversations)
 	m.SidebarRev.Set(m.SidebarRev.Peek() + 1)
 }
@@ -167,12 +174,12 @@ func (m *AppModel) queueRead(id string, seq int64) {
 	go func() {
 		ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 		defer cancel()
-		err := client.MarkReadAck(ctx, id, seq)
+		saved, err := client.MarkReadAck(ctx, id, seq)
 		m.onClient(client, func() {
 			next := m.queuedReads[id]
 			delete(m.queuedReads, id)
 			if err == nil {
-				m.advanceRead(id, seq)
+				m.advanceRead(id, saved)
 			}
 			if next > seq {
 				m.queueRead(id, next)
@@ -206,7 +213,6 @@ func (m *AppModel) refreshMessages(ctx context.Context, client *sdk.Client, id s
 		return
 	}
 	page, err := client.MessagePage(ctx, id, 0, 0, 100)
-	var readSeq int64
 	m.onClient(client, func() {
 		if m.timelineRequest != ticket || id != m.ActiveConvID {
 			return
@@ -229,8 +235,8 @@ func (m *AppModel) refreshMessages(ctx context.Context, client *sdk.Client, id s
 			for i := len(m.Messages) - 1; i >= 0; i-- {
 				if msg := m.Messages[i]; msg.Seq > 0 {
 					m.updatePreview(msg)
-					if follow && msg.Seq > m.conversation(id).ReadSeq {
-						readSeq = msg.Seq
+					if follow {
+						m.queueRead(id, msg.Seq)
 					}
 					break
 				}
@@ -241,9 +247,6 @@ func (m *AppModel) refreshMessages(ctx context.Context, client *sdk.Client, id s
 			m.scrollToEnd()
 		}
 	})
-	if readSeq > 0 && client.MarkReadAck(ctx, id, readSeq) == nil {
-		m.onClient(client, func() { m.advanceRead(id, readSeq) })
-	}
 }
 
 func (m *AppModel) visibleMessages() []protocol.MessageDto {
@@ -304,7 +307,16 @@ func (m *AppModel) locateMessage(convID, id string, seq int64) {
 
 func (m *AppModel) updatePreview(msg protocol.MessageDto) {
 	c := m.conversation(msg.ConversationID)
-	if c == nil || msg.Seq < c.LastSeq || msg.Seq == 0 {
+	if c == nil || msg.Seq <= 0 {
+		return
+	}
+	if msg.Seq < c.LastSeq {
+		// A late confirmation can close a gap without replacing a newer preview.
+		previous := c.ReadSeq
+		m.includeConfirmedSends(c)
+		if c.ReadSeq != previous {
+			m.localStore.SaveConversations(m.Conversations)
+		}
 		return
 	}
 	preview := strings.TrimSpace(msg.BodyText)
@@ -312,6 +324,7 @@ func (m *AppModel) updatePreview(msg protocol.MessageDto) {
 		preview = "消息已撤回"
 	}
 	c.LastSeq, c.LastPreviewText = msg.Seq, &preview
+	m.includeConfirmedSends(c)
 	if msg.CreatedAt > 0 {
 		c.LastMessageAt = &msg.CreatedAt
 	}

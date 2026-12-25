@@ -86,6 +86,30 @@ func TestOutboxReceiptBelongsToAuthorAndConversation(t *testing.T) {
 	}
 }
 
+func TestReadThroughOwnStopsAtMissingPeerAndAgentSequences(t *testing.T) {
+	s := NewLocalStore(t.TempDir())
+	s.SwitchScope("workspace")
+	s.MergeMessages("chat", []protocol.MessageDto{
+		{ID: "second", SenderID: "me", Seq: 2},
+		{ID: "other", SenderID: "peer", Seq: 3},
+		{ID: "agent", SenderID: "me", SenderKind: protocol.MessageSenderKindAgent, Seq: 4},
+		{ID: "fifth", SenderID: "me", Seq: 5},
+	}, false)
+	if got := s.ReadThroughOwn("chat", "me", 0); got != 0 {
+		t.Fatalf("skipped a missing receipt: %d", got)
+	}
+	s.MergeMessages("chat", []protocol.MessageDto{{ID: "first", SenderID: "me", Seq: 1}}, false)
+	if got := s.ReadThroughOwn("chat", "me", 0); got != 2 {
+		t.Fatalf("out-of-order sends must stop before a peer: %d", got)
+	}
+	if got := s.ReadThroughOwn("chat", "me", 3); got != 3 {
+		t.Fatalf("agent was treated as the user: %d", got)
+	}
+	if got := s.ReadThroughOwn("chat", "me", 4); got != 5 {
+		t.Fatalf("confirmed tail after a gap: %d", got)
+	}
+}
+
 func TestRESTWindowCannotResurrectRecalledOrLosePush(t *testing.T) {
 	s := NewLocalStore(t.TempDir())
 	s.SwitchScope("test|channel|user")

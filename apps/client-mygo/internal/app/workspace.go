@@ -63,6 +63,12 @@ func (m *AppModel) hydrateWorkspace() {
 	m.mediaCache = core.NewScopedMediaCache(m.cacheDir, scope, m.activeClient.ChannelID())
 	snap := m.localStore.SwitchScope(scope)
 	m.Conversations, m.Members, m.Agents, m.WorkItems = snap.Conversations, snap.Members, snap.Agents, snap.WorkItems
+	for i := range m.Conversations {
+		c := &m.Conversations[i]
+		// Old snapshots may predate the server's cursor bounds.
+		c.ReadSeq = min(c.ReadSeq, c.LastSeq)
+		m.includeConfirmedSends(c)
+	}
 	if m.ActiveConvID != "" {
 		m.Messages = m.localStore.GetMessages(m.ActiveConvID)
 		m.ComposerInput.Set(m.localStore.Draft(m.ActiveConvID))
@@ -532,9 +538,7 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 				c.LastSeq, c.LastPreviewText, c.LastMessageAt = prior.LastSeq, prior.LastPreviewText, prior.LastMessageAt
 			}
 			c.ReadSeq = max(prior.ReadSeq, c.ReadSeq)
-			if c.ReadSeq >= c.LastSeq {
-				c.MentionUnread = 0
-			}
+			m.includeConfirmedSends(c)
 		}
 		m.sortConversations()
 		if m.ActiveConversation() == nil {

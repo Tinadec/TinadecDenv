@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -643,6 +644,41 @@ func TestGateway_JWT_WorkerQuotaDowngrade_CrossUserDevice_GuestWorker(t *testing
 	}
 	if websocket.CloseStatus(err) != gateway.CloseCodeUnauthorized {
 		t.Fatalf("expected 4003 after EvictDevice, got %d (%v)", websocket.CloseStatus(err), err)
+	}
+}
+
+func TestGateway_DMReadAckReportsPersistedCursor(t *testing.T) {
+	fx := newGatewayFixture(t, 2*time.Second)
+	ctx := context.Background()
+	dm, _, err := fx.st.CreateDmConversationIdempotent(ctx, protocol.DmKindDirect, []string{"usr_owner", "usr_peer"}, "dmc_cursor", fx.nowMs.Load())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub, err := im.NewHubService(im.HubConfig{Store: fx.st, DMBroadcaster: fx.hub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.hub.SetDMDispatcher(hub)
+	if _, _, err := hub.SendDMMessage(ctx, "usr_peer", dm.ID, im.SendDMMessageRequest{
+		ClientMsgID: "first", Kind: protocol.DmMessageKindText, BodyJSON: map[string]json.RawMessage{"text": json.RawMessage(`"first"`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ws := fx.dialWS()
+	ws.hello(fx.ownerToken, "dev_dm_reader", protocol.DeviceRoleViewer, nil, 0)
+	scope, forged := protocol.WireMessageScopeDM, "usr_peer"
+	for _, seq := range []int64{99, 0} {
+		id := ws.sendJSON(protocol.WireChannelIM, protocol.WireFlagExpectACK, protocol.WireOpIMReadACK, protocol.ImReadAckPayload{
+			ConversationID: dm.ID, Scope: &scope, ReadSeq: seq, UserID: &forged,
+		})
+		_, event := ws.waitOp(protocol.WireOpIMReadACK, 2*time.Second)
+		_, response := ws.waitReq(id, 2*time.Second)
+		for _, env := range []protocol.WireEnvelope{event, response} {
+			var ack protocol.ImReadAckPayload
+			if err := protocol.DecodeEnvelopeData(env, &ack); err != nil || ack.ReadSeq != 1 || ack.ConversationID != dm.ID || ack.UserID == nil || *ack.UserID != "usr_owner" || ack.Scope == nil || *ack.Scope != scope {
+				t.Fatalf("DM acknowledgement of %d did not match persisted cursor: %+v err=%v", seq, ack, err)
+			}
+		}
 	}
 }
 

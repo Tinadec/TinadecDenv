@@ -354,6 +354,7 @@ onMounted(() => {
     }"
     :data-collapsed="shell.rightCollapsed.value ? 'true' : 'false'"
     :aria-hidden="shell.rightCollapsed.value || undefined"
+    :inert="shell.rightCollapsed.value"
     data-testid="inspector-drawer"
     :data-mode="workspace.isWorkItemDrawerOpen ? 'work-detail' : workspace.isTopicDrawerOpen ? 'topic' : 'inspector'"
     :aria-label="t('shell.inspector')"
@@ -396,6 +397,8 @@ onMounted(() => {
             :title="workspace.activeTopicTitle"
             :root-message="workspace.activeTopicRootMessage"
             :replies="workspace.activeTopicReplies"
+            :can-mark-read="!shell.rightCollapsed.value && !shell.hasOpenOverlay.value"
+            @reply-seen="workspace.markVisibleRead"
             :linked-work-items="workspace.activeTopicLinkedWorkItems"
             :has-more="workspace.thread?.has_more ?? false"
             :error="workspace.threadError"
@@ -469,10 +472,13 @@ onMounted(() => {
 
         <!-- Multi-tab Inspector mode (default & when Topic is expanded to center MainStage) -->
         <div v-else key="inspector-tabs" class="inspector-tabs-shell" data-testid="inspector-multi-tab">
-          <header v-if="workspace.isTopicFocusMode" class="inspector-top-head">
-            <UiBadge variant="secondary" class="inspector-focus-badge">
+          <header v-if="shell.isMobileViewport.value || workspace.isTopicFocusMode" class="inspector-top-head">
+            <UiBadge v-if="workspace.isTopicFocusMode" variant="secondary" class="inspector-focus-badge">
               {{ isZh ? '话题已聚焦' : 'Topic focused' }}
             </UiBadge>
+            <UiButton v-if="shell.isMobileViewport.value" variant="ghost" size="sm" @click="shell.setRightCollapsed(true)">
+              {{ isZh ? '关闭详情' : 'Close details' }}
+            </UiButton>
           </header>
 
           <UiTabs v-model="activeTab" class="inspector-tabs">

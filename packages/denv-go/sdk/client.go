@@ -1194,10 +1194,10 @@ func (c *Client) SendMessageWithOptions(ctx context.Context, conversationID stri
 	return &msg, nil
 }
 
-// MarkReadAck updates the server-side read cursor for a conversation or global DM.
-func (c *Client) MarkReadAck(ctx context.Context, conversationID string, readSeq int64) error {
+// MarkReadAck returns the cursor committed by the server, not the requested sequence.
+func (c *Client) MarkReadAck(ctx context.Context, conversationID string, readSeq int64) (int64, error) {
 	if strings.TrimSpace(conversationID) == "" || readSeq <= 0 {
-		return nil
+		return 0, nil
 	}
 	scope := c.authSnapshot()
 	payload := struct {
@@ -1211,7 +1211,18 @@ func (c *Client) MarkReadAck(ctx context.Context, conversationID string, readSeq
 		payload.Device = scope.deviceID
 	}
 	path := "/api/v1/" + collection + "/" + url.PathEscape(conversationID) + "/read-ack"
-	return c.doJSONWith(ctx, http.MethodPost, path, &scope, payload, nil)
+	var ack struct {
+		ConversationID string `json:"conversation_id"`
+		DMID           string `json:"dm_id"`
+		ReadSeq        *int64 `json:"read_seq"`
+	}
+	if err := c.doJSONWith(ctx, http.MethodPost, path, &scope, payload, &ack); err != nil {
+		return 0, err
+	}
+	if ack.ReadSeq == nil || *ack.ReadSeq < 0 || (ack.ConversationID != "" && ack.ConversationID != conversationID) || (ack.DMID != "" && ack.DMID != conversationID) {
+		return 0, errors.New("invalid read acknowledgement")
+	}
+	return *ack.ReadSeq, nil
 }
 
 // EditMessage edits an existing message's text content.

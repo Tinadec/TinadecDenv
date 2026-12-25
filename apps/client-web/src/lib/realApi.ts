@@ -7,6 +7,7 @@ import type {
   ConversationDto,
   ConversationKind,
   ConversationVisibility,
+  DmConversationDto,
   EffectivePolicy,
   MessageDto,
   ReactionToggleDto,
@@ -14,7 +15,7 @@ import type {
   UserDto,
 } from '@denv/ui-core/generated/contracts.gen'
 import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
-import { deviceId, fetchWithSession, session } from './client'
+import { deviceId, fetchWithSession, officialAccount, session } from './client'
 
 export type RegistrationPolicy = 'open' | 'invite_only' | 'approval_required'
 export type CompanionPolicy = 'all' | 'allowlist' | 'none'
@@ -670,7 +671,7 @@ export function updateDirectoryMemberPrefs(
   )
 }
 
-export function createDirectDm(
+export async function createDirectDm(
   payload: {
     kind?: 'direct' | 'small_group'
     member_user_ids: string[]
@@ -678,9 +679,11 @@ export function createDirectDm(
   },
   opts: RequestTargetOpts = {},
 ): Promise<ConversationDetailDto> {
-  return requestJson<ConversationDetailDto>('/api/v1/dms', {
+  const selfId = dmViewerId(opts)
+  const dm = await requestJson<DmConversationDto>('/api/v1/dms', {
     ...opts, method: 'POST', body: payload, channelId: '',
   })
+  return normalizeDmConversation(dm, selfId)
 }
 
 // ---- Invites ----
@@ -863,46 +866,51 @@ function normalizeDmMessageToMessageDto(raw: RawDmMessageDto, dmId: string): Mes
   }
 }
 
+function dmViewerId(opts: RequestTargetOpts): string {
+  const hub = officialAccount.value
+  if (hub && opts.baseUrl === hub.baseUrl && opts.token === hub.accessToken) return hub.user.id
+  return session.userId ?? ''
+}
+
+function normalizeDmConversation(dm: DmConversationDto, selfId: string): ConversationDetailDto {
+  const members = dm.members ?? []
+  const viewer = members.find((m) => m.user_id === selfId)
+  const title = members.filter((m) => m.user_id !== selfId)
+    .map((m) => m.user?.display_name || m.user?.handle || m.user_id).join(', ')
+  return {
+    id: dm.id,
+    kind: 'member_dm',
+    channel_id: '',
+    title,
+    visibility: 'private',
+    last_seq: dm.last_seq,
+    read_seq: Math.min(viewer?.read_seq ?? 0, dm.last_seq),
+    mention_unread: 0,
+    pinned: false,
+    muted: false,
+    updated_at: dm.updated_at,
+    created_at: dm.created_at,
+    last_message_at: dm.last_message?.created_at,
+    last_preview_text: dm.last_message && extractDmBodyText(dm.last_message),
+    members: members.map((m) => ({
+      member_kind: 'user', member_id: m.user_id, user_id: m.user_id, role: 'member',
+      handle: m.user?.handle,
+      display_name: m.user?.display_name || m.user?.handle || m.user_id,
+      avatar_url: m.user?.avatar_url,
+    })),
+  }
+}
+
 export async function getConversationDetail(
   conversationId: string,
   opts: RequestTargetOpts = {},
 ): Promise<ConversationDetailDto> {
   if (isGlobalDmConversationId(conversationId)) {
-    const dmsRes = await requestJson<{ items?: Array<Record<string, unknown>> }>('/api/v1/dms', {
-      baseUrl: opts.baseUrl,
-      token: opts.token,
-    }).catch(() => ({ items: [] }))
-    const found = (dmsRes.items ?? []).find((d) => String(d.id || '') === conversationId)
-    const rawMembers = Array.isArray(found?.members) ? (found.members as Array<Record<string, unknown>>) : []
-    const members: ConversationMemberDetailDto[] = rawMembers.map((m) => ({
-      conversation_id: conversationId,
-      member_kind: 'user',
-      member_id: String(m.user_id || m.member_id || ''),
-      role: 'member',
-      handle: typeof m.handle === 'string' ? m.handle : '',
-      display_name:
-        typeof m.display_name === 'string' && m.display_name
-          ? m.display_name
-          : String(m.handle || m.user_id || ''),
-      avatar_url: typeof m.avatar_url === 'string' ? m.avatar_url : '',
-      online: Boolean(m.online),
-      joined_at: Number(m.joined_at || 0),
-    }))
-    return {
-      id: conversationId,
-      channel_id: '',
-      kind: 'member_dm',
-      title: typeof found?.title === 'string' && found.title ? found.title : 'Direct Message',
-      visibility: 'private',
-      last_seq: Number(found?.last_seq || 0),
-      read_seq: 0,
-      mention_unread: 0,
-      pinned: false,
-      muted: false,
-      created_at: Number(found?.created_at || 0),
-      updated_at: Number(found?.updated_at || 0),
-      members,
-    }
+    const selfId = dmViewerId(opts)
+    const list = await requestJson<{ items?: DmConversationDto[] }>('/api/v1/dms', { ...opts, channelId: '' })
+    const dm = list.items?.find((item) => item.id === conversationId)
+    if (!dm) throw new ApiRequestError('Direct message not found', 404, 'not_found')
+    return normalizeDmConversation(dm, selfId)
   }
   return requestJson<ConversationDetailDto>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
@@ -1069,7 +1077,7 @@ export async function postConversationReadAck(
   opts: RequestTargetOpts = {},
 ): Promise<{ conversation_id: string; read_seq: number }> {
   if (isGlobalDmConversationId(conversationId)) {
-    await requestJson(
+    const ack = await requestJson<{ dm_id: string; read_seq: number }>(
       `/api/v1/dms/${encodeURIComponent(conversationId)}/read-ack`,
       {
         method: 'POST',
@@ -1078,7 +1086,7 @@ export async function postConversationReadAck(
         channelId: '',
       },
     )
-    return { conversation_id: conversationId, read_seq: readSeq }
+    return { conversation_id: ack.dm_id, read_seq: ack.read_seq }
   }
   return requestJson(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}/read-ack`,

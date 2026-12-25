@@ -16,7 +16,7 @@ type IMDispatcher interface {
 // DMDispatcher is an optional dispatcher for Official Hub WS im.send / im.read_ack with scope="dm".
 type DMDispatcher interface {
 	SendDMMessage(ctx context.Context, actorUserID, dmID string, req im.SendDMMessageRequest) (protocol.DmMessageDto, bool, error)
-	UpdateDMReadAck(ctx context.Context, actorUserID, dmID string, readSeq int64) error
+	UpdateDMReadAck(ctx context.Context, actorUserID, dmID string, readSeq int64) (int64, error)
 }
 
 // ExecDispatcher routes inbound WebSocket exec.* frames and reconnect outbox replay to work.Service.

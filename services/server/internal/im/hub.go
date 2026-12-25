@@ -348,35 +348,39 @@ func (h *HubService) SendDMMessage(ctx context.Context, actorUserID, dmID string
 	return dto, dedup, nil
 }
 
-func (h *HubService) UpdateDMReadAck(ctx context.Context, actorUserID, dmID string, readSeq int64) error {
+func (h *HubService) UpdateDMReadAck(ctx context.Context, actorUserID, dmID string, readSeq int64) (int64, error) {
 	if strings.TrimSpace(actorUserID) == "" {
-		return ErrUnauthorized
+		return 0, ErrUnauthorized
 	}
 	if readSeq < 0 {
-		return newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "read_seq must be >= 0", nil)
+		return 0, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "read_seq must be >= 0", nil)
 	}
 	conv, err := h.store.GetDmConversation(ctx, dmID)
 	if err != nil {
-		return mapHubStoreErr(err)
+		return 0, mapHubStoreErr(err)
 	}
-	isMember, err := h.store.IsDmMember(ctx, dmID, actorUserID)
+	member := false
+	for _, m := range conv.Members {
+		if m.UserID == actorUserID {
+			member = true
+			break
+		}
+	}
+	if !member {
+		return 0, ErrForbidden
+	}
+	saved, err := h.store.UpdateDmReadAck(ctx, dmID, actorUserID, readSeq)
 	if err != nil {
-		return mapHubStoreErr(err)
-	}
-	if !isMember {
-		return ErrForbidden
-	}
-	if err := h.store.UpdateDmReadAck(ctx, dmID, actorUserID, readSeq); err != nil {
-		return mapHubStoreErr(err)
+		return 0, mapHubStoreErr(err)
 	}
 	if dmBcast := h.getDMBroadcaster(); dmBcast != nil {
 		memberIDs := make([]string, 0, len(conv.Members))
 		for _, m := range conv.Members {
 			memberIDs = append(memberIDs, m.UserID)
 		}
-		dmBcast.BroadcastDMReadAck(dmID, actorUserID, memberIDs, readSeq)
+		dmBcast.BroadcastDMReadAck(dmID, actorUserID, memberIDs, saved)
 	}
-	return nil
+	return saved, nil
 }
 
 // --- Channel Registry & Public Directory ---

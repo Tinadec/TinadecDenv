@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"tinadec.dev/denv/server/internal/protocol"
@@ -49,13 +50,14 @@ func TestMigrateRecordsVersionOnce(t *testing.T) {
 	ctx := context.Background()
 	st := openTestSQLite(t)
 
-	if versions := appliedSQLiteVersions(t, ctx, st); len(versions) != 1 || versions[0] != 1 {
-		t.Fatalf("expected exactly version 1 to be recorded, got %v", versions)
+	wantVersions := []int{1, 2}
+	if versions := appliedSQLiteVersions(t, ctx, st); !slices.Equal(versions, wantVersions) {
+		t.Fatalf("expected versions %v to be recorded, got %v", wantVersions, versions)
 	}
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatalf("second Migrate failed: %v", err)
 	}
-	if versions := appliedSQLiteVersions(t, ctx, st); len(versions) != 1 || versions[0] != 1 {
+	if versions := appliedSQLiteVersions(t, ctx, st); !slices.Equal(versions, wantVersions) {
 		t.Fatalf("second Migrate changed the recorded versions: %v", versions)
 	}
 }
@@ -69,6 +71,10 @@ func TestMigrateUpgradesUnversionedDatabaseInPlace(t *testing.T) {
 	for _, stmt := range []string{
 		`CREATE TABLE keep_probe (id INTEGER PRIMARY KEY, v TEXT NOT NULL)`,
 		`INSERT INTO keep_probe (v) VALUES ('x')`,
+		`INSERT INTO conversations (id,channel_id,kind,title,created_by,created_at,updated_at) VALUES ('cnv_empty','chn_test','group','empty','usr_cursor',1,1)`,
+		`INSERT INTO conversation_members (conversation_id,member_kind,member_id,read_seq,joined_at) VALUES ('cnv_empty','user','usr_cursor',999,1)`,
+		`INSERT INTO dm_conversations (id,last_seq,created_at,updated_at) VALUES ('dmc_over',5,1,1), ('dmc_gap',5,1,1)`,
+		`INSERT INTO dm_members (dm_id,user_id,read_seq,joined_at) VALUES ('dmc_over','usr_cursor',999,1), ('dmc_gap','usr_cursor',3,1)`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("prepare unversioned database failed on %q: %v", stmt, err)
@@ -97,8 +103,15 @@ func TestMigrateUpgradesUnversionedDatabaseInPlace(t *testing.T) {
 	if tablesAfter != tablesBefore {
 		t.Fatalf("table count changed: %d before, %d after re-migrating", tablesBefore, tablesAfter)
 	}
-	if versions := appliedSQLiteVersions(t, ctx, st); len(versions) != 1 || versions[0] != 1 {
-		t.Fatalf("expected version 1 to be recorded for the upgraded database, got %v", versions)
+	if versions := appliedSQLiteVersions(t, ctx, st); !slices.Equal(versions, []int{1, 2}) {
+		t.Fatalf("unexpected versions for the upgraded database: %v", versions)
+	}
+	var empty, over, gap int64
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT read_seq FROM conversation_members WHERE conversation_id='cnv_empty'),
+		(SELECT read_seq FROM dm_members WHERE dm_id='dmc_over'),
+		(SELECT read_seq FROM dm_members WHERE dm_id='dmc_gap')`).Scan(&empty, &over, &gap); err != nil || empty != 0 || over != 5 || gap != 3 {
+		t.Fatalf("read cursor repair: empty=%d over=%d gap=%d err=%v", empty, over, gap, err)
 	}
 }
 

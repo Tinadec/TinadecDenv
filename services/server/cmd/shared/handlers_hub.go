@@ -148,13 +148,14 @@ func registerHubRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if err := s.hubSvc.UpdateDMReadAck(r.Context(), p.UserID, r.PathValue("id"), req.ReadSeq); err != nil {
+		saved, err := s.hubSvc.UpdateDMReadAck(r.Context(), p.UserID, r.PathValue("id"), req.ReadSeq)
+		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"dm_id":    r.PathValue("id"),
-			"read_seq": req.ReadSeq,
+			"read_seq": saved,
 		})
 	}))
 

@@ -1578,10 +1578,7 @@ func (s *Service) UpdateReadAckWithSource(ctx context.Context, channelID, actorI
 	if !canRead {
 		return 0, ErrForbidden
 	}
-	targetSeq := readSeq
-	if conv.LastSeq > 0 && targetSeq > conv.LastSeq {
-		targetSeq = conv.LastSeq
-	}
+	targetSeq := min(readSeq, conv.LastSeq)
 	if err := s.store.UpdateReadAck(ctx, convID, protocol.PrincipalKindUser, actorID, targetSeq); err != nil {
 		return 0, err
 	}

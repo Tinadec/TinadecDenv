@@ -228,6 +228,31 @@ func TestSelfhostSocialDirectoryInvitesAdmissionsKickGroupsRBACAndPersistence(t 
 		t.Fatalf("selfhost list DM messages failed: %d %s", code, string(body))
 	}
 
+	ackDM := func(token string, requested, want int64) {
+		t.Helper()
+		status, raw, _ := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/dms/"+dmResp.ID+"/read-ack", token, nil, map[string]any{"read_seq": requested})
+		var ack struct {
+			ReadSeq *int64 `json:"read_seq"`
+		}
+		if status != http.StatusOK || json.Unmarshal(raw, &ack) != nil || ack.ReadSeq == nil || *ack.ReadSeq != want {
+			t.Fatalf("read-ack(%d): want %d, got %d %s", requested, want, status, raw)
+		}
+	}
+	ackDM(ownerTok, 0, 1)
+	ackDM(bobTok, 0, 0)
+	for _, want := range []int{http.StatusCreated, http.StatusOK} {
+		code, body, _ = doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/dms/"+dmResp.ID+"/messages", bobTok, nil, map[string]any{
+			"body": "reply before reading", "client_msg_id": "reply_once",
+		})
+		if code != want {
+			t.Fatalf("send or replay DM: %d %s", code, body)
+		}
+		ackDM(bobTok, 0, 0)
+	}
+	ackDM(bobTok, 999, 2)
+	ackDM(bobTok, 1, 2)
+	ackDM(ownerTok, 0, 1)
+
 	// 6. Invite with require_approval=true -> pending admission -> approve
 	code, body, _ = doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/invites", ownerTok, nil, map[string]any{
 		"space_id":         defaultSpaceID,

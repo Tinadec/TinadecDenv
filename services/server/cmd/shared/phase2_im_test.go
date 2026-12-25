@@ -342,6 +342,14 @@ func TestPhase2ReadAckMonotonicAndSyncWS(t *testing.T) {
 	_ = json.Unmarshal(convRaw, &convList)
 	convID := convList.Items[0].ID
 
+	status, emptyRaw, _ := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/conversations/"+convID+"/read-ack", ownerTok1, nil, map[string]any{"read_seq": 999})
+	var emptyAck struct {
+		ReadSeq *int64 `json:"read_seq"`
+	}
+	if status != http.StatusOK || json.Unmarshal(emptyRaw, &emptyAck) != nil || emptyAck.ReadSeq == nil || *emptyAck.ReadSeq != 0 {
+		t.Fatalf("empty conversation acknowledged a future message: %d %s", status, emptyRaw)
+	}
+
 	// Post 3 messages so we have seq 1..3
 	var lastSeq int64
 	for i := 1; i <= 3; i++ {

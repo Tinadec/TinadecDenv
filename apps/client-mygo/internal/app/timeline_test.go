@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
 )
@@ -38,6 +40,82 @@ func newChatTestModel(t *testing.T, serverURL string) (*AppModel, func()) {
 	}
 }
 
+func TestReadCursorFollowsOnlyOurConsecutiveReceipts(t *testing.T) {
+	m, _ := newChatTestModel(t, "https://chat.example")
+	m.contextView = messageContext{target: "history"}
+	wire := func(op, body string) {
+		m.handleWireEvent(sdk.WireEvent{Op: op, Data: json.RawMessage(body)})
+	}
+	send := func(id string, seq int64, sender string) {
+		wire(protocol.WireOpIMEvent, fmt.Sprintf(`{"conversation_id":"cnv_eng","message":{"conversation_id":"cnv_eng","id":%q,"seq":%d,"sender_kind":"user","sender_id":%q,"body_text":%q}}`, id, seq, sender, id))
+	}
+	send("two", 2, "usr_ada")
+	if c := m.conversation("cnv_eng"); c.ReadSeq != 0 || c.LastSeq != 2 {
+		t.Fatalf("skipped a missing sequence: %+v", c)
+	}
+	send("one", 1, "usr_ada")
+	if c := m.conversation("cnv_eng"); c.ReadSeq != 2 || c.LastPreviewText == nil || *c.LastPreviewText != "two" {
+		t.Fatalf("late receipt lost a confirmed send or rolled back preview: %+v", c)
+	}
+	send("three", 3, "peer")
+	send("four", 4, "usr_ada")
+	m.conversation("cnv_eng").MentionUnread = 1
+	wire(protocol.WireOpIMReadACK, `{"conversation_id":"cnv_eng","user_id":"peer","read_seq":4}`)
+	wire(protocol.WireOpIMReadACK, `{"conversation_id":"cnv_eng","read_seq":4}`)
+	if c := m.conversation("cnv_eng"); c.ReadSeq != 2 || c.MentionUnread != 1 || len(m.queuedReads) != 0 {
+		t.Fatalf("history, own send or foreign acknowledgement consumed the mention: %+v", c)
+	}
+	wire(protocol.WireOpReadACKSync, `{"conversation_id":"cnv_eng","last_read_seq":3}`)
+	wire(protocol.WireOpIMReadACK, `{"conversation_id":"cnv_eng","user_id":"usr_ada","read_seq":1}`)
+	if c := m.conversation("cnv_eng"); c.ReadSeq != 4 || c.MentionUnread != 0 || !m.contextView.historical() {
+		t.Fatalf("cross-device acknowledgement did not close the gap: %+v", c)
+	}
+	m.Conversations = append(m.Conversations, protocol.ConversationDto{ID: "dmc_personal", LastSeq: 3})
+	wire(protocol.WireOpIMReadACK, `{"conversation_id":"dmc_personal","user_id":"usr_ada","scope":"dm","read_seq":2}`)
+	if c := m.conversation("dmc_personal"); c.ReadSeq != 2 || m.ActiveConvID != "cnv_eng" {
+		t.Fatalf("DM acknowledgement went to the open conversation: %+v", c)
+	}
+}
+
+func TestReturningToBottomAcknowledgesOnlyRenderedTail(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Seq int64 `json:"read_seq"`
+		}
+		if r.URL.Path != "/api/v1/conversations/cnv_eng/read-ack" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Seq != 26 {
+			t.Errorf("acknowledged unseen sidebar snapshot: %s seq=%d", r.URL, body.Seq)
+		}
+		fmt.Fprint(w, `{"conversation_id":"cnv_eng","read_seq":25}`)
+	}))
+	defer srv.Close()
+	m, deliver := newChatTestModel(t, srv.URL)
+	m.Authenticated = true
+	for i := int64(1); i <= 25; i++ {
+		m.Messages = append(m.Messages, protocol.MessageDto{ID: fmt.Sprint(i), ConversationID: "cnv_eng", SenderID: "peer", Seq: i, BodyText: "scroll back through earlier messages"})
+	}
+	m.localStore.MergeMessages("cnv_eng", m.Messages, false)
+	c := m.conversation("cnv_eng")
+	c.LastSeq, c.ReadSeq = 25, 24
+	m.bumpLocked()
+	tt := ui.NewTester(m.Render, 1220, 760)
+	defer tt.Close()
+	tt.Frame()
+	tt.Advance(time.Second)
+	m.chatScroll.ScrollTo(0, 0)
+	tt.Advance(300 * time.Millisecond)
+	m.handleWireEvent(sdk.WireEvent{Op: protocol.WireOpIMEvent, Data: json.RawMessage(`{"conversation_id":"cnv_eng","message":{"id":"incoming","conversation_id":"cnv_eng","sender_id":"peer","seq":26,"body_text":"new"}}`)})
+	tt.Advance(300 * time.Millisecond)
+	if m.readable("cnv_eng") || len(m.queuedReads) != 0 || m.conversation("cnv_eng").LastSeq != 26 {
+		t.Fatal("incoming message dragged a reader to the bottom or was marked prematurely")
+	}
+	m.conversation("cnv_eng").LastSeq = 27
+	m.scrollToEnd()
+	tt.Advance(300 * time.Millisecond)
+	deliver()
+	if got := m.conversation("cnv_eng").ReadSeq; got != 25 {
+		t.Fatalf("expected server-confirmed cursor 25, got %d", got)
+	}
+}
 func TestEditCompletionDoesNotReplaceAnotherDraft(t *testing.T) {
 	official, selfHost := startMockOfficialAndSelfHost(t)
 	defer official.Close()

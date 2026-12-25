@@ -52,6 +52,7 @@ const props = withDefaults(defineProps<{
   title?: string | null
   rootMessage: MessageDto | null
   replies: readonly MessageDto[]
+  canMarkRead?: boolean
   linkedWorkItems?: readonly WorkItemDto[]
   hasMore?: boolean
   error?: string | null
@@ -76,6 +77,7 @@ const props = withDefaults(defineProps<{
   locale?: string
 }>(), {
   title: null,
+  canMarkRead: true,
   linkedWorkItems: () => [],
   hasMore: false,
   error: null,
@@ -99,6 +101,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   close: []
+  'reply-seen': [message: MessageDto]
   'expand-focus': []
   'dock-right': []
   'toggle-layout': []
@@ -193,10 +196,12 @@ watch(
 )
 
 watch(
-  () => props.replies.length,
-  (next, prev) => {
-    if (next > prev) void streamRef.value?.scrollToBottom()
+  [() => props.canMarkRead && streamRef.value?.visibleTailId, () => props.replies],
+  ([id, replies]) => {
+    const last = replies.at(-1)
+    if (id && last?.id === id && !id.startsWith('local_')) emit('reply-seen', last)
   },
+  { flush: 'post' },
 )
 </script>
 
@@ -306,6 +311,7 @@ watch(
           type="button"
           class="topic-icon-btn"
           :title="isZh ? '关闭话题' : 'Close topic'"
+          :aria-label="isZh ? '关闭话题' : 'Close topic'"
           data-testid="thread-close"
           @click="emit('close')"
         >

@@ -340,6 +340,28 @@ func (s *LocalStore) mergeLocked(convID string, incoming []protocol.MessageDto, 
 	return s.timelineWithOutboxLocked(convID)
 }
 
+// ReadThroughOwn advances a cursor only over consecutive, confirmed sends.
+// HTTP and wire receipts may arrive in either order, even for a background chat.
+func (s *LocalStore) ReadThroughOwn(convID, userID string, seq int64) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	messages := s.snap.MessagesByConv[convID]
+	if userID == "" || len(messages) == 0 || messages[len(messages)-1].Seq <= seq {
+		return seq
+	}
+	start, _ := slices.BinarySearchFunc(messages, seq+1, func(msg protocol.MessageDto, target int64) int {
+		return cmp.Compare(msg.Seq, target)
+	})
+	for i := start; i < len(messages); i++ {
+		msg := &messages[i]
+		if msg.Seq != seq+1 || msg.SenderID != userID || (msg.SenderKind != "" && msg.SenderKind != protocol.MessageSenderKindUser) {
+			break
+		}
+		seq = msg.Seq
+	}
+	return seq
+}
+
 func (s *LocalStore) GetMessages(convID string) []protocol.MessageDto {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

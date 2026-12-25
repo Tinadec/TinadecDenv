@@ -190,11 +190,21 @@ function readPersistedLayout(): ShellLayoutState {
 
 const initialLayout = readPersistedLayout()
 const leftCollapsed = ref<boolean>(initialLayout.leftCollapsed)
-const rightCollapsed = ref<boolean>(initialLayout.rightCollapsed)
+const desktopRightCollapsed = ref(initialLayout.rightCollapsed)
 const leftWidth = ref<number>(initialLayout.leftWidth)
 const rightWidth = ref<number>(initialLayout.rightWidth)
 const isResizing = ref<boolean>(false)
 const viewportWidth = ref<number>(readViewportWidth())
+const isMobileViewport = computed(() => viewportWidth.value <= COMPACT_LEFT_BREAKPOINT)
+// A phone drawer covers the chat. It must not inherit or persist the desktop split-pane preference.
+const mobileInspectorOpen = ref(false)
+const rightCollapsed = computed({
+  get: () => isMobileViewport.value ? !mobileInspectorOpen.value : desktopRightCollapsed.value,
+  set: (collapsed: boolean) => {
+    if (isMobileViewport.value) mobileInspectorOpen.value = !collapsed
+    else desktopRightCollapsed.value = collapsed
+  },
+})
 
 export type MobileShellTab = 'home' | 'messages' | 'board' | 'contacts' | 'me'
 export type ChannelStageMode = 'chat' | 'board'
@@ -219,7 +229,7 @@ function persistLayout(): void {
       SHELL_LAYOUT_STORAGE_KEY,
       JSON.stringify({
         leftCollapsed: leftCollapsed.value,
-        rightCollapsed: rightCollapsed.value,
+        rightCollapsed: desktopRightCollapsed.value,
         leftWidth: leftWidth.value,
         rightWidth: rightWidth.value,
       }),
@@ -229,7 +239,7 @@ function persistLayout(): void {
   }
 }
 
-watch([leftCollapsed, rightCollapsed, leftWidth, rightWidth], persistLayout)
+watch([leftCollapsed, desktopRightCollapsed, leftWidth, rightWidth], persistLayout)
 
 function clampCurrentWidthsToViewport(priority?: 'left' | 'right'): void {
   const clamped = clampShellWidths({
@@ -250,13 +260,11 @@ function clampCurrentWidthsToViewport(priority?: 'left' | 'right'): void {
 
 export function handleShellViewportResize(): void {
   if (typeof window === 'undefined') return
-  const width = window.innerWidth
-  viewportWidth.value = width > 0 ? width : 1440
-  if (width > 0 && width <= COMPACT_LEFT_BREAKPOINT) {
-    leftCollapsed.value = true
-    rightCollapsed.value = true
-  } else if (width > 0 && width <= COMPACT_RIGHT_BREAKPOINT) {
-    rightCollapsed.value = true
+  const previous = viewportWidth.value
+  viewportWidth.value = readViewportWidth()
+  if (isMobileViewport.value !== (previous <= COMPACT_LEFT_BREAKPOINT)) mobileInspectorOpen.value = false
+  if (!isMobileViewport.value && previous > COMPACT_RIGHT_BREAKPOINT && viewportWidth.value <= COMPACT_RIGHT_BREAKPOINT) {
+    desktopRightCollapsed.value = true
   }
   clampCurrentWidthsToViewport()
 }
@@ -278,7 +286,8 @@ export function bindShellResponsiveCollapse(): () => void {
 export function resetShellLayoutForTest(next?: Partial<ShellLayoutState>): void {
   viewportWidth.value = readViewportWidth()
   leftCollapsed.value = next?.leftCollapsed ?? false
-  rightCollapsed.value = next?.rightCollapsed ?? false
+  desktopRightCollapsed.value = next?.rightCollapsed ?? false
+  mobileInspectorOpen.value = false
   leftWidth.value = clampRange(
     next?.leftWidth ?? SHELL_LEFT_DEFAULT_WIDTH,
     SHELL_LEFT_MIN_WIDTH,
@@ -299,7 +308,6 @@ export function resetShellLayoutForTest(next?: Partial<ShellLayoutState>): void 
 }
 
 export function useShellLayout() {
-  const isMobileViewport = computed(() => viewportWidth.value <= COMPACT_LEFT_BREAKPOINT)
 
   const clampedLayout = computed(() =>
     clampShellWidths({
@@ -443,6 +451,11 @@ export function useShellLayout() {
       mobileChannelSheetOpen.value,
   )
 
+  const chatTimelineVisible = computed(() =>
+    channelStageMode.value === 'chat' && !hasOpenOverlay.value &&
+    (!isMobileViewport.value || (mobileChatEntered.value && !mobileInspectorOpen.value)),
+  )
+
   return {
     leftCollapsed,
     rightCollapsed,
@@ -465,6 +478,7 @@ export function useShellLayout() {
     mobileChannelSheetOpen,
     channelStageMode,
     hasOpenOverlay,
+    chatTimelineVisible,
     toggleLeftPanel,
     toggleRightPanel,
     setLeftCollapsed,

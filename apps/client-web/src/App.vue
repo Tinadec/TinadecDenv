@@ -247,14 +247,15 @@ watch(shuttleOpen, (open, prev) => {
   else if (!open && prev) shell.activeDialogCount.value = Math.max(0, shell.activeDialogCount.value - 1)
 })
 
-// Auto-expand the right inspector drawer when a topic or work item is opened in drawer mode.
+// Closing a phone detail returns to the underlying view, not another covering panel.
 watch(
-  () => workspace.isTopicDrawerOpen || workspace.isWorkItemDrawerOpen,
-  (open) => {
-    if (open && shell.rightCollapsed.value) {
-      shell.setRightCollapsed(false)
-    }
+  [() => workspace.isTopicDrawerOpen ? workspace.threadRootId : workspace.isWorkItemDrawerOpen ? workspace.activeWorkItemId : null,
+    shell.isMobileViewport, showInspector],
+  ([detail, mobile]) => {
+    if (detail) shell.setRightCollapsed(false)
+    else if (mobile) shell.setRightCollapsed(true)
   },
+  { immediate: true },
 )
 
 // Settings is a dedicated full-window page backed by URL hash
@@ -544,6 +545,10 @@ useShortcuts({
     }
     if (workspace.isTopicDrawerOpen || workspace.isTopicFocusMode) {
       workspace.closeThread()
+      return true
+    }
+    if (shell.isMobileViewport.value && !shell.rightCollapsed.value) {
+      shell.setRightCollapsed(true)
       return true
     }
     return false

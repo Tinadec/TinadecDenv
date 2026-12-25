@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, toRef, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, toRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
@@ -19,7 +19,8 @@ import type { MessageDto, UserSummaryDto } from '@denv/ui-core/generated/contrac
 import { UiBadge, UiButton, UiInput, UiSelectField } from '@denv/tinadec-ui/ui'
 import { openBusinessCard } from '../lib/businessCard'
 import { joinedChannels } from '../lib/channelRegistry'
-import { officialAccount } from '../lib/client'
+import { officialAccount, session } from '../lib/client'
+import { onWireEvent } from '../lib/wireClient'
 import HomeActivity from './HomeActivity.vue'
 import {
   globalCompanions,
@@ -36,6 +37,7 @@ import {
 } from '../lib/home'
 import { isMessageAck, mergeScopedMessages } from '../lib/localCacheDb'
 import { usePrefs } from '../lib/prefs'
+import { useShellLayout } from '../composables/useShellLayout'
 import { createDirectDm, listConversationMessages, postConversationMessage, postConversationReadAck, updateDirectoryMemberPrefs } from '../lib/realApi'
 import { useWorkspaceStore } from '../stores/workspace'
 import {
@@ -56,6 +58,7 @@ const emit = defineEmits<{
 const { t, locale } = useI18n()
 const workspace = useWorkspaceStore()
 const { prefs } = usePrefs()
+const shell = useShellLayout()
 
 const tab = toRef(workspace, 'homeTab')
 
@@ -278,6 +281,33 @@ const discoveryAgents = computed(() => directory.value?.agents ?? [])
 const discoveryEmpty = computed(() => !hubLoading.value && !discoveryChannels.value.length && !discoveryAgents.value.length)
 const unifiedDmMessages = computed(() => activeDmId.value ? dmLogs.value[activeDmId.value] ?? [] : [])
 
+watch(() => {
+  const last = unifiedDmMessages.value.at(-1)
+  if (!last || tab.value !== 'friends' || !dmUserId.value || dmLoading.value || dmError.value || shell.hasOpenOverlay.value ||
+      last.id.startsWith('local_') || dmStreamRef.value?.visibleTailId !== last.id) return
+  return last
+}, async (last) => {
+  if (!last) return
+  const id = last.conversation_id
+  const generation = dmRequest
+  const me = dms.value?.items.find((dm) => dm.id === id)?.members.find((m) => m.user_id === dmUserId.value)
+  if (me && me.read_seq >= last.seq) return
+  try {
+    const ack = await postConversationReadAck(id, last.seq, hubTarget())
+    if (generation === dmRequest && ack.conversation_id === id && me) me.read_seq = Math.max(me.read_seq, ack.read_seq)
+  } catch (err) {
+    if (generation === dmRequest) dmError.value = err instanceof Error ? err.message : String(err)
+  }
+}, { flush: 'post' })
+
+onScopeDispose(onWireEvent('im.event', (_op, data) => {
+  const id = activeDmId.value
+  const hub = officialAccount.value
+  if (!id || !hub || session.userId !== hub.user.id || session.baseUrl !== hub.baseUrl) return
+  const msg = (data as { message?: MessageDto } | null)?.message
+  if (msg?.id && !msg.channel_id && msg.conversation_id === id) mergeDmPage(id, [msg], dmLogs.value[id] ?? [])
+}))
+
 function mergeDmPage(id: string, page: MessageDto[], existing: MessageDto[]): void {
   dmLogs.value[id] = mergeScopedMessages(existing, page)
   const pending = failed.value[id]
@@ -308,8 +338,6 @@ async function openDm(friend: { user: UserSummaryDto; dm_conversation_id?: strin
     const newer = dmLogs.value[id]?.filter((m) => m.seq > latest) ?? []
     mergeDmPage(id, page.items, newer)
     dmHasMore.value = Boolean(page.has_more_before)
-    const last = page.items.at(-1)
-    if (last) await postConversationReadAck(id, last.seq, hubTarget())
   } catch (err) {
     if (generation === dmRequest) dmError.value = err instanceof Error ? err.message : String(err)
   } finally {

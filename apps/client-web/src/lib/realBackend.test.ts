@@ -19,7 +19,7 @@ import {
   syncedCompanions,
   workSessionBackflows,
 } from './officeBridge'
-import { listConversationMessages, listConversations, redeemInvite } from './realApi'
+import { createDirectDm, getConversationDetail, listConversationMessages, listConversations, postConversationReadAck, redeemInvite } from './realApi'
 import { mergeScopedMessages } from './localCacheDb'
 import { feeds, homeBadgeCount, loadToday, markActivityRead, markInboxSelection, todayItems } from './home'
 import { approvalStates, decideApproval } from './exec'
@@ -409,6 +409,22 @@ describe('Workspace P2-8 optimistic delivery failure/retry/discard & P2-10 DM fa
     expect(store.discardFailedMessage(failedReply!.id)).toBe(true)
     expect(store.failedActiveTopicReplies).toHaveLength(0)
     expect(store.activeTopicReplies.some((r) => r.id === failedReply!.id)).toBe(false)
+  })
+
+  it('uses our membership on both DM endpoints and reports the saved acknowledgement, not the request', async () => {
+    session.saveAuth('jwt_tok', 'ref_tok', 'usr_1')
+    const dm = { id: 'dmc_bob', last_seq: 7, kind: 'direct', members: [
+      { user_id: 'usr_2', read_seq: 7, user: { display_name: 'Bob' } },
+      { user_id: 'usr_1', read_seq: 3, user: { display_name: 'Me' } },
+    ] }
+    globalThis.fetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(dm))
+      .mockResolvedValueOnce(jsonResponse({ items: [dm] }))
+      .mockResolvedValueOnce(jsonResponse({ dm_id: dm.id, read_seq: 7 }))
+    const created = await createDirectDm({ member_user_ids: ['usr_2'] })
+    expect(created).toMatchObject({ title: 'Bob', kind: 'member_dm', last_seq: 7, read_seq: 3 })
+    expect(await getConversationDetail(dm.id)).toEqual(created)
+    expect(await postConversationReadAck(dm.id, 999)).toEqual({ conversation_id: dm.id, read_seq: 7 })
   })
 
   it('does not turn a legacy DM server ID into a client key when merging overlapping pages', async () => {

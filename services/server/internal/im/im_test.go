@@ -451,6 +451,9 @@ func (o *officialHubTestStore) InsertDmMessageIdempotent(_ context.Context, msg 
 			return existing, true, nil
 		}
 	}
+	if dm.Members[msg.SenderID] == dm.LastSeq {
+		dm.Members[msg.SenderID]++
+	}
 	dm.LastSeq++
 	dm.UpdatedAt = msg.CreatedAt
 	dto := protocol.DmMessageDto{
@@ -495,17 +498,19 @@ func (o *officialHubTestStore) ListDmMessages(_ context.Context, dmID string, af
 	return resp, nil
 }
 
-func (o *officialHubTestStore) UpdateDmReadAck(_ context.Context, dmID, userID string, readSeq int64) error {
+func (o *officialHubTestStore) UpdateDmReadAck(_ context.Context, dmID, userID string, readSeq int64) (int64, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	dm, ok := o.dms[dmID]
 	if !ok {
-		return store.ErrNotFound
+		return 0, store.ErrNotFound
 	}
-	if readSeq > dm.Members[userID] {
-		dm.Members[userID] = readSeq
+	prev, ok := dm.Members[userID]
+	if !ok {
+		return 0, store.ErrNotFound
 	}
-	return nil
+	dm.Members[userID] = min(dm.LastSeq, max(prev, readSeq))
+	return dm.Members[userID], nil
 }
 
 func (o *officialHubTestStore) RegisterChannel(_ context.Context, rec store.RegisteredChannelRecord) (store.RegisteredChannelRecord, error) {
@@ -664,6 +669,16 @@ func TestHubService_FriendsDMsRegistryDirectory(t *testing.T) {
 	dm2, dmDedup2, err := hub.CreateDM(ctx, "usr_b", protocol.CreateDmRequest{MemberUserIds: []string{"usr_a"}})
 	if err != nil || !dmDedup2 || dm2.ID != dm1.ID {
 		t.Fatalf("expected idempotent DM, got id=%s dedup=%v err=%v", dm2.ID, dmDedup2, err)
+	}
+
+	if seq, err := hub.UpdateDMReadAck(ctx, "usr_b", dm1.ID, 99); err != nil || seq != 0 {
+		t.Fatalf("empty DM acknowledged future messages: seq=%d err=%v", seq, err)
+	}
+	if _, err := hub.UpdateDMReadAck(ctx, "usr_c", dm1.ID, 1); !errors.Is(err, im.ErrForbidden) {
+		t.Fatalf("non-member read acknowledgement: %v", err)
+	}
+	if _, err := hub.UpdateDMReadAck(ctx, "usr_b", dm1.ID, -1); !errors.Is(err, im.ErrValidation) {
+		t.Fatalf("negative read acknowledgement: %v", err)
 	}
 
 	// DM body_json size check: 16384 passes, 16385 returns 413 payload_too_large

@@ -88,6 +88,9 @@ func TestFailedReplyReappearsInThreadWithOriginalIdentity(t *testing.T) {
 		t.Fatalf("unexpected sends: %d", attempts.Load())
 	}
 	first, second := <-ids, <-ids
+	if c := m.conversation(root.ConversationID); c.LastSeq != 2 || c.ReadSeq != 0 {
+		t.Fatalf("retry skipped an unread root: %+v", c)
+	}
 	if first == "" || first != second || len(m.pendingMessages()) != 0 || len(m.ThreadReplies) != 1 || m.ThreadReplies[0].ID != "accepted" || m.ThreadReplyInput.Peek() != "next idea" || tt.HasText("回复未确认") {
 		t.Fatalf("retry lost its identity, duplicated a reply or clobbered new text: %q %q %+v", first, second, m.ThreadReplies)
 	}
@@ -112,8 +115,15 @@ func TestOutboxWrongSenderThenPushBeforeTimeout(t *testing.T) {
 	}
 	local := m.Messages[0]
 	m.RetryOutboxMessageAsync(local.ID)
+	if m.conversation(local.ConversationID).ReadSeq != 0 || !m.showConversation("cnv_other") {
+		t.Fatal("pending retry moved the read cursor or prevented navigation")
+	}
 	m.upsertMessageLocked(protocol.MessageDto{ID: "real", ConversationID: local.ConversationID, SenderID: local.SenderID, ClientMsgID: local.ClientMsgID, Seq: 1, BodyText: local.BodyText})
 	deliver()
+	if len(m.Messages) != 0 || m.conversation("cnv_other").ReadSeq != 0 || m.conversation(local.ConversationID).ReadSeq != 1 {
+		t.Fatalf("background confirmation changed the wrong room: %+v", m.Conversations)
+	}
+	m.showConversation(local.ConversationID)
 	if len(m.Messages) != 1 || m.Messages[0].ID != "real" || len(m.localStore.FailedOutboxPreviews()) != 0 || m.ErrorMessage != "" {
 		t.Fatalf("late failure undid the push: %+v, %s", m.Messages, m.ErrorMessage)
 	}

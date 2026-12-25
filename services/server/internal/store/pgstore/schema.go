@@ -96,6 +96,7 @@ var pgVersionedMigrations = []pgMigration{
 	{Version: 1, Apply: migratePGV1},
 	{Version: 2, Apply: migratePGV2},
 	{Version: 3, Apply: migratePGV3},
+	{Version: 4, Apply: migratePGV4},
 }
 
 // pgMigrateLockID identifies the transaction-scoped advisory lock that lets only one instance
@@ -149,6 +150,22 @@ func (s *PGStore) Migrate(ctx context.Context) error {
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("pgstore: commit migrate: %w", err)
+	}
+	return nil
+}
+
+// Older servers accepted acknowledgements past the end of a DM or an empty room.
+// Left untouched, these cursors would silently consume future messages.
+func migratePGV4(ctx context.Context, tx pgx.Tx) error {
+	for _, stmt := range []string{
+		`UPDATE conversation_members SET read_seq = c.last_seq FROM conversations AS c
+		 WHERE conversation_members.conversation_id = c.id AND conversation_members.read_seq > c.last_seq`,
+		`UPDATE dm_members SET read_seq = d.last_seq FROM dm_conversations AS d
+		 WHERE dm_members.dm_id = d.id AND dm_members.read_seq > d.last_seq`,
+	} {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("repair invalid read cursors: %w", err)
+		}
 	}
 	return nil
 }
