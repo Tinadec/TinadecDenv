@@ -129,6 +129,7 @@ func (m *AppModel) loadMoreReplies() {
 			// Live replies and deep links can sit beyond a gap. Only the
 			// server's contiguous page may move the continuation cursor.
 			m.threadPage = nextReplyPage(page)
+			m.reconcileThreadPage(page.Replies)
 			if m.threadPage.after <= after {
 				m.threadPage.after = 0
 			}

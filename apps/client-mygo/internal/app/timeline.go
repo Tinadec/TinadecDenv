@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -218,6 +217,7 @@ func (m *AppModel) refreshMessages(ctx context.Context, client *sdk.Client, id s
 			return
 		}
 		follow := m.readable(id)
+		m.reconcileThreadTail(page.Items)
 		m.Messages = m.localStore.MergeMessages(id, page.Items, true)
 		// Cached history may be separated from this page by an offline gap.
 		// Page back from the server boundary, not the oldest cached message.
@@ -375,6 +375,9 @@ func (m *AppModel) upsertMessageLocked(msg protocol.MessageDto) {
 			if msg.ID == m.ActiveThreadRoot.ID {
 				m.ActiveThreadRoot = &msg
 			} else if msg.ThreadRootID != nil && *msg.ThreadRootID == m.ActiveThreadRoot.ID {
+				if local, ok := m.OutboxStatusFor(m.threadTarget); ok && local.SenderID == msg.SenderID && local.ClientMsgID == msg.ClientMsgID {
+					m.threadTarget = msg.ID
+				}
 				m.ThreadReplies = mergeReply(m.ThreadReplies, msg)
 			}
 		}
@@ -464,61 +467,12 @@ func (m *AppModel) send(ctx context.Context, async bool) error {
 			return err
 		})
 	}
-	stamp := time.Now()
-	key := fmt.Sprintf("mygo_%d", stamp.UnixNano())
-	item := core.OutboxItem{LocalID: "local_" + key, ClientMsgID: key, ConvID: id, SenderID: m.SelfUser.ID, Body: text, CreatedAt: stamp.UnixMilli()}
+	var reply string
 	if m.ReplyToMessage != nil {
-		item.ReplyToID = m.ReplyToMessage.ID
+		reply = m.ReplyToMessage.ID
 	}
-	m.ComposerInput.Set("")
-	m.ReplyToMessage = nil
-	m.saveDraft()
-	if m.contextView.historical() || m.contextView.paging {
-		m.timelineRequest++
-		m.contextView = messageContext{}
-	}
-	return m.sendOutbox(ctx, async, item)
+	return m.queueText(ctx, async, text, reply, "")
 }
 
 func (m *AppModel) SendMessageSync(ctx context.Context) error { return m.send(ctx, false) }
 func (m *AppModel) SendMessageAsync()                         { _ = m.send(nil, true) }
-
-func (m *AppModel) RetryOutboxMessageAsync(localID string) {
-	item, ok := m.localStore.FindOutbox(m.ActiveConvID, localID)
-	if ok && item.Status == core.OutboxFailed {
-		_ = m.sendOutbox(nil, true, item)
-	}
-}
-
-func (m *AppModel) sendOutbox(ctx context.Context, async bool, item core.OutboxItem) error {
-	item.Status, item.Error = core.OutboxSending, ""
-	m.Messages = m.localStore.EnqueueOutbox(item)
-	m.ErrorMessage = ""
-	m.bumpTimelineLocked()
-	m.scrollToEnd()
-	return m.request(ctx, async, "", func(ctx context.Context, client *sdk.Client) error {
-		msg, err := client.SendMessageWithOptions(ctx, item.ConvID, sdk.SendMessageOptions{ClientMsgID: item.ClientMsgID, BodyText: item.Body, ReplyToID: item.ReplyToID, ThreadRootID: item.ThreadRootID})
-		m.onClient(client, func() {
-			if err != nil {
-				if !m.localStore.MarkOutboxFailed(item.ConvID, item.LocalID, err.Error()) {
-					return
-				}
-				if item.ConvID == m.ActiveConvID {
-					m.ErrorMessage = "发送消息失败: " + err.Error()
-				} else if conv := m.conversation(item.ConvID); conv != nil {
-					m.ShowToast(conv.Title + "：消息发送失败，请返回会话重试")
-				}
-			} else {
-				if msg.ClientMsgID == "" {
-					msg.ClientMsgID = item.ClientMsgID
-				}
-				if msg.SenderID == "" {
-					msg.SenderID = item.SenderID
-				}
-				m.upsertMessageLocked(*msg)
-			}
-			m.bumpLocked()
-		})
-		return err
-	})
-}

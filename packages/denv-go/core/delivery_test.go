@@ -4,11 +4,53 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"tinadec.dev/denv/go-sdk/protocol"
 )
+
+func TestQueueDraftSurvivesRestartWithoutDuplicatingText(t *testing.T) {
+	dir := t.TempDir()
+	s := NewLocalStore(dir)
+	s.SwitchScope("workspace")
+	s.SaveDraft("thread:root", "first")
+	s.SaveDraft("room", "unrelated")
+	item, err := s.QueueDraft("thread:root", OutboxItem{ConvID: "room", SenderID: "me", ThreadRootID: "root", ReplyToID: "root", Body: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = NewLocalStore(dir)
+	cold := s.SwitchScope("workspace")
+	if s.Draft("thread:root") != "" || s.Draft("room") != "unrelated" || len(cold.Outbox) != 1 || s.FailedOutboxPreviews()["room"] != "first" {
+		t.Fatalf("incorrect recovered state: %+v", cold)
+	}
+	got := cold.Outbox[0]
+	if got.Status != OutboxFailed || got.ThreadRootID != "root" || got.ReplyToID != "root" || got.ClientMsgID == "" || got.ClientMsgID != item.ClientMsgID {
+		t.Fatalf("lost delivery identity: %+v", got)
+	}
+	s.SaveDraft("thread:root", "next")
+	s.EnqueueOutbox(item)
+	if s.Draft("thread:root") != "next" || len(s.FailedOutboxPreviews()) != 0 || len(s.GetMessages("room")) != 1 {
+		t.Fatal("retry consumed a new draft or duplicated the original")
+	}
+}
+
+func TestQueueDraftWriteFailureLeavesComposerIntact(t *testing.T) {
+	dir := t.TempDir()
+	s := NewLocalStore(dir)
+	s.SwitchScope("workspace")
+	if err := os.WriteFile(filepath.Join(dir, "scopes"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.SaveDraft("room", "keep me")
+	_, err := s.QueueDraft("room", OutboxItem{ConvID: "room", Body: "keep me"})
+	if err == nil || s.Draft("room") != "keep me" || len(s.GetMessages("room")) != 0 {
+		t.Fatalf("failed write consumed the draft or staged an untracked send: %v", err)
+	}
+}
 
 func TestOutboxReceiptBelongsToAuthorAndConversation(t *testing.T) {
 	s := NewLocalStore(t.TempDir())

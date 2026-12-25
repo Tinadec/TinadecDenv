@@ -24,6 +24,7 @@ func newChatTestModel(t *testing.T, serverURL string) (*AppModel, func()) {
 	})
 	t.Cleanup(m.Close)
 	m.SelfUser = &protocol.UserDto{ID: "usr_ada"}
+	m.hydrateWorkspace()
 	m.Conversations = []protocol.ConversationDto{{ID: "cnv_eng"}, {ID: "cnv_other"}}
 	m.showConversation("cnv_eng")
 	return m, func() {

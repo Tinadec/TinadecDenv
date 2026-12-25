@@ -2,9 +2,11 @@ package core
 
 import (
 	"cmp"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -225,10 +227,10 @@ func (s *LocalStore) SaveWorkspaceMeta(
 	s.persistLocked()
 }
 
-func (s *LocalStore) persistLocked() {
+func (s *LocalStore) persistLocked() error {
 	s.snap.UpdatedAt = time.Now().UnixMilli()
 	s.dirty = true
-	_ = s.flushLocked()
+	return s.flushLocked()
 }
 
 // Both group and direct messages scope the client's idempotency key to a sender
@@ -342,6 +344,49 @@ func (s *LocalStore) GetMessages(convID string) []protocol.MessageDto {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.timelineWithOutboxLocked(convID)
+}
+
+// QueueDraft moves a new text send from its composer to the outbox in one
+// snapshot. A retry must use the saved identity and never consume a newer draft.
+func (s *LocalStore) QueueDraft(draftKey string, item OutboxItem) (OutboxItem, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.scopeKey == "" {
+		return OutboxItem{}, errors.New("no active workspace cache")
+	}
+	item.ClientMsgID = "mygo_" + rand.Text()
+	item.LocalID = "local_" + item.ClientMsgID
+	item.CreatedAt = time.Now().UnixMilli()
+	item.Status, item.Error = OutboxSending, ""
+	draft, hadDraft := s.snap.Drafts[draftKey]
+	delete(s.snap.Drafts, draftKey)
+	s.snap.Outbox = append(s.snap.Outbox, item)
+	if err := s.persistLocked(); err != nil {
+		s.snap.Outbox = slices.Delete(s.snap.Outbox, len(s.snap.Outbox)-1, len(s.snap.Outbox))
+		if hadDraft {
+			s.snap.Drafts[draftKey] = draft
+		}
+		return OutboxItem{}, err
+	}
+	return item, nil
+}
+
+// FailedOutboxPreviews gives conversation lists the latest failed text without
+// changing server previews, unread counts, or conversation order.
+func (s *LocalStore) FailedOutboxPreviews() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var failed map[string]string
+	for i := range s.snap.Outbox {
+		item := &s.snap.Outbox[i]
+		if item.Status == OutboxFailed {
+			if failed == nil {
+				failed = make(map[string]string)
+			}
+			failed[item.ConvID] = item.Body
+		}
+	}
+	return failed
 }
 
 // EnqueueOutbox retries the original delivery in place, never resurrecting an acknowledged send.

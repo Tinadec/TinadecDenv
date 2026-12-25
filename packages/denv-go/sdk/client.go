@@ -3,6 +3,7 @@ package sdk
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1120,7 +1121,7 @@ func (c *Client) SendMessageWithOptions(ctx context.Context, conversationID stri
 	isDM := IsGlobalDMID(conversationID)
 	clientMsgID := strings.TrimSpace(opts.ClientMsgID)
 	if clientMsgID == "" {
-		clientMsgID = fmt.Sprintf("mygo_%d", time.Now().UnixNano())
+		clientMsgID = "mygo_" + rand.Text()
 	}
 
 	var path string
@@ -1154,30 +1155,43 @@ func (c *Client) SendMessageWithOptions(ctx context.Context, conversationID stri
 		return nil, err
 	}
 
-	// Real DM endpoint returns DmMessageDto (dm_id + body_json.text).
+	// A direct HTTP receipt may omit the request's identity. Never use a
+	// conflicting receipt to acknowledge a different conversation or send.
+	var msg protocol.MessageDto
 	if isDM {
 		var dm protocol.DmMessageDto
-		if err := json.Unmarshal(raw, &dm); err == nil && dm.ID != "" && (dm.DMID != "" || len(dm.BodyJSON) > 0) {
-			converted := dmMessageToMessageDto(dm, conversationID)
-			return &converted, nil
+		if json.Unmarshal(raw, &dm) == nil && dm.ID != "" && (dm.DMID != "" || len(dm.BodyJSON) > 0) {
+			msg = dmMessageToMessageDto(dm, conversationID)
 		}
 	}
-
-	// Real channel endpoint returns top-level MessageDto directly; support wrapped {message: ...} as fallback.
-	var direct protocol.MessageDto
-	if err := json.Unmarshal(raw, &direct); err == nil && direct.ID != "" {
-		if direct.ConversationID == "" {
-			direct.ConversationID = conversationID
+	if msg.ID == "" {
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			return nil, err
 		}
-		return &direct, nil
+		if msg.ID == "" {
+			var wrapped struct {
+				Message protocol.MessageDto `json:"message"`
+			}
+			if err := json.Unmarshal(raw, &wrapped); err != nil || wrapped.Message.ID == "" {
+				return nil, errors.New("server returned unexpected message payload without id")
+			}
+			msg = wrapped.Message
+		}
 	}
-	var wrapped struct {
-		Message protocol.MessageDto `json:"message"`
+	root, reply := strings.TrimSpace(opts.ThreadRootID), strings.TrimSpace(opts.ReplyToID)
+	if strings.HasPrefix(msg.ID, "local_") || (msg.ConversationID != "" && msg.ConversationID != conversationID) ||
+		(msg.ClientMsgID != "" && msg.ClientMsgID != clientMsgID) ||
+		(msg.ThreadRootID != nil && *msg.ThreadRootID != root) || (msg.ReplyToID != nil && *msg.ReplyToID != reply) {
+		return nil, errors.New("server returned a receipt for a different message")
 	}
-	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Message.ID != "" {
-		return &wrapped.Message, nil
+	msg.ConversationID, msg.ClientMsgID = conversationID, clientMsgID
+	if root != "" && msg.ThreadRootID == nil {
+		msg.ThreadRootID = &root
 	}
-	return nil, errors.New("server returned unexpected message payload without id")
+	if reply != "" && msg.ReplyToID == nil {
+		msg.ReplyToID = &reply
+	}
+	return &msg, nil
 }
 
 // MarkReadAck updates the server-side read cursor for a conversation or global DM.

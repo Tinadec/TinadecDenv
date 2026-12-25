@@ -76,6 +76,43 @@ func TestBinaryWireCodecAndZstdDecompression(t *testing.T) {
 	}
 }
 
+func TestSendReceiptMatchesRequestIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, conv, response string
+		bad                  bool
+	}{
+		{"wrapped", "cnv_room", `{"message":{"id":"msg_1","seq":1}}`, false},
+		{"other conversation", "cnv_room", `{"id":"msg_1","conversation_id":"cnv_else"}`, true},
+		{"other send", "cnv_room", `{"message":{"id":"msg_1","client_msg_id":"else"}}`, true},
+		{"other root", "cnv_room", `{"id":"msg_1","thread_root_id":"other"}`, true},
+		{"other quote", "cnv_room", `{"id":"msg_1","reply_to_id":"other"}`, true},
+		{"dm", "dmc_room", `{"id":"dmm_1","dm_id":"dmc_room","body_json":{"text":"payload"}}`, false},
+		{"other dm", "dmc_room", `{"id":"dmm_1","dm_id":"dmc_else","body_json":{"text":"payload"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			defer srv.Close()
+			opts := SendMessageOptions{ClientMsgID: "same", ReplyToID: "quote", BodyText: "payload"}
+			if !IsGlobalDMID(tc.conv) {
+				opts.ThreadRootID = "root"
+			}
+			msg, err := NewClient(srv.URL).SendMessageWithOptions(t.Context(), tc.conv, opts)
+			if tc.bad {
+				if err == nil || msg != nil {
+					t.Fatalf("accepted unrelated receipt: %+v", msg)
+				}
+				return
+			}
+			if err != nil || msg.ConversationID != tc.conv || msg.ClientMsgID != "same" || msg.ReplyToID == nil || *msg.ReplyToID != "quote" ||
+				(opts.ThreadRootID != "" && (msg.ThreadRootID == nil || *msg.ThreadRootID != "root")) {
+				t.Fatalf("incomplete receipt: %+v, %v", msg, err)
+			}
+		})
+	}
+}
+
 func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 	var hitDMPost, hitDMList, hitDMReadAck, hitChannelAvatar atomic.Bool
 

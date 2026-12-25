@@ -700,6 +700,7 @@ func (m *AppModel) renderDesktopSidebar(c *ui.Context, t tinadecui.Tokens) {
 					m.SidebarRev.Get()
 					m.SearchInput.Get()
 					convs := m.FilteredConversations()
+					failed := m.localStore.FailedOutboxPreviews()
 					ui.Column().Style(
 						style.Width(style.Fill),
 						style.Padding(0, tinadecui.Space(2), tinadecui.Space(3)),
@@ -768,18 +769,7 @@ func (m *AppModel) renderDesktopSidebar(c *ui.Context, t tinadecui.Tokens) {
 											tinadecui.Badge(c, fmt.Sprintf("%d", unread), tinadecui.ToneInfo)
 										}
 									})
-									preview := ""
-									if conv.LastPreviewText != nil {
-										preview = strings.TrimSpace(*conv.LastPreviewText)
-									}
-									if preview == "" {
-										preview = "点击开始对话"
-									}
-									ui.Text(preview).Style(
-										style.FontSize(11.5),
-										style.TextColor(t.TextMuted),
-										style.MaxLines(1),
-									)
+									renderConversationPreview(t, conv, failed[conv.ID], 11.5)
 								})
 							})
 						}
@@ -853,6 +843,19 @@ func (m *AppModel) renderMobileShell(c *ui.Context, t tinadecui.Tokens) {
 	})
 }
 
+func renderConversationPreview(t tinadecui.Tokens, conv protocol.ConversationDto, failed string, size float32) {
+	text, color := "", t.TextMuted
+	if failed != "" {
+		text, color = "待重试 · "+failed, t.Danger
+	} else if conv.LastPreviewText != nil {
+		text = strings.TrimSpace(*conv.LastPreviewText)
+	}
+	if text == "" {
+		text = "点击开始对话"
+	}
+	ui.Text(text).Style(style.FontSize(size), style.TextColor(color), style.MaxLines(1))
+}
+
 func (m *AppModel) renderMobileConversationList(c *ui.Context, t tinadecui.Tokens) {
 	tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
 		Title:    m.ActiveChannelName(),
@@ -884,6 +887,7 @@ func (m *AppModel) renderMobileConversationList(c *ui.Context, t tinadecui.Token
 				m.SidebarRev.Get()
 				m.SearchInput.Get()
 				convs := m.FilteredConversations()
+				failed := m.localStore.FailedOutboxPreviews()
 				if len(convs) == 0 {
 					tinadecui.EmptyState(c, tinadecui.EmptyStateProps{
 						Icon:        tinadecui.IconMessage,
@@ -918,18 +922,7 @@ func (m *AppModel) renderMobileConversationList(c *ui.Context, t tinadecui.Token
 										style.TextColor(t.TextPrimary),
 										style.MaxLines(1),
 									)
-									preview := ""
-									if conv.LastPreviewText != nil {
-										preview = strings.TrimSpace(*conv.LastPreviewText)
-									}
-									if preview == "" {
-										preview = "点击进入实时会话与 Agent 看板"
-									}
-									ui.Text(preview).Style(
-										style.FontSize(t.Type.Meta),
-										style.TextColor(t.TextMuted),
-										style.MaxLines(1),
-									)
+									renderConversationPreview(t, conv, failed[conv.ID], t.Type.Meta)
 								})
 								if unread := ConversationUnreadCount(conv); unread > 0 {
 									tinadecui.CountBadge(c, unread)

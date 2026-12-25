@@ -73,7 +73,6 @@ type AppModel struct {
 	inboxChanged         bool
 	narrow               bool
 	mobilePreview        bool
-	threadSends          map[threadSendKey]bool
 	threadTarget         string
 	draftReply           *protocol.MessageDto
 	creatingConversation bool
@@ -877,7 +876,10 @@ func (m *AppModel) DiscardOutboxMessage(localID string) {
 		return
 	}
 	m.Messages = m.localStore.DiscardOutbox(m.ActiveConvID, localID)
-	m.bumpTimelineLocked()
+	if m.threadTarget == localID {
+		m.threadTarget = ""
+	}
+	m.bumpLocked()
 }
 
 // BeginReply selects a message to quote in the next outgoing reply.

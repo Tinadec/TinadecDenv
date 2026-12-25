@@ -29,7 +29,7 @@ func (m *AppModel) openThread(ctx context.Context, async bool, msg protocol.Mess
 			if ticket != m.threadRequest || msg.ConversationID != m.ActiveConvID {
 				return
 			}
-			if err != nil || res.RootMessage.ID != root {
+			if err != nil || res.RootMessage.ID != root || res.RootMessage.ConversationID != msg.ConversationID {
 				m.ShowToast("话题不存在或暂时无法加载")
 				return
 			}
@@ -40,6 +40,7 @@ func (m *AppModel) openThread(ctx context.Context, async bool, msg protocol.Mess
 			m.ActiveThreadRoot, m.ThreadReplies = &res.RootMessage, res.Replies
 			m.threadPage = nextReplyPage(res)
 			m.threadTarget = ""
+			m.reconcileThreadPage(res.Replies)
 			if msg.ThreadRootID != nil {
 				m.threadTarget = msg.ID
 				// GetThread returns the first page. Keep the selected reply reachable
@@ -89,52 +90,15 @@ func (m *AppModel) CloseThread() {
 	m.bumpLocked()
 }
 
-type threadSendKey struct {
-	client *sdk.Client
-	root   string
+func (m *AppModel) sendThreadReply(ctx context.Context, async bool) error {
+	root := m.ActiveThreadRoot
+	text := strings.TrimSpace(m.ThreadReplyInput.Peek())
+	if root == nil || root.ConversationID != m.ActiveConvID || text == "" || m.SelfUser == nil {
+		return nil
+	}
+	return m.queueText(ctx, async, text, root.ID, root.ID)
 }
 
-func (m *AppModel) sendThreadReply(ctx context.Context, async bool) error {
-	draft := m.ThreadReplyInput.Peek()
-	text := strings.TrimSpace(draft)
-	if m.ActiveThreadRoot == nil || text == "" {
-		return nil
-	}
-	root := *m.ActiveThreadRoot
-	key := threadSendKey{m.activeClient, root.ID}
-	if m.threadSends[key] {
-		return nil
-	}
-	if m.threadSends == nil {
-		m.threadSends = make(map[threadSendKey]bool)
-	}
-	m.threadSends[key] = true
-	m.InspectorRev.Set(m.InspectorRev.Peek() + 1)
-	return m.request(ctx, async, "", func(ctx context.Context, client *sdk.Client) error {
-		msg, err := client.SendMessageWithOptions(ctx, root.ConversationID, sdk.SendMessageOptions{BodyText: text, ThreadRootID: root.ID, ReplyToID: root.ID})
-		m.post(func() {
-			delete(m.threadSends, key)
-			if client != m.activeClient || m.bgCtx.Err() != nil {
-				return
-			}
-			if err != nil {
-				m.ShowToast("发送话题回复失败: " + err.Error())
-			} else {
-				if m.ActiveThreadRoot != nil && m.ActiveThreadRoot.ID == root.ID && m.ThreadReplyInput.Peek() == draft {
-					m.ThreadReplyInput.Set("")
-					m.threadTarget = msg.ID
-				}
-				if id := threadDraftKey(root.ID); m.localStore.Draft(id) == draft {
-					m.localStore.SaveDraft(id, "")
-				}
-				msg.ThreadRootID = &root.ID
-				m.upsertMessageLocked(*msg)
-			}
-			m.bumpLocked()
-		})
-		return err
-	})
-}
 func (m *AppModel) SendThreadReplySync(ctx context.Context) error {
 	return m.sendThreadReply(ctx, false)
 }

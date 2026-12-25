@@ -157,6 +157,22 @@ func revealMessageRow(row ui.Element, id string, pending *string) {
 	})
 }
 
+func (m *AppModel) renderOutboxStatus(c *ui.Context, t tinadecui.Tokens, item core.OutboxItem) {
+	if item.Status == core.OutboxSending {
+		ui.Text("发送中…").Style(style.FontSize(11), style.TextColor(t.TextMuted))
+		return
+	}
+	ui.Row().Style(style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
+		label := "发送未确认"
+		if item.ThreadRootID != "" {
+			label = "回复未确认"
+		}
+		tinadecui.Badge(c, label, tinadecui.ToneDanger)
+		m.renderMiniMsgAction(c, t, "重试", func() { m.RetryOutboxMessageAsync(item.LocalID) })
+		m.renderMiniMsgAction(c, t, "移除", func() { m.DiscardOutboxMessage(item.LocalID) })
+	})
+}
+
 func (m *AppModel) renderPageButton(c *ui.Context, newer bool) {
 	label := "加载更早消息"
 	if newer {
@@ -323,27 +339,10 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 					if pinned && !recalled {
 						tinadecui.Badge(c, "置顶", tinadecui.ToneWarning)
 					}
-					if isOutbox {
-						if outbox.Status == core.OutboxSending {
-							ui.Text("发送中…").Style(
-								style.FontSize(11),
-								style.TextColor(t.TextMuted),
-							)
-						} else if outbox.Status == core.OutboxFailed {
-							tinadecui.Badge(c, "发送失败", tinadecui.ToneDanger)
-							localID := outbox.LocalID
-							m.renderMiniMsgAction(c, t, "重试", func() { m.RetryOutboxMessageAsync(localID) })
-							m.renderMiniMsgAction(c, t, "删除", func() { m.DiscardOutboxMessage(localID) })
-						}
-					}
 				})
-			} else if isOutbox && outbox.Status == core.OutboxFailed {
-				ui.Row().Style(style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {
-					tinadecui.Badge(c, "发送失败", tinadecui.ToneDanger)
-					localID := outbox.LocalID
-					m.renderMiniMsgAction(c, t, "重试", func() { m.RetryOutboxMessageAsync(localID) })
-					m.renderMiniMsgAction(c, t, "删除", func() { m.DiscardOutboxMessage(localID) })
-				})
+			}
+			if isOutbox {
+				m.renderOutboxStatus(c, t, outbox)
 			}
 
 			// Quoted reply subtle tonal pill

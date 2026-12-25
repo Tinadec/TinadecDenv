@@ -166,6 +166,20 @@ func (m *AppModel) renderThread(c *ui.Context, t tinadecui.Tokens) {
 				tinadecui.ButtonWith(c, label, tinadecui.ButtonOptions{Variant: tinadecui.ButtonSecondary, Size: tinadecui.SizeSM, Disabled: m.threadPage.busy, OnClick: m.loadMoreReplies})
 			}
 		}
+		for _, pending := range m.pendingMessages() {
+			if pending.ThreadRootID == nil || *pending.ThreadRootID != root.ID {
+				continue
+			}
+			item, ok := m.OutboxStatusFor(pending.ID)
+			if !ok {
+				continue
+			}
+			row := tinadecui.IslandWith(c, tinadecui.IslandOptions{Padding: 10, Gap: 4, Radius: tinadecui.RadiusControlMD, Background: t.Canvas}, func() {
+				m.renderOutboxStatus(c, t, item)
+				tinadecui.RichMarkdown(c, pending.BodyText)
+			}).Style(style.Width(style.Fill))
+			revealMessageRow(row, pending.ID, &m.threadTarget)
+		}
 	})
 }
 
@@ -182,12 +196,7 @@ func (m *AppModel) renderThreadComposer(c *ui.Context) {
 		}
 		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
 			ui.TextInput(m.ThreadReplyInput).Placeholder("回复此话题…").OnSubmit(m.SendThreadReplyAsync).Label("话题回复输入框").Style(style.MinWidth(0), style.Grow(1), style.Height(34))
-			ui.DynamicOn(func() bool {
-				m.InspectorRev.Get()
-				return m.threadSends[threadSendKey{m.activeClient, root}]
-			}, func(busy bool) {
-				tinadecui.ButtonWith(c, "发送回复", tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, Disabled: busy, OnClick: m.SendThreadReplyAsync})
-			})
+			tinadecui.ButtonWith(c, "发送回复", tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, OnClick: m.SendThreadReplyAsync})
 			if !m.MobileMode {
 				tinadecui.IconButton(c, tinadecui.IconClose, "关闭话题", m.CloseThread)
 			}

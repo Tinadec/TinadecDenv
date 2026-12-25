@@ -1,0 +1,127 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"tinadec.dev/denv/go-sdk/core"
+	"tinadec.dev/denv/go-sdk/protocol"
+	"tinadec.dev/denv/go-sdk/sdk"
+)
+
+func (m *AppModel) queueText(ctx context.Context, async bool, text, reply, root string) error {
+	key := m.ActiveConvID
+	if root != "" {
+		key = threadDraftKey(root)
+	}
+	item, err := m.localStore.QueueDraft(key, core.OutboxItem{
+		ConvID: m.ActiveConvID, SenderID: m.SelfUser.ID, Body: text, ReplyToID: reply, ThreadRootID: root,
+	})
+	if err != nil {
+		m.ShowToast("无法保存待发消息，已保留输入内容")
+		return err
+	}
+	m.Messages = m.localStore.GetMessages(item.ConvID)
+	if root != "" {
+		m.ThreadReplyInput.Set("")
+		m.threadTarget = item.LocalID
+		m.InspectorRev.Set(m.InspectorRev.Peek() + 1)
+	} else {
+		m.ComposerInput.Set("")
+		m.ReplyToMessage = nil
+		if m.contextView.historical() || m.contextView.paging {
+			m.timelineRequest++
+			m.contextView = messageContext{}
+		}
+		m.scrollToEnd()
+	}
+	m.ErrorMessage = ""
+	m.bumpTimelineLocked()
+	return m.sendOutbox(ctx, async, item)
+}
+
+func (m *AppModel) RetryOutboxMessageAsync(localID string) {
+	item, ok := m.localStore.FindOutbox(m.ActiveConvID, localID)
+	if !ok || item.Status != core.OutboxFailed || m.SelfUser == nil || item.SenderID != m.SelfUser.ID {
+		return
+	}
+	item.Status, item.Error = core.OutboxSending, ""
+	m.Messages = m.localStore.EnqueueOutbox(item)
+	m.bumpLocked()
+	_ = m.sendOutbox(nil, true, item)
+}
+
+func (m *AppModel) sendOutbox(ctx context.Context, async bool, item core.OutboxItem) error {
+	return m.request(ctx, async, "", func(ctx context.Context, client *sdk.Client) error {
+		msg, err := client.SendMessageWithOptions(ctx, item.ConvID, sdk.SendMessageOptions{
+			ClientMsgID: item.ClientMsgID, BodyText: item.Body, ReplyToID: item.ReplyToID, ThreadRootID: item.ThreadRootID,
+		})
+		if err == nil && msg.SenderID != "" && msg.SenderID != item.SenderID {
+			err = errors.New("server returned a receipt for another sender")
+		}
+		m.onClient(client, func() {
+			if err != nil {
+				// A push or a REST page can win the race with a timed-out POST.
+				if !m.localStore.MarkOutboxFailed(item.ConvID, item.LocalID, err.Error()) {
+					return
+				}
+				if !m.readable(item.ConvID) && (m.ActiveThreadRoot == nil || m.ActiveThreadRoot.ID != item.ThreadRootID) {
+					if conv := m.conversation(item.ConvID); conv != nil {
+						m.ShowToast(conv.Title + "：消息未确认，请返回会话重试")
+					}
+				}
+			} else {
+				msg.SenderID = item.SenderID
+				m.upsertMessageLocked(*msg)
+			}
+			m.bumpLocked()
+		})
+		return err
+	})
+}
+
+// The local store appends pending sends after the ordered server messages.
+// They are visible in both views but never participate in reply pagination.
+func (m *AppModel) pendingMessages() []protocol.MessageDto {
+	i := len(m.Messages)
+	for i > 0 && strings.HasPrefix(m.Messages[i-1].ID, "local_") {
+		i--
+	}
+	return m.Messages[i:]
+}
+
+// A reply may first be confirmed on either timeline, including after restart.
+// Only bridge receipts for our pending sends, not gaps between unrelated pages.
+func (m *AppModel) matchingThreadReceipts(page []protocol.MessageDto, accept func(protocol.MessageDto)) {
+	if m.ActiveThreadRoot == nil {
+		return
+	}
+	root := m.ActiveThreadRoot.ID
+	for _, local := range m.pendingMessages() {
+		if local.ThreadRootID == nil || *local.ThreadRootID != root {
+			continue
+		}
+		for i := range page {
+			msg := &page[i]
+			if msg.ClientMsgID == local.ClientMsgID && msg.SenderID == local.SenderID && msg.ConversationID == local.ConversationID &&
+				msg.ThreadRootID != nil && *msg.ThreadRootID == root {
+				accept(*msg)
+				break
+			}
+		}
+	}
+}
+
+func (m *AppModel) reconcileThreadPage(replies []protocol.MessageDto) {
+	m.matchingThreadReceipts(replies, func(msg protocol.MessageDto) {
+		m.Messages = m.localStore.MergeMessages(m.ActiveConvID, []protocol.MessageDto{msg}, false)
+		m.updatePreview(msg)
+	})
+}
+
+func (m *AppModel) reconcileThreadTail(tail []protocol.MessageDto) {
+	m.matchingThreadReceipts(tail, func(msg protocol.MessageDto) {
+		m.ThreadReplies = mergeReply(m.ThreadReplies, msg)
+	})
+}
