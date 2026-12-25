@@ -94,10 +94,10 @@ func TestSelfhostAdminMountAndAuthGuard(t *testing.T) {
 	if rRoot.StatusCode != http.StatusOK {
 		t.Fatalf("GET / status=%d, want 200", rRoot.StatusCode)
 	}
-	if !strings.Contains(string(rootBody), "<title>Tinadec</title>") {
-		t.Fatalf("GET / expected client-web HTML, got: %s", string(rootBody))
+	if !bytes.Contains(rootBody, []byte(`href="/manifest.webmanifest"`)) {
+		t.Fatal("GET / did not serve the client-web PWA")
 	}
-	if string(rootBody) == string(adminBody) {
+	if bytes.Equal(rootBody, adminBody) {
 		t.Fatalf("GET / and GET /admin/ must serve distinct SPA bundles")
 	}
 

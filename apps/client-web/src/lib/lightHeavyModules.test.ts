@@ -55,10 +55,11 @@ import {
   encodeWireJsonFrame,
   encodeWirePingFrame,
   injectWireEventForTest,
-  onWireEvent,
   sendWireFrame,
 } from './wireClient'
 import { useWorkspaceStore } from '../stores/workspace'
+import { clearAllLocalCacheForTest } from './localCacheDb'
+import { workItems } from './work'
 import profileSectionSrc from '../components/settings/ProfileAccountSection.vue?raw'
 import rtcOverlaySrc from '../components/RtcCallOverlay.vue?raw'
 import p2pTraySrc from '../components/P2pTransferTray.vue?raw'
@@ -74,6 +75,21 @@ function jsonResponse(body: unknown, status = 200): Response {
   })
 }
 
+function openEngineeringWorkspace() {
+  const workspace = useWorkspaceStore()
+  workspace.channels = [{
+    id: 'chn_1', name: 'Engineering', description: '', default_chat_style: 'compact',
+    owner_user_id: 'usr_me', created_at: 1, updated_at: 1,
+  }]
+  workspace.conversations = [{
+    id: 'cnv_1', channel_id: 'chn_1', kind: 'group', title: 'Engineering', visibility: 'members',
+    last_seq: 1, read_seq: 1, mention_unread: 0, pinned: false, muted: false, created_at: 1, updated_at: 1,
+  }]
+  workspace.activeSpaceId = 'chn_1'
+  workspace.activeConvId = 'cnv_1'
+  return workspace
+}
+
 describe('TinadecDenv Light+Heavy Modules 1-4 (client-web)', () => {
   const originalFetch = globalThis.fetch
 
@@ -84,7 +100,11 @@ describe('TinadecDenv Light+Heavy Modules 1-4 (client-web)', () => {
     disposeAllP2pTransfers()
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    if (activeRtcCall.value) await hangupRtcCall()
+    useWorkspaceStore().$dispose()
+    workItems.value = []
+    await clearAllLocalCacheForTest()
     globalThis.fetch = originalFetch
     vi.unstubAllGlobals()
     disposeRtcResources()
@@ -177,8 +197,7 @@ describe('TinadecDenv Light+Heavy Modules 1-4 (client-web)', () => {
       })
     }) as unknown as typeof fetch
 
-    const workspace = useWorkspaceStore()
-    workspace.activeConvId = 'cnv_1'
+    const workspace = openEngineeringWorkspace()
     workspace.messages = [
       {
         id: 'msg_1',
@@ -196,14 +215,12 @@ describe('TinadecDenv Light+Heavy Modules 1-4 (client-web)', () => {
     ]
 
     expect(workspace.togglePinMessage('msg_1')).toBe(true)
-    await Promise.resolve()
-    await Promise.resolve()
+    await vi.waitFor(() => expect(workspace.messages[0]?.payload_json?.pinned_at).toBe(123456))
     expect(calls[0]).toEqual({ url: '/api/v1/messages/msg_1/pin', method: 'POST' })
     expect(workspace.pinnedMessageIds).toContain('msg_1')
 
     expect(workspace.togglePinMessage('msg_1')).toBe(false)
-    await Promise.resolve()
-    await Promise.resolve()
+    await vi.waitFor(() => expect(workspace.messages[0]?.payload_json).toStrictEqual({ pinned: false }))
     expect(calls[1]).toEqual({ url: '/api/v1/messages/msg_1/pin', method: 'DELETE' })
     expect(workspace.pinnedMessageIds).not.toContain('msg_1')
 
@@ -493,8 +510,11 @@ describe('TinadecDenv Light+Heavy Modules 1-4 (client-web)', () => {
             payload_json: { card_type: 'ai_meeting_notes' },
             created_at: 5000,
           },
-          work_items: [{ id: 'wrk_77', title: 'Verify S3 SigV4 tests', status: 'todo' }],
+          work_items: [{ id: 'wrk_77', channel_id: 'chn_1', title: 'Verify S3 SigV4 tests', status: 'todo' }],
         })
+      }
+      if (url.endsWith('/api/v1/rtc/rooms/rtc_1/leave')) {
+        return jsonResponse({ ended: true })
       }
       if (url.endsWith('/api/v1/rtc/meetings/mtg_1/end')) {
         return jsonResponse({ meeting: { id: 'mtg_1', status: 'ended' } })
@@ -502,7 +522,7 @@ describe('TinadecDenv Light+Heavy Modules 1-4 (client-web)', () => {
       return jsonResponse({})
     }) as unknown as typeof fetch
 
-    const workspace = useWorkspaceStore()
+    const workspace = openEngineeringWorkspace()
     ensureRtcWireListeners()
     setRtcPublishedCallback((msg, items) => workspace.ingestPublishedMessage(msg, items))
 
@@ -551,13 +571,22 @@ describe('TinadecDenv Light+Heavy Modules 1-4 (client-web)', () => {
     const pub = await triggerPublishMeetingNotes({ createWorkItems: true, actionItemIndices: [0] })
     expect(pub?.message.id).toBe('msg_note_1')
     expect(workspace.messages.some((m) => m.id === 'msg_note_1')).toBe(true)
+    expect(workItems.value.map((item) => item.id)).toEqual(['wrk_77'])
+    injectWireEventForTest('im.event', { message: pub!.message })
+    expect(workspace.activeMessages.map((m) => m.id)).toEqual(['msg_note_1'])
 
     // Hangup strictly stops tracks, closes AudioContext and RTCPeerConnection
     await hangupRtcCall()
     expect(activeRtcCall.value).toBeNull()
+    expect(signalCommand).toHaveBeenCalledWith(expect.objectContaining({
+      op: 'channel.send_wire_frame',
+      data: expect.objectContaining({ op: 'rtc.signal', data: expect.objectContaining({ kind: 'sfu_leave', room_id: 'rtc_1' }) }),
+    }))
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/v1/rtc/rooms/rtc_1/leave', expect.objectContaining({ method: 'POST' }))
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/v1/rtc/meetings/mtg_1/end', expect.objectContaining({ method: 'POST' }))
     expect(trackStopSpy).toHaveBeenCalled()
-    expect(audioCtxCloseSpy).toHaveBeenCalled()
-    expect(pcCloseSpy).toHaveBeenCalled()
+    expect(audioCtxCloseSpy).toHaveBeenCalledTimes(1)
+    expect(pcCloseSpy).toHaveBeenCalledTimes(1)
   })
 
   it('enforces Pure Monochrome Zinc, opaque frosted overlays, DenvAvatarCropper wiring, and zero legacy Teal', () => {

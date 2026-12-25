@@ -199,6 +199,36 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(store.conversations[0]?.last_seq).toBe(3)
   })
 
+  it('applies message.updated only when the adapter and the message belong to this channel', () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const emit = (transportChannel: string, messageChannel: string) => {
+      const message = { ...store.messages[0]!, channel_id: messageChannel, payload_json: { pinned: true } }
+      for (const handler of realtime.events) handler({
+        type: 'channel.wire_event', channel_id: transportChannel, payload: { op: 'message.updated', data: { message } },
+      })
+    }
+    emit('chn_other', 'chn_test')
+    expect(store.pinnedMessageIds).toEqual([])
+    emit('chn_test', 'chn_other')
+    expect(store.pinnedMessageIds).toEqual([])
+    emit('chn_test', 'chn_test')
+    expect(store.pinnedMessageIds).toEqual(['msg_1'])
+  })
+
+  it('keeps meeting notes and their action items in the publishing channel', () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const note = { ...store.messages[0]!, id: 'msg_notes', client_msg_id: 'cli_notes', seq: 3 }
+    const task = { ...workItems.value[0]!, id: 'wrk_notes' }
+    const foreignTask = { ...task, id: 'wrk_other', channel_id: 'chn_other' }
+    store.ingestPublishedMessage({ ...note, channel_id: 'chn_other' }, [foreignTask])
+    expect(store.activeMessages.map((m) => m.id)).toEqual(['msg_1', 'msg_2'])
+    expect(workItems.value.map((w) => w.id)).toEqual(['wrk_test_1'])
+    store.ingestPublishedMessage(note, [task, foreignTask])
+    expect(store.activeMessages.map((m) => m.id)).toEqual(['msg_1', 'msg_2', 'msg_notes'])
+    expect(workItems.value.map((w) => w.id)).toEqual(['wrk_notes', 'wrk_test_1'])
+  })
   it('keeps a peer echo separate through HTTP failure and accepts only our retry ACK once', async () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)

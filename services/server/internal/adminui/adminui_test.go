@@ -1,6 +1,7 @@
 package adminui_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -45,33 +46,23 @@ func TestAdminUIRedirectSPAFallbackAndIsolation(t *testing.T) {
 	}
 
 	// 2. /admin/ serves selfhost-admin HTML
-	resp, err = http.Get(srv.URL + "/admin/")
-	if err != nil {
-		t.Fatal(err)
+	// Compare the mux's HTML directly: a proxy can rewrite responses per URL.
+	getHTML := func(path string) []byte {
+		t.Helper()
+		w := httptest.NewRecorder()
+		srv.Config.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "text/html") {
+			t.Fatalf("GET %s: status=%d Content-Type=%q, want 200 text/html", path, w.Code, w.Header().Get("Content-Type"))
+		}
+		return w.Body.Bytes()
 	}
-	adminHTML, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /admin/ status=%d, want 200", resp.StatusCode)
-	}
-	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
-		t.Fatalf("GET /admin/ Content-Type=%q, want text/html", ct)
-	}
-	if !strings.Contains(string(adminHTML), "Admin") {
-		t.Fatalf("GET /admin/ expected selfhost-admin HTML, got: %s", string(adminHTML))
+	adminHTML := getHTML("/admin/")
+	if !bytes.Contains(adminHTML, []byte("Admin")) {
+		t.Fatalf("GET /admin/ expected selfhost-admin HTML, got: %s", adminHTML)
 	}
 
 	// 3. Extensionless SPA route under /admin/* falls back to admin index.html
-	resp, err = http.Get(srv.URL + "/admin/diagnostics")
-	if err != nil {
-		t.Fatal(err)
-	}
-	spaBody, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /admin/diagnostics status=%d, want 200", resp.StatusCode)
-	}
-	if string(spaBody) != string(adminHTML) {
+	if !bytes.Equal(getHTML("/admin/diagnostics"), adminHTML) {
 		t.Fatalf("GET /admin/diagnostics did not match /admin/ index.html")
 	}
 
@@ -115,16 +106,7 @@ func TestAdminUIRedirectSPAFallbackAndIsolation(t *testing.T) {
 	}
 
 	// 7. Root / still serves client-web (isolated from /admin/)
-	resp, err = http.Get(srv.URL + "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rootHTML, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET / status=%d, want 200", resp.StatusCode)
-	}
-	if string(rootHTML) == string(adminHTML) {
+	if bytes.Equal(getHTML("/"), adminHTML) {
 		t.Fatalf("GET / and GET /admin/ must serve distinct SPA bundles")
 	}
 }

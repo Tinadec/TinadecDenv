@@ -250,6 +250,39 @@ func TestV4WorkRunLeaseFencesOldOwner(t *testing.T) {
 	if got, err := peer.GetWorkThread(ctx, tid); err != nil || got.Status != "running" || got.runID != second.DispatchID || got.OfficeSessionID != "" {
 		t.Fatalf("stale owner changed the replacement: %+v %v", got, err)
 	}
+
+	// A gate can time out independently of the replacement run's lease.
+	gate.DispatchID, gate.GateID, gate.ExpiresAt = second.DispatchID, "short-gate", clock.Load()+1
+	svc.handleInteractionGateRequested(ctx, nc, gate)
+	clock.Add(1)
+	if _, err := svc.DecideInteractionGate(ctx, "ch", gate.GateID, "usr_owner", false, decision); !errors.Is(err, ErrGateExpired) {
+		t.Fatalf("approved a timed-out gate on a live run: %v", err)
+	}
+
+	// Losing the original socket must expire pending gates even before their TTL.
+	gate.GateID, gate.ExpiresAt = "disconnected-gate", clock.Load()+workRunLeaseMs
+	svc.handleInteractionGateRequested(ctx, nc, gate)
+	stopped := make(chan string, 1)
+	svc.SetWorkSessionHooks(WorkSessionHooks{OnSessionFailed: func(_ context.Context, _, _, runID, _ string) {
+		stopped <- runID
+	}})
+	if err := ws.Close(websocket.StatusNormalClosure, "disconnect during approval"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case runID := <-stopped:
+		if runID != second.DispatchID {
+			t.Fatalf("disconnect stopped the wrong run: %s", runID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("disconnect did not terminate the waiting run")
+	}
+	if got, err := peer.GetInteractionGate(ctx, gate.GateID); err != nil || got.Decision != "expired" {
+		t.Fatalf("disconnect did not expire the pending gate: %+v %v", got, err)
+	}
+	if _, err := svc.DecideInteractionGate(ctx, "ch", gate.GateID, "usr_owner", false, decision); !errors.Is(err, ErrGateExpired) {
+		t.Fatalf("approved a disconnected run's gate: %v", err)
+	}
 }
 
 func TestV4ManifestSync_WorkThreads_Gates_RemoteTools_P2P_TrustFirst(t *testing.T) {

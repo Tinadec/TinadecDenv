@@ -41,7 +41,9 @@ const pkg = JSON.parse(
 ) as { version: string }
 
 export default defineConfig({
-  base: './',
+  // The server also serves this entry at nested SPA routes. Resolve assets
+  // from the same root as the service worker, manifest and _framework.
+  base: '/',
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },

@@ -3210,10 +3210,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return true
   }
 
-  function applyIncomingMessageDto(message: MessageDto): void {
-    if (message.channel_id && message.channel_id !== activeChannelId.value) return
+  function applyIncomingMessageDto(message: MessageDto): boolean {
+    if (message.channel_id && message.channel_id !== activeChannelId.value) return false
     mergeMessagesForConversation(message.conversation_id, [message])
-    if (message.thread_root_id) return
+    if (message.thread_root_id) return true
     if (thread.value && thread.value.root_message.id === message.id) {
       thread.value = { ...thread.value, root_message: message }
     }
@@ -3227,15 +3227,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         else if (message.body_text) conv.last_preview_text = `${principalName(message.sender_id)}: ${message.body_text}`
       }
     }
+    return true
   }
 
   function ingestPublishedMessage(message: MessageDto, createdWorkItems?: WorkItemDto[]): void {
-    if (message?.id) {
-      applyIncomingMessageDto(message)
-    }
+    if (!message?.id || !applyIncomingMessageDto(message)) return
     if (createdWorkItems && createdWorkItems.length > 0) {
       const existingIds = new Set(workItems.value.map((w) => w.id))
-      const fresh = createdWorkItems.filter((w) => !existingIds.has(w.id))
+      const fresh = createdWorkItems.filter((w) => w.channel_id === activeChannelId.value && !existingIds.has(w.id))
       if (fresh.length > 0) {
         workItems.value = [...fresh, ...workItems.value]
       }

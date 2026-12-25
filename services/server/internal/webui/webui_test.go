@@ -2,6 +2,7 @@ package webui_test
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"net"
@@ -31,25 +32,26 @@ func newTestServer(t *testing.T) *httptest.Server {
 func TestWebUIServesEmbeddedAssetsAndSPAFallback(t *testing.T) {
 	srv := newTestServer(t)
 
+	// Compare the exact HTML emitted by the mux, before any HTTP intermediary
+	// can rewrite the document based on the request URL.
+	getHTML := func(path string) []byte {
+		t.Helper()
+		w := httptest.NewRecorder()
+		srv.Config.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "text/html") {
+			t.Fatalf("GET %s: status=%d Content-Type=%q, want 200 text/html", path, w.Code, w.Header().Get("Content-Type"))
+		}
+		return w.Body.Bytes()
+	}
+
 	// 1. Root index.html
-	resp, err := http.Get(srv.URL + "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET / status=%d, want 200", resp.StatusCode)
-	}
-	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
-		t.Fatalf("GET / Content-Type=%q, want text/html", ct)
-	}
-	if !strings.Contains(string(body), "<html") || !strings.Contains(string(body), "<title>Tinadec</title>") {
-		t.Fatalf("GET / unexpected HTML: %s", string(body))
+	body := getHTML("/")
+	if !bytes.Contains(body, []byte(`id="app"`)) || !bytes.Contains(body, []byte(`href="/manifest.webmanifest"`)) {
+		t.Fatal("GET / did not serve the client application and PWA manifest link")
 	}
 
 	// 2. manifest.webmanifest
-	resp, err = http.Get(srv.URL + "/manifest.webmanifest")
+	resp, err := http.Get(srv.URL + "/manifest.webmanifest")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,16 +84,8 @@ func TestWebUIServesEmbeddedAssetsAndSPAFallback(t *testing.T) {
 	}
 
 	// 4. Clean extensionless SPA route falls back to index.html
-	resp, err = http.Get(srv.URL + "/channels/chn_123/board")
-	if err != nil {
-		t.Fatal(err)
-	}
-	spaBody, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("SPA fallback status=%d, want 200", resp.StatusCode)
-	}
-	if !strings.Contains(string(spaBody), "<title>Tinadec</title>") {
+	spaBody := getHTML("/channels/chn_123/board")
+	if !bytes.Equal(spaBody, body) {
 		t.Fatalf("SPA fallback did not return index.html")
 	}
 

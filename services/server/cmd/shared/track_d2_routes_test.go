@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+
 	"tinadec.dev/denv/server/internal/canvas"
 	"tinadec.dev/denv/server/internal/im"
 	"tinadec.dev/denv/server/internal/netbridge"
@@ -56,20 +59,91 @@ func TestTrackD2_AllRESTRoutesEndToEnd(t *testing.T) {
 		t.Fatalf("decode space catalog: err=%v catalog=%+v", err, catalog)
 	}
 
-	// 2. Pending Interaction Gate surfaced in GET /api/v1/inbox and decidable via POST /api/v1/office-bridge/gates/{gateId}/decide
-	nowMs := time.Now().UnixMilli()
-	_, err := dbStore.DB().ExecContext(context.Background(), `
-		INSERT INTO office_interaction_gates (
-			gate_id, space_id, conversation_id, thread_id, dispatch_id, node_id, office_session_id,
-			gate_kind, title, summary, payload_json, nonce, expires_at, decision,
-			decision_payload_json, decided_by_user_id, decision_idempotency_key, created_at, decided_at
-		) VALUES ('gat_e2e_1', ?, 'cnv_general', 'wth_e2e_1', 'disp_e2e_1', 'ofn_1', 'osess_1',
-			'spec_confirm', 'Approve Spec', 'Review v4 spec', '{}', 'nonce_e2e', ?, 'pending', '{}', '', '', ?, 0)`,
-		chID, nowMs+300_000, nowMs,
-	)
-	if err != nil {
-		t.Fatalf("seed interaction gate: %v", err)
+	// 2. Dispatch a real work thread: the gate belongs to this run and socket.
+	pCreateResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/projects", tok, protocol.CreateProjectRequest{
+		SpaceID: chID,
+		Slug:    "platform-api",
+		Name:    "Platform API",
+	})
+	defer pCreateResp.Body.Close()
+	if pCreateResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/v1/projects: expected 201, got %d", pCreateResp.StatusCode)
 	}
+	var proj protocol.ProjectDto
+	if err := json.NewDecoder(pCreateResp.Body).Decode(&proj); err != nil || proj.ID == "" {
+		t.Fatalf("decode project: err=%v project=%+v", err, proj)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	channel, err := dbStore.GetChannel(ctx, chID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := srv.IM().CreateConversation(ctx, chID, channel.OwnerUserID, protocol.CreateConversationRequest{
+		Title: "Spec review", Kind: protocol.ConversationKindGroup,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paired, err := srv.OfficeBridge().PairAuthorizedNode(ctx, chID, channel.OwnerUserID, officebridge.PairNodeRequest{NodeName: "Review"}, ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, _, err := websocket.Dial(ctx, paired.WSURL+"?node_id="+paired.NodeID, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + paired.NodeToken}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close(websocket.StatusNormalClosure, "done")
+	readNode := func(want string, payload any) {
+		t.Helper()
+		var frame officebridge.WireEnvelope
+		if err := wsjson.Read(ctx, node, &frame); err != nil || frame.Type != want {
+			t.Fatalf("expected %s, got %s: %v", want, frame.Type, err)
+		}
+		if payload != nil {
+			if err := json.Unmarshal(frame.Payload, payload); err != nil {
+				t.Fatalf("decode %s: %v", want, err)
+			}
+		}
+	}
+	readNode(officebridge.FrameTypeNodeWelcome, nil)
+	threadsURL := ts.URL + "/api/v1/conversations/" + conv.ID + "/work-threads"
+	createResp := doAuthedJSON(t, http.MethodPost, threadsURL, tok, protocol.CreateWorkThreadRequest{
+		NodeID: paired.NodeID, ProjectID: proj.ID, Text: "Review v4 spec",
+	})
+	defer createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST work-threads: expected 201, got %d", createResp.StatusCode)
+	}
+	var created protocol.CreateWorkThreadResponse
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	var run protocol.SessionDispatchPayload
+	readNode(officebridge.FrameTypeSessionDispatch, &run)
+	if run.DispatchID == "" || run.DispatchID != created.DispatchID || run.ThreadID == "" || run.ThreadID != created.Thread.ThreadID {
+		t.Fatalf("dispatch does not match created thread: %+v vs %+v", run, created)
+	}
+	gate := protocol.InteractionGateRequestedPayload{
+		GateID: "gat_e2e_1", ThreadID: &run.ThreadID, DispatchID: run.DispatchID,
+		GateKind: protocol.InteractionGateKindSpecConfirm, Title: "Approve Spec",
+		Nonce: "nonce_e2e", ExpiresAt: time.Now().Add(5 * time.Minute).UnixMilli(),
+	}
+	payload, err := json.Marshal(gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Write(ctx, node, officebridge.WireEnvelope{Type: officebridge.FrameTypeInteractionGateRequested, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	// Frames are handled in order; wait for the gate to persist before reading the inbox.
+	if err := wsjson.Write(ctx, node, officebridge.WireEnvelope{Type: officebridge.FrameTypePing}); err != nil {
+		t.Fatal(err)
+	}
+	readNode(officebridge.FrameTypePong, nil)
 
 	inboxResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/inbox?filter=approvals", tok, nil)
 	defer inboxResp.Body.Close()
@@ -82,7 +156,7 @@ func TestTrackD2_AllRESTRoutesEndToEnd(t *testing.T) {
 	}
 	foundGate := false
 	for _, it := range inbox.Items {
-		if it.SourceType == "interaction_gate" && it.SourceID == "gat_e2e_1" && it.ThreadID == "wth_e2e_1" {
+		if it.SourceType == "interaction_gate" && it.SourceID == gate.GateID && it.ThreadID == run.ThreadID && it.ConversationID == conv.ID {
 			foundGate = true
 		}
 	}
@@ -90,9 +164,9 @@ func TestTrackD2_AllRESTRoutesEndToEnd(t *testing.T) {
 		t.Fatalf("expected pending interaction_gate gat_e2e_1 in inbox, got %+v", inbox.Items)
 	}
 
-	decideResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/office-bridge/gates/gat_e2e_1/decide", tok, protocol.DecideInteractionGateRequest{
+	decideResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/office-bridge/gates/"+gate.GateID+"/decide", tok, protocol.DecideInteractionGateRequest{
 		Decision:       protocol.InteractionGateDecisionApproved,
-		Nonce:          "nonce_e2e",
+		Nonce:          gate.Nonce,
 		IdempotencyKey: "idem_e2e_1",
 	})
 	defer decideResp.Body.Close()
@@ -100,29 +174,30 @@ func TestTrackD2_AllRESTRoutesEndToEnd(t *testing.T) {
 		t.Fatalf("POST gates/decide: expected 200, got %d", decideResp.StatusCode)
 	}
 	var decOut protocol.DecideInteractionGateResponse
-	if err := json.NewDecoder(decideResp.Body).Decode(&decOut); err != nil || !decOut.Ok || decOut.Gate.Decision != protocol.InteractionGateDecisionApproved {
+	if err := json.NewDecoder(decideResp.Body).Decode(&decOut); err != nil || !decOut.Ok || !decOut.NotifiedNode || decOut.AlreadyDecided ||
+		decOut.Gate.DispatchID != run.DispatchID || decOut.Gate.Decision != protocol.InteractionGateDecisionApproved {
 		t.Fatalf("unexpected gate decide response: err=%v out=%+v", err, decOut)
 	}
+	var decided protocol.InteractionGateDecidedPayload
+	readNode(officebridge.FrameTypeInteractionGateDecided, &decided)
+	if decided.GateID != gate.GateID || decided.Nonce != gate.Nonce || decided.Decision != decOut.Gate.Decision || decided.IdempotencyKey != "idem_e2e_1" {
+		t.Fatalf("unexpected gate decision on node: %+v", decided)
+	}
 
-	// 3. Work Threads list/archive/unarchive routes
-	wtResp := doAuthedJSON(t, http.MethodGet, ts.URL+"/api/v1/conversations/cnv_general/work-threads?archived=false", tok, nil)
+	// 3. The approved thread is running again.
+	wtResp := doAuthedJSON(t, http.MethodGet, threadsURL+"?archived=false", tok, nil)
 	defer wtResp.Body.Close()
 	if wtResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET work-threads: expected 200, got %d", wtResp.StatusCode)
 	}
 
-	// 4. First-class Projects, SCM Bindings (CNB), Autopilot Rules, Dispatch Queue & Runtime Panel routes
-	pCreateResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/projects", tok, protocol.CreateProjectRequest{
-		SpaceID: chID,
-		Slug:    "platform-api",
-		Name:    "Platform API",
-	})
-	defer pCreateResp.Body.Close()
-	if pCreateResp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST /api/v1/projects: expected 201, got %d", pCreateResp.StatusCode)
+	var threads protocol.WorkThreadsListResponse
+	if err := json.NewDecoder(wtResp.Body).Decode(&threads); err != nil || len(threads.Items) != 1 ||
+		threads.Items[0].ThreadID != run.ThreadID || threads.Items[0].Status != protocol.WorkThreadStatusRunning {
+		t.Fatalf("expected resumed thread: err=%v threads=%+v", err, threads)
 	}
-	var proj protocol.ProjectDto
-	_ = json.NewDecoder(pCreateResp.Body).Decode(&proj)
+
+	// 4. SCM Bindings (CNB), Autopilot Rules & Runtime Panel routes
 
 	bCreateResp := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/projects/"+proj.ID+"/scm-bindings", tok, protocol.CreateProjectScmBindingRequest{
 		Provider:     protocol.ScmProviderCnb,
@@ -220,7 +295,4 @@ func TestTrackD2_AllRESTRoutesEndToEnd(t *testing.T) {
 	if wizVerResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/netbridge/wizard/verify: expected 200, got %d", wizVerResp.StatusCode)
 	}
-
-	_ = srv
-	_ = officebridge.FrameTypeNodeManifestSync
 }
