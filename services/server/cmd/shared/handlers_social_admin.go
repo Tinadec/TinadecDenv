@@ -1387,10 +1387,8 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			return
 		}
 		added := len(inserted)
-		if added != 0 && s.hub != nil {
-			s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.members_changed", map[string]string{
-				"channel_id": cctx.ChannelID, "conversation_id": convID,
-			})
+		if added != 0 {
+			s.notifyConversationMembers(cctx.ChannelID, convID, "")
 		}
 		respBody := map[string]any{
 			"conversation_id": convID,
@@ -1503,6 +1501,21 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		}
 		pg := s.socialDB().IsPG()
 		err := s.withSocialTx(ctx, func(tx socialQuerier) error {
+			// Serialize guest departures with visibility replacements, which lock
+			// the channel membership before the conversation in PostgreSQL.
+			guest := false
+			if kindFilter == "user" || kindFilter == "" {
+				q := `SELECT base_role FROM channel_members WHERE channel_id = ? AND user_id = ?`
+				if pg {
+					q += ` FOR UPDATE`
+				}
+				var role string
+				err := tx.QueryRowContext(ctx, q, cctx.ChannelID, memberID).Scan(&role)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				guest = role == "guest"
+			}
 			if self {
 				query := `SELECT kind FROM conversations WHERE id = ? AND channel_id = ?`
 				if pg {
@@ -1530,6 +1543,22 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 				}
 				if n > 1 {
 					return im.ErrValidation
+				}
+			}
+			if guest && kindFilter == "user" {
+				if !self {
+					return NewHTTPError(http.StatusConflict, "conflict", "manage guest access via guest visibility", nil, nil)
+				}
+				res, err := tx.ExecContext(ctx, `DELETE FROM permission_grants
+					WHERE channel_id = ? AND subject_kind = 'user' AND subject_id = ?
+					AND resource_kind = 'conversation' AND resource_id = ?`, cctx.ChannelID, memberID, convID)
+				if err != nil {
+					return err
+				}
+				if n, err := res.RowsAffected(); err != nil {
+					return err
+				} else if n == 0 {
+					return im.ErrForbidden
 				}
 			}
 			res, err := tx.ExecContext(ctx, `DELETE FROM conversation_members
@@ -1560,16 +1589,11 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if s.hub != nil {
-			change := map[string]string{"channel_id": cctx.ChannelID, "conversation_id": convID}
-			if kindFilter == "user" {
-				// A former private member is no longer in the authorized broadcast set.
-				s.hub.SendToUserInChannel(cctx.ChannelID, memberID, "", protocol.WireChannelSignal, "conversation.membership_removed", map[string]string{
-					"channel_id": cctx.ChannelID, "conversation_id": convID, "user_id": memberID,
-				})
-			}
-			s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.members_changed", change)
+		removedUser := ""
+		if kindFilter == "user" {
+			removedUser = memberID
 		}
+		s.notifyConversationMembers(cctx.ChannelID, convID, removedUser)
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"removed":         true,
 			"conversation_id": convID,
@@ -2308,6 +2332,10 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		}
 		err := s.withSocialTx(ctx, func(tx socialQuerier) error {
 			if _, err := admissionSpace(ctx, tx, db.IsPG(), cctx, convID, false); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM permission_grants
+				WHERE channel_id = ? AND resource_kind = 'conversation' AND resource_id = ?`, cctx.ChannelID, convID); err != nil {
 				return err
 			}
 			res, err := tx.ExecContext(ctx, `DELETE FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID)
@@ -3247,14 +3275,38 @@ func (s *Server) getConversationDetail(ctx context.Context, channelID, convID, u
 	return detail, nil
 }
 
+func (s *Server) notifyConversationMembers(channelID, convID, removedUser string) {
+	if s.hub == nil {
+		return
+	}
+	if removedUser != "" {
+		// The removed user may no longer be in the conversation audience.
+		s.hub.SendToUserInChannel(channelID, removedUser, "", protocol.WireChannelSignal, "conversation.membership_removed", map[string]string{
+			"channel_id": channelID, "conversation_id": convID, "user_id": removedUser,
+		})
+	}
+	s.hub.BroadcastConversationSignal(channelID, convID, "conversation.members_changed", map[string]string{
+		"channel_id": channelID, "conversation_id": convID,
+	})
+}
+
+// Revoking a guest grant retains personal cursors, not a current roster entry.
+// c = conversation, u = channel membership, m = conversation membership.
+const currentGroupUser = `(u.base_role <> 'guest' OR (u.base_role = 'guest' AND ` + store.GroupTarget + ` AND EXISTS (
+	SELECT 1 FROM permission_grants p WHERE p.channel_id = c.channel_id
+	AND p.subject_kind = 'user' AND p.subject_id = m.member_id
+	AND p.resource_kind = 'conversation' AND p.resource_id = c.id)))`
+
 func conversationMemberRows(ctx context.Context, db socialQuerier, convID string) ([]ConversationMemberDetailDTO, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT m.conversation_id, m.member_kind, m.member_id, m.role, m.joined_at,
+		SELECT m.conversation_id, m.member_kind, m.member_id,
+		       CASE WHEN u.base_role = 'guest' THEN 'guest' ELSE m.role END, m.joined_at,
 		       COALESCE(u.handle, a.handle, ''), COALESCE(u.display_name, a.display_name, ''), COALESCE(u.avatar_url, '')
 		FROM conversation_members m JOIN conversations c ON c.id = m.conversation_id
 		LEFT JOIN channel_members u ON m.member_kind = 'user' AND u.channel_id = c.channel_id AND u.user_id = m.member_id
 		LEFT JOIN agent_profiles a ON m.member_kind = 'agent' AND a.channel_id = c.channel_id AND a.id = m.member_id
-		WHERE m.conversation_id = ? ORDER BY m.joined_at, m.member_kind, m.member_id`, convID)
+		WHERE m.conversation_id = ? AND (m.member_kind <> 'user' OR `+currentGroupUser+`)
+		ORDER BY m.joined_at, m.member_kind, m.member_id`, convID)
 	if err != nil {
 		return nil, err
 	}
@@ -3313,7 +3365,12 @@ func (s *Server) listAdminConversations(ctx context.Context, channelID string) (
 	rows, err := db.QueryContext(ctx, `
 		SELECT id, channel_id, space_id, kind, title, COALESCE(avatar_url, ''), topic, description, visibility,
 		       allowed_companion_ids_json, companion_policy, archived,
-		       last_seq, last_message_at, created_by, created_at, updated_at
+		       last_seq, last_message_at, created_by, created_at, updated_at,
+		       (SELECT COUNT(*) FROM conversation_members m
+		        JOIN channel_members u ON u.channel_id = c.channel_id AND u.user_id = m.member_id
+		        WHERE m.conversation_id = c.id AND m.member_kind = 'user' AND `+currentGroupUser+`),
+		       (SELECT COUNT(*) FROM conversation_members m
+		        WHERE m.conversation_id = c.id AND m.member_kind IN ('companion','agent'))
 		FROM conversations c WHERE channel_id = ? AND `+store.GroupTarget+` ORDER BY last_message_at DESC, created_at ASC`, channelID)
 	if err != nil {
 		return nil, err
@@ -3327,6 +3384,7 @@ func (s *Server) listAdminConversations(ctx context.Context, channelID string) (
 			&item.ID, &item.ChannelID, &item.SpaceID, &item.Kind, &item.Title, &item.AvatarURL, &item.Topic, &item.Description, &item.Visibility,
 			&allowedJSON, &item.CompanionPolicy, &archived,
 			&item.LastSeq, &lastMsgAt, &item.CreatedBy, &item.CreatedAt, &item.UpdatedAt,
+			&item.MemberCount, &item.CompanionCount,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -3354,10 +3412,6 @@ func (s *Server) listAdminConversations(ctx context.Context, channelID string) (
 	}
 	rows.Close()
 
-	for i := range out {
-		_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conversation_members WHERE conversation_id = ? AND member_kind = 'user'`, out[i].ID).Scan(&out[i].MemberCount)
-		_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conversation_members WHERE conversation_id = ? AND member_kind IN ('companion','agent')`, out[i].ID).Scan(&out[i].CompanionCount)
-	}
 	return out, nil
 }
 

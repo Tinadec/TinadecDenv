@@ -116,12 +116,19 @@ func registerPermRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		dto, err := s.permSvc.PutGuestVisibility(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("userId"), req)
+		guestID := r.PathValue("userId")
+		change, err := s.permSvc.PutGuestVisibility(r.Context(), cctx.ChannelID, cctx.Principal.UserID, guestID, req)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		WriteJSON(w, http.StatusOK, dto)
+		for _, id := range change.Added {
+			s.notifyConversationMembers(cctx.ChannelID, id, "")
+		}
+		for _, id := range change.Removed {
+			s.notifyConversationMembers(cctx.ChannelID, id, guestID)
+		}
+		WriteJSON(w, http.StatusOK, change.ToDto())
 	}))
 
 	mux.HandleFunc("GET /api/v1/devices", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {

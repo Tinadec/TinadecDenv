@@ -332,6 +332,95 @@ func TestConversationSignalsPrivateGroupDissolveNotifiesMembers(t *testing.T) {
 	}
 }
 
+func TestConversationSignalsGuestVisibilityAndLeave(t *testing.T) {
+	env := setupConversationSignals(t)
+	guest := conversationSignalsRegister(t, env.baseURL, "signals_visitor")
+	base := env.baseURL + "/api/v1/"
+	owner := env.owner.AccessToken
+	conversationSignalsRequest(t, http.MethodPatch, base+"admin/members/"+guest.User.ID, owner, map[string]string{"base_role": "guest"}, http.StatusOK, nil)
+	group := conversationSignalsCreateConversation(t, env, owner, map[string]any{
+		"title": "Guest Changes", "kind": "group", "visibility": "private",
+	})
+	url := base + "conversations/" + group.ID
+	policy := base + "guests/" + guest.User.ID + "/visibility"
+	ownerWS := conversationSignalsConnect(t, env, env.owner, "dev_owner_guest_updates")
+	guestWS := conversationSignalsConnect(t, env, guest, "dev_visitor_updates")
+	expect := func(conn *websocket.Conn, op string) {
+		t.Helper()
+		conversationSignalsReadUntil(t, conn, op, func(ev conversationSignalsEvent) bool {
+			if ev.env.Op != op || ev.frame.ChannelID != protocol.WireChannelSignal {
+				return false
+			}
+			var data conversationSignalsPreference
+			return json.Unmarshal(ev.env.Data, &data) == nil && data.ChannelID == env.channelID && data.ConversationID == group.ID &&
+				(op != "conversation.membership_removed" || data.UserID == guest.User.ID)
+		})
+	}
+	roster := func(want int) {
+		t.Helper()
+		var detail shared.ConversationDetailDTO
+		conversationSignalsRequest(t, http.MethodGet, url, owner, nil, http.StatusOK, &detail)
+		seen := false
+		for _, member := range detail.Members {
+			if member.MemberKind == "user" && member.MemberID == guest.User.ID && member.Role == "guest" {
+				seen = true
+			}
+		}
+		if seen != (want == 2) || len(detail.Members) != want {
+			t.Fatalf("guest in roster: %t, count: %d, want %d", seen, len(detail.Members), want)
+		}
+		var directory struct{ Items []shared.AdminConversationDTO }
+		conversationSignalsRequest(t, http.MethodGet, base+"admin/conversations", owner, nil, http.StatusOK, &directory)
+		for _, c := range directory.Items {
+			if c.ID == group.ID && c.MemberCount == want {
+				return
+			}
+		}
+		t.Fatalf("admin count disagrees with roster: want %d", want)
+	}
+	grant := func(ids ...string) {
+		t.Helper()
+		conversationSignalsRequest(t, http.MethodPut, policy, owner, map[string]any{"conversation_ids": ids}, http.StatusOK, nil)
+		expect(ownerWS, "conversation.members_changed")
+		if len(ids) == 0 {
+			expect(guestWS, "conversation.membership_removed")
+		} else {
+			expect(guestWS, "conversation.members_changed")
+		}
+	}
+	grant(group.ID)
+	roster(2)
+	target := url + "/members/" + guest.User.ID + "?kind=user"
+	conversationSignalsRequest(t, http.MethodDelete, target, owner, nil, http.StatusConflict, nil)
+	conversationSignalsRequest(t, http.MethodPut, url+"/pin", guest.AccessToken, map[string]bool{"pinned": true}, http.StatusOK, nil)
+	grant()
+	roster(1)
+	conversationSignalsRequest(t, http.MethodGet, url, guest.AccessToken, nil, http.StatusForbidden, nil)
+	grant(group.ID)
+	var restored shared.ConversationDetailDTO
+	conversationSignalsRequest(t, http.MethodGet, url, guest.AccessToken, nil, http.StatusOK, &restored)
+	if !restored.Pinned {
+		t.Fatal("temporary revocation lost the guest's personal state")
+	}
+	conversationSignalsRequest(t, http.MethodDelete, target, guest.AccessToken, nil, http.StatusOK, nil)
+	expect(ownerWS, "conversation.members_changed")
+	expect(guestWS, "conversation.membership_removed")
+	roster(1)
+	var saved protocol.GuestVisibilityDto
+	conversationSignalsRequest(t, http.MethodGet, policy, owner, nil, http.StatusOK, &saved)
+	if len(saved.ConversationIds) != 0 {
+		t.Fatal("guest leave retained access via their whitelist")
+	}
+	grant(group.ID)
+	conversationSignalsRequest(t, http.MethodDelete, url, owner, nil, http.StatusOK, nil)
+	expect(guestWS, "conversation.deleted")
+	saved = protocol.GuestVisibilityDto{}
+	conversationSignalsRequest(t, http.MethodGet, policy, owner, nil, http.StatusOK, &saved)
+	if len(saved.ConversationIds) != 0 {
+		t.Fatal("dissolved group retained an orphan grant")
+	}
+}
+
 func TestConversationSignalsSharedMetadataOmitsInitiatorPersonalState(t *testing.T) {
 	env := setupConversationSignals(t)
 	bob := conversationSignalsRegister(t, env.baseURL, "signals_bob_meta")

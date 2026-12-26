@@ -415,18 +415,7 @@ func (s *SQLiteStore) JoinChannelWithQuotaCheck(ctx context.Context, channelID, 
 }
 
 func insertWhitelistGrantSQLite(ctx context.Context, q querier, channelID, userID string, resKind protocol.PermissionResourceKind, resID, createdBy string, now int64) error {
-	_, err := q.ExecContext(ctx, `
-		INSERT INTO permission_grants (
-			id, channel_id, subject_kind, subject_id, resource_kind,
-			resource_id, actions_json, constraints_json, source_prompt,
-			created_by, created_at
-		) VALUES (?, ?, 'user', ?, ?, ?, '["view","chat"]', '{}', NULL, ?, ?)`,
-		protocol.NewID(protocol.IdPrefixPermissionGrant), channelID, userID, string(resKind), resID, createdBy, now,
-	)
-	if err == nil && resKind == protocol.PermissionResourceKindConversation {
-		_, err = q.ExecContext(ctx, store.InsertGuestMember, resID, userID, now)
-	}
-	return mapSQLiteErr(err)
+	return mapSQLiteErr(store.InsertWhitelistGrant(ctx, q, channelID, userID, resKind, resID, createdBy, now))
 }
 
 func (s *SQLiteStore) getChannelMemberQ(ctx context.Context, q querier, channelID, userID string) (store.ChannelMemberRecord, error) {
@@ -622,48 +611,17 @@ func (s *SQLiteStore) AssignMemberRoleTags(ctx context.Context, channelID, userI
 	})
 }
 
-func (s *SQLiteStore) ReplaceGuestVisibility(ctx context.Context, channelID, userID string, convIDs, workItemIDs, milestoneIDs []string, createdBy string, now int64) error {
-	convs := store.NormalizeStringsSet(convIDs)
-	works := store.NormalizeStringsSet(workItemIDs)
-	miles := store.NormalizeStringsSet(milestoneIDs)
-
-	return s.withImmediateTx(ctx, func(tx *sql.Conn) error {
-		if err := store.CheckConversationTarget(tx.QueryRowContext(ctx,
-			`SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2 AND base_role = 'guest'`, channelID, userID)); err != nil {
-			return err
-		}
-		for _, cid := range convs {
-			if err := store.CheckConversationTarget(tx.QueryRowContext(ctx, store.GuestGroupLookup, channelID, cid, userID)); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM permission_grants
-			WHERE channel_id = ? AND subject_kind = 'user' AND subject_id = ?
-			  AND resource_kind IN ('conversation', 'work_item', 'milestone')`,
-			channelID, userID,
-		); err != nil {
-			return mapSQLiteErr(err)
-		}
-
-		for _, cid := range convs {
-			if err := insertWhitelistGrantSQLite(ctx, tx, channelID, userID, protocol.PermissionResourceKindConversation, cid, createdBy, now); err != nil {
-				return err
-			}
-
-		}
-		for _, wid := range works {
-			if err := insertWhitelistGrantSQLite(ctx, tx, channelID, userID, protocol.PermissionResourceKindWorkItem, wid, createdBy, now); err != nil {
-				return err
-			}
-		}
-		for _, mid := range miles {
-			if err := insertWhitelistGrantSQLite(ctx, tx, channelID, userID, protocol.PermissionResourceKindMilestone, mid, createdBy, now); err != nil {
-				return err
-			}
-		}
-		return nil
+func (s *SQLiteStore) ReplaceGuestVisibility(ctx context.Context, channelID, userID string, convIDs, workItemIDs, milestoneIDs []string, createdBy string, now int64) (store.GuestVisibilityUpdate, error) {
+	var update store.GuestVisibilityUpdate
+	err := s.withImmediateTx(ctx, func(tx *sql.Conn) error {
+		var err error
+		update, err = store.ApplyGuestVisibility(ctx, tx, false, channelID, userID, convIDs, workItemIDs, milestoneIDs, createdBy, now)
+		return mapSQLiteErr(err)
 	})
+	if err != nil {
+		return store.GuestVisibilityUpdate{}, err
+	}
+	return update, nil
 }
 
 func (s *SQLiteStore) GetGuestVisibility(ctx context.Context, channelID, userID string) (store.GuestVisibilityRecord, error) {

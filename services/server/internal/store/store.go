@@ -70,7 +70,7 @@ type PermStore interface {
 	CreateRoleTag(ctx context.Context, rec RoleTagRecord) (protocol.RoleTagDto, error)
 	PatchRoleTag(ctx context.Context, channelID, roleID string, patch RoleTagPatch) (protocol.RoleTagDto, error)
 	AssignMemberRoleTags(ctx context.Context, channelID, userID string, roleIDs []string) error
-	ReplaceGuestVisibility(ctx context.Context, channelID, userID string, convIDs, workItemIDs, milestoneIDs []string, createdBy string, now int64) error
+	ReplaceGuestVisibility(ctx context.Context, channelID, userID string, convIDs, workItemIDs, milestoneIDs []string, createdBy string, now int64) (GuestVisibilityUpdate, error)
 	GetGuestVisibility(ctx context.Context, channelID, userID string) (GuestVisibilityRecord, error)
 	ListWorkerDevices(ctx context.Context, channelID string) ([]protocol.WorkerDeviceDto, error)
 	CountWorkerDevices(ctx context.Context, channelID string) (int32, error)

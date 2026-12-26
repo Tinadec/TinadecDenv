@@ -55,7 +55,97 @@ type ConversationMetadata struct {
 
 type conversationTx interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+const InsertGuestGrant = `INSERT INTO permission_grants (
+	id, channel_id, subject_kind, subject_id, resource_kind, resource_id,
+	actions_json, constraints_json, source_prompt, created_by, created_at
+) VALUES ($1, $2, 'user', $3, $4, $5, '["view","chat"]', '{}', NULL, $6, $7)`
+
+// GuestVisibilityUpdate describes the committed policy and its audience changes.
+// Retained grants (including archived groups) do not produce membership events.
+type GuestVisibilityUpdate struct {
+	GuestVisibilityRecord
+	Added, Removed []string
+}
+
+func InsertWhitelistGrant(ctx context.Context, tx conversationTx, channelID, userID string, kind protocol.PermissionResourceKind, id, actor string, now int64) error {
+	_, err := tx.ExecContext(ctx, InsertGuestGrant, protocol.NewID(protocol.IdPrefixPermissionGrant), channelID, userID, string(kind), id, actor, now)
+	if err == nil && kind == protocol.PermissionResourceKindConversation {
+		_, err = tx.ExecContext(ctx, InsertGuestMember, id, userID, now)
+	}
+	return err
+}
+
+// ApplyGuestVisibility compares the old and new lists under the same guest lock.
+// A concurrent save cannot change the receipt or make us miss a revocation.
+func ApplyGuestVisibility(ctx context.Context, tx conversationTx, pg bool, channelID, userID string, convIDs, workItemIDs, milestoneIDs []string, actor string, now int64) (GuestVisibilityUpdate, error) {
+	guest := `SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2 AND base_role = 'guest'`
+	target := GuestGroupLookup
+	if pg {
+		guest += ` FOR UPDATE`
+		target += ` FOR SHARE OF c`
+	}
+	if err := CheckConversationTarget(tx.QueryRowContext(ctx, guest, channelID, userID)); err != nil {
+		return GuestVisibilityUpdate{}, err
+	}
+	change := GuestVisibilityUpdate{GuestVisibilityRecord: GuestVisibilityRecord{
+		UserID: userID, ConversationIDs: NormalizeStringsSet(convIDs),
+		WorkItemIDs: NormalizeStringsSet(workItemIDs), MilestoneIDs: NormalizeStringsSet(milestoneIDs),
+	}}
+	rows, err := tx.QueryContext(ctx, `SELECT p.resource_id FROM permission_grants p
+		JOIN conversations c ON c.id = p.resource_id AND c.channel_id = p.channel_id
+		WHERE p.channel_id = $1 AND p.subject_kind = 'user' AND p.subject_id = $2
+		AND p.resource_kind = 'conversation' AND `+GroupTarget, channelID, userID)
+	if err != nil {
+		return GuestVisibilityUpdate{}, err
+	}
+	defer rows.Close()
+	previous := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return GuestVisibilityUpdate{}, err
+		}
+		previous[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return GuestVisibilityUpdate{}, err
+	}
+	for _, id := range change.ConversationIDs {
+		if err := CheckConversationTarget(tx.QueryRowContext(ctx, target, channelID, id, userID)); err != nil {
+			return GuestVisibilityUpdate{}, err
+		}
+		if _, ok := previous[id]; !ok {
+			change.Added = append(change.Added, id)
+		}
+		delete(previous, id)
+	}
+	for id := range previous {
+		change.Removed = append(change.Removed, id)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM permission_grants
+		WHERE channel_id = $1 AND subject_kind = 'user' AND subject_id = $2
+		AND resource_kind IN ('conversation', 'work_item', 'milestone')`, channelID, userID); err != nil {
+		return GuestVisibilityUpdate{}, err
+	}
+	for _, grants := range [...]struct {
+		kind protocol.PermissionResourceKind
+		ids  []string
+	}{
+		{protocol.PermissionResourceKindConversation, change.ConversationIDs},
+		{protocol.PermissionResourceKindWorkItem, change.WorkItemIDs},
+		{protocol.PermissionResourceKindMilestone, change.MilestoneIDs},
+	} {
+		for _, id := range grants.ids {
+			if err := InsertWhitelistGrant(ctx, tx, channelID, userID, grants.kind, id, actor, now); err != nil {
+				return GuestVisibilityUpdate{}, err
+			}
+		}
+	}
+	return change, nil
 }
 
 func conversationUsersTable(pg bool) string {

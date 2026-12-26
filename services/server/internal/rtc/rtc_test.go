@@ -341,7 +341,7 @@ func TestRTC_CreateRoom_ZeroVisGuestIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join guest: %v", err)
 	}
-	if err := st.ReplaceGuestVisibility(ctx, chID, "usr_guest", []string{"cnv_general"}, nil, nil, "usr_alice", nowMs); err != nil {
+	if _, err := st.ReplaceGuestVisibility(ctx, chID, "usr_guest", []string{"cnv_general"}, nil, nil, "usr_alice", nowMs); err != nil {
 		t.Fatalf("replace guest visibility: %v", err)
 	}
 

@@ -345,7 +345,7 @@ func setupNotifyTestEnv(t *testing.T, mentionDelay, approvalDelay time.Duration,
 	}, 10, env.nowMs.Load()); err != nil {
 		t.Fatalf("join guest: %v", err)
 	}
-	if err := st.ReplaceGuestVisibility(ctx, env.chID, "usr_guest", []string{}, nil, nil, "usr_alice", env.nowMs.Load()); err != nil {
+	if _, err := st.ReplaceGuestVisibility(ctx, env.chID, "usr_guest", []string{}, nil, nil, "usr_alice", env.nowMs.Load()); err != nil {
 		t.Fatalf("guest visibility: %v", err)
 	}
 

@@ -1112,7 +1112,7 @@ func TestRTC_DiscoverableCallRoom_Lifecycle_CallCard_Notes_Disconnect_And_ACL(t 
 		t.Fatalf("create otherConv: %v", err)
 	}
 	// Grant guest visibility ONLY to otherConv (NOT conv)
-	if err := st.ReplaceGuestVisibility(ctx, chID, "usr_guest", []string{otherConv.ID}, nil, nil, "usr_alice", startMs); err != nil {
+	if _, err := st.ReplaceGuestVisibility(ctx, chID, "usr_guest", []string{otherConv.ID}, nil, nil, "usr_alice", startMs); err != nil {
 		t.Fatalf("grant guest otherConv: %v", err)
 	}
 	if _, err := notesSvc.EnsureCallRoomStarted(ctx, chID, "usr_guest", roomID, otherConv.ID, CallModeAudio); !errors.Is(err, ErrForbidden) {

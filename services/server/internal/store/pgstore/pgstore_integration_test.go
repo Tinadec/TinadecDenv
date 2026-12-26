@@ -765,21 +765,34 @@ func TestPGConversationState(t *testing.T) {
 	}
 	guest := f.newUser(t, "state_guest", protocol.UserStateActive)
 	f.joinChannel(t, channel.ID, guest, protocol.BaseRoleGuest)
-	set := func(ids ...string) error {
+	set := func(ids ...string) (store.GuestVisibilityUpdate, error) {
 		return st.ReplaceGuestVisibility(ctx, channel.ID, guest.ID, ids, nil, nil, owner.ID, now)
 	}
-	check(set(id))
+	change, err := set(id, id)
+	check(err)
+	if !slices.Equal(change.Added, []string{id}) || len(change.Removed) != 0 {
+		t.Fatalf("grant delta: %+v", change)
+	}
+	check(st.SetConversationPinned(ctx, id, user, guest.ID, true, now))
 	exec(`UPDATE conversations SET archived = 1 WHERE id = $1`, id)
-	check(set(id))
-	if err := set("missing"); !errors.Is(err, store.ErrConversationMemberDenied) {
+	change, err = set(id)
+	check(err)
+	if len(change.Added) != 0 || len(change.Removed) != 0 {
+		t.Fatalf("retaining a grant changed its audience: %+v", change)
+	}
+	if _, err := set("missing"); !errors.Is(err, store.ErrConversationMemberDenied) {
 		t.Fatalf("unknown target: %v", err)
 	}
 	old, err := st.GetGuestVisibility(ctx, channel.ID, guest.ID)
 	if err != nil || !slices.Equal(old.ConversationIDs, []string{id}) {
 		t.Fatalf("lost retained grant: %+v %v", old, err)
 	}
-	check(set())
-	if err := set(id); !errors.Is(err, store.ErrConversationMemberDenied) {
+	change, err = set()
+	check(err)
+	if len(change.Added) != 0 || !slices.Equal(change.Removed, []string{id}) {
+		t.Fatalf("revoke delta: %+v", change)
+	}
+	if _, err := set(id); !errors.Is(err, store.ErrConversationMemberDenied) {
 		t.Fatalf("reissued archived grant: %v", err)
 	}
 	if err := st.SetConversationPinned(ctx, id, user, guest.ID, true, now); !errors.Is(err, store.ErrConversationMemberDenied) {

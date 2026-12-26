@@ -413,12 +413,7 @@ func (s *PGStore) JoinChannelWithQuotaCheck(ctx context.Context, channelID, invi
 }
 
 func insertWhitelistGrantPG(ctx context.Context, q pgQuerier, channelID, userID string, resKind protocol.PermissionResourceKind, resID, createdBy string, now int64) error {
-	_, err := q.Exec(ctx, `
-		INSERT INTO permission_grants (
-			id, channel_id, subject_kind, subject_id, resource_kind,
-			resource_id, actions_json, constraints_json, source_prompt,
-			created_by, created_at
-		) VALUES ($1, $2, 'user', $3, $4, $5, '["view","chat"]', '{}', NULL, $6, $7)`,
+	_, err := q.Exec(ctx, store.InsertGuestGrant,
 		protocol.NewID(protocol.IdPrefixPermissionGrant), channelID, userID, string(resKind), resID, createdBy, now,
 	)
 	if err == nil && resKind == protocol.PermissionResourceKindConversation {
@@ -628,52 +623,20 @@ func (s *PGStore) AssignMemberRoleTags(ctx context.Context, channelID, userID st
 	return mapPGErr(tx.Commit(ctx))
 }
 
-func (s *PGStore) ReplaceGuestVisibility(ctx context.Context, channelID, userID string, convIDs, workItemIDs, milestoneIDs []string, createdBy string, now int64) error {
-	convs := store.NormalizeStringsSet(convIDs)
-	works := store.NormalizeStringsSet(workItemIDs)
-	miles := store.NormalizeStringsSet(milestoneIDs)
-
-	tx, err := s.pool.Begin(ctx)
+func (s *PGStore) ReplaceGuestVisibility(ctx context.Context, channelID, userID string, convIDs, workItemIDs, milestoneIDs []string, createdBy string, now int64) (store.GuestVisibilityUpdate, error) {
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
-		return mapPGErr(err)
+		return store.GuestVisibilityUpdate{}, mapPGErr(err)
 	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-
-	if err := store.CheckConversationTarget(tx.QueryRow(ctx,
-		`SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2 AND base_role = 'guest' FOR UPDATE`, channelID, userID)); err != nil {
-		return err
+	defer tx.Rollback()
+	update, err := store.ApplyGuestVisibility(ctx, tx, true, channelID, userID, convIDs, workItemIDs, milestoneIDs, createdBy, now)
+	if err != nil {
+		return store.GuestVisibilityUpdate{}, mapPGErr(err)
 	}
-	for _, cid := range convs {
-		if err := store.CheckConversationTarget(tx.QueryRow(ctx, store.GuestGroupLookup+` FOR SHARE OF c`, channelID, cid, userID)); err != nil {
-			return err
-		}
+	if err := tx.Commit(); err != nil {
+		return store.GuestVisibilityUpdate{}, mapPGErr(err)
 	}
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM permission_grants
-		WHERE channel_id = $1 AND subject_kind = 'user' AND subject_id = $2
-		  AND resource_kind IN ('conversation', 'work_item', 'milestone')`,
-		channelID, userID,
-	); err != nil {
-		return mapPGErr(err)
-	}
-
-	for _, cid := range convs {
-		if err := insertWhitelistGrantPG(ctx, tx, channelID, userID, protocol.PermissionResourceKindConversation, cid, createdBy, now); err != nil {
-			return err
-		}
-
-	}
-	for _, wid := range works {
-		if err := insertWhitelistGrantPG(ctx, tx, channelID, userID, protocol.PermissionResourceKindWorkItem, wid, createdBy, now); err != nil {
-			return err
-		}
-	}
-	for _, mid := range miles {
-		if err := insertWhitelistGrantPG(ctx, tx, channelID, userID, protocol.PermissionResourceKindMilestone, mid, createdBy, now); err != nil {
-			return err
-		}
-	}
-	return mapPGErr(tx.Commit(ctx))
+	return update, nil
 }
 
 func (s *PGStore) GetGuestVisibility(ctx context.Context, channelID, userID string) (store.GuestVisibilityRecord, error) {

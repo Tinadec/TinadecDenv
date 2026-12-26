@@ -397,43 +397,36 @@ func (s *Service) GetGuestVisibility(ctx context.Context, channelID, actorID, gu
 	return rec.ToDto(), nil
 }
 
-func (s *Service) PutGuestVisibility(ctx context.Context, channelID, actorID, guestUserID string, req protocol.GuestVisibilityDto) (protocol.GuestVisibilityDto, error) {
+func (s *Service) PutGuestVisibility(ctx context.Context, channelID, actorID, guestUserID string, req protocol.GuestVisibilityDto) (store.GuestVisibilityUpdate, error) {
 	if err := s.checkWrite(ctx); err != nil {
-		return protocol.GuestVisibilityDto{}, err
+		return store.GuestVisibilityUpdate{}, err
 	}
 	canManage, err := s.eval.CanManageRoles(ctx, channelID, actorID)
 	if err != nil {
-		return protocol.GuestVisibilityDto{}, err
+		return store.GuestVisibilityUpdate{}, err
 	}
 	if !canManage {
-		return protocol.GuestVisibilityDto{}, ErrForbidden
+		return store.GuestVisibilityUpdate{}, ErrForbidden
 	}
 	target, err := s.channels.GetChannelMember(ctx, channelID, guestUserID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return protocol.GuestVisibilityDto{}, ErrNotFound
+			return store.GuestVisibilityUpdate{}, ErrNotFound
 		}
-		return protocol.GuestVisibilityDto{}, err
+		return store.GuestVisibilityUpdate{}, err
 	}
 	if target.BaseRole != protocol.BaseRoleGuest {
-		return protocol.GuestVisibilityDto{}, newPermError(ErrConflict.HTTPStatus, ErrConflict.Code, "guest visibility can only be set for guest members", nil)
+		return store.GuestVisibilityUpdate{}, newPermError(ErrConflict.HTTPStatus, ErrConflict.Code, "guest visibility can only be set for guest members", nil)
 	}
 
 	if req.UserID != nil && *req.UserID != guestUserID {
-		return protocol.GuestVisibilityDto{}, ErrValidation
+		return store.GuestVisibilityUpdate{}, ErrValidation
 	}
-	nowMs := s.clock()
-	if err := s.perms.ReplaceGuestVisibility(ctx, channelID, guestUserID, req.ConversationIds, req.WorkItemIds, req.MilestoneIds, actorID, nowMs); err != nil {
-		if errors.Is(err, store.ErrConversationMemberDenied) {
-			return protocol.GuestVisibilityDto{}, newPermError(ErrValidation.HTTPStatus, ErrValidation.Code, "guest access requires an available group or announcement in this channel", nil)
-		}
-		return protocol.GuestVisibilityDto{}, err
+	change, err := s.perms.ReplaceGuestVisibility(ctx, channelID, guestUserID, req.ConversationIds, req.WorkItemIds, req.MilestoneIds, actorID, s.clock())
+	if errors.Is(err, store.ErrConversationMemberDenied) {
+		return store.GuestVisibilityUpdate{}, newPermError(ErrValidation.HTTPStatus, ErrValidation.Code, "guest access requires an available group or announcement in this channel", nil)
 	}
-	rec, err := s.perms.GetGuestVisibility(ctx, channelID, guestUserID)
-	if err != nil {
-		return protocol.GuestVisibilityDto{}, err
-	}
-	return rec.ToDto(), nil
+	return change, err
 }
 
 // --- Worker Devices ---
