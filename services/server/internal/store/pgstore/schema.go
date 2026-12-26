@@ -97,6 +97,17 @@ var pgVersionedMigrations = []pgMigration{
 	{Version: 2, Apply: migratePGV2},
 	{Version: 3, Apply: migratePGV3},
 	{Version: 4, Apply: migratePGV4},
+	{Version: 5, Apply: migratePGV5},
+}
+
+func migratePGV5(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS conversation_deletions (
+		channel_id TEXT NOT NULL,
+		user_id TEXT NOT NULL,
+		conversation_id TEXT NOT NULL,
+		PRIMARY KEY (channel_id, user_id, conversation_id)
+	)`)
+	return err
 }
 
 // pgMigrateLockID identifies the transaction-scoped advisory lock that lets only one instance

@@ -96,6 +96,43 @@ func (c *Client) RemoveConversationMember(ctx context.Context, id string, member
 	return nil
 }
 
+// ConfirmedConversationDeletions checks only locally known IDs. Absence from
+// the conversation list alone also covers archives and revoked access.
+func (c *Client) ConfirmedConversationDeletions(ctx context.Context, userID string, ids []string) ([]string, error) {
+	scope := c.authSnapshot()
+	if userID == "" || scope.channelID == "" {
+		return nil, errors.New("missing conversation deletion scope")
+	}
+	var confirmed []string
+	for len(ids) > 0 {
+		page := ids[:min(len(ids), 64)]
+		ids = ids[len(page):]
+		requested := make(map[string]bool, len(page))
+		for _, id := range page {
+			if id == "" || IsGlobalDMID(id) {
+				return nil, errors.New("expected a channel conversation")
+			}
+			requested[id] = true
+		}
+		var res protocol.ConversationDeletionsResponse
+		path := protocol.ApiRouteConversationDeletions + "?" + url.Values{"conversation_id": page}.Encode()
+		if err := c.doJSONWith(ctx, http.MethodGet, path, &scope, nil, &res); err != nil {
+			return nil, err
+		}
+		if res.ChannelID != scope.channelID || res.UserID != userID || res.ConversationIds == nil {
+			return nil, errors.New("invalid conversation deletion receipt")
+		}
+		for _, id := range res.ConversationIds {
+			if !requested[id] {
+				return nil, errors.New("unexpected conversation deletion")
+			}
+			delete(requested, id)
+		}
+		confirmed = append(confirmed, res.ConversationIds...)
+	}
+	return confirmed, nil
+}
+
 func (c *Client) DissolveConversation(ctx context.Context, id string) error {
 	if id == "" || IsGlobalDMID(id) {
 		return errors.New("expected a group")

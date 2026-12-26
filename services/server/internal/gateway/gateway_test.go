@@ -1023,7 +1023,12 @@ func TestGateway_BroadcastIMEventFailsClosedOnConversationLookupError(t *testing
 
 	hub.BroadcastConversationSignal(fx.channelID, "cnv_general", "conversation.updated", map[string]string{"title": "private"})
 	hub.BroadcastConversationSignal(fx.channelID, "", "rtc.transcript_added", map[string]string{"text": "private"})
-	hub.PrepareConversationDeletion(fx.channelID, "cnv_general")()
+	notify := hub.PrepareConversationDeletion(fx.channelID, "cnv_general")
+	if notify == nil {
+		t.Fatal("expected online connection")
+	}
+	notify(nil)
+	notify(map[string]struct{}{"another_reader": {}})
 	hub.BroadcastIMEvent(fx.channelID, "cnv_general", protocol.ImEventPayload{
 		EventKind:      protocol.ImEventKindMessageCreated,
 		ConversationID: "cnv_general",

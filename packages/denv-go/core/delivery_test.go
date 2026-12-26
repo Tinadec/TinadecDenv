@@ -86,6 +86,72 @@ func TestOutboxReceiptBelongsToAuthorAndConversation(t *testing.T) {
 	}
 }
 
+func TestOutboxScopedReceiptsAndRetryIdentity(t *testing.T) {
+	dir := t.TempDir()
+	const scope = "server|channel|me"
+	s := NewLocalStore(dir)
+	s.SwitchScope(scope)
+	item := OutboxItem{ConvID: "room", SenderID: "me", ClientMsgID: "shared", LocalID: "local_a", ThreadRootID: "a", Status: OutboxFailed}
+	other := item
+	other.LocalID, other.ThreadRootID = "local_b", "b"
+	s.EnqueueOutbox(item)
+	s.EnqueueOutbox(other)
+	mine := item.ToOptimisticMessage()
+	mine.ID, mine.ChannelID, mine.Seq = "mine", "channel", 6
+	agent, peer, different, foreign := mine, mine, mine, mine
+	agent.ID, agent.Seq, agent.SenderKind = "agent", 1, protocol.MessageSenderKindAgent
+	peer.ID, peer.Seq, peer.SenderID = "peer", 2, "peer"
+	different.ID, different.Seq, different.ThreadRootID = "main", 3, nil
+	foreign.ID, foreign.Seq, foreign.ChannelID = "foreign", 4, "other"
+	bad := []protocol.MessageDto{agent, peer, different, foreign, item.ToOptimisticMessage()}
+	for i := range bad {
+		s.ConfirmHiddenSend(&bad[i])
+	}
+	if s.ConfirmPageReceipts("room", bad) || len(s.OutboxMapForConv("room")) != 2 {
+		t.Fatal("hidden or historical receipt consumed a different send")
+	}
+	s.MergeMessages("room", bad, true)
+	if !s.MarkOutboxFailed("room", item.LocalID, "timeout") {
+		t.Fatal("latest page confirmed an unrelated send")
+	}
+	s.DiscardOutbox("room", item.LocalID)
+	if got := s.EnqueueOutbox(item); len(got) != 5 || got[0].ID != agent.ID || got[1].ID != peer.ID || got[2].ID != different.ID {
+		t.Fatalf("wrong delivery suppressed a retry or crossed channels: %+v", got)
+	}
+	legacy := mine
+	legacy.ChannelID, legacy.SenderKind = "", ""
+	s.MergeMessages("room", []protocol.MessageDto{legacy}, true)
+	s.EnqueueOutbox(item)
+	cold := NewLocalStore(dir).SwitchScope(scope)
+	rows := cold.MessagesByConv["room"]
+	if len(cold.Outbox) != 1 || cold.Outbox[0].LocalID != other.LocalID || len(rows) != 4 || rows[3].ID != mine.ID {
+		t.Fatalf("legacy confirmation replaced a different delivery: %+v %+v", cold.Outbox, rows)
+	}
+}
+
+func TestOutboxHTTPOnlyCompletesUniqueNonConflictingReceipt(t *testing.T) {
+	s := NewLocalStore(t.TempDir())
+	s.SwitchScope("server|channel|me")
+	item := OutboxItem{ConvID: "room", SenderID: "me", ClientMsgID: "client", LocalID: "local_one", ThreadRootID: "topic"}
+	s.EnqueueOutbox(item)
+	wrong := "other"
+	for _, msg := range []protocol.MessageDto{
+		{ID: "agent", SenderKind: protocol.MessageSenderKindAgent}, {ID: "channel", ChannelID: wrong},
+		{ID: "topic", ThreadRootID: &wrong}, {ID: "peer", SenderID: wrong},
+		{ID: "conversation", ConversationID: wrong}, {ID: "client", ClientMsgID: wrong},
+	} {
+		s.AckOutbox(item.LocalID, msg)
+		if _, ok := s.FindOutbox(item.ConvID, item.LocalID); !ok {
+			t.Fatalf("conflicting HTTP receipt consumed send: %+v", msg)
+		}
+	}
+	got := s.AckOutbox(item.LocalID, protocol.MessageDto{ID: "accepted", Seq: 8})
+	if len(got) != 1 || got[0].ID != "accepted" || got[0].SenderID != item.SenderID || got[0].ConversationID != item.ConvID ||
+		got[0].ClientMsgID != item.ClientMsgID || got[0].ThreadRootID == nil || *got[0].ThreadRootID != item.ThreadRootID {
+		t.Fatalf("lost unique request identity: %+v", got)
+	}
+}
+
 func TestReadThroughOwnStopsAtMissingPeerAndAgentSequences(t *testing.T) {
 	s := NewLocalStore(t.TempDir())
 	s.SwitchScope("workspace")

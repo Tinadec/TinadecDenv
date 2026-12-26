@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	"tinadec.dev/denv/go-sdk/core"
@@ -58,8 +59,9 @@ func (m *AppModel) sendOutbox(ctx context.Context, async bool, item core.OutboxI
 			ClientMsgID: item.ClientMsgID, BodyText: item.Body, ReplyToID: item.ReplyToID, ThreadRootID: item.ThreadRootID,
 		})
 		if err == nil && ((msg.SenderID != "" && msg.SenderID != item.SenderID) ||
-			(msg.SenderKind != "" && msg.SenderKind != protocol.MessageSenderKindUser)) {
-			err = errors.New("server returned a receipt for another sender")
+			(msg.SenderKind != "" && msg.SenderKind != protocol.MessageSenderKindUser) ||
+			(msg.ChannelID != "" && msg.ChannelID != client.ChannelID())) {
+			err = errors.New("server returned a receipt for another sender or channel")
 		}
 		m.onClient(client, func() {
 			if err != nil {
@@ -99,10 +101,34 @@ func (m *AppModel) pendingMessages() []protocol.MessageDto {
 	return m.Messages[i:]
 }
 
+// A historical receipt removes the optimistic row, not the gap between this
+// window and the live tail. Do not update the preview or read cursor here.
+func (m *AppModel) reconcileHistory(page []protocol.MessageDto) bool {
+	if m.SelfUser == nil || m.SelfUser.ID == "" || !m.localStore.ConfirmPageReceipts(m.ActiveConvID, page) {
+		return false
+	}
+	m.reconcileThreadTail(page)
+	pending := m.pendingMessages()
+	kept := slices.DeleteFunc(pending, func(msg protocol.MessageDto) bool {
+		_, ok := m.localStore.FindOutbox(m.ActiveConvID, msg.ID)
+		return !ok
+	})
+	m.Messages = m.Messages[:len(m.Messages)-len(pending)+len(kept)]
+	return true
+}
+
+func (m *AppModel) ownReceipt(msg *protocol.MessageDto) bool {
+	return m.SelfUser != nil && m.SelfUser.ID != "" && msg.SenderID == m.SelfUser.ID &&
+		msg.ID != "" && !strings.HasPrefix(msg.ID, "local_") && msg.ClientMsgID != "" &&
+		(msg.SenderKind == "" || msg.SenderKind == protocol.MessageSenderKindUser) &&
+		(msg.ChannelID == "" || msg.ChannelID == m.activeClient.ChannelID())
+}
+
 // A reply may first be confirmed on either timeline, including after restart.
 // Only bridge receipts for our pending sends, not gaps between unrelated pages.
 func (m *AppModel) matchingThreadReceipts(page []protocol.MessageDto, accept func(protocol.MessageDto)) {
-	if m.ActiveThreadRoot == nil {
+	if m.ActiveThreadRoot == nil || m.ActiveThreadRoot.ConversationID != m.ActiveConvID ||
+		(m.ActiveThreadRoot.ChannelID != "" && m.ActiveThreadRoot.ChannelID != m.activeClient.ChannelID()) {
 		return
 	}
 	root := m.ActiveThreadRoot.ID
@@ -112,8 +138,10 @@ func (m *AppModel) matchingThreadReceipts(page []protocol.MessageDto, accept fun
 		}
 		for i := range page {
 			msg := &page[i]
-			if msg.ClientMsgID == local.ClientMsgID && msg.SenderID == local.SenderID && msg.ConversationID == local.ConversationID &&
-				msg.ThreadRootID != nil && *msg.ThreadRootID == root {
+			if core.SameDelivery(&local, msg) && m.ownReceipt(msg) {
+				if m.threadTarget == local.ID {
+					m.threadTarget = msg.ID
+				}
 				accept(*msg)
 				break
 			}
@@ -123,6 +151,11 @@ func (m *AppModel) matchingThreadReceipts(page []protocol.MessageDto, accept fun
 
 func (m *AppModel) reconcileThreadPage(replies []protocol.MessageDto) {
 	m.matchingThreadReceipts(replies, func(msg protocol.MessageDto) {
+		if m.contextView.historical() {
+			m.localStore.ConfirmHiddenSend(&msg)
+			m.Messages = m.localStore.GetMessages(m.ActiveConvID)
+			return
+		}
 		m.Messages = m.localStore.MergeMessages(m.ActiveConvID, []protocol.MessageDto{msg}, false)
 		m.updatePreview(msg)
 	})

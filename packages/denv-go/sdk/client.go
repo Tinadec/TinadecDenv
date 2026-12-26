@@ -629,6 +629,9 @@ func (c *Client) ListConversations(ctx context.Context) ([]protocol.Conversation
 	if err := c.doJSONWith(ctx, http.MethodGet, "/api/v1/conversations", &scope, nil, &res); err != nil {
 		return nil, err
 	}
+	if res.Items == nil {
+		return nil, errors.New("missing conversation list")
+	}
 	items := make([]protocol.ConversationDto, 0, len(res.Items))
 	for _, item := range res.Items {
 		if !item.Archived && item.ID != "" && (item.ChannelID == "" || scope.channelID == "" || item.ChannelID == scope.channelID) {

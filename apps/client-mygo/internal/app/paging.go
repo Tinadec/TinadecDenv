@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
@@ -10,7 +11,7 @@ import (
 )
 
 // Keep two pages around the reading position. Scrolling through history must
-// never evict the live tail, reconcile an outbox item, or advance read state.
+// never evict the live tail, change the preview or advance read state.
 const historyPageSize = 50
 
 func (m *AppModel) loadHistory(newer bool) {
@@ -49,9 +50,7 @@ func (m *AppModel) loadHistory(newer bool) {
 				m.ShowToast("历史消息加载失败：" + err.Error())
 				return
 			}
-			items := slices.DeleteFunc(page.Items, func(msg protocol.MessageDto) bool {
-				return msg.ConversationID != id || msg.Seq <= after || (before != 0 && msg.Seq >= before)
-			})
+			items := scopedPage(page.Items, id, client.ChannelID(), before, after)
 			if len(items) == 0 {
 				if newer {
 					view.atEnd = true
@@ -59,6 +58,10 @@ func (m *AppModel) loadHistory(newer bool) {
 					view.atStart = true
 				}
 				return
+			}
+			if m.reconcileHistory(items) {
+				m.SidebarRev.Set(m.SidebarRev.Peek() + 1)
+				m.InspectorRev.Set(m.InspectorRev.Peek() + 1)
 			}
 			keep := min(historyPageSize, len(visible))
 			if newer {
@@ -94,6 +97,14 @@ func (m *AppModel) loadHistory(newer bool) {
 	})
 }
 
+func scopedPage(items []protocol.MessageDto, convID, channelID string, before, after int64) []protocol.MessageDto {
+	return slices.DeleteFunc(items, func(msg protocol.MessageDto) bool {
+		return msg.ID == "" || strings.HasPrefix(msg.ID, "local_") || msg.ConversationID != convID ||
+			(msg.ChannelID != "" && msg.ChannelID != channelID) ||
+			msg.Seq <= after || (before != 0 && msg.Seq >= before)
+	})
+}
+
 type replyPage struct {
 	after int64
 	busy  bool
@@ -122,19 +133,22 @@ func (m *AppModel) loadMoreReplies() {
 			}
 			m.threadPage.busy = false
 			defer m.bumpLocked()
-			if err != nil || page.RootMessage.ID != root || page.RootMessage.ConversationID != conv {
+			channel := client.ChannelID()
+			if err != nil || page.RootMessage.ID != root || page.RootMessage.ConversationID != conv ||
+				(page.RootMessage.ChannelID != "" && page.RootMessage.ChannelID != channel) {
 				m.ShowToast("加载话题回复失败，请重试")
 				return
 			}
 			// Live replies and deep links can sit beyond a gap. Only the
 			// server's contiguous page may move the continuation cursor.
+			page.Replies = scopedPage(page.Replies, conv, channel, 0, after)
 			m.threadPage = nextReplyPage(page)
 			m.reconcileThreadPage(page.Replies)
 			if m.threadPage.after <= after {
 				m.threadPage.after = 0
 			}
 			for i, reply := range page.Replies {
-				if reply.Seq > after && reply.ConversationID == conv && reply.ThreadRootID != nil && *reply.ThreadRootID == root {
+				if reply.ThreadRootID != nil && *reply.ThreadRootID == root {
 					if i == 0 {
 						m.threadTarget = reply.ID
 					}

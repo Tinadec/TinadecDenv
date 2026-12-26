@@ -50,7 +50,7 @@ func TestMigrateRecordsVersionOnce(t *testing.T) {
 	ctx := context.Background()
 	st := openTestSQLite(t)
 
-	wantVersions := []int{1, 2}
+	wantVersions := []int{1, 2, 3}
 	if versions := appliedSQLiteVersions(t, ctx, st); !slices.Equal(versions, wantVersions) {
 		t.Fatalf("expected versions %v to be recorded, got %v", wantVersions, versions)
 	}
@@ -59,6 +59,41 @@ func TestMigrateRecordsVersionOnce(t *testing.T) {
 	}
 	if versions := appliedSQLiteVersions(t, ctx, st); !slices.Equal(versions, wantVersions) {
 		t.Fatalf("second Migrate changed the recorded versions: %v", versions)
+	}
+}
+
+func TestSQLiteConversationDeletionsUpgrade(t *testing.T) {
+	ctx := t.Context()
+	st := openTestSQLite(t)
+	db := st.DB()
+	for _, stmt := range []string{
+		`DROP TABLE conversation_deletions`,
+		`DELETE FROM schema_migrations WHERE version = 3`,
+		`INSERT INTO channel_members (channel_id,user_id,handle,display_name,joined_at,updated_at) VALUES ('ch','u','user','User',1,1)`,
+		`INSERT INTO conversations (id,channel_id,kind,title,created_by,created_at,updated_at) VALUES ('room','ch','group','Room','u',1,1)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if versions := appliedSQLiteVersions(t, ctx, st); !slices.Equal(versions, []int{1, 2, 3}) {
+		t.Fatalf("upgrading v2 recorded %v", versions)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM conversation_deletions`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unexpected historical deletions: %d, err=%v", count, err)
+	}
+	for _, want := range []int64{1, 0} {
+		res, err := db.ExecContext(ctx, store.InsertConversationDeletions, "ch", "room")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != want {
+			t.Fatalf("deletion rows inserted: %d, want %d, err=%v", n, want, err)
+		}
 	}
 }
 
@@ -103,7 +138,7 @@ func TestMigrateUpgradesUnversionedDatabaseInPlace(t *testing.T) {
 	if tablesAfter != tablesBefore {
 		t.Fatalf("table count changed: %d before, %d after re-migrating", tablesBefore, tablesAfter)
 	}
-	if versions := appliedSQLiteVersions(t, ctx, st); !slices.Equal(versions, []int{1, 2}) {
+	if versions := appliedSQLiteVersions(t, ctx, st); !slices.Equal(versions, []int{1, 2, 3}) {
 		t.Fatalf("unexpected versions for the upgraded database: %v", versions)
 	}
 	var empty, over, gap int64

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -19,6 +20,62 @@ func newConversationMembersTestClient(t *testing.T, channelID string, handler ht
 	client := NewClient(srv.URL)
 	client.SetAuth("tok_access", "tok_refresh", channelID)
 	return client
+}
+
+func TestConversationListDistinguishesMissingAndEmpty(t *testing.T) {
+	for _, body := range []string{`{}`, `{"items":null}`, `{"items":[]}`} {
+		c := newConversationMembersTestClient(t, "chn_one", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		})
+		items, err := c.ListConversations(t.Context())
+		if body == `{"items":[]}` {
+			if err != nil || len(items) != 0 {
+				t.Fatalf("valid empty list rejected: %v", err)
+			}
+		} else if err == nil {
+			t.Fatalf("incomplete response %s treated as an authoritative list", body)
+		}
+	}
+}
+
+func TestConversationDeletionsMatchOnlyRequestedScope(t *testing.T) {
+	var calls atomic.Int32
+	client := newConversationMembersTestClient(t, "chn_1", func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		ids := r.URL.Query()["conversation_id"]
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/conversation-deletions" || r.Header.Get("X-Channel-Id") != "chn_1" ||
+			(n == 1 && len(ids) != 64) || (n == 2 && len(ids) != 1) || len(ids) == 0 {
+			t.Errorf("unexpected deletion query: %s %s", r.Method, r.URL)
+			http.Error(w, "invalid query", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.ConversationDeletionsResponse{
+			ChannelID: "chn_1", UserID: "me", ConversationIds: ids[:1],
+		})
+	})
+	ids := make([]string, 65)
+	for i := range ids {
+		ids[i] = "cnv_" + strconv.Itoa(i)
+	}
+	ids[0] = "cnv_a&b+c"
+	deleted, err := client.ConfirmedConversationDeletions(t.Context(), "me", ids)
+	if err != nil || calls.Load() != 2 || len(deleted) != 2 || deleted[0] != ids[0] || deleted[1] != ids[64] {
+		t.Fatalf("wrong confirmed groups %v: %v", deleted, err)
+	}
+	for _, body := range []string{
+		`{"channel_id":"other","user_id":"me","conversation_ids":["cnv_1"]}`,
+		`{"channel_id":"chn_1","user_id":"other","conversation_ids":["cnv_1"]}`,
+		`{"channel_id":"chn_1","user_id":"me","conversation_ids":["cnv_1","unrequested"]}`,
+		`{"channel_id":"chn_1","user_id":"me","conversation_ids":["cnv_1","cnv_1"]}`,
+		`{"channel_id":"chn_1","user_id":"me"}`,
+	} {
+		bad := newConversationMembersTestClient(t, "chn_1", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		})
+		if got, err := bad.ConfirmedConversationDeletions(t.Context(), "me", []string{"cnv_1"}); err == nil || len(got) != 0 {
+			t.Fatalf("accepted %v for %s", got, body)
+		}
+	}
 }
 
 func TestConversationCreateExplicitVisibilityAndTarget(t *testing.T) {

@@ -248,6 +248,7 @@ public static class ApiRoute
     public const string ChannelInvitesCreate = "/api/v1/channel/invites";
     public const string ChannelJoin = "/api/v1/channel/join";
     public const string ConversationsList = "/api/v1/conversations";
+    public const string ConversationDeletions = "/api/v1/conversation-deletions";
     public const string ConversationsCreate = "/api/v1/conversations";
     public const string ConversationGet = "/api/v1/conversations/{id}";
     public const string ConversationPatch = "/api/v1/conversations/{id}";
@@ -2180,6 +2181,16 @@ public sealed record ConversationsListResponse
 {
     [JsonPropertyName("items")]
     public required IReadOnlyList<ConversationDto> Items { get; init; }
+}
+
+public sealed record ConversationDeletionsResponse
+{
+    [JsonPropertyName("channel_id")]
+    public required string ChannelId { get; init; }
+    [JsonPropertyName("user_id")]
+    public required string UserId { get; init; }
+    [JsonPropertyName("conversation_ids")]
+    public required IReadOnlyList<string> ConversationIds { get; init; }
 }
 
 public sealed record CreateConversationRequest
@@ -6494,6 +6505,7 @@ public sealed record CoreApprovalDecisionResponse
 [JsonSerializable(typeof(JoinChannelResponse))]
 [JsonSerializable(typeof(ConversationDto))]
 [JsonSerializable(typeof(ConversationsListResponse))]
+[JsonSerializable(typeof(ConversationDeletionsResponse))]
 [JsonSerializable(typeof(CreateConversationRequest))]
 [JsonSerializable(typeof(AgentDispatchDto))]
 [JsonSerializable(typeof(AgentDispatchList))]

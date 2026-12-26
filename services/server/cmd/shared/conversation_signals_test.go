@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +30,7 @@ type conversationSignalsAccount struct {
 }
 
 type conversationSignalsWorkspace struct {
+	db        *sql.DB
 	baseURL   string
 	channelID string
 	owner     conversationSignalsAccount
@@ -84,6 +87,7 @@ func setupConversationSignals(t *testing.T) conversationSignalsWorkspace {
 		t.Fatal("setup/init returned incomplete owner state")
 	}
 	return conversationSignalsWorkspace{
+		db:        st.DB(),
 		baseURL:   ts.URL,
 		channelID: initResp.Channel.ID,
 		owner: conversationSignalsAccount{
@@ -256,6 +260,108 @@ func TestConversationSignalsPreferenceCrossSessionAndUserIsolation(t *testing.T)
 	}
 }
 
+func TestConversationDeletionsHTTP(t *testing.T) {
+	env := setupConversationSignals(t)
+	base := env.baseURL + "/api/v1/"
+	endpoint := base + "conversation-deletions"
+	owner := env.owner.AccessToken
+	reader := conversationSignalsRegister(t, env.baseURL, "deletion_reader")
+	guest := conversationSignalsRegister(t, env.baseURL, "deletion_guest")
+	conversationSignalsRequest(t, http.MethodPatch, base+"admin/members/"+guest.User.ID, owner, map[string]string{"base_role": "guest"}, http.StatusOK, nil)
+	private := conversationSignalsCreateConversation(t, env, owner, map[string]any{
+		"title": "Private", "kind": "group", "visibility": "private",
+		"member_refs": []map[string]string{{"kind": "user", "id": reader.User.ID}},
+	}).ID
+	public := conversationSignalsCreateConversation(t, env, owner, map[string]any{
+		"title": "Channel", "kind": "group", "visibility": "members",
+	}).ID
+	outsider := conversationSignalsRegister(t, env.baseURL, "deletion_outsider")
+	policy := base + "guests/" + guest.User.ID + "/visibility"
+	grant := func(ids ...string) {
+		t.Helper()
+		conversationSignalsRequest(t, http.MethodPut, policy, owner, map[string]any{"conversation_ids": ids}, http.StatusOK, nil)
+	}
+	check := func(account conversationSignalsAccount, query string, want ...string) {
+		t.Helper()
+		var got struct {
+			ChannelID string   `json:"channel_id"`
+			UserID    string   `json:"user_id"`
+			IDs       []string `json:"conversation_ids"`
+		}
+		conversationSignalsRequest(t, http.MethodGet, endpoint+query, account.AccessToken, nil, http.StatusOK, &got)
+		slices.Sort(want)
+		slices.Sort(got.IDs)
+		if got.ChannelID != env.channelID || got.UserID != account.User.ID || got.IDs == nil || !slices.Equal(got.IDs, want) {
+			t.Fatalf("deletions for %s: got %+v, want %v in %s", account.User.ID, got, want, env.channelID)
+		}
+	}
+	one := "?conversation_id=" + private
+	both := one + "&conversation_id=" + public
+	limit := one + strings.Repeat("&conversation_id=missing", 63)
+	conversationSignalsRequest(t, http.MethodGet, endpoint+one, "", nil, http.StatusUnauthorized, nil)
+	for _, query := range []string{"", "?conversation_id=", one + "&conversation_id=%20", limit + "&conversation_id=missing"} {
+		conversationSignalsRequest(t, http.MethodGet, endpoint+query, owner, nil, http.StatusBadRequest, nil)
+	}
+	grant(private, public)
+	conversationSignalsRequest(t, http.MethodPut, base+"conversations/"+public+"/pin", guest.AccessToken, map[string]bool{"pinned": true}, http.StatusOK, nil)
+	grant(private)
+	conversationSignalsRequest(t, http.MethodPatch, base+"conversations/"+private, owner, map[string]bool{"archived": true}, http.StatusOK, nil)
+	check(guest, both)
+	check(reader, both)
+	var count int
+	if err := env.db.QueryRow(`SELECT count(*) FROM conversation_deletions`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("archive or revocation created evidence: %d, err=%v", count, err)
+	}
+	for _, id := range []string{private, public} {
+		conversationSignalsRequest(t, http.MethodDelete, base+"conversations/"+id, owner, nil, http.StatusOK, nil)
+	}
+	if _, err := env.db.Exec(`INSERT INTO conversation_deletions (channel_id,user_id,conversation_id) VALUES ('other',?,'foreign')`, reader.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(env.owner, both, private, public)
+	check(reader, both+"&conversation_id=foreign&conversation_id="+private, private, public)
+	check(reader, limit, private)
+	check(guest, both, private)
+	check(outsider, both+"&user_id="+reader.User.ID, public)
+	check(outsider, one)
+	if _, err := env.db.Exec(`INSERT INTO conversations (id,channel_id,kind,title,visibility,created_by,created_at,updated_at)
+		VALUES (?,?,'group','Reused','private',?,1,1)`, private, env.channelID, env.owner.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(reader, both, public)
+}
+
+func TestConversationDeletionsRollback(t *testing.T) {
+	env := setupConversationSignals(t)
+	base := env.baseURL + "/api/v1/"
+	owner := env.owner.AccessToken
+	guest := conversationSignalsRegister(t, env.baseURL, "rollback_guest")
+	conversationSignalsRequest(t, http.MethodPatch, base+"admin/members/"+guest.User.ID, owner, map[string]string{"base_role": "guest"}, http.StatusOK, nil)
+	id := conversationSignalsCreateConversation(t, env, owner, map[string]any{"title": "Rollback", "kind": "group", "visibility": "private"}).ID
+	conversationSignalsRequest(t, http.MethodPut, base+"guests/"+guest.User.ID+"/visibility", owner, map[string]any{"conversation_ids": []string{id}}, http.StatusOK, nil)
+	ownerWS := conversationSignalsConnect(t, env, env.owner, "dev_rollback_owner")
+	for _, event := range []string{"INSERT ON conversation_deletions", "DELETE ON conversations"} {
+		if _, err := env.db.Exec(`CREATE TRIGGER fail_dissolve BEFORE ` + event + ` BEGIN SELECT RAISE(ABORT, 'failed dissolve'); END`); err != nil {
+			t.Fatal(err)
+		}
+		conversationSignalsRequest(t, http.MethodDelete, base+"conversations/"+id, owner, nil, http.StatusInternalServerError, nil)
+		if _, err := env.db.Exec(`DROP TRIGGER fail_dissolve`); err != nil {
+			t.Fatal(err)
+		}
+		conversationSignalsRequest(t, http.MethodGet, base+"conversations/"+id, guest.AccessToken, nil, http.StatusOK, nil)
+		var count int
+		if err := env.db.QueryRow(`SELECT count(*) FROM conversation_deletions WHERE conversation_id=?`, id).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("%s left deletion evidence: %d, err=%v", event, count, err)
+		}
+		conversationSignalsRequest(t, http.MethodPatch, base+"conversations/"+id, owner, map[string]string{"title": event}, http.StatusOK, nil)
+		for _, ev := range conversationSignalsReadUntil(t, ownerWS, "rollback barrier", conversationSignalsUpdatedMatcher(id, event)) {
+			if ev.env.Op == "conversation.deleted" {
+				t.Fatalf("%s notified online readers despite rollback", event)
+			}
+		}
+	}
+}
+
 func TestConversationSignalsPrivateGroupDissolveNotifiesMembers(t *testing.T) {
 	env := setupConversationSignals(t)
 	bob := conversationSignalsRegister(t, env.baseURL, "signals_bob_del")
@@ -283,14 +389,20 @@ func TestConversationSignalsPrivateGroupDissolveNotifiesMembers(t *testing.T) {
 		t.Fatalf("unexpected private group membership: %+v", group.Members)
 	}
 
+	guest := conversationSignalsRegister(t, env.baseURL, "signals_revoked_del")
+	base := env.baseURL + "/api/v1/"
+	conversationSignalsRequest(t, http.MethodPatch, base+"admin/members/"+guest.User.ID, env.owner.AccessToken, map[string]string{"base_role": "guest"}, http.StatusOK, nil)
+	for _, ids := range [][]string{{publicConv.ID, group.ID}, {publicConv.ID}} {
+		conversationSignalsRequest(t, http.MethodPut, base+"guests/"+guest.User.ID+"/visibility", env.owner.AccessToken, map[string]any{"conversation_ids": ids}, http.StatusOK, nil)
+	}
+	guestWS := conversationSignalsConnect(t, env, guest, "dev_signals_revoked_del")
 	ownerWS := conversationSignalsConnect(t, env, env.owner, "dev_signals_owner_del")
 	bobWS := conversationSignalsConnect(t, env, bob, "dev_signals_bob_del")
 	eveWS := conversationSignalsConnect(t, env, eve, "dev_signals_eve_del")
 
 	conversationSignalsRequest(t, http.MethodDelete, env.baseURL+"/api/v1/conversations/"+group.ID, env.owner.AccessToken, nil, http.StatusOK, nil)
 
-	// The shared public conversation update is a deterministic barrier for all
-	// three connections, including the non-member.
+	// Every connection can see the barrier, including the revoked guest.
 	barrierTitle := "Dissolve Barrier Updated"
 	conversationSignalsRequest(t, http.MethodPatch, env.baseURL+"/api/v1/conversations/"+publicConv.ID, env.owner.AccessToken, map[string]any{"title": barrierTitle}, http.StatusOK, nil)
 
@@ -324,10 +436,12 @@ func TestConversationSignalsPrivateGroupDissolveNotifiesMembers(t *testing.T) {
 		}
 	}
 
-	eveSeen := conversationSignalsReadUntil(t, eveWS, "public update barrier for non-member", conversationSignalsUpdatedMatcher(publicConv.ID, barrierTitle))
-	for _, ev := range eveSeen {
-		if ev.env.Op == "conversation.deleted" {
-			t.Fatal("non-member connection received private group conversation.deleted")
+	for name, conn := range map[string]*websocket.Conn{"non-member": eveWS, "revoked guest": guestWS} {
+		seen := conversationSignalsReadUntil(t, conn, "public update barrier for "+name, conversationSignalsUpdatedMatcher(publicConv.ID, barrierTitle))
+		for _, ev := range seen {
+			if ev.env.Op == "conversation.deleted" {
+				t.Fatalf("%s received private group conversation.deleted", name)
+			}
 		}
 	}
 }

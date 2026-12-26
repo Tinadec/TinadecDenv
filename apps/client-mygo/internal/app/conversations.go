@@ -190,24 +190,11 @@ func (m *AppModel) updatePreference(id string, change conversationChange, level 
 	})
 }
 
-// Only dissolution is permanent. A later authorized list may restore an archived
-// conversation or a group we have rejoined.
-func (m *AppModel) removeConversation(id string, deleted, purge bool) {
-	if id == "" || sdk.IsGlobalDMID(id) || m.deletedConversations[id] {
-		return
-	}
-	if deleted {
-		if m.deletedConversations == nil {
-			m.deletedConversations = make(map[string]bool)
-		}
-		m.deletedConversations[id] = true
-	}
+func (m *AppModel) clearConversationSession(id string) {
 	if g := m.newGroup.Peek(); g != nil && g.id == id {
 		g.busy.Set(false)
 		m.newGroup.Set(nil)
 	}
-	delete(m.listEdits, id)
-	m.noteConversationChange(id, conversationHidden)
 	delete(m.preferenceBusy, id)
 	delete(m.queuedReads, id)
 	delete(m.TypingByConv, id)
@@ -223,6 +210,23 @@ func (m *AppModel) removeConversation(id string, deleted, purge bool) {
 			return true
 		})
 	}
+}
+
+// Only dissolution is permanent. A later authorized list may restore an archived
+// conversation or a group we have rejoined.
+func (m *AppModel) removeConversation(id string, deleted, purge bool) {
+	if id == "" || sdk.IsGlobalDMID(id) || m.deletedConversations[id] {
+		return
+	}
+	if deleted {
+		if m.deletedConversations == nil {
+			m.deletedConversations = make(map[string]bool)
+		}
+		m.deletedConversations[id] = true
+	}
+	delete(m.listEdits, id)
+	m.noteConversationChange(id, conversationHidden)
+	m.clearConversationSession(id)
 	m.Conversations = slices.DeleteFunc(m.Conversations, func(c protocol.ConversationDto) bool { return c.ID == id })
 	active := m.ActiveConvID == id
 	var root string

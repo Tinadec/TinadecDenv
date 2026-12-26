@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
 )
@@ -229,6 +230,100 @@ func TestInboxReplyBeyondFirstThreadPage(t *testing.T) {
 	deliver()
 	if len(m.ThreadReplies) != 4 || m.ThreadReplies[1].ID != "msg_middle" || m.ThreadReplies[2].ID != target.ID || m.ThreadReplies[3].ID != "pushed" || m.threadPage.after != 0 || m.ThreadReplyInput.Peek() != "unfinished thread reply" {
 		t.Fatalf("pagination skipped replies, duplicated the selected result, or discarded live updates: %+v", m.ThreadReplies)
+	}
+}
+
+func TestHistoryReceiptsOnlyAfterTargetAndCursorValidation(t *testing.T) {
+	const room = "cnv_eng"
+	send := func(id, root string) core.OutboxItem {
+		return core.OutboxItem{LocalID: "local_" + id, ClientMsgID: id, ConvID: room, SenderID: "usr_ada", ThreadRootID: root, Body: id, Status: core.OutboxFailed}
+	}
+	older, around, newer, keep := send("older", "topic"), send("around", ""), send("newer", ""), send("keep", "topic")
+	receipt := func(item core.OutboxItem, seq int64) protocol.MessageDto {
+		msg := item.ToOptimisticMessage()
+		msg.ID, msg.ChannelID, msg.Seq = item.Body, "chn_one", seq
+		return msg
+	}
+	target := protocol.MessageDto{ID: "hit", ConversationID: room, Seq: 10, SenderID: "peer"}
+	legacy := receipt(around, 9)
+	legacy.SenderKind, legacy.ChannelID = "", ""
+	agent, peer, wrongRoot, foreign, wrongRoom := receipt(keep, 3), receipt(keep, 4), receipt(keep, 5), receipt(keep, 6), receipt(keep, 7)
+	agent.ID, agent.SenderKind = "agent", protocol.MessageSenderKindAgent
+	peer.ID, peer.SenderID = "peer", "someone"
+	wrongRoot.ID, wrongRoot.ThreadRootID = "wrong-root", nil
+	foreign.ID, foreign.ChannelID = "foreign", "chn_two"
+	wrongRoom.ID, wrongRoom.ConversationID = "wrong-room", "cnv_other"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		var items []protocol.MessageDto
+		switch {
+		case r.Method != http.MethodGet || r.URL.Path != "/api/v1/conversations/cnv_eng/messages":
+			t.Errorf("unexpected history side effect: %s %s", r.Method, r.URL)
+		case q.Get("around_seq") == "10":
+			items = []protocol.MessageDto{legacy, target}
+		case q.Get("before_seq") == "9":
+			items = []protocol.MessageDto{agent, peer, wrongRoot, foreign, wrongRoom, receipt(older, 8), receipt(newer, 11)}
+		case q.Get("after_seq") == "10":
+			items = []protocol.MessageDto{receipt(keep, 10), receipt(newer, 11)}
+		default:
+			t.Errorf("unexpected cursor: %s", r.URL)
+		}
+		_ = json.NewEncoder(w).Encode(protocol.MessagesPageResponse{Items: items, HasMore: true})
+	}))
+	defer srv.Close()
+	m, deliver := groupModel(t, srv.URL)
+	m.MobileMode = true
+	preview := "live preview"
+	c := m.conversation(room)
+	c.LastSeq, c.ReadSeq, c.MentionUnread, c.LastPreviewText = 100, 7, 1, &preview
+	m.localStore.SaveConversations(m.Conversations)
+	m.localStore.MergeMessages(room, []protocol.MessageDto{{ID: "live", ConversationID: room, Seq: 100}}, false)
+	for _, item := range []core.OutboxItem{older, around, newer, keep} {
+		m.localStore.EnqueueOutbox(item)
+	}
+	scope := m.scopeKeyLocked()
+	m.localStore = core.NewLocalStore(m.cacheDir)
+	m.localStore.SwitchScope(scope)
+	m.loadConversation(room)
+	check := func(want ...core.OutboxItem) {
+		t.Helper()
+		cold := core.NewLocalStore(m.cacheDir).SwitchScope(scope)
+		pending := m.pendingMessages()
+		if len(pending) != len(want) || len(cold.Outbox) != len(want) {
+			t.Fatalf("pending in memory / after restart: %+v / %+v, want %+v", pending, cold.Outbox, want)
+		}
+		for i, item := range want {
+			if pending[i].ID != item.LocalID || cold.Outbox[i].LocalID != item.LocalID {
+				t.Fatalf("wrong pending delivery: %s / %s, want %s", pending[i].ID, cold.Outbox[i].LocalID, item.LocalID)
+			}
+		}
+		if rows := cold.MessagesByConv[room]; len(rows) != 1 || rows[0].ID != "live" || len(m.Messages) != 1+len(want) || m.Messages[0].ID != "live" {
+			t.Fatalf("history leaked into live cache: %+v / %+v", rows, m.Messages)
+		}
+		for _, conv := range []protocol.ConversationDto{*m.conversation(room), cold.Conversations[0]} {
+			if conv.ID != room || conv.LastSeq != 100 || conv.ReadSeq != 7 || conv.MentionUnread != 1 || conv.LastPreviewText == nil || *conv.LastPreviewText != preview || len(m.queuedReads) != 0 {
+				t.Fatalf("history changed preview or read state: %+v", conv)
+			}
+		}
+	}
+	m.locateMessage(room, "missing", 10)
+	deliver()
+	check(older, around, newer, keep)
+	m.locateMessage(room, target.ID, 10)
+	m.showConversation(room)
+	deliver()
+	check(older, around, newer, keep)
+	m.locateMessage(room, target.ID, 10)
+	deliver()
+	check(older, newer, keep)
+	m.loadHistory(false)
+	deliver()
+	check(newer, keep)
+	m.loadHistory(true)
+	deliver()
+	check(keep)
+	if got := m.visibleMessages(); len(got) != 7 || got[3].ID != older.Body || got[4].ID != around.Body || got[6].ID != newer.Body {
+		t.Fatalf("wrong mobile history window: %+v", got)
 	}
 }
 

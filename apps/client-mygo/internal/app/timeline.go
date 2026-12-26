@@ -246,6 +246,7 @@ func (m *AppModel) refreshMessages(ctx context.Context, client *sdk.Client, id s
 			return
 		}
 		follow := m.readable(id)
+		page.Items = scopedPage(page.Items, id, client.ChannelID(), 0, 0)
 		m.reconcileThreadTail(page.Items)
 		m.Messages = m.localStore.MergeMessages(id, page.Items, true)
 		// Cached history may be separated from this page by an offline gap.
@@ -304,8 +305,10 @@ func (m *AppModel) locateMessage(convID, id string, seq int64) {
 			}
 			m.contextView.locating = false
 			if err == nil {
+				page.Items = scopedPage(page.Items, convID, client.ChannelID(), 0, 0)
 				for _, msg := range page.Items {
-					if msg.ID == id && msg.Seq == seq && msg.ConversationID == convID {
+					if msg.ID == id && msg.Seq == seq {
+						m.reconcileHistory(page.Items)
 						m.contextView.items = page.Items
 						m.contextView.anchor = id
 						m.contextView.atStart = page.HasMoreBefore != nil && !*page.HasMoreBefore
@@ -357,7 +360,7 @@ func (m *AppModel) updatePreview(msg protocol.MessageDto) {
 
 func mergeReply(bucket []protocol.MessageDto, msg protocol.MessageDto) []protocol.MessageDto {
 	for i, old := range bucket {
-		if old.ID == msg.ID || (msg.SenderID != "" && msg.ClientMsgID != "" && old.SenderID == msg.SenderID && old.ClientMsgID == msg.ClientMsgID) {
+		if old.ID == msg.ID || core.SameDelivery(&old, &msg) {
 			if !core.StaleRevision(&old, &msg) {
 				bucket[i] = msg
 			}
@@ -378,7 +381,7 @@ func mergeReply(bucket []protocol.MessageDto, msg protocol.MessageDto) []protoco
 
 func (m *AppModel) upsertMessageLocked(msg protocol.MessageDto) {
 	id := msg.ConversationID
-	if msg.ID == "" || m.conversation(id) == nil {
+	if msg.ID == "" || (msg.ChannelID != "" && msg.ChannelID != m.activeClient.ChannelID()) || m.conversation(id) == nil {
 		return
 	}
 	if m.msgSearch != nil && (IsMessageRecalled(msg) || IsMessageEdited(msg)) {
@@ -411,7 +414,8 @@ func (m *AppModel) upsertMessageLocked(msg protocol.MessageDto) {
 			if msg.ID == m.ActiveThreadRoot.ID {
 				m.ActiveThreadRoot = &msg
 			} else if msg.ThreadRootID != nil && *msg.ThreadRootID == m.ActiveThreadRoot.ID {
-				if local, ok := m.OutboxStatusFor(m.threadTarget); ok && local.SenderID == msg.SenderID && local.ClientMsgID == msg.ClientMsgID {
+				if local, ok := m.OutboxStatusFor(m.threadTarget); ok && m.ownReceipt(&msg) &&
+					local.SenderID == msg.SenderID && local.ClientMsgID == msg.ClientMsgID && local.ThreadRootID == *msg.ThreadRootID {
 					m.threadTarget = msg.ID
 				}
 				m.ThreadReplies = mergeReply(m.ThreadReplies, msg)

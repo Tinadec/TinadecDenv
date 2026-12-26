@@ -158,6 +158,13 @@ export const ConversationsListResponse = T.Object("ConversationsListResponse", {
   items: T.Array(T.Ref("ConversationDto")),
 });
 
+// Only confirmed dissolutions among the caller's requested conversation IDs.
+export const ConversationDeletionsResponse = T.Object("ConversationDeletionsResponse", {
+  channel_id: T.String(),
+  user_id: T.String(),
+  conversation_ids: T.Array(T.String()),
+});
+
 export const CreateConversationRequest = T.Object("CreateConversationRequest", {
   kind: T.Ref("ConversationKind"),
   title: T.String(),
@@ -295,6 +302,7 @@ export const CHANNEL_OBJECTS: readonly ObjectSchema[] = [
   JoinChannelResponse,
   ConversationDto,
   ConversationsListResponse,
+  ConversationDeletionsResponse,
   CreateConversationRequest,
   AgentDispatchDto,
   AgentDispatchList,

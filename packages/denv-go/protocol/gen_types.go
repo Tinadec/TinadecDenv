@@ -232,6 +232,7 @@ const (
 	ApiRouteChannelInvitesCreate            string = "/api/v1/channel/invites"
 	ApiRouteChannelJoin                     string = "/api/v1/channel/join"
 	ApiRouteConversationsList               string = "/api/v1/conversations"
+	ApiRouteConversationDeletions           string = "/api/v1/conversation-deletions"
 	ApiRouteConversationsCreate             string = "/api/v1/conversations"
 	ApiRouteConversationGet                 string = "/api/v1/conversations/{id}"
 	ApiRouteConversationPatch               string = "/api/v1/conversations/{id}"
@@ -2591,6 +2592,12 @@ type ConversationDto struct {
 
 type ConversationsListResponse struct {
 	Items []ConversationDto `json:"items"`
+}
+
+type ConversationDeletionsResponse struct {
+	ChannelID       string   `json:"channel_id"`
+	UserID          string   `json:"user_id"`
+	ConversationIds []string `json:"conversation_ids"`
 }
 
 type CreateConversationRequest struct {

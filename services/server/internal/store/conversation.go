@@ -40,6 +40,21 @@ const GuestVisibilityQuery = `SELECT resource_kind, resource_id,
 	WHERE channel_id = $1 AND subject_kind = 'user' AND subject_id = $2
 		AND resource_kind IN ('conversation', 'work_item', 'milestone')`
 
+// InsertConversationDeletions snapshots CanReadConversationForMember under the
+// group lock, before grants and members disappear. Guest cursors survive revocation.
+const InsertConversationDeletions = `INSERT INTO conversation_deletions (channel_id, user_id, conversation_id)
+	SELECT c.channel_id, cm.user_id, c.id
+	FROM conversations c JOIN channel_members cm ON cm.channel_id = c.channel_id
+	WHERE c.channel_id = $1 AND c.id = $2 AND ` + GroupTarget + ` AND (
+		(cm.base_role = 'guest' AND EXISTS (
+			SELECT 1 FROM permission_grants p WHERE p.channel_id = c.channel_id
+			AND p.subject_kind = 'user' AND p.subject_id = cm.user_id
+			AND p.resource_kind = 'conversation' AND p.resource_id = c.id))
+		OR (cm.base_role <> 'guest' AND (cm.base_role IN ('owner', 'admin') OR c.visibility = 'members'
+			OR EXISTS (SELECT 1 FROM conversation_members m WHERE m.conversation_id = c.id
+				AND m.member_kind = 'user' AND m.member_id = cm.user_id)))
+	) ON CONFLICT (channel_id, user_id, conversation_id) DO NOTHING`
+
 const InsertGuestMember = `INSERT INTO conversation_members (
 	conversation_id, member_kind, member_id, role, read_seq, mention_unread, pinned, muted, joined_at
 	) VALUES ($1, 'user', $2, 'guest', 0, 0, 0, 0, $3)

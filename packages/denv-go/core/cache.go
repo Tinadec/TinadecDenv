@@ -88,11 +88,13 @@ type ScopeSnapshot struct {
 // LocalStore provides QQNT/Feishu-style local-first storage for instant 0ms cold open,
 // offline reading, and persistent optimistic outbox reconciliation.
 type LocalStore struct {
-	mu       sync.RWMutex
-	dir      string
-	scopeKey string
-	snap     ScopeSnapshot
-	dirty    bool
+	mu        sync.RWMutex
+	dir       string
+	scopeKey  string
+	channelID string
+	userID    string
+	snap      ScopeSnapshot
+	dirty     bool
 }
 
 // DefaultCacheDir returns the OS-standard cache directory for TinadecDenv Go clients.
@@ -133,6 +135,8 @@ func (s *LocalStore) SwitchScope(scopeKey string) ScopeSnapshot {
 		_ = s.flushLocked()
 	}
 	s.scopeKey = strings.TrimSpace(scopeKey)
+	_, identity, _ := strings.Cut(s.scopeKey, "|")
+	s.channelID, s.userID, _ = strings.Cut(identity, "|")
 	s.snap = ScopeSnapshot{
 		Version:        1,
 		MessagesByConv: make(map[string][]protocol.MessageDto),
@@ -223,6 +227,46 @@ func (s *LocalStore) SaveConversations(convs []protocol.ConversationDto) {
 	s.persistLocked()
 }
 
+// UnlistedConversationIDs finds hidden groups that still own history, sends or drafts.
+// Legacy thread:<root> drafts have no known conversation until opened.
+func (s *LocalStore) UnlistedConversationIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	seen := make(map[string]struct{}, len(s.snap.MessagesByConv))
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !sdk.IsGlobalDMID(id) {
+			seen[id] = struct{}{}
+		}
+	}
+	for id := range s.snap.MessagesByConv {
+		add(id)
+	}
+	for i := range s.snap.Outbox {
+		add(s.snap.Outbox[i].ConvID)
+	}
+	for key := range s.snap.Drafts {
+		if path, ok := strings.CutPrefix(key, "thread/"); ok {
+			if id, root, ok := strings.Cut(path, "/"); ok && root != "" && !strings.Contains(root, "/") {
+				add(id)
+			}
+		} else if !strings.HasPrefix(key, "thread:") {
+			add(key)
+		}
+	}
+	for i := range s.snap.Conversations {
+		delete(seen, s.snap.Conversations[i].ID)
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // ForgetConversation removes only this conversation's local state. The active
 // thread may have been opened from search outside the cached message window.
 func (s *LocalStore) ForgetConversation(id, activeRoot string) error {
@@ -291,9 +335,37 @@ func (s *LocalStore) persistLocked() error {
 	return s.flushLocked()
 }
 
-// Both group and direct messages scope the client's idempotency key to a sender
-// within a conversation. The same ID from a peer is not our delivery receipt.
-type deliveryKey struct{ sender, client string }
+// Keys are local to a single conversation in a single channel. Older user
+// messages lack sender_kind; an explicit non-user kind must stay distinct.
+type deliveryKey struct {
+	sender, client, root string
+	kind                 protocol.MessageSenderKind
+}
+
+func messageKey(msg *protocol.MessageDto) deliveryKey {
+	key := deliveryKey{sender: msg.SenderID, client: msg.ClientMsgID, kind: msg.SenderKind}
+	if key.kind == "" {
+		key.kind = protocol.MessageSenderKindUser
+	}
+	if msg.ThreadRootID != nil {
+		key.root = *msg.ThreadRootID
+	}
+	return key
+}
+
+func (o *OutboxItem) deliveryKey() deliveryKey {
+	return deliveryKey{o.SenderID, o.ClientMsgID, o.ThreadRootID, protocol.MessageSenderKindUser}
+}
+
+// SameDelivery compares client identities across server and optimistic rows.
+func SameDelivery(a, b *protocol.MessageDto) bool {
+	return a.ClientMsgID != "" && a.ClientMsgID == b.ClientMsgID && a.SenderID != "" && a.ConversationID == b.ConversationID &&
+		(a.ChannelID == "" || b.ChannelID == "" || a.ChannelID == b.ChannelID) && messageKey(a) == messageKey(b)
+}
+
+func (s *LocalStore) validServerMessage(msg *protocol.MessageDto) bool {
+	return msg.ID != "" && !strings.HasPrefix(msg.ID, "local_") && (msg.ChannelID == "" || msg.ChannelID == s.channelID)
+}
 
 // StaleRevision protects a newer edit or recall against a delayed response
 // describing the same message, in both the cache and open history windows.
@@ -305,6 +377,7 @@ func StaleRevision(current, incoming *protocol.MessageDto) bool {
 func (s *LocalStore) MergeMessages(convID string, incoming []protocol.MessageDto, replaceWindow bool) []protocol.MessageDto {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.confirmReceiptsLocked(convID, incoming)
 	return s.mergeLocked(convID, incoming, replaceWindow)
 }
 
@@ -316,7 +389,7 @@ func (s *LocalStore) mergeLocked(convID string, incoming []protocol.MessageDto, 
 		return s.timelineWithOutboxLocked(convID)
 	}
 	valid := func(m *protocol.MessageDto) bool {
-		return m.ID != "" && !strings.HasPrefix(m.ID, "local_") && (m.ConversationID == "" || m.ConversationID == convID)
+		return s.validServerMessage(m) && (m.ConversationID == convID || (m.ConversationID == "" && m.ClientMsgID == ""))
 	}
 	// A REST page owns only its sequence interval, not earlier history or later pushes.
 	var first, last int64
@@ -336,7 +409,7 @@ func (s *LocalStore) mergeLocked(convID string, incoming []protocol.MessageDto, 
 	byID := make(map[string]int, len(old)+len(incoming))
 	byClient := make(map[deliveryKey]int, len(old)+len(incoming))
 	put := func(msg protocol.MessageDto) {
-		key := deliveryKey{msg.SenderID, msg.ClientMsgID}
+		key := messageKey(&msg)
 		idx, ok := byID[msg.ID]
 		if !ok && key.client != "" {
 			idx, ok = byClient[key]
@@ -353,7 +426,7 @@ func (s *LocalStore) mergeLocked(convID string, incoming []protocol.MessageDto, 
 				msg.ClientMsgID = prev.ClientMsgID
 			}
 			delete(byID, prev.ID)
-			delete(byClient, deliveryKey{prev.SenderID, prev.ClientMsgID})
+			delete(byClient, messageKey(prev))
 			*prev = msg
 		} else {
 			idx = len(list)
@@ -361,7 +434,7 @@ func (s *LocalStore) mergeLocked(convID string, incoming []protocol.MessageDto, 
 		}
 		byID[msg.ID] = idx
 		if msg.ClientMsgID != "" {
-			byClient[deliveryKey{msg.SenderID, msg.ClientMsgID}] = idx
+			byClient[messageKey(&msg)] = idx
 		}
 	}
 	for i := range old {
@@ -377,10 +450,6 @@ func (s *LocalStore) mergeLocked(convID string, incoming []protocol.MessageDto, 
 			put(msg)
 		}
 	}
-	s.snap.Outbox = slices.DeleteFunc(s.snap.Outbox, func(o OutboxItem) bool {
-		_, delivered := byClient[deliveryKey{o.SenderID, o.ClientMsgID}]
-		return o.ConvID == convID && delivered
-	})
 	slices.SortFunc(list, func(a, b protocol.MessageDto) int {
 		if a.Seq != b.Seq {
 			return cmp.Compare(a.Seq, b.Seq)
@@ -474,14 +543,16 @@ func (s *LocalStore) EnqueueOutbox(item OutboxItem) []protocol.MessageDto {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if item.ClientMsgID != "" {
-		for _, m := range s.snap.MessagesByConv[item.ConvID] {
-			if m.SenderID == item.SenderID && m.ClientMsgID == item.ClientMsgID {
+		messages := s.snap.MessagesByConv[item.ConvID]
+		for i := range messages {
+			m := &messages[i]
+			if m.ClientMsgID == item.ClientMsgID && m.ConversationID == item.ConvID && s.validServerMessage(m) && messageKey(m) == item.deliveryKey() {
 				return s.timelineWithOutboxLocked(item.ConvID)
 			}
 		}
 	}
 	idx := slices.IndexFunc(s.snap.Outbox, func(o OutboxItem) bool {
-		return o.ConvID == item.ConvID && o.SenderID == item.SenderID &&
+		return o.ConvID == item.ConvID && o.SenderID == item.SenderID && o.ThreadRootID == item.ThreadRootID &&
 			((item.LocalID != "" && o.LocalID == item.LocalID) || (item.ClientMsgID != "" && o.ClientMsgID == item.ClientMsgID))
 	})
 	if idx >= 0 {
@@ -513,26 +584,41 @@ func (s *LocalStore) MarkOutboxFailed(convID, localID, reason string) bool {
 	return true
 }
 
-// ConfirmHiddenSend retires a matching send without restoring a hidden timeline.
-func (s *LocalStore) ConfirmHiddenSend(msg *protocol.MessageDto) {
-	if msg.ID == "" || strings.HasPrefix(msg.ID, "local_") || msg.ClientMsgID == "" || msg.SenderID == "" ||
-		(msg.SenderKind != "" && msg.SenderKind != protocol.MessageSenderKindUser) {
-		return
-	}
-	root := ""
-	if msg.ThreadRootID != nil {
-		root = *msg.ThreadRootID
-	}
+// ConfirmPageReceipts retires sends without adding history to the live window.
+// Only a changed outbox needs a write, even for a page with multiple receipts.
+func (s *LocalStore) ConfirmPageReceipts(convID string, page []protocol.MessageDto) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.snap.Outbox {
-		o := &s.snap.Outbox[i]
-		if o.ConvID == msg.ConversationID && o.SenderID == msg.SenderID && o.ClientMsgID == msg.ClientMsgID && o.ThreadRootID == root {
-			s.snap.Outbox = slices.Delete(s.snap.Outbox, i, i+1)
-			s.persistLocked()
-			return
-		}
+	if !s.confirmReceiptsLocked(convID, page) {
+		return false
 	}
+	s.persistLocked()
+	return true
+}
+
+func (s *LocalStore) confirmReceiptsLocked(convID string, page []protocol.MessageDto) bool {
+	if convID == "" || len(page) == 0 || len(s.snap.Outbox) == 0 {
+		return false
+	}
+	n := len(s.snap.Outbox)
+	s.snap.Outbox = slices.DeleteFunc(s.snap.Outbox, func(o OutboxItem) bool {
+		if o.ConvID != convID || o.ClientMsgID == "" || o.SenderID == "" || (s.userID != "" && o.SenderID != s.userID) {
+			return false
+		}
+		for i := range page {
+			m := &page[i]
+			if m.ClientMsgID == o.ClientMsgID && m.ConversationID == convID && s.validServerMessage(m) && messageKey(m) == o.deliveryKey() {
+				return true
+			}
+		}
+		return false
+	})
+	return len(s.snap.Outbox) != n
+}
+
+// ConfirmHiddenSend retires a matching send without restoring a hidden timeline.
+func (s *LocalStore) ConfirmHiddenSend(msg *protocol.MessageDto) {
+	s.ConfirmPageReceipts(msg.ConversationID, []protocol.MessageDto{*msg})
 }
 
 // AckOutbox accepts a direct HTTP receipt. Only a unique matching send can
@@ -540,22 +626,37 @@ func (s *LocalStore) ConfirmHiddenSend(msg *protocol.MessageDto) {
 func (s *LocalStore) AckOutbox(localID string, msg protocol.MessageDto) []protocol.MessageDto {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var match *OutboxItem
+	if !s.validServerMessage(&msg) || (msg.SenderKind != "" && msg.SenderKind != protocol.MessageSenderKindUser) ||
+		(msg.SenderID != "" && s.userID != "" && msg.SenderID != s.userID) || (localID == "" && msg.ClientMsgID == "") {
+		return nil
+	}
+	match := -1
+	var conflict bool
 	for i := range s.snap.Outbox {
 		o := &s.snap.Outbox[i]
-		if (msg.ConversationID != "" && o.ConvID != msg.ConversationID) || (msg.SenderID != "" && o.SenderID != msg.SenderID) {
+		if (localID != "" && o.LocalID == localID) || (msg.ConversationID == o.ConvID && msg.ClientMsgID != "" && msg.ClientMsgID == o.ClientMsgID) {
+			conflict = true
+		}
+		if o.ConvID == "" || o.ClientMsgID == "" || (localID != "" && o.LocalID != localID) || (msg.ConversationID != "" && o.ConvID != msg.ConversationID) ||
+			(msg.ClientMsgID != "" && o.ClientMsgID != msg.ClientMsgID) || (msg.SenderID != "" && o.SenderID != msg.SenderID) ||
+			(msg.ThreadRootID != nil && *msg.ThreadRootID != o.ThreadRootID) || (s.userID != "" && o.SenderID != "" && o.SenderID != s.userID) {
 			continue
 		}
-		if localID != "" && o.LocalID != localID || msg.ClientMsgID != "" && o.ClientMsgID != msg.ClientMsgID || localID == "" && msg.ClientMsgID == "" {
-			continue
-		}
-		if match != nil {
+		if match >= 0 {
 			return nil
 		}
-		match = o
+		match = i
 	}
-	if match != nil {
-		msg.ConversationID, msg.SenderID, msg.ClientMsgID = match.ConvID, match.SenderID, match.ClientMsgID
+	if match >= 0 {
+		o := s.snap.Outbox[match]
+		msg.ConversationID, msg.SenderID, msg.ClientMsgID = o.ConvID, o.SenderID, o.ClientMsgID
+		if msg.ThreadRootID == nil && o.ThreadRootID != "" {
+			root := o.ThreadRootID
+			msg.ThreadRootID = &root
+		}
+		s.snap.Outbox = slices.Delete(s.snap.Outbox, match, match+1)
+	} else if conflict {
+		return nil
 	}
 	return s.mergeLocked(msg.ConversationID, []protocol.MessageDto{msg}, false)
 }

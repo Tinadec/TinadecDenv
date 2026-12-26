@@ -105,6 +105,7 @@ func (m *AppModel) resetWorkspace() {
 	m.conversationOptions.Set("")
 	clear(m.preferenceBusy)
 	m.listEdits = nil
+	m.listLoading, m.listRefreshPending, m.refreshOnConnect = false, false, false
 	m.deletedConversations = nil
 	clear(m.TypingByConv)
 	clear(m.queuedReads)
@@ -220,6 +221,7 @@ func (m *AppModel) Bootstrap() {
 				} else {
 					m.ErrorMessage = "暂时无法连接官方中心，请检查网络后重试"
 					if restored == nil && m.Authenticated && m.activeClient.ChannelID() != "" {
+						m.refreshOnConnect = true
 						m.wire.Start(m.workspaceCtx)
 					}
 				}
@@ -403,6 +405,15 @@ func (m *AppModel) reconcileChannels(channels []sdk.OfficialChannelSummary) {
 	}
 }
 
+// Coalesce wire events while an authoritative list is still in flight.
+func (m *AppModel) requestConversationRefresh() {
+	if m.listLoading {
+		m.listRefreshPending = true
+		return
+	}
+	m.RefreshWorkspaceAsync()
+}
+
 func (m *AppModel) RefreshWorkspaceAsync() {
 	parent := m.workspaceCtx
 	go func() {
@@ -421,6 +432,7 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 		}
 		m.workspaceRev++
 		request, hub, client = m.workspaceRev, m.officialClient, m.activeClient
+		m.listLoading, m.listRefreshPending = false, false
 	})
 	if hub == nil {
 		return
@@ -455,6 +467,7 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 		}
 		inboxRev, boardRev = m.inboxRev, m.boardRevision()
 		clear(m.listEdits)
+		m.listLoading = client.ChannelID() != ""
 		filter = m.inboxFilter
 		m.bumpLocked()
 		ready = true
@@ -485,8 +498,17 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 	}
 	wg.Wait()
 	var convID string
+	var missing []string
 	m.onClient(client, func() {
-		if request != m.workspaceRev || ctx.Err() != nil {
+		if request != m.workspaceRev {
+			return
+		}
+		m.listLoading = false
+		if m.listRefreshPending {
+			m.listRefreshPending = false
+			m.RefreshWorkspaceAsync()
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		if !m.roleFromWire && client.ChannelID() != "" {
@@ -549,6 +571,7 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 		for i := range m.Conversations {
 			c := &m.Conversations[i]
 			prior := old[c.ID]
+			delete(old, c.ID)
 			changes := m.listEdits[c.ID]
 			if changes&conversationPin != 0 {
 				c.Pinned = prior.Pinned
@@ -576,18 +599,21 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 		for id, changes := range m.listEdits {
 			if created, ok := old[id]; ok && changes&conversationCreated != 0 {
 				m.Conversations = append(m.Conversations, created)
+				delete(old, id)
 			}
 		}
 		clear(m.listEdits)
+		// Successful feeds retire only conversations that actually disappeared.
+		// Failed feeds and a concurrent creation were retained above.
+		for id := range old {
+			m.clearConversationSession(id)
+		}
 		m.sortConversations()
-		if group := m.newGroup.Peek(); group != nil && group.id != "" && m.conversation(group.id) == nil {
-			group.busy.Set(false)
-			m.newGroup.Set(nil)
-		}
-		if id := m.conversationOptions.Peek(); id != "" && m.conversation(id) == nil {
-			m.conversationOptions.Set("")
-		}
 		if m.ActiveConversation() == nil {
+			if m.ActiveConvID != "" {
+				m.CloseLightbox()
+				m.ShellState.CloseInspector()
+			}
 			m.saveDraft()
 			m.resetConversation()
 			m.MobileInChat = false
@@ -596,12 +622,35 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 			}
 		}
 		m.localStore.SaveConversations(m.Conversations)
+		if convErr == nil && client.ChannelID() != "" && userID != "" {
+			missing = m.localStore.UnlistedConversationIDs()
+		}
 		m.localStore.SaveWorkspaceMeta(m.Members, m.Agents, m.WorkItems, nil)
 		convID = m.ActiveConvID
 		m.saveStateLocked()
 		m.bumpLocked()
 	})
+	var deleted []string
+	if len(missing) != 0 {
+		wg.Go(func() {
+			// Missing endpoint, denied access or a failed lookup is not evidence of deletion.
+			deleted, _ = client.ConfirmedConversationDeletions(ctx, userID, missing)
+		})
+	}
 	if convID != "" {
 		m.refreshMessages(ctx, client, convID)
+	}
+	wg.Wait()
+	if len(deleted) != 0 {
+		m.onClient(client, func() {
+			if request != m.workspaceRev || ctx.Err() != nil || m.SelfUser == nil || m.SelfUser.ID != userID {
+				return
+			}
+			for _, id := range deleted {
+				if m.conversation(id) == nil {
+					m.removeConversation(id, true, true)
+				}
+			}
+		})
 	}
 }

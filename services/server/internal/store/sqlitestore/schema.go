@@ -111,6 +111,17 @@ type sqliteMigration struct {
 var sqliteVersionedMigrations = []sqliteMigration{
 	{Version: 1, Apply: migrateSQLiteV1},
 	{Version: 2, Apply: migrateSQLiteV2},
+	{Version: 3, Apply: migrateSQLiteV3},
+}
+
+func migrateSQLiteV3(ctx context.Context, tx *sql.Conn) error {
+	_, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS conversation_deletions (
+		channel_id TEXT NOT NULL,
+		user_id TEXT NOT NULL,
+		conversation_id TEXT NOT NULL,
+		PRIMARY KEY (channel_id, user_id, conversation_id)
+	) WITHOUT ROWID`)
+	return err
 }
 
 // Migrate records every applied version in schema_migrations and runs only the versions missing

@@ -51,6 +51,9 @@ type AppModel struct {
 	workspaceCtx         context.Context
 	stopWorkspace        context.CancelFunc
 	workspaceRev         uint64
+	listLoading          bool
+	listRefreshPending   bool
+	refreshOnConnect     bool
 	timelineRequest      uint64
 	threadRequest        uint64
 	inboxRev             uint64
@@ -329,24 +332,10 @@ func (m *AppModel) rebuildWireLocked() {
 		m.wire.Stop()
 	}
 	client := m.activeClient
-	connectedOnce := false
 	m.wire = sdk.NewWireClient(client, func(ev sdk.WireEvent) {
 		m.onClient(client, func() { m.handleWireEvent(ev) })
 	}, func(connected bool) {
-		m.onClient(client, func() {
-			if m.WSConnected == connected {
-				return
-			}
-			m.WSConnected = connected
-			if !connected {
-				m.roleFromWire = false
-			}
-			if connected && connectedOnce {
-				m.RefreshWorkspaceAsync()
-			}
-			connectedOnce = connectedOnce || connected
-			m.bumpLocked()
-		})
+		m.onClient(client, func() { m.handleWireStatus(connected) })
 	})
 	m.wire.SetSubscriptionsProvider(func() []protocol.ConversationSyncCursor {
 		var subs []protocol.ConversationSyncCursor
@@ -360,6 +349,22 @@ func (m *AppModel) rebuildWireLocked() {
 		})
 		return subs
 	})
+}
+
+func (m *AppModel) handleWireStatus(connected bool) {
+	if !connected {
+		m.refreshOnConnect = true
+		m.roleFromWire = false
+	}
+	if m.WSConnected == connected {
+		return
+	}
+	m.WSConnected = connected
+	if connected && m.refreshOnConnect {
+		m.refreshOnConnect = false
+		m.requestConversationRefresh()
+	}
+	m.bumpLocked()
 }
 
 func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
@@ -396,7 +401,7 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 		}
 		if m.conversation(msg.ConversationID) == nil {
 			m.localStore.ConfirmHiddenSend(msg)
-			m.RefreshWorkspaceAsync()
+			m.requestConversationRefresh()
 			return
 		}
 		if msg.ReplyToID == nil && sdk.IsGlobalDMID(msg.ConversationID) {
@@ -446,10 +451,14 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			// A refresh can be busy on the leave confirmation screen. Only a
 			// successful leave request proves this device chose to discard drafts.
 			m.removeConversation(id, false, false)
-			m.RefreshWorkspaceAsync()
-		} else if m.conversation(id) == nil {
-			m.RefreshWorkspaceAsync()
-		} else if g := m.newGroup.Peek(); g != nil && g.id == id {
+			m.requestConversationRefresh()
+			return
+		}
+		// An in-flight snapshot may predate our re-invitation even if this group is still listed.
+		if m.listLoading || m.conversation(id) == nil {
+			m.requestConversationRefresh()
+		}
+		if g := m.newGroup.Peek(); g != nil && g.id == id {
 			m.loadGroupMembers(g)
 		}
 	case "conversation.preference":
@@ -502,7 +511,7 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 		}
 		if m.listEdits[conv.ID]&conversationHidden != 0 || (ev.Op == "conversation.updated" && m.conversation(conv.ID) == nil) {
 			// Only a fresh authorized list can restore a hidden conversation and our preferences.
-			m.RefreshWorkspaceAsync()
+			m.requestConversationRefresh()
 			return
 		}
 		if g := m.newGroup.Peek(); g != nil && g.id == conv.ID {

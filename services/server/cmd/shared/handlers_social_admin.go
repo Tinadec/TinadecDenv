@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -2297,6 +2298,8 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 	}))
 
+	mux.HandleFunc("GET "+protocol.ApiRouteConversationDeletions, s.authMW.authenticateChannel(s.conversationDeletions))
+
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		ctx := r.Context()
 		convID := strings.TrimSpace(r.PathValue("id"))
@@ -2326,13 +2329,37 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblem(w, http.StatusBadRequest, "validation_error", "direct message conversations cannot be dissolved", GetRequestID(ctx), nil)
 			return
 		}
-		var notifyDeleted func()
-		if s.hub != nil {
-			notifyDeleted = s.hub.PrepareConversationDeletion(cctx.ChannelID, convID)
-		}
+		var notifyDeleted func(map[string]struct{})
+		var readers map[string]struct{}
 		err := s.withSocialTx(ctx, func(tx socialQuerier) error {
 			if _, err := admissionSpace(ctx, tx, db.IsPG(), cctx, convID, false); err != nil {
 				return err
+			}
+			if s.hub != nil {
+				notifyDeleted = s.hub.PrepareConversationDeletion(cctx.ChannelID, convID)
+			}
+			if notifyDeleted == nil {
+				if _, err := tx.ExecContext(ctx, store.InsertConversationDeletions, cctx.ChannelID, convID); err != nil {
+					return err
+				}
+			} else {
+				// Notify exactly the readers recorded under the group lock, never an earlier permission snapshot.
+				rows, err := tx.QueryContext(ctx, store.InsertConversationDeletions+` RETURNING user_id`, cctx.ChannelID, convID)
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				readers = make(map[string]struct{})
+				for rows.Next() {
+					var uid string
+					if err := rows.Scan(&uid); err != nil {
+						return err
+					}
+					readers[uid] = struct{}{}
+				}
+				if err := rows.Err(); err != nil {
+					return err
+				}
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM permission_grants
 				WHERE channel_id = ? AND resource_kind = 'conversation' AND resource_id = ?`, cctx.ChannelID, convID); err != nil {
@@ -2353,10 +2380,61 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			return
 		}
 		if notifyDeleted != nil {
-			notifyDeleted()
+			notifyDeleted(readers)
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "conversation_id": convID})
 	}))
+}
+
+func (s *Server) conversationDeletions(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+	ctx := r.Context()
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	ids := query["conversation_id"]
+	if err != nil || len(ids) == 0 || len(ids) > 64 {
+		WriteProblem(w, http.StatusBadRequest, "validation_error", "expected 1 to 64 conversation IDs", GetRequestID(ctx), nil)
+		return
+	}
+	args := make([]any, 2+len(ids))
+	args[0], args[1] = cctx.ChannelID, cctx.Principal.UserID
+	for i, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			WriteProblem(w, http.StatusBadRequest, "validation_error", "conversation ID cannot be empty", GetRequestID(ctx), nil)
+			return
+		}
+		args[i+2] = id
+	}
+	db := s.socialDB()
+	if db == nil {
+		WriteProblem(w, http.StatusNotImplemented, "not_implemented", "conversation deletion requires SQL store", GetRequestID(ctx), nil)
+		return
+	}
+	rows, err := db.QueryContext(ctx, `SELECT d.conversation_id FROM conversation_deletions d
+		WHERE d.channel_id = ? AND d.user_id = ? AND d.conversation_id IN (?`+strings.Repeat(",?", len(ids)-1)+`)
+		AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.channel_id = d.channel_id AND c.id = d.conversation_id)
+		ORDER BY d.conversation_id`, args...)
+	if err != nil {
+		WriteProblemDetails(w, r, err)
+		return
+	}
+	defer rows.Close()
+	deleted := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		deleted = append(deleted, id)
+	}
+	if err := rows.Err(); err != nil {
+		WriteProblemDetails(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	WriteJSON(w, http.StatusOK, protocol.ConversationDeletionsResponse{
+		ChannelID: cctx.ChannelID, UserID: cctx.Principal.UserID, ConversationIds: deleted,
+	})
 }
 
 func (s *Server) canManageConversation(ctx context.Context, cctx ChannelContext, convID string) bool {

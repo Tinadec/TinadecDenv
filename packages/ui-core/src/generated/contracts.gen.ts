@@ -228,6 +228,7 @@ export const ApiRoute = {
   ChannelInvitesCreate: "/api/v1/channel/invites",
   ChannelJoin: "/api/v1/channel/join",
   ConversationsList: "/api/v1/conversations",
+  ConversationDeletions: "/api/v1/conversation-deletions",
   ConversationsCreate: "/api/v1/conversations",
   ConversationGet: "/api/v1/conversations/{id}",
   ConversationPatch: "/api/v1/conversations/{id}",
@@ -1627,6 +1628,12 @@ export interface ConversationDto {
 
 export interface ConversationsListResponse {
   items: ConversationDto[];
+}
+
+export interface ConversationDeletionsResponse {
+  channel_id: string;
+  user_id: string;
+  conversation_ids: string[];
 }
 
 export interface CreateConversationRequest {
@@ -4073,6 +4080,7 @@ export const API_ROUTE_SPECS: readonly ApiRouteSpec[] = [
   { name: "ChannelInvitesCreate", method: "POST", path: "/api/v1/channel/invites", scope: "channel", request: "CreateInviteRequest", response: "InviteResponse" },
   { name: "ChannelJoin", method: "POST", path: "/api/v1/channel/join", scope: "channel", request: "JoinChannelRequest", response: "JoinChannelResponse" },
   { name: "ConversationsList", method: "GET", path: "/api/v1/conversations", scope: "channel", response: "ConversationsListResponse" },
+  { name: "ConversationDeletions", method: "GET", path: "/api/v1/conversation-deletions", scope: "channel", response: "ConversationDeletionsResponse" },
   { name: "ConversationsCreate", method: "POST", path: "/api/v1/conversations", scope: "channel", request: "CreateConversationRequest", response: "ConversationDto" },
   { name: "ConversationGet", method: "GET", path: "/api/v1/conversations/{id}", scope: "channel" },
   { name: "ConversationPatch", method: "PATCH", path: "/api/v1/conversations/{id}", scope: "channel" },

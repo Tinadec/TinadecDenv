@@ -7,12 +7,222 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
 )
+
+func refreshedGroupModel(t *testing.T, handler http.HandlerFunc) *AppModel {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/official/my-channels":
+			fmt.Fprint(w, `{"member_channels":[{"id":"chn_one","host_mode":"official"}]}`)
+		case "/api/v1/conversations", "/api/v1/conversation-deletions", "/api/v1/conversations/cnv_eng/pin",
+			"/api/v1/conversations/cnv_eng/notification-pref", "/api/v1/conversations/cnv_eng/read-ack", "/api/v1/directory/members":
+			handler(w, r)
+		default:
+			fmt.Fprint(w, `{"items":[]}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	m, _ := groupModel(t, server.URL)
+	m.postToUI = func(fn func()) { fn() }
+	m.showConversation("cnv_other")
+	return m
+}
+
+func TestWorkspaceRejoinRetiresPendingRequestsOnlyOnSuccessfulOmission(t *testing.T) {
+	for _, pref := range []conversationChange{conversationPin, conversationNotifications} {
+		t.Run(fmt.Sprint(pref), func(t *testing.T) {
+			var phase atomic.Int32
+			m := refreshedGroupModel(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/conversations/cnv_eng/pin":
+					fmt.Fprint(w, `{"conversation_id":"cnv_eng","pinned":true}`)
+				case "/api/v1/conversations/cnv_eng/notification-pref":
+					fmt.Fprint(w, `{"conversation_id":"cnv_eng","preference":"muted","muted":true}`)
+				case "/api/v1/conversations/cnv_eng/read-ack":
+					fmt.Fprint(w, `{"conversation_id":"cnv_eng","read_seq":7}`)
+				case "/api/v1/conversations":
+					switch phase.Add(1) {
+					case 1:
+						http.Error(w, "offline", http.StatusServiceUnavailable)
+					case 2:
+						fmt.Fprint(w, `{"items":[{"id":"cnv_other"}]}`)
+					default:
+						fmt.Fprint(w, `{"items":[{"id":"cnv_other"},{"id":"cnv_eng","kind":"group","last_seq":9,"read_seq":3,"notification_pref":"mentions"}]}`)
+					}
+				case "/api/v1/conversation-deletions":
+					http.NotFound(w, r)
+				default:
+					fmt.Fprint(w, `{"items":[]}`)
+				}
+			})
+			const id = "cnv_eng"
+			if _, err := m.localStore.QueueDraft(id, core.OutboxItem{ConvID: id, SenderID: m.SelfUser.ID, Body: "unsent"}); err != nil {
+				t.Fatal(err)
+			}
+			m.localStore.SaveDraft(id, "draft")
+			pending := make(chan func(), 2)
+			post := m.postToUI
+			m.postToUI = func(fn func()) { pending <- fn }
+			m.updatePreference(id, pref, "muted")
+			m.markConversationRead(id)
+			var late [2]func()
+			for i := range late {
+				select {
+				case late[i] = <-pending:
+				case <-time.After(3 * time.Second):
+					t.Fatal("missing preference or read callback")
+				}
+			}
+			m.postToUI = post
+			m.RefreshWorkspaceSync(t.Context())
+			if m.conversation(id) == nil || len(m.queuedReads) == 0 || len(m.preferenceBusy) == 0 {
+				t.Fatal("a failed list invalidated the current membership")
+			}
+			m.RefreshWorkspaceSync(t.Context())
+			if m.conversation(id) != nil || m.localStore.Draft(id) != "draft" {
+				t.Fatal("missing group stayed visible or lost a draft")
+			}
+			m.RefreshWorkspaceSync(t.Context())
+			for _, ack := range late {
+				ack()
+			}
+			check := func(c *protocol.ConversationDto) {
+				t.Helper()
+				if c == nil || c.Pinned || c.Muted || notificationLevel(*c) != "mentions" || c.ReadSeq != 3 {
+					t.Fatalf("stale response replaced rejoined state: %+v", c)
+				}
+			}
+			check(m.conversation(id))
+			cold := core.NewLocalStore(m.cacheDir).SwitchScope(m.scopeKeyLocked())
+			if cold.Drafts[id] != "draft" || len(cold.Outbox) != 1 || cold.Outbox[0].Body != "unsent" {
+				t.Fatal("temporary omission discarded unsent data")
+			}
+			idx := slices.IndexFunc(cold.Conversations, func(c protocol.ConversationDto) bool { return c.ID == id })
+			if idx < 0 {
+				t.Fatal("rejoined conversation missing after restart")
+			}
+			check(&cold.Conversations[idx])
+		})
+	}
+}
+
+func TestWorkspaceInvitationDuringReconnectRefreshesOnce(t *testing.T) {
+	var lists atomic.Int32
+	m := refreshedGroupModel(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/conversations" {
+			if lists.Add(1) == 1 {
+				fmt.Fprint(w, `{"items":[{"id":"cnv_other"}]}`)
+			} else {
+				fmt.Fprint(w, `{"items":[{"id":"cnv_other"},{"id":"cnv_eng","title":"Rejoined"}]}`)
+			}
+			return
+		}
+		fmt.Fprint(w, `{"items":[]}`)
+	})
+	if _, err := m.localStore.QueueDraft("cnv_eng", core.OutboxItem{ConvID: "cnv_eng", SenderID: m.SelfUser.ID, Body: "send later"}); err != nil {
+		t.Fatal(err)
+	}
+	// Match the desktop's synchronous UI dispatcher, pausing just before list application.
+	calls := make(chan func())
+	m.postToUI = func(fn func()) {
+		done := make(chan struct{})
+		select {
+		case calls <- func() { fn(); close(done) }:
+		case <-m.bgCtx.Done():
+			return
+		}
+		select {
+		case <-done:
+		case <-m.bgCtx.Done():
+		}
+	}
+	m.handleWireStatus(false)
+	m.handleWireStatus(true)
+	injected := false
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case fn := <-calls:
+			if !injected && m.listLoading && lists.Load() == 1 {
+				if m.conversation("cnv_eng") == nil {
+					t.Fatal("old list was already applied")
+				}
+				for range 3 {
+					m.handleWireEvent(sdk.WireEvent{Op: "conversation.members_changed", Data: json.RawMessage(`{"channel_id":"chn_one","conversation_id":"cnv_eng"}`)})
+				}
+				injected = true
+			}
+			fn()
+			if c := m.conversation("cnv_eng"); c != nil && c.Title == "Rejoined" {
+				if !injected || lists.Load() != 2 || len(m.localStore.OutboxMapForConv(c.ID)) != 1 {
+					t.Fatalf("invitation not coalesced, or pending send lost: %d lists", lists.Load())
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatalf("did not recover on first connection, lists=%d injected=%v", lists.Load(), injected)
+		}
+	}
+}
+
+func TestWorkspaceOfflineDissolutionNeedsScopedProof(t *testing.T) {
+	var lookup atomic.Int32
+	m := refreshedGroupModel(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/conversations":
+			fmt.Fprint(w, `{"items":[{"id":"cnv_other"},{"id":"archived","archived":true}]}`)
+		case "/api/v1/conversation-deletions":
+			ids := r.URL.Query()["conversation_id"]
+			slices.Sort(ids)
+			if !slices.Equal(ids, []string{"archived", "cnv_eng", "dissolved", "topic_only"}) {
+				t.Errorf("unexpected deletion candidates: %v", ids)
+			}
+			if lookup.Add(1) == 1 {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprint(w, `{"channel_id":"chn_one","user_id":"usr_ada","conversation_ids":["dissolved","topic_only"]}`)
+		default:
+			fmt.Fprint(w, `{"items":[]}`)
+		}
+	})
+	for _, id := range []string{"cnv_eng", "archived", "dissolved", "dmc_friend"} {
+		m.localStore.MergeMessages(id, []protocol.MessageDto{{ID: "cached", ConversationID: id, Seq: 1}}, false)
+		if _, err := m.localStore.QueueDraft(id, core.OutboxItem{ConvID: id, SenderID: m.SelfUser.ID, Body: "unsent"}); err != nil {
+			t.Fatal(err)
+		}
+		m.localStore.SaveDraft(id, "text")
+		m.localStore.SaveDraft(core.ThreadDraftKey(id, "root"), "topic")
+	}
+	topic := core.ThreadDraftKey("topic_only", "unloaded")
+	m.localStore.SaveDraft(topic, "topic")
+	m.RefreshWorkspaceSync(t.Context())
+	if lookup.Load() != 1 || m.localStore.Draft("dissolved") != "text" || len(m.localStore.OutboxMapForConv("dissolved")) != 1 {
+		t.Fatal("missing endpoint discarded unconfirmed content")
+	}
+	m.hydrateWorkspace()
+	m.RefreshWorkspaceSync(t.Context())
+	cold := core.NewLocalStore(m.cacheDir).SwitchScope(m.scopeKeyLocked())
+	if lookup.Load() != 2 || cold.Drafts["dissolved"] != "" || cold.Drafts[topic] != "" ||
+		cold.Drafts[core.ThreadDraftKey("dissolved", "root")] != "" || len(cold.MessagesByConv["dissolved"]) != 0 || len(cold.Outbox) != 3 {
+		t.Fatal("offline dissolution did not clear only its own local state")
+	}
+	for _, id := range []string{"cnv_eng", "archived", "dmc_friend"} {
+		if cold.Drafts[id] != "text" || cold.Drafts[core.ThreadDraftKey(id, "root")] != "topic" ||
+			len(cold.MessagesByConv[id]) != 1 || !slices.ContainsFunc(cold.Outbox, func(o core.OutboxItem) bool { return o.ConvID == id }) {
+			t.Fatalf("unrelated or temporarily hidden data lost for %s", id)
+		}
+	}
+}
 
 func TestDesktopLoginRequiresAuthenticatedIdentity(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusOK} {

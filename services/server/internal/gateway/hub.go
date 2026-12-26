@@ -1258,12 +1258,15 @@ func (h *Hub) BroadcastConversationSignal(channelID, conversationID, op string, 
 	}
 }
 
-// PrepareConversationDeletion snapshots the authorized audience while the group
-// still exists. The caller notifies those connections only after a successful delete.
-func (h *Hub) PrepareConversationDeletion(channelID, conversationID string) func() {
-	peers := h.conversationReaders(channelID, conversationID)
-	return func() {
-		if len(peers) == 0 {
+// PrepareConversationDeletion snapshots connections, not permissions. After commit,
+// deliver only to users with a receipt in that transaction.
+func (h *Hub) PrepareConversationDeletion(channelID, conversationID string) func(map[string]struct{}) {
+	peers := h.snapshotChannelConns(channelID)
+	if len(peers) == 0 {
+		return nil
+	}
+	return func(readers map[string]struct{}) {
+		if len(readers) == 0 {
 			return
 		}
 		raw, err := protocol.EncodeJSONFrame(protocol.WireChannelSignal, protocol.WireFrameKindJSONEvent, 0, protocol.WireFlagNone,
@@ -1272,7 +1275,10 @@ func (h *Hub) PrepareConversationDeletion(channelID, conversationID string) func
 			return
 		}
 		for _, peer := range peers {
-			peer.enqueue(raw)
+			authenticated, channel, uid, _, _, _ := peer.snapshotAuth()
+			if _, ok := readers[uid]; ok && authenticated && channel == channelID {
+				peer.enqueue(raw)
+			}
 		}
 	}
 }

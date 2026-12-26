@@ -182,17 +182,23 @@ func TestReplyPageConfirmsOnlyMatchingPendingSend(t *testing.T) {
 	}
 	m.Messages = m.localStore.GetMessages(item.ConvID)
 	msg := protocol.MessageDto{ID: "peer", ConversationID: item.ConvID, SenderID: "other", ClientMsgID: item.ClientMsgID, Seq: 2, ThreadRootID: &root.ID}
-	page = protocol.ThreadResponse{RootMessage: root, Replies: []protocol.MessageDto{msg}}
+	agent := msg
+	agent.ID, agent.SenderID, agent.SenderKind, agent.Seq = "agent", item.SenderID, protocol.MessageSenderKindAgent, 3
+	page = protocol.ThreadResponse{RootMessage: root, Replies: []protocol.MessageDto{msg, agent}}
 	m.OpenThreadAsync(root)
 	deliver()
 	if len(m.pendingMessages()) != 1 {
-		t.Fatal("a peer's message consumed our send")
+		t.Fatal("a peer or agent consumed our send")
 	}
-	msg.ID, msg.SenderID, msg.Seq = "mine", item.SenderID, 3
+	msg.ID, msg.SenderID, msg.Seq = "mine", item.SenderID, 4
 	page.Replies = append(page.Replies, msg)
 	m.OpenThreadAsync(root)
 	deliver()
-	if len(m.pendingMessages()) != 0 || len(m.ThreadReplies) != 2 || len(m.Messages) != 1 || m.Messages[0].ID != msg.ID {
+	if len(m.pendingMessages()) != 0 || len(m.Messages) != 1 || m.Messages[0].ID != msg.ID {
+		t.Fatal("reply page did not confirm our send")
+	}
+	m.upsertMessageLocked(msg)
+	if len(m.pendingMessages()) != 0 || len(m.ThreadReplies) != 3 || m.ThreadReplies[1].ID != agent.ID || len(m.Messages) != 1 || m.Messages[0].ID != msg.ID {
 		t.Fatalf("thread and chat disagree about the receipt: %+v %+v", m.Messages, m.ThreadReplies)
 	}
 }

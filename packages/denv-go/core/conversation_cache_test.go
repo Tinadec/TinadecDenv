@@ -1,10 +1,46 @@
 package core
 
 import (
+	"slices"
 	"testing"
 
 	"tinadec.dev/denv/go-sdk/protocol"
 )
+
+func TestUnlistedConversationIDsIncludesLocalOnlyGroupsInCurrentScope(t *testing.T) {
+	dir := t.TempDir()
+	s := NewLocalStore(dir)
+	s.SwitchScope("server|one|me")
+	s.SaveConversations([]protocol.ConversationDto{{ID: "listed"}, {ID: "overlap"}, {ID: "dmc_direct"}, {}})
+	s.MergeMessages("history", []protocol.MessageDto{{ID: "cached", Seq: 1}}, false)
+	s.MergeMessages("dm_legacy", []protocol.MessageDto{{ID: "private", Seq: 1}}, false)
+	for _, id := range []string{"sending", "overlap", "dmc_private"} {
+		if _, err := s.QueueDraft(id, OutboxItem{ConvID: id, SenderID: "me"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"draft", "overlap", ThreadDraftKey("topic", "root"), ThreadDraftKey("topic", "second"),
+		"dm_legacy", ThreadDraftKey("dmc_direct", "root"), "thread:orphan", "thread//root", "thread/incomplete", "thread/empty/"} {
+		s.SaveDraft(key, "keep")
+	}
+	check := func() {
+		t.Helper()
+		got := s.UnlistedConversationIDs()
+		slices.Sort(got)
+		if !slices.Equal(got, []string{"draft", "history", "sending", "topic"}) || s.Draft("thread:orphan") != "keep" {
+			t.Fatalf("wrong groups or consumed legacy draft: %v", got)
+		}
+	}
+	check()
+	s.SwitchScope("server|two|me")
+	s.SaveDraft("other", "text")
+	if got := s.UnlistedConversationIDs(); !slices.Equal(got, []string{"other"}) {
+		t.Fatalf("groups leaked across scopes: %v", got)
+	}
+	s = NewLocalStore(dir)
+	s.SwitchScope("server|one|me")
+	check()
+}
 
 func TestHiddenSendRequiresMatchingReceipt(t *testing.T) {
 	dir := t.TempDir()

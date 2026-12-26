@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/store"
 	"tinadec.dev/denv/server/internal/store/pgstore"
@@ -74,7 +76,7 @@ func TestMigrateRecordsVersionOnce(t *testing.T) {
 	ctx := context.Background()
 	st := openTestPGStore(t)
 
-	wantVersions := []int{1, 2, 3, 4}
+	wantVersions := []int{1, 2, 3, 4, 5}
 	if versions := appliedPGVersions(t, ctx, st); !slices.Equal(versions, wantVersions) {
 		t.Fatalf("expected versions %v to be recorded, got %v", wantVersions, versions)
 	}
@@ -120,7 +122,7 @@ func TestMigrateUpgradesUnversionedDatabaseInPlace(t *testing.T) {
 	if tablesAfter := pgTableCount(t, ctx, st); tablesAfter != tablesBefore {
 		t.Fatalf("table count changed: %d before, %d after re-migrating", tablesBefore, tablesAfter)
 	}
-	if versions := appliedPGVersions(t, ctx, st); !slices.Equal(versions, []int{1, 2, 3, 4}) {
+	if versions := appliedPGVersions(t, ctx, st); !slices.Equal(versions, []int{1, 2, 3, 4, 5}) {
 		t.Fatalf("unexpected versions for the upgraded database: %v", versions)
 	}
 	var empty, over, gap int64
@@ -667,6 +669,87 @@ func (f pgConversationFixture) joinChannel(tt *testing.T, channelID string, u st
 		BaseRole:    role,
 	}, 50, f.now); err != nil {
 		tt.Fatalf("JoinChannelWithQuotaCheck %s failed: %v", u.Handle, err)
+	}
+}
+
+func TestPGConversationDeletions(t *testing.T) {
+	ctx := t.Context()
+	// Reconstruct v4 only in a disposable schema, even on a shared test database.
+	parent := openTestPGStore(t).Pool()
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	schema := "deletions_" + hex.EncodeToString(suffix[:])
+	if _, err := parent.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := parent.Exec(context.Background(), `DROP SCHEMA `+schema+` CASCADE`); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg := parent.Config()
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := pgstore.NewFromPool(pool)
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db := st.SocialSQLDB()
+	for _, stmt := range []string{
+		`DROP TABLE conversation_deletions`,
+		`DELETE FROM schema_migrations WHERE version = 5`,
+		`INSERT INTO channel_members (channel_id,user_id,handle,display_name,base_role,joined_at,updated_at) VALUES
+			('ch','admin','a','A','admin',1,1), ('ch','reader','r','R','member',1,1),
+			('ch','allowed','g','G','guest',1,1), ('ch','revoked','x','X','guest',1,1),
+			('ch','outsider','o','O','member',1,1), ('other','other_admin','z','Z','owner',1,1)`,
+		`INSERT INTO conversations (id,channel_id,kind,title,visibility,created_by,created_at,updated_at) VALUES
+			('room','ch','group','Room','private','admin',1,1), ('dm','ch','member_dm','DM','members','admin',1,1)`,
+		`INSERT INTO conversation_members (conversation_id,member_kind,member_id,joined_at) VALUES
+			('room','user','reader',1), ('room','user','revoked',1), ('room','agent','outsider',1)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if versions := appliedPGVersions(t, ctx, st); !slices.Equal(versions, []int{1, 2, 3, 4, 5}) {
+		t.Fatalf("upgrading v4 recorded %v", versions)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	exec := func(stmt string, args ...any) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(store.InsertGuestGrant, "grant1", "ch", "allowed", "conversation", "room", "admin", 1)
+	exec(store.InsertGuestGrant, "grant2", "other", "revoked", "conversation", "room", "other_admin", 1)
+	exec(store.InsertConversationDeletions, "ch", "dm")
+	exec(store.InsertConversationDeletions, "ch", "room")
+	exec(`DELETE FROM permission_grants WHERE channel_id='ch' AND resource_id='room'`)
+	exec(`DELETE FROM conversations WHERE channel_id='ch' AND id='room'`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := db.QueryRowContext(ctx, `SELECT string_agg(channel_id || ':' || user_id || ':' || conversation_id, ',' ORDER BY user_id)
+		FROM conversation_deletions`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "ch:admin:room,ch:allowed:room,ch:reader:room" {
+		t.Fatalf("unexpected deletion audience: %s", got)
 	}
 }
 
