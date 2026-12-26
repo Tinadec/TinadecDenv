@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import type { MessageDto } from '@denv/ui-core/generated/contracts.gen'
+import type { ChatMessageAttachment } from '@denv/chat-kit/layout'
 import {
   buildConvScopePrefix,
   buildScopePrefix,
@@ -9,13 +10,14 @@ import {
   isMessageAck,
   isValidScope,
   listScopedOutboxRecords,
+  outboxKey,
   putScopedOutboxRecord,
   type CacheScope,
   type OutboxDeliveryStatus,
   type ScopedOutboxRecord,
 } from './localCacheDb'
 import { recordError } from './probe'
-import { isGlobalDmConversationId } from './realApi'
+import { ApiRequestError, isGlobalDmConversationId, uploadConversationAttachment } from './realApi'
 
 /**
  * Strictly Multi-Scope Isolated Outbox State Machine (`apps/client-web` Pillar 1.2).
@@ -59,6 +61,7 @@ export interface OutboxEntry {
 
 export type OutboxSendExecutor = (
   record: ScopedOutboxRecord,
+  signal: AbortSignal,
 ) => Promise<{ ok: true; message: MessageDto } | { ok: false; status?: number; message: string; permanent?: boolean }>
 
 export type JumpMessageState =
@@ -82,12 +85,13 @@ export const activeScopeOutboxCount = computed(() =>
 )
 
 let activeExecutor: OutboxSendExecutor | null = null
-let canReplay: ((record: ScopedOutboxRecord) => boolean) | undefined
+let canReplay: ((record: ScopedOutboxRecord, automatic: boolean) => boolean) | undefined
 let activeScopeKey = ''
 let replayGeneration = 0
 let latestRefresh = 0
 let replayTimer: ReturnType<typeof setTimeout> | null = null
 let replayInFlight = false
+const activeSends = new Map<string, { queueId?: string; conversation: string; controller: AbortController }>()
 let onAckedCallback: ((record: ScopedOutboxRecord, persisted: MessageDto) => void) | null = null
 let onFailedCallback: ((record: ScopedOutboxRecord, error: string, permanent: boolean) => void) | null = null
 
@@ -131,10 +135,12 @@ export function computeOutboxBackoffMs(attempt: number): number {
 
 export function configureOutboxCallbacks(opts: {
   executor?: OutboxSendExecutor
-  canReplay?: (record: ScopedOutboxRecord) => boolean
+  canReplay?: (record: ScopedOutboxRecord, automatic: boolean) => boolean
   onAcked?: (record: ScopedOutboxRecord, persisted: MessageDto) => void
   onFailed?: (record: ScopedOutboxRecord, error: string, permanent: boolean) => void
 }): void {
+  // A replacement workspace must not inherit another account's active scope or requests.
+  if (activeExecutor && activeExecutor !== opts.executor) stopOutboxReplay()
   activeExecutor = opts.executor ?? null
   canReplay = opts.canReplay
   onAckedCallback = opts.onAcked ?? null
@@ -150,6 +156,8 @@ function clearReplayTimer(): void {
 
 export function stopOutboxReplay(): void {
   replayGeneration += 1
+  for (const { controller } of activeSends.values()) controller.abort()
+  activeSends.clear()
   clearReplayTimer()
   replayInFlight = false
   activeScopeKey = ''
@@ -195,6 +203,7 @@ export async function enqueueScopedOutboxMessage(params: {
   body: string
   previewText: string
   payloadJson: Record<string, unknown>
+  attachmentSources?: ScopedOutboxRecord['attachmentSources']
   threadRootId?: string
   replyToId?: string
   topicTitle?: string
@@ -209,7 +218,7 @@ export async function enqueueScopedOutboxMessage(params: {
   const convScopePrefix = buildConvScopePrefix({ ...scope, conversationId: params.conversationId })
   const now = Date.now()
   const record: ScopedOutboxRecord = {
-    key: `${convScopePrefix}|outbox|${encodeURIComponent(params.clientMsgId.trim())}`,
+    key: outboxKey({ ...scope, conversationId: params.conversationId }, params.clientMsgId),
     queueId: params.queueId ?? crypto.randomUUID(),
     scopePrefix,
     convScopePrefix,
@@ -225,6 +234,7 @@ export async function enqueueScopedOutboxMessage(params: {
     body: params.body,
     previewText: params.previewText,
     payloadJson: { ...params.payloadJson },
+    attachmentSources: params.attachmentSources,
     topicTitle: params.topicTitle,
     status: 'pending',
     attempts: 0,
@@ -233,6 +243,8 @@ export async function enqueueScopedOutboxMessage(params: {
     createdAt: now,
     updatedAt: now,
   }
+  const pending = activeSends.get(record.key)
+  if (pending && pending.queueId !== record.queueId) pending.controller.abort()
   await putScopedOutboxRecord(record)
   if (ownsView(generation, scopePrefix)) await refreshOutbox(scope)
   return record
@@ -243,10 +255,174 @@ export async function markOutboxAcked(
 ): Promise<boolean> {
   if (!isValidScope(scope) || !conversationId.trim() || !clientMsgId.trim()) return false
   const generation = replayGeneration
-  const prefix = buildConvScopePrefix({ ...scope, conversationId })
-  const removed = await deleteScopedOutboxRecord(`${prefix}|outbox|${encodeURIComponent(clientMsgId.trim())}`, queueId)
+  const key = outboxKey({ ...scope, conversationId }, clientMsgId)
+  const pending = activeSends.get(key)
+  if (pending && pending.queueId === queueId) pending.controller.abort()
+  const removed = await deleteScopedOutboxRecord(key, queueId)
   if (removed && generation === replayGeneration && activeScopeKey === buildScopePrefix(scope)) await refreshOutbox(scope)
   return removed
+}
+
+export function pauseConversationSends(scope: CacheScope, conversationId: string): void {
+  const prefix = buildConvScopePrefix({ ...scope, conversationId })
+  for (const send of activeSends.values()) {
+    if (send.conversation === prefix) send.controller.abort()
+  }
+}
+
+// The same File can be submitted to a topic and the main chat together.
+// A shared upload survives cancellation only while another send still needs it.
+const uploads = new WeakMap<Blob, {
+  target: string; request: ReturnType<typeof uploadConversationAttachment>
+  controller: AbortController; users: number
+}>()
+
+async function uploadFile(file: Blob, item: ChatMessageAttachment, record: ScopedOutboxRecord, signal: AbortSignal) {
+  let task = uploads.get(file)
+  if (!task || task.target !== record.convScopePrefix || task.controller.signal.aborted) {
+    const controller = new AbortController()
+    const request = uploadConversationAttachment(file, {
+      conversationId: record.conversationId, fileName: item.name, mimeType: item.mimeType,
+    }, { signal: controller.signal })
+    task = { target: record.convScopePrefix, request, controller, users: 0 }
+    uploads.set(file, task)
+  }
+  const shared = task
+  shared.users++
+  const release = () => {
+    shared.users--
+    if (!shared.users) shared.controller.abort()
+  }
+  signal.addEventListener('abort', release, { once: true })
+  try {
+    return await shared.request
+  } catch (err) {
+    if (uploads.get(file) === shared) uploads.delete(file)
+    throw err
+  } finally {
+    signal.removeEventListener('abort', release)
+    if (!signal.aborted) shared.users--
+  }
+}
+
+type SendResult = ScopedOutboxRecord | 'acked' | undefined
+
+async function sendRecord(
+  record: ScopedOutboxRecord, exec: OutboxSendExecutor, automatic: boolean,
+): Promise<SendResult> {
+  const generation = replayGeneration
+  const allowed = exec === activeExecutor ? canReplay : undefined
+  const previous = activeSends.get(record.key)
+  if (previous && !previous.controller.signal.aborted) return
+  const controller = new AbortController()
+  const { signal } = controller
+  const current = () => !signal.aborted && ownsView(generation, record.scopePrefix) && (!allowed || allowed(record, automatic))
+  if (!current()) return
+  activeSends.set(record.key, { controller, queueId: record.queueId, conversation: record.convScopePrefix })
+
+  async function send(): Promise<SendResult> {
+    let sending: ScopedOutboxRecord = {
+      ...record, status: 'sending', attempts: record.attempts + (automatic ? 1 : 0),
+      updatedAt: Math.max(Date.now(), record.updatedAt + 1),
+    }
+    if (!current() || !await putScopedOutboxRecord(sending, record)) return
+    // Return the retry budget on a scope or access change, retaining completed uploads.
+    async function pause(expected: ScopedOutboxRecord): Promise<undefined> {
+      await putScopedOutboxRecord({
+        ...record, payloadJson: sending.payloadJson, attachmentSources: sending.attachmentSources,
+      }, expected)
+      return undefined
+    }
+
+    let result: Awaited<ReturnType<OutboxSendExecutor>>
+    try {
+      if (!current()) return pause(sending)
+      const attachments = sending.payloadJson.attachments
+      if (attachments != null) {
+        const sources = sending.attachmentSources
+        if (!Array.isArray(attachments) || !sources || sources.length !== attachments.length ||
+            attachments.some((item, i) => !item?.name || !(sources[i] instanceof Blob ||
+              (typeof sources[i] === 'string' && sources[i] === item.id && item.id &&
+                item.url === `/api/v1/media/attachments/${encodeURIComponent(item.id)}`)))) {
+          throw new ApiRequestError('附件未保存，请移除此消息后重新选择文件', 422, 'attachment_missing')
+        }
+        for (const [i, source] of sources.entries()) {
+          if (!(source instanceof Blob)) continue
+          if (!current()) return pause(sending)
+          const item = attachments[i] as ChatMessageAttachment
+          const upload = await uploadFile(source, item, record, signal)
+          if (!current()) return pause(sending)
+          if (typeof upload?.id !== 'string' || !upload.id.trim() || upload.size_bytes !== source.size ||
+              (upload.channel_id && upload.channel_id !== record.channelId) ||
+              (upload.uploader_id && upload.uploader_id !== record.userId) ||
+              (upload.scope_kind && upload.scope_kind !== 'conversation') ||
+              (upload.scope_id && upload.scope_id !== record.conversationId)) {
+            uploads.delete(source)
+            throw new ApiRequestError('附件上传回执不匹配', 422, 'attachment_mismatch')
+          }
+          // The media resolver obtains fresh access on demand. Never persist signed URLs.
+          const url = `/api/v1/media/attachments/${encodeURIComponent(upload.id)}`
+          const saved = { ...item, id: upload.id, name: upload.file_name || item.name,
+            size: upload.size_bytes, mimeType: upload.mime_type || item.mimeType, url, previewUrl: url }
+          const nextAttachments = (sending.payloadJson.attachments as ChatMessageAttachment[]).slice()
+          nextAttachments[i] = saved
+          const nextSources = sending.attachmentSources!.slice()
+          nextSources[i] = upload.id
+          const checkpoint = { ...sending, payloadJson: { ...sending.payloadJson, attachments: nextAttachments },
+            attachmentSources: nextSources, updatedAt: Math.max(Date.now(), sending.updatedAt + 1) }
+          if (!await putScopedOutboxRecord(checkpoint, sending)) return
+          sending = checkpoint
+        }
+      }
+      if (!current()) return pause(sending)
+      result = await exec(sending, signal)
+      if (result.ok && !isMessageAck(result.message, sending.conversationId, sending.userId, sending.clientMsgId,
+        isGlobalDmConversationId(sending.conversationId) ? '' : sending.channelId, sending.threadRootId)) {
+        result = { ok: false, message: 'Message acknowledgement mismatch' }
+      }
+    } catch (err) {
+      result = { ok: false, status: err instanceof ApiRequestError ? err.status : undefined,
+        message: err instanceof Error ? err.message : String(err) }
+    }
+
+    if (result.ok) {
+      if (!await deleteScopedOutboxRecord(sending.key, sending.queueId)) return
+      if (current()) onAckedCallback?.(sending, result.message)
+      return 'acked'
+    }
+    if (!current()) return pause(sending)
+    const permanent = Boolean(result.permanent) || isPermanentFailureStatus(result.status) ||
+      sending.attempts >= sending.maxAttempts
+    const failedAt = Date.now()
+    const failed: ScopedOutboxRecord = {
+      ...sending, status: permanent ? 'permanent_failed' : automatic ? 'retry_wait' : 'pending',
+      nextRetryAt: automatic && !permanent ? failedAt + computeOutboxBackoffMs(sending.attempts) : failedAt,
+      lastError: result.message, updatedAt: Math.max(failedAt, sending.updatedAt + 1),
+    }
+    if (!await putScopedOutboxRecord(failed, sending)) return
+    if (!current()) return pause(failed)
+    onFailedCallback?.(failed, result.message, permanent)
+    return failed
+  }
+
+  try {
+    // A different window can see a sending row. A closed window releases its lock automatically.
+    if (typeof navigator !== 'undefined' && navigator.locks) {
+      return await navigator.locks.request('denv:outbox:' + record.key, { ifAvailable: true },
+        (lock) => lock ? send() : undefined)
+    }
+    return await send()
+  } finally {
+    if (activeSends.get(record.key)?.controller === controller) activeSends.delete(record.key)
+  }
+}
+
+export async function sendQueuedOutboxNow(record: ScopedOutboxRecord): Promise<boolean> {
+  if (!activeExecutor) return false
+  const generation = replayGeneration
+  const outcome = await sendRecord(record, activeExecutor, false)
+  if (ownsView(generation, record.scopePrefix)) await refreshOutbox(record)
+  return outcome === 'acked'
 }
 
 export async function replayScopedOutbox(
@@ -280,72 +456,19 @@ export async function replayScopedOutbox(
     for (const rec of records) {
       if (!current()) break
       if (rec.scopePrefix !== scopePrefix || rec.status === 'acked' || rec.status === 'permanent_failed') continue
-      if (allowed && !allowed(rec)) continue
+      if (allowed && !allowed(rec, true)) continue
       if (rec.status === 'retry_wait' && rec.nextRetryAt > now) {
         earliestNextRetry = Math.min(earliestNextRetry, rec.nextRetryAt)
         continue
       }
 
-      const sending: ScopedOutboxRecord = {
-        ...rec,
-        status: 'sending',
-        attempts: rec.attempts + 1,
-        updatedAt: Date.now(),
-      }
-      if (!await putScopedOutboxRecord(sending, rec)) continue
-      if (!current() || (allowed && !allowed(sending))) {
-        await putScopedOutboxRecord(rec, sending)
-        continue
-      }
-      let result: Awaited<ReturnType<OutboxSendExecutor>>
-      try {
-        result = await exec(sending)
-        if (result.ok && !isMessageAck(result.message, sending.conversationId, sending.userId, sending.clientMsgId,
-          isGlobalDmConversationId(sending.conversationId) ? '' : sending.channelId, sending.threadRootId)) {
-          result = { ok: false, message: 'Message acknowledgement mismatch' }
-        }
-      } catch (err: unknown) {
-        result = {
-          ok: false,
-          message: err instanceof Error ? err.message : String(err),
-        }
-      }
-
-      if (result.ok) {
-        if (!await deleteScopedOutboxRecord(sending.key, sending.queueId)) continue
-        acked += 1
-        if (!current()) break
-        if (!allowed || allowed(sending)) onAckedCallback?.(sending, result.message)
-        continue
-      }
-
-      // A group may have been archived while the POST was outstanding. Keep
-      // the prior retry budget, but never recreate an entry purged by a leave/ACK.
-      if (!current() || (allowed && !allowed(sending))) {
-        await putScopedOutboxRecord(rec, sending)
-        continue
-      }
-      const permanent = Boolean(result.permanent) || isPermanentFailureStatus(result.status) ||
-        sending.attempts >= sending.maxAttempts
-      const failedAt = Date.now()
-      const failed: ScopedOutboxRecord = {
-        ...sending,
-        status: permanent ? 'permanent_failed' : 'retry_wait',
-        nextRetryAt: permanent ? sending.nextRetryAt : failedAt + computeOutboxBackoffMs(sending.attempts),
-        lastError: result.message,
-        updatedAt: failedAt,
-      }
-      if (!await putScopedOutboxRecord(failed, sending)) continue
-      if (!current() || (allowed && !allowed(failed))) {
-        await putScopedOutboxRecord(rec, failed)
-        continue
-      }
-      if (permanent) permanentFailed += 1
-      else {
+      const outcome = await sendRecord(rec, exec, true)
+      if (outcome === 'acked') acked += 1
+      else if (outcome?.status === 'permanent_failed') permanentFailed += 1
+      else if (outcome?.status === 'retry_wait') {
         retried += 1
-        earliestNextRetry = Math.min(earliestNextRetry, failed.nextRetryAt)
+        earliestNextRetry = Math.min(earliestNextRetry, outcome.nextRetryAt)
       }
-      onFailedCallback?.(failed, result.message, permanent)
     }
   } finally {
     if (current()) await refreshOutbox(scope)

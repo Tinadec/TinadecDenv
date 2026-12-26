@@ -85,6 +85,27 @@ export function clearChatDraft(
   }
 }
 
+export function listChatDraftKeysByPrefix(prefix: string, storage?: Storage | null): string[] {
+  if (!prefix) return []
+  const fullPrefix = makeKey(prefix)
+  const draftKeys = new Set<string>()
+  for (const key of memoryFallback.keys()) {
+    if (key.startsWith(fullPrefix)) draftKeys.add(key.slice(CHAT_DRAFT_STORAGE_PREFIX.length))
+  }
+  const store = resolveStorage(storage)
+  if (store) {
+    try {
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i)
+        if (key?.startsWith(fullPrefix)) draftKeys.add(key.slice(CHAT_DRAFT_STORAGE_PREFIX.length))
+      }
+    } catch {
+      // Restricted storage still yields the in-memory draft keys.
+    }
+  }
+  return [...draftKeys]
+}
+
 export function clearChatDraftsByPrefix(prefix: string, storage?: Storage | null): void {
   if (!prefix) return
   const fullPrefix = makeKey(prefix)

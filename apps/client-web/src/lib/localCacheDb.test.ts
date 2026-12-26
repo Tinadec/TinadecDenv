@@ -4,7 +4,7 @@ import type { MessageDto } from '@denv/ui-core/generated/contracts.gen'
 import {
   clearAllLocalCacheForTest, getScopedMessages, getScopedSyncCursor,
   buildScopePrefix, buildConvScopePrefix, clearConversationData, getScopedConversations,
-  listScopedOutboxRecords, putScopedConversation, putScopedOutboxRecord,
+  listScopedConversationIds, listScopedOutboxRecords, putScopedConversation, putScopedOutboxRecord,
   mergeScopedMessages, putScopedMessages, putScopedSyncCursor, type ConversationCacheScope,
 } from './localCacheDb'
 
@@ -85,6 +85,19 @@ describe('scoped incremental message cache', () => {
     expect((await getScopedSyncCursor(scope))?.lastSeq).toBe(0)
   })
 
+  it('enumerates cache-only and cursor-only conversations within the exact server, account and channel', async () => {
+    const orphan = { ...scope, conversationId: 'id:with|escaped /字符' }
+    await putScopedSyncCursor(orphan, { lastReadSeq: 9 })
+    await putScopedMessages(scope, [message(1), message(2)])
+    for (const other of [{ ...scope, channelId: 'channel2' }, { ...scope, userId: 'user2' },
+      { ...scope, serverOrigin: 'https://peer.example' }]) {
+      await putScopedSyncCursor({ ...other, conversationId: 'hidden' }, { lastReadSeq: 1 })
+    }
+    expect((await listScopedConversationIds(scope)).sort()).toEqual([scope.conversationId, orphan.conversationId])
+    await clearConversationData(orphan)
+    expect(await listScopedConversationIds(scope)).toEqual([scope.conversationId])
+  })
+
   it('purges only the dissolved conversation, preserving sibling drafts and other accounts', async () => {
     const targets = [scope, { ...scope, conversationId: 'conversation:two' }, { ...scope, userId: 'peer' },
       { ...scope, channelId: 'other' }, { ...scope, serverOrigin: 'https://another.example' }]
@@ -103,7 +116,11 @@ describe('scoped incremental message cache', () => {
       }
     }
     await clearConversationData(scope, false)
+    expect((await listScopedConversationIds(scope)).sort()).toEqual(['conversation', 'conversation:two'])
     expect((await listScopedOutboxRecords(scope)).map((r) => r.conversationId)).toEqual(['conversation', 'conversation:two'])
+    expect((await getScopedConversations(scope)).map((c) => c.id)).toEqual(['conversation:two'])
+    expect((await getScopedMessages(scope)).map((m) => m.seq)).toEqual([1])
+    expect((await getScopedSyncCursor(scope))?.lastSeq).toBe(1)
     await clearConversationData(scope)
     for (const target of targets) {
       const retained = target !== scope

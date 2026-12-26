@@ -30,7 +30,7 @@ import {
   type ChatTopicSummary,
   type ConversationStyleKind,
 } from '@denv/chat-kit/layout'
-import { clearChatDraft, clearChatDraftsByPrefix } from '@denv/chat-kit/drafts'
+import { clearChatDraft, clearChatDraftsByPrefix, listChatDraftKeysByPrefix } from '@denv/chat-kit/drafts'
 import type { ChatMentionCandidate } from '@denv/chat-kit/mentions'
 import type { DenvAvatarEntityKind } from '@denv/chat-kit/avatar'
 import {
@@ -50,7 +50,9 @@ import {
   buildScopePrefix,
   clientMessageKey,
   getScopedConversations,
+  listScopedConversationIds,
   getScopedMessages,
+  getScopedOutboxRecord,
   getScopedSyncCursor,
   clearConversationData,
   putScopedConversation,
@@ -83,7 +85,9 @@ import {
   markOutboxAcked,
   outboxGapReloadNotice,
   outboxPending,
+  pauseConversationSends,
   refreshOutbox,
+  sendQueuedOutboxNow,
   replayScopedOutbox,
   stopOutboxAndPurgeScope,
   stopOutboxReplay,
@@ -102,6 +106,7 @@ import {
   getConversationThread,
   getPrimaryChannel,
   conversationMemberKey,
+  confirmedConversationDeletions,
   deleteConversation,
   isGlobalDmConversationId,
   listConversationMembers,
@@ -125,7 +130,6 @@ import {
   unpinMessage,
   updateDirectoryMemberPrefs,
   uploadChannelAvatar,
-  uploadConversationAttachment,
   uploadConversationAvatar,
   type CompanionPolicy,
   type ConversationDetailDto,
@@ -146,7 +150,7 @@ import {
   onWireEvent,
   sendWireFrame,
 } from '../lib/wireClient'
-import { beginPolicyLoad } from '../lib/perm'
+import { beginPolicyLoad, readonly } from '../lib/perm'
 import { loadWorkViews, workItems } from '../lib/work'
 import { loadProjects } from '../lib/projects'
 import {
@@ -180,7 +184,8 @@ export type MessageDeliveryStatus = 'pending' | 'sent' | 'failed'
 
 export interface MessageDeliveryState {
   messageId: string
-  queueId: string
+  queueId?: string
+  enqueueFailed?: boolean
   clientMsgId: string
   conversationId: string
   threadRootId?: string
@@ -188,7 +193,7 @@ export interface MessageDeliveryState {
   body: string
   previewText: string
   payloadJson: Record<string, unknown>
-  rawAttachments?: WorkspaceAttachment[]
+  rawAttachments?: readonly WorkspaceAttachment[]
   topicTitle?: string
   status: MessageDeliveryStatus
   error?: string
@@ -318,6 +323,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let conversationRevision = 0
   const changes = new Map<string, ConversationChanges>()
   let lastList = 0
+  let deletionRequest: AbortController | undefined
   type Removal = 'absent' | 'archived' | 'left' | 'deleted'
   const unavailable = new Map<string, { since: number; reason: Removal }>()
   // A confirmed departure can outlive a temporary removal from the list.
@@ -377,22 +383,27 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let lastTypingSentAt = 0
   let typingCleanupTimer: ReturnType<typeof setInterval> | null = null
 
-  const failedActiveMessages = computed<MessageDeliveryState[]>(() =>
-    Object.values(messageDeliveryById.value).filter(
-      (d) =>
-        d.status === 'failed' &&
-        d.conversationId === activeConvId.value &&
-        !d.threadRootId,
-    ),
-  )
-
-  const failedActiveTopicReplies = computed<MessageDeliveryState[]>(() =>
-    Object.values(messageDeliveryById.value).filter(
-      (d) =>
-        d.status === 'failed' &&
-        Boolean(threadRootId.value) &&
-        d.threadRootId === threadRootId.value,
-    ),
+  const activeFailures = computed<MessageDeliveryState[]>(() => {
+    const id = activeConvId.value
+    const failed: MessageDeliveryState[] = Object.values(messageDeliveryById.value).filter((d) => d.conversationId === id && d.status === 'failed')
+    if (!id || !outboxPending.value.length) return failed
+    const scope = currentScope()
+    for (const row of outboxPending.value) {
+      if (row.conversation_id !== id || row.user_id !== scope.userId || row.channel_id !== scope.channelId ||
+          row.server_origin !== scope.serverOrigin || messageDeliveryById.value[row.local_id] ||
+          !(row.status === 'permanent_failed' || (row.last_error && row.status !== 'sending'))) continue
+      failed.push({
+        messageId: row.local_id, queueId: row.queue_id, clientMsgId: row.client_msg_id,
+        conversationId: id, threadRootId: row.thread_root_id, replyToId: row.reply_to_id,
+        body: row.body, previewText: row.preview_text, payloadJson: row.payload_json,
+        topicTitle: row.topic_title, status: 'failed', error: row.last_error,
+      })
+    }
+    return failed
+  })
+  const failedActiveMessages = computed(() => activeFailures.value.filter((d) => !d.threadRootId))
+  const failedActiveTopicReplies = computed(() =>
+    activeFailures.value.filter((d) => d.threadRootId && d.threadRootId === threadRootId.value),
   )
 
   const selfUserId = computed(() => session.userId || currentAuthUser.value?.id || '')
@@ -829,6 +840,52 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       else clearConversationState(conv.id, 'absent')
     }
     conversations.value = next
+    void confirmOfflineDeletions(items, started)
+  }
+
+  // List omission can mean a temporary access change. Only a scoped receipt is final.
+  async function confirmOfflineDeletions(listed: ConversationDetailDto[], started: number): Promise<void> {
+    deletionRequest?.abort()
+    const scope = currentScope()
+    if (!scope.channelId || !scope.userId || !session.accessToken) return
+    const gen = switchGeneration
+    const entry = channelScope(activeChannelEntry.value)
+    const prefix = conversationDraftKey('')
+    const revision = conversationRevision
+    const current = () => gen === switchGeneration && started === lastList &&
+      entry === channelScope(activeChannelEntry.value) && prefix === conversationDraftKey('')
+    let request: AbortController | undefined
+    try {
+      const candidates = new Set(await listScopedConversationIds(scope))
+      if (!current()) return
+      for (const key of listChatDraftKeysByPrefix(prefix)) {
+        const topic = key.indexOf(':topic:', prefix.length)
+        const id = key.slice(prefix.length, topic < 0 ? undefined : topic)
+        if (id) candidates.add(id)
+      }
+      if (!candidates.size) return
+      for (const conv of listed) candidates.delete(conv.id)
+      for (const conv of conversations.value) candidates.delete(conv.id)
+      for (const id of candidates) {
+        const reason = unavailable.get(id)?.reason
+        if (isGlobalDmConversationId(id) || reason === 'deleted' || reason === 'left') candidates.delete(id)
+      }
+      if (!candidates.size) return
+      request = new AbortController()
+      deletionRequest = request
+      const deleted = await confirmedConversationDeletions(scope.userId, scope.channelId, [...candidates], { signal: request.signal })
+      if (!current() || request.signal.aborted) return
+      for (const id of deleted) {
+        if ((unavailable.get(id)?.since ?? 0) > revision || conversations.value.some((c) => c.id === id)) continue
+        removeLocalConversation(id, 'deleted')
+      }
+    } catch (err) {
+      if (current() && !request?.signal.aborted && !(err instanceof ApiRequestError && err.status === 404)) {
+        recordError('conversation_deletions_failed', err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      if (deletionRequest === request) deletionRequest = undefined
+    }
   }
 
   async function findAvailableConversation(id: string, signal: AbortSignal): Promise<void> {
@@ -839,7 +896,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     assertCurrent()
     const blocked = unavailable.get(id)
     if (signal.aborted || lastList > started || (blocked && blocked.since > started) || conversations.value.some((c) => c.id === id)) return
-    const target = page.items?.find((c) => c.id === id && c.channel_id === activeChannelId.value && !c.archived)
+    const target = page.items.find((c) => c.id === id && c.channel_id === activeChannelId.value && !c.archived)
     if (!target) return
     if (unavailable.delete(id)) leavingConversations.delete(id)
     changeFor(id).inserted = ++conversationRevision
@@ -1286,7 +1343,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
       const resolvedBackendSpaceId =
         spacesRes?.items?.[0]?.id ||
-        (convsRes.items ?? []).find((c) => c.space_id && !isRegistrySpaceKey(c.space_id))?.space_id ||
+        convsRes.items.find((c) => c.space_id && !isRegistrySpaceKey(c.space_id))?.space_id ||
         (entry?.spaceId && !isRegistrySpaceKey(entry.spaceId) ? entry.spaceId : '') ||
         chanRes?.channel?.id ||
         ''
@@ -1330,7 +1387,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         spaces.value = realSpaces
       }
 
-      replaceConversationList(convsRes.items ?? [], listStarted)
+      replaceConversationList(convsRes.items, listStarted)
       hydratedEntryId.value = entry?.id ?? ''
       const hydratedScope = getActiveCacheScope({
         serverOrigin: targetBaseUrl,
@@ -1413,6 +1470,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function clearChannelState(): void {
+    deletionRequest?.abort()
     changes.clear()
     leavingConversations.clear()
     unavailable.clear()
@@ -1529,7 +1587,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     try {
       const listStarted = ++conversationRevision
       const convRes = await listConversations()
-      if (gen === switchGeneration) replaceConversationList(convRes.items ?? [], listStarted)
+      if (gen === switchGeneration) replaceConversationList(convRes.items, listStarted)
     } catch {
       // Non-fatal.
     }
@@ -2209,6 +2267,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     const scope = currentScope()
     const gen = switchGeneration
+    pauseConversationSends(scope, id)
     void clearConversationData({ ...scope, conversationId: id }, purge).then(() => {
       if (gen === switchGeneration && outboxPending.value.some((item) => item.conversation_id === id)) {
         void refreshOutbox(scope)
@@ -2746,7 +2805,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const conv = activeConversation.value
     const channelId = root?.channel_id ?? conv?.channel_id ?? activeChannelId.value
     const conversationId = root?.conversation_id ?? conv?.id ?? activeConvId.value
-    if (!conversationId) return null
+    if (!conversationId || conversationId !== conv?.id || readonly.value || unavailable.has(conversationId) ||
+        leavingConversations.has(conversationId)) return null
 
     const existingReplies = repliesForRoot(rootMessageId)
     const seq = existingReplies.reduce((max, m) => Math.max(max, m.seq), 100) + 1
@@ -2793,7 +2853,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     if (session.accessToken) {
-      startMessageDelivery({
+      void startMessageDelivery({
         messageId: localId,
         queueId: crypto.randomUUID(),
         clientMsgId,
@@ -2803,7 +2863,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         body: text,
         previewText: text || `[${attachments.length} attachment(s)]`,
         payloadJson,
-        rawAttachments: options.attachments ? [...options.attachments] : undefined,
+        rawAttachments: options.attachments,
         status: 'pending',
       })
     }
@@ -2812,7 +2872,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const mirrored = sendMessage(text, {
         mentionedIds: options.mentionedIds,
         quote: options.quotedMessage,
-        attachments,
+        attachments: options.attachments,
       })
       if (mirrored) {
         mirroredTopicRefs.value = {
@@ -2829,12 +2889,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return reply
   }
 
-  function startNewTopic(title: string, body: string, mentionedIds: string[] = []): MessageDto | null {
+  function startNewTopic(
+    title: string, body: string, mentionedIds: string[] = [], attachments?: readonly WorkspaceAttachment[],
+  ): MessageDto | null {
     const cleanTitle = title.trim()
     const cleanBody = body.trim()
-    if (!cleanBody) return null
+    if (!cleanBody && !attachments?.length) return null
     const rootMsg = sendMessage(cleanBody, {
-      mentionedIds,
+      mentionedIds, attachments,
       topicTitle: cleanTitle || undefined,
     })
     if (!rootMsg) return null
@@ -3226,129 +3288,91 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
   }
 
-  function startMessageDelivery(entry: MessageDeliveryState): void {
-    void enqueueScopedOutboxMessage({
-      scope: currentScope(),
-      queueId: entry.queueId,
-      conversationId: entry.conversationId,
-      clientMsgId: entry.clientMsgId,
-      localMessageId: entry.messageId,
-      body: entry.body,
-      previewText: entry.previewText,
-      payloadJson: entry.payloadJson,
-      replyToId: entry.replyToId,
-      threadRootId: entry.threadRootId,
-      topicTitle: entry.topicTitle,
-    }).catch((err) => recordError('outbox_enqueue_failed', String(err)))
-    void deliverOptimisticMessage(entry)
+  function setDelivery(entry: MessageDeliveryState, status: MessageDeliveryStatus, error?: string): void {
+    messageDeliveryById.value[entry.messageId] = { ...entry, status, error }
+    updateMessageById(entry.messageId, (msg) => ({
+      ...msg, payload_json: { ...msg.payload_json, delivery_status: status, delivery_error: error },
+    }))
   }
 
-  async function deliverOptimisticMessage(entry: MessageDeliveryState): Promise<boolean> {
+  // Once persisted, a row is visible to reconnect replay before enqueue returns.
+  const startingDeliveries = new Set<string>()
+
+  async function startMessageDelivery(entry: MessageDeliveryState): Promise<boolean> {
     const gen = switchGeneration
-    const state = changeFor(entry.conversationId)
     const scope = currentScope()
-    const current = () => gen === switchGeneration && changes.get(entry.conversationId) === state &&
-      scope.userId === selfUserId.value && scope.channelId === activeChannelId.value
-    const setDelivery = (status: MessageDeliveryStatus, error?: string) => {
-      messageDeliveryById.value = {
-        ...messageDeliveryById.value,
-        [entry.messageId]: { ...entry, status, error },
-      }
-      updateMessageById(entry.messageId, (msg) => ({
-        ...msg,
-        payload_json: {
-          ...(msg.payload_json ?? {}),
-          delivery_status: status,
-          delivery_error: error,
-        },
-      }))
-    }
-
-    setDelivery('pending', undefined)
+    const current = () => gen === switchGeneration && messageDeliveryById.value[entry.messageId]?.queueId === entry.queueId
+    const raw = entry.rawAttachments
+    const files = raw?.length ? raw.map((att) => ('file' in att && att.file) || null) : undefined
+    const payloadJson = files ? {
+      ...entry.payloadJson,
+      attachments: (entry.payloadJson.attachments as ChatMessageAttachment[]).map((att) => ({
+        ...att, url: null, previewUrl: null, posterUrl: null,
+      })),
+    } : entry.payloadJson
+    if (entry.enqueueFailed) setDelivery(entry, 'pending')
+    else messageDeliveryById.value[entry.messageId] = entry
+    let queued = false
+    startingDeliveries.add(entry.messageId)
     try {
-      let finalPayloadJson = { ...entry.payloadJson }
-      if (entry.rawAttachments && entry.rawAttachments.length > 0 && session.accessToken) {
-        const uploadedList: ChatMessageAttachment[] = []
-        for (const att of entry.rawAttachments) {
-          const maybeFile = (att as ChatComposerAttachment).file
-          if (maybeFile instanceof Blob) {
-            const uploaded = await uploadConversationAttachment(maybeFile, {
-              conversationId: entry.conversationId,
-              fileName: att.name,
-              mimeType: att.mimeType || maybeFile.type || 'application/octet-stream',
-            })
-            if (!current() || messageDeliveryById.value[entry.messageId]?.queueId !== entry.queueId) return false
-            const mediaUrl = uploaded.media_url
-              ? resolveMediaAssetUrl(uploaded.media_url)
-              : uploaded.external_url || att.url || att.previewUrl || null
-            uploadedList.push({
-              ...serializeAttachments([att])[0]!,
-              id: uploaded.id,
-              name: uploaded.file_name || att.name,
-              mimeType: uploaded.mime_type || att.mimeType,
-              size: uploaded.size_bytes || att.size,
-              url: mediaUrl,
-              previewUrl: mediaUrl,
-            })
-          } else {
-            uploadedList.push(serializeAttachments([att])[0]!)
-          }
-        }
-        finalPayloadJson = {
-          ...finalPayloadJson,
-          attachments: uploadedList,
-        }
-      }
-
-      const persisted = await postConversationMessage(entry.conversationId, {
-        client_msg_id: entry.clientMsgId,
-        kind: 'text',
-        body_text: entry.body || entry.previewText,
-        thread_root_id: entry.threadRootId,
-        reply_to_id: entry.replyToId,
-        payload_json: finalPayloadJson,
+      const record = await enqueueScopedOutboxMessage({
+        scope, queueId: entry.queueId, conversationId: entry.conversationId,
+        clientMsgId: entry.clientMsgId, localMessageId: entry.messageId,
+        body: entry.body, previewText: entry.previewText, payloadJson, attachmentSources: files,
+        replyToId: entry.replyToId, threadRootId: entry.threadRootId, topicTitle: entry.topicTitle,
       })
-
-      const channel = isGlobalDmConversationId(entry.conversationId) ? '' : scope.channelId
-      if (!isMessageAck(persisted, entry.conversationId, scope.userId, entry.clientMsgId, channel, entry.threadRootId)) {
-        throw new Error('Message acknowledgement mismatch')
-      }
-      if (!current()) {
-        // The send succeeded, but its conversation may now be hidden or on a different account.
-        await markOutboxAcked(entry.clientMsgId, entry.conversationId, scope, entry.queueId)
-        return false
-      }
-      const pending = messageDeliveryById.value[entry.messageId]
-      if (!pending) return true
-      if (pending.queueId !== entry.queueId) return false
-      mergeMessagesForConversation(entry.conversationId, [persisted])
-      return true
-    } catch (err: unknown) {
+      if (!record) throw new Error('无法保存待发消息')
+      queued = true
       if (!current()) return false
-      // Authenticated wire ACK or snapshot won the race against HTTP.
-      const pending = messageDeliveryById.value[entry.messageId]
-      if (!pending) return true
-      if (pending.queueId !== entry.queueId) return false
-      const errMsg = err instanceof Error ? err.message : String(err)
-      setDelivery('failed', errMsg)
-      recordError(entry.threadRootId ? 'thread_reply_send_failed' : 'im_send_failed', errMsg)
+      const delivery = messageDeliveryById.value[entry.messageId]!
+      delete delivery.enqueueFailed
+      delete delivery.rawAttachments
+      return await sendQueuedOutboxNow(record)
+    } catch (err) {
+      if (current()) {
+        const message = queued ? '无法更新发件箱，请重试' : '无法保存待发消息，请检查本机存储空间后重试'
+        setDelivery({ ...entry, enqueueFailed: !queued }, 'failed', message)
+        recordError('outbox_write_failed', String(err))
+      }
+      return false
+    } finally {
+      startingDeliveries.delete(entry.messageId)
+    }
+  }
+
+  function deliveryFor(messageId: string): MessageDeliveryState | undefined {
+    return messageDeliveryById.value[messageId] ?? activeFailures.value.find((d) => d.messageId === messageId)
+  }
+
+  async function retryFailedMessage(messageId: string): Promise<boolean> {
+    const entry = deliveryFor(messageId)
+    if (!entry || entry.status !== 'failed' || readonly.value || !session.accessToken) return false
+    if (entry.enqueueFailed) return startMessageDelivery(entry)
+    const gen = switchGeneration
+    const scope = { ...currentScope(), conversationId: entry.conversationId }
+    try {
+      const record = await getScopedOutboxRecord(scope, entry.clientMsgId)
+      if (!record || record.queueId !== entry.queueId || gen !== switchGeneration ||
+          deliveryFor(messageId)?.status !== 'failed') return false
+      if (await sendQueuedOutboxNow(record)) return true
+      // The wire ACK can retire the queue before HTTP returns.
+      const rows = entry.threadRootId ? repliesForRoot(entry.threadRootId) : messages.value
+      return gen === switchGeneration && rows.some((m) => isMessageAck(m, entry.conversationId, scope.userId,
+        entry.clientMsgId, isGlobalDmConversationId(entry.conversationId) ? '' : scope.channelId, entry.threadRootId))
+    } catch (err) {
+      recordError('outbox_retry_failed', String(err))
       return false
     }
   }
 
-  async function retryFailedMessage(messageId: string): Promise<boolean> {
-    const entry = messageDeliveryById.value[messageId]
-    if (!entry || entry.status !== 'failed') return false
-    return deliverOptimisticMessage(entry)
-  }
-
   function discardFailedMessage(messageId: string): boolean {
-    const entry = messageDeliveryById.value[messageId]
+    const entry = deliveryFor(messageId)
     if (!entry) return false
-    const nextMap = { ...messageDeliveryById.value }
-    delete nextMap[messageId]
-    messageDeliveryById.value = nextMap
-    void markOutboxAcked(entry.clientMsgId, entry.conversationId, currentScope(), entry.queueId)
+    delete messageDeliveryById.value[messageId]
+    outboxPending.value = outboxPending.value.filter((row) => row.local_id !== messageId || row.queue_id !== entry.queueId)
+    void markOutboxAcked(entry.clientMsgId, entry.conversationId, currentScope(), entry.queueId).catch((err) => {
+      recordError('outbox_discard_failed', String(err))
+    })
 
     if (entry.threadRootId) {
       const cur = localThreadReplies.value[entry.threadRootId] ?? []
@@ -3372,6 +3396,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     body: string,
     options: {
       mentionedIds?: string[]
+      conversationId?: string
       topicTitle?: string
       quote?: ChatQuotedMessage | null
       attachments?: readonly WorkspaceAttachment[]
@@ -3380,14 +3405,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const text = body.trim()
     const attachments = serializeAttachments(options.attachments)
     if (text === '' && attachments.length === 0) return null
-    const conv = activeConversation.value
-    if (!conv) return null
-    const seq = activeMessages.value.reduce((max, m) => Math.max(max, m.seq), 0) + 1
+    const target = options.conversationId ?? activeConvId.value
+    const active = target === activeConvId.value
+    const conv = active ? activeConversation.value : conversations.value.find((c) => c.id === target)
+    if (!conv || readonly.value || unavailable.has(target) || leavingConversations.has(target)) return null
+    const rows = active ? activeMessages.value : messages.value
+    const seq = rows.reduce((max, m) => m.conversation_id === target ? Math.max(max, m.seq) : max, 0) + 1
     const clientMsgId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
     const payloadJson: Record<string, unknown> = {}
     if (options.mentionedIds?.length) payloadJson.mentioned_ids = options.mentionedIds
     if (options.topicTitle) payloadJson.topic_title = options.topicTitle
-    const activeQuote = options.quote !== undefined ? options.quote : quotedMessage.value
+    const activeQuote = options.quote !== undefined ? options.quote : active ? quotedMessage.value : null
     if (activeQuote) {
       payloadJson.quoted_message = {
         messageId: activeQuote.messageId,
@@ -3430,10 +3458,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       conv.last_seq = Math.max(conv.last_seq, seq)
       advanceRead(conv, seq)
     }
-    quotedMessage.value = null
+    if (active) quotedMessage.value = null
 
     if (session.accessToken) {
-      startMessageDelivery({
+      void startMessageDelivery({
         messageId: localId,
         queueId: crypto.randomUUID(),
         clientMsgId,
@@ -3442,13 +3470,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         body: text,
         previewText,
         payloadJson,
-        rawAttachments: options.attachments ? [...options.attachments] : undefined,
+        rawAttachments: options.attachments,
         topicTitle: options.topicTitle,
         status: 'pending',
       })
     }
 
-    emitTypingStatus(false)
+    if (conv.id === activeConvId.value) emitTypingStatus(false)
     return created
   }
 
@@ -3490,9 +3518,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function sendFileViaBlobStore(file: File, conversationId?: string): Promise<MessageDto | null> {
     const targetConvId = conversationId || activeConvId.value
     if (!targetConvId || unavailable.has(targetConvId)) return null
-    if (targetConvId && targetConvId !== activeConvId.value) {
-      selectConversation(targetConvId)
-    }
     const previewUrl =
       file.type.startsWith('image/') && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
         ? URL.createObjectURL(file)
@@ -3507,7 +3532,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       isImage: file.type.startsWith('image/'),
       file,
     }
-    return sendMessage('', { attachments: [att] })
+    return sendMessage('', { conversationId: targetConvId, attachments: [att] })
   }
 
   function resolveDmPeerForConversation(convId: string): { id: string; name: string; online: boolean } | null {
@@ -3539,20 +3564,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } = {},
   ): Promise<void> {
     const conv = activeConversation.value
-    if (!conv) return
-    const bodyText = (options.body ?? '').trim()
-    if (bodyText !== '' || attachments.length === 0) {
-      sendMessage(options.body ?? '', {
-        mentionedIds: options.mentionedIds,
-        quote: options.quote,
-        attachments,
-      })
+    if (!conv || readonly.value) return
+    const dmPeer = resolveDmPeerForConversation(conv.id)
+    if (!dmPeer || options.body?.trim() || !attachments.length) {
+      sendMessage(options.body ?? '', { ...options, attachments })
       return
     }
 
+    const gen = switchGeneration
+    const scope = buildScopePrefix(currentScope())
+    const available = () => gen === switchGeneration && scope === buildScopePrefix(currentScope()) &&
+      !unavailable.has(conv.id) && !leavingConversations.has(conv.id) && !readonly.value
     const policy = await fetchStorageTransferPolicy()
-    const dmPeer = resolveDmPeerForConversation(conv.id)
-    const isDm = dmPeer !== null
+    if (!available()) return
     const serverBound: WorkspaceAttachment[] = []
     const directCandidates: File[] = []
 
@@ -3560,8 +3584,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const rawFile = 'file' in att ? att.file : undefined
       if (
         rawFile &&
-        isDm &&
-        dmPeer &&
         shouldAttemptDirectTransfer({
           policy,
           fileSize: rawFile.size,
@@ -3577,6 +3599,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     if (serverBound.length > 0) {
       sendMessage('', {
+        conversationId: conv.id,
         mentionedIds: options.mentionedIds,
         quote: options.quote,
         attachments: serverBound,
@@ -3584,6 +3607,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     for (const rawFile of directCandidates) {
+      if (!available()) return
       await dispatchUnifiedFileTransfer({
         file: rawFile,
         conversationId: conv.id,
@@ -3593,7 +3617,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         peerOnline: dmPeer?.online,
         policy,
         uploadViaBlobStore: async (fallbackFile, targetConvId) => {
-          await sendFileViaBlobStore(fallbackFile, targetConvId)
+          if (available() && targetConvId === conv.id) await sendFileViaBlobStore(fallbackFile, targetConvId)
         },
       })
     }
@@ -3765,7 +3789,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           const listStarted = ++conversationRevision
           const result = await listConversations()
           if (gen !== switchGeneration || scopeKey !== buildScopePrefix(currentScope())) continue
-          replaceConversationList(result.items ?? [], listStarted)
+          replaceConversationList(result.items, listStarted)
           selectAfterRemoval()
           void putScopedConversations(scope, conversations.value.map(confirmedConversation)).catch((err) => {
             recordError('conversation_cache_write_failed', err instanceof Error ? err.message : String(err))
@@ -3946,6 +3970,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     onWireEvent(WireOp.InteractionGateDecided, (op, data) => handleNodeBusRealtimeEvent(op, data)),
   ]
   onScopeDispose(() => {
+    deletionRequest?.abort()
+    stopOutboxReplay()
     for (const dispose of realtimeDisposers) dispose()
     clearInterval(typingCleanupTimer ?? undefined)
     switchGeneration += 1
@@ -3954,32 +3980,27 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   })
 
   configureOutboxCallbacks({
-    canReplay: (rec) => rec.scopePrefix === buildScopePrefix(currentScope()) && !unavailable.has(rec.conversationId) &&
-      !leavingConversations.has(rec.conversationId) && messageDeliveryById.value[rec.localMessageId]?.status !== 'pending' &&
+    canReplay: (rec, automatic) => Boolean(session.accessToken) && !readonly.value &&
+      !(automatic && startingDeliveries.has(rec.localMessageId)) &&
+      rec.scopePrefix === buildScopePrefix(currentScope()) && !unavailable.has(rec.conversationId) &&
+      !leavingConversations.has(rec.conversationId) &&
       (isGlobalDmConversationId(rec.conversationId) || conversations.value.some((c) => c.id === rec.conversationId)),
-    executor: async (rec) => {
-      try {
-        const persisted = await postConversationMessage(rec.conversationId, {
-          client_msg_id: rec.clientMsgId,
-          kind: 'text',
-          body_text: rec.body || rec.previewText,
-          thread_root_id: rec.threadRootId,
-          reply_to_id: rec.replyToId,
-          payload_json: rec.payloadJson,
-        })
-        return { ok: true, message: persisted }
-      } catch (err: unknown) {
-        const status = err instanceof ApiRequestError ? err.status : 0
-        return {
-          ok: false,
-          status,
-          message: err instanceof Error ? err.message : String(err),
-        }
-      }
+    executor: async (rec, signal) => {
+      const message = await postConversationMessage(rec.conversationId, {
+        client_msg_id: rec.clientMsgId, kind: 'text', body_text: rec.body || rec.previewText,
+        thread_root_id: rec.threadRootId, reply_to_id: rec.replyToId, payload_json: rec.payloadJson,
+      }, { signal })
+      return { ok: true, message }
     },
     onAcked: (rec, persisted) => {
-      if (rec.scopePrefix !== buildScopePrefix(currentScope())) return
       mergeMessagesForConversation(rec.conversationId, [persisted], 'outbox')
+    },
+    onFailed: (rec, error) => {
+      const entry = messageDeliveryById.value[rec.localMessageId]
+      if (entry && entry.queueId === rec.queueId) {
+        setDelivery({ ...entry, payloadJson: rec.payloadJson }, 'failed', error)
+      }
+      recordError(rec.threadRootId ? 'thread_reply_send_failed' : 'im_send_failed', error)
     },
   })
 

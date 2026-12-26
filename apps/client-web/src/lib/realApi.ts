@@ -4,6 +4,7 @@ import type {
   AuthResponse,
   ChannelDto,
   ChatStyle,
+  ConversationDeletionsResponse,
   ConversationDto,
   ConversationKind,
   ConversationVisibility,
@@ -16,7 +17,8 @@ import type {
   UserDto,
 } from '@denv/ui-core/generated/contracts.gen'
 import { confirmConversationPatch, confirmGuestVisibility, type ConversationRemovalReceipt, type PatchConversationRequest } from '@denv/ui-core/socialAdminClient'
-import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
+import { isSafeMediaUrl, triggerBlobDownload } from '@denv/chat-kit/media'
+import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl, resolveShareOrigin } from './channelRegistry'
 import { deviceId, fetchWithSession, officialAccount, session } from './client'
 
 export type RegistrationPolicy = 'open' | 'invite_only' | 'approval_required'
@@ -806,8 +808,60 @@ export function createSpace(
   })
 }
 
-export function listConversations(opts: RequestTargetOpts = {}): Promise<{ items: ConversationDetailDto[] }> {
-  return requestJson<{ items: ConversationDetailDto[] }>('/api/v1/conversations', opts)
+export async function listConversations(opts: RequestTargetOpts = {}): Promise<{ items: ConversationDetailDto[] }> {
+  const page = await requestJson<{ items: ConversationDetailDto[] }>('/api/v1/conversations', opts)
+  if (!page || !Array.isArray(page.items)) {
+    throw new ApiRequestError('Conversations response is missing an items array', 200, 'invalid_response')
+  }
+  return page
+}
+
+const CONVERSATION_DELETION_BATCH_SIZE = 64
+
+function confirmedDeletionIds(
+  proof: ConversationDeletionsResponse, userId: string, channelId: string, batch: readonly string[],
+): string[] {
+  if (proof?.user_id !== userId || proof.channel_id !== channelId || !Array.isArray(proof.conversation_ids)) {
+    throw new ApiRequestError('Invalid conversation deletion proof', 200, 'response_mismatch')
+  }
+  const requested = new Set(batch)
+  for (const id of proof.conversation_ids) {
+    if (!requested.delete(id)) throw new ApiRequestError('Unexpected or duplicate conversation ID', 200, 'response_mismatch')
+  }
+  return proof.conversation_ids
+}
+
+/**
+ * Only a receipt scoped to this user and channel may turn a listed omission into a deletion.
+ * Global direct messages live outside the channel list and have no deletion proof.
+ */
+export async function confirmedConversationDeletions(
+  userId: string,
+  channelId: string,
+  ids: string[],
+  opts: RequestTargetOpts = {},
+): Promise<string[]> {
+  if (!ids.length) return []
+  if (!userId.trim() || !channelId.trim() || (opts.channelId && opts.channelId !== channelId) ||
+      ids.some((id) => !id || id.trim() !== id || isGlobalDmConversationId(id))) {
+    throw new ApiRequestError('Invalid conversation deletion scope', 0, 'invalid_request')
+  }
+  const unique = [...new Set(ids)]
+  const baseUrl = opts.baseUrl ?? getActiveBaseUrl()
+  const token = opts.token !== undefined ? opts.token : baseUrl === session.baseUrl ? session.accessToken : null
+  const target: RequestTargetOpts = { baseUrl, token, channelId, signal: opts.signal }
+  const confirmed: string[] = []
+  for (let offset = 0; offset < unique.length; offset += CONVERSATION_DELETION_BATCH_SIZE) {
+    const batch = unique.slice(offset, offset + CONVERSATION_DELETION_BATCH_SIZE)
+    const qs = new URLSearchParams()
+    for (const id of batch) qs.append('conversation_id', id)
+    const proof = await requestJson<ConversationDeletionsResponse>(
+      `/api/v1/conversation-deletions?${qs.toString()}`,
+      target,
+    )
+    confirmed.push(...confirmedDeletionIds(proof, userId, channelId, batch))
+  }
+  return confirmed
 }
 
 export function createConversation(
@@ -1080,7 +1134,7 @@ export async function postConversationMessage(
   }
   return requestJson<MessageDto>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
-    { method: 'POST', body: payload, baseUrl: opts.baseUrl, token: opts.token },
+    { method: 'POST', body: payload, ...opts },
   )
 }
 
@@ -1616,7 +1670,7 @@ export function requestAttachmentMediaToken(
 ): Promise<AttachmentMediaTokenDto> {
   return requestJson<AttachmentMediaTokenDto>(
     `/api/v1/attachments/${encodeURIComponent(attachmentId)}/media-token`,
-    { method: 'POST', body: {}, baseUrl: opts.baseUrl, token: opts.token },
+    { method: 'POST', baseUrl: opts.baseUrl, token: opts.token },
   )
 }
 
@@ -1640,32 +1694,34 @@ export function resolveMediaAssetUrl(rawUrl: string | null | undefined, baseUrl?
 
 const mediaTokenUrlCache = new Map<string, { mediaUrl: string; downloadUrl: string; expiresAt: number }>()
 
+function attachmentScope(id?: string): string {
+  return JSON.stringify([getActiveBaseUrl(), session.userId, activeChannelEntry.value?.channelId ?? session.channelId, id])
+}
+
 export async function resolveAuthenticatedAttachmentUrl(
   att: { id?: string; url?: string | null; previewUrl?: string | null },
   forDownload = false,
 ): Promise<string> {
   const direct = (att.url || att.previewUrl || '').trim()
-  // Refresh short-lived HMAC media tokens for persisted `att_*` attachments when signed in.
-  if (att.id && att.id.startsWith('att_') && session.accessToken) {
-    const cached = mediaTokenUrlCache.get(att.id)
-    const now = Date.now()
-    if (cached && cached.expiresAt > now + 30_000) {
+  const mediaPath = att.id && `/api/v1/media/attachments/${encodeURIComponent(att.id)}`
+  if (att.id && session.accessToken && (direct === mediaPath || (att.id.startsWith('att_') &&
+      (!direct || direct.includes('/api/v1/media/attachments/') || direct.includes('/api/v1/attachments/'))))) {
+    const key = attachmentScope(att.id)
+    const cached = mediaTokenUrlCache.get(key)
+    if (cached && cached.expiresAt > Date.now() + 30_000) {
       return resolveMediaAssetUrl(forDownload ? cached.downloadUrl : cached.mediaUrl)
     }
-    if (!direct || direct.includes('/api/v1/media/attachments/') || direct.includes('/api/v1/attachments/')) {
-      try {
-        const res = await requestAttachmentMediaToken(att.id)
-        if (res.media_url) {
-          mediaTokenUrlCache.set(att.id, {
-            mediaUrl: res.media_url,
-            downloadUrl: res.download_url || `${res.media_url}${res.media_url.includes('?') ? '&' : '?'}download=1`,
-            expiresAt: res.expires_at > 1e12 ? res.expires_at : res.expires_at * 1000,
-          })
-          return resolveMediaAssetUrl(forDownload ? res.download_url || res.media_url : res.media_url)
-        }
-      } catch {
-        // Fall through to direct URL
+    try {
+      const res = await requestAttachmentMediaToken(att.id)
+      if (key !== attachmentScope(att.id) || res.attachment_id !== att.id) return ''
+      if (res.media_url) {
+        const downloadUrl = res.download_url || `${res.media_url}${res.media_url.includes('?') ? '&' : '?'}download=1`
+        mediaTokenUrlCache.set(key, { mediaUrl: res.media_url, downloadUrl,
+          expiresAt: res.expires_at > 1e12 ? res.expires_at : res.expires_at * 1000 })
+        return resolveMediaAssetUrl(forDownload ? downloadUrl : res.media_url)
       }
+    } catch {
+      if (key !== attachmentScope(att.id)) return ''
     }
   }
   return resolveMediaAssetUrl(direct)
@@ -1677,54 +1733,36 @@ export async function downloadAuthenticatedAttachment(att: {
   url?: string | null
   previewUrl?: string | null
 }): Promise<void> {
+  if (typeof document === 'undefined') return
+  const key = attachmentScope(att.id)
   const resolved = await resolveAuthenticatedAttachmentUrl(att, true)
-  if (!resolved || typeof document === 'undefined') return
+  if (key !== attachmentScope(att.id) || !isSafeMediaUrl(resolved)) return
 
   const fileName = att.name || 'download'
-  // If data:/blob: URL, trigger direct download without fetch.
   if (resolved.startsWith('blob:') || resolved.startsWith('data:')) {
-    const a = document.createElement('a')
-    a.href = resolved
-    a.download = fileName
-    a.rel = 'noopener noreferrer'
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
+    triggerBlobDownload(resolved, fileName)
     return
   }
 
-  // Fetch with Bearer header if no `?mt=` token is present so private attachments never 401.
+  // A message may point at an external file. Only the active server's media route can use our session.
+  const target = new URL(resolved, document.baseURI)
+  const server = resolveShareOrigin(getActiveBaseUrl())
   const headers: Record<string, string> = {}
-  if (session.accessToken && !resolved.includes('mt=')) {
-    headers.Authorization = `Bearer ${session.accessToken}`
+  if (session.accessToken && target.origin === server && !target.searchParams.has('mt') &&
+      target.pathname.startsWith('/api/v1/media/attachments/')) {
+    headers.Authorization = 'Bearer ' + session.accessToken
   }
+  let response: Response
   try {
-    const res = await fetch(resolved, { headers })
-    if (!res.ok) throw new Error(`Download failed (${res.status})`)
-    const blob = await res.blob()
-    const objUrl = URL.createObjectURL(blob)
-    try {
-      const a = document.createElement('a')
-      a.href = objUrl
-      a.download = fileName
-      a.rel = 'noopener noreferrer'
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-    } finally {
-      setTimeout(() => URL.revokeObjectURL(objUrl), 5000)
-    }
+    response = await fetch(target.href, { headers })
   } catch {
-    // Fallback to direct link click if cross-origin redirect disallows CORS blob read.
-    const a = document.createElement('a')
-    a.href = resolved
-    a.download = fileName
-    a.target = '_blank'
-    a.rel = 'noopener noreferrer'
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
+    // A signed external download may not permit CORS reads. Never forward a session to the link.
+    if (target.origin !== server && key === attachmentScope(att.id)) triggerBlobDownload(target.href, fileName)
+    return
   }
+  if (!response.ok) return
+  const blob = await response.blob()
+  if (key === attachmentScope(att.id)) triggerBlobDownload(blob, fileName)
 }
 
 export type StorageTransferMode = 'server_only' | 'auto' | 'direct_prefer'

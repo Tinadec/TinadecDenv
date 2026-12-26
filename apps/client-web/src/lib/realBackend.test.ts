@@ -19,7 +19,7 @@ import {
   syncedCompanions,
   workSessionBackflows,
 } from './officeBridge'
-import { createDirectDm, getConversationDetail, getGuestVisibility, putGuestVisibility, listConversationMessages, listConversations, postConversationReadAck, redeemInvite } from './realApi'
+import { confirmedConversationDeletions, createDirectDm, getConversationDetail, getGuestVisibility, putGuestVisibility, listConversationMessages, listConversations, postConversationMessage, postConversationReadAck, redeemInvite } from './realApi'
 import { mergeScopedMessages } from './localCacheDb'
 import { feeds, homeBadgeCount, loadToday, markActivityRead, markInboxSelection, todayItems } from './home'
 import { approvalStates, decideApproval } from './exec'
@@ -624,6 +624,53 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
 
   afterEach(() => {
     globalThis.fetch = originalFetch
+  })
+
+  it('requires an explicit list, and checks every deletion batch against its own scope', async () => {
+    const ids = Array.from({ length: 65 }, (_, i) => 'cnv_' + i)
+    const proof = { channel_id: 'chn_a', user_id: 'usr_a', conversation_ids: [ids[0]] }
+    const batches: string[][] = []
+    const controller = new AbortController()
+    const send = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const params = new URL(String(url), 'https://qa.local').searchParams
+      const batch = params.getAll('conversation_id')
+      batches.push(batch)
+      expect(new Headers(init?.headers).get('X-Channel-Id')).toBe('chn_a')
+      expect(init?.signal).toBe(controller.signal)
+      return jsonResponse({ ...proof, conversation_ids: [batch.at(-1)] })
+    })
+    globalThis.fetch = send as typeof fetch
+    expect(await confirmedConversationDeletions('usr_a', 'chn_a', [])).toEqual([])
+    for (const id of ['  ', 'dmc_dm', 'dm_legacy']) {
+      await expect(confirmedConversationDeletions('usr_a', 'chn_a', [id])).rejects.toThrow()
+    }
+    await expect(confirmedConversationDeletions('', 'chn_a', ['cnv_a'])).rejects.toThrow()
+    await expect(confirmedConversationDeletions('usr_a', '', ['cnv_a'])).rejects.toThrow()
+    expect(send).not.toHaveBeenCalled()
+    expect(await confirmedConversationDeletions('usr_a', 'chn_a', ids, { signal: controller.signal })).toEqual([ids[63], ids[64]])
+    expect(batches).toEqual([ids.slice(0, 64), ids.slice(64)])
+    for (const invalid of [{ user_id: 'usr_b' }, { channel_id: 'chn_b' }, { conversation_ids: undefined },
+      { conversation_ids: null }, { conversation_ids: [ids[64], ids[64]] }, { conversation_ids: [ids[0]] },
+      { conversation_ids: ['unknown'] }]) {
+      send.mockResolvedValueOnce(jsonResponse(proof)).mockResolvedValueOnce(jsonResponse({ ...proof, conversation_ids: [ids[64]], ...invalid }))
+      await expect(confirmedConversationDeletions('usr_a', 'chn_a', ids)).rejects.toThrow()
+    }
+    for (const invalid of [{}, { items: null }, { items: 'bad' }]) {
+      send.mockResolvedValueOnce(jsonResponse(invalid))
+      await expect(listConversations()).rejects.toThrow()
+    }
+    send.mockResolvedValueOnce(jsonResponse({ items: [] }))
+    expect(await listConversations()).toEqual({ items: [] })
+  })
+
+  it('propagates cancellation and the intended channel to the group send', async () => {
+    const controller = new AbortController()
+    const request = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => jsonResponse({ id: 'persisted' }))
+    globalThis.fetch = request as typeof fetch
+    await postConversationMessage('cnv_a', { body_text: 'note' }, { signal: controller.signal, channelId: 'chn_a' })
+    const init = request.mock.calls[0]![1]!
+    expect(init.signal).toBe(controller.signal)
+    expect(new Headers(init.headers).get('X-Channel-Id')).toBe('chn_a')
   })
 
   it('parseJoinInput accurately classifies invite URLs, 6-digit codes, and direct self-host URLs', () => {

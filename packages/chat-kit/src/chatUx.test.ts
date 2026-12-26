@@ -3,6 +3,8 @@ import type { MessageDto } from '@denv/ui-core/generated/contracts.gen'
 import {
   clearAllMemoryChatDrafts,
   clearChatDraft,
+  clearChatDraftsByPrefix,
+  listChatDraftKeysByPrefix,
   loadChatDraft,
   saveChatDraft,
 } from './chatDrafts'
@@ -251,6 +253,22 @@ describe('@denv/chat-kit attachments, emoji insertion, slash commands & drafts',
 
     expect(extractSlashCommandArgs('/topic 架构讨论', 'topic')).toBe('架构讨论')
     expect(extractSlashCommandArgs('/work   Fix login bug  ', 'work')).toBe('Fix login bug')
+  })
+
+  it('finds topic-only drafts after restart and retains memory-only entries with storage blocked', () => {
+    const storage = createMemoryStorage()
+    const prefix = 'conv:https://a:me:channel:'
+    const topic = prefix + 'alpha:topic:root'
+    saveChatDraft(topic, 'draft', storage)
+    saveChatDraft('conv:https://a:me:channel2:beta', 'peer', storage)
+    clearAllMemoryChatDrafts()
+    saveChatDraft(prefix + 'beta', 'restricted', null)
+    saveChatDraft(prefix + 'gamma', 'both', storage)
+    expect(listChatDraftKeysByPrefix(prefix, storage).sort()).toEqual([topic, prefix + 'beta', prefix + 'gamma'])
+    expect(listChatDraftKeysByPrefix(prefix, null).sort()).toEqual([prefix + 'beta', prefix + 'gamma'])
+    clearChatDraftsByPrefix(prefix, storage)
+    expect(listChatDraftKeysByPrefix(prefix, storage)).toEqual([])
+    expect(loadChatDraft('conv:https://a:me:channel2:beta', storage)).toBe('peer')
   })
 
   it('persists, isolates, and clears per-conversation drafts with safe fallback when Storage throws', () => {

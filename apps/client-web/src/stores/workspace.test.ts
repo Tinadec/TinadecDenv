@@ -2,7 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AdapterEventHandler, AdapterStatus } from '@denv/ui-core/adapter'
 import * as realApi from '../lib/realApi'
-import { clearAllLocalCacheForTest, getActiveCacheScope, getScopedConversations } from '../lib/localCacheDb'
+import { clearAllLocalCacheForTest, getActiveCacheScope, getScopedConversations, getScopedMessages,
+  getScopedSyncCursor, listScopedOutboxRecords, putScopedMessages, putScopedSyncCursor } from '../lib/localCacheDb'
 import { clearAllMemoryChatDrafts, loadChatDraft, saveChatDraft } from '@denv/chat-kit/drafts'
 import { enqueueScopedOutboxMessage, refreshOutbox, replayScopedOutbox, stopOutboxReplay } from '../lib/outbox'
 
@@ -349,6 +350,175 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(store.activeMessages.map((m) => m.id)).toEqual(['msg_1', 'msg_2', 'msg_notes'])
     expect(workItems.value.map((w) => w.id)).toEqual(['wrk_notes', 'wrk_test_1'])
   })
+  function pickedFile(name: string) {
+    const file = new File([name], name, { type: 'text/plain' })
+    return { id: 'local_' + name, name, isImage: false, size: file.size, mimeType: file.type, file, url: 'blob:' + name }
+  }
+
+  function uploadedFile(name: string): realApi.UploadedAttachmentDto {
+    return { id: 'server_' + name, file_name: name, mime_type: 'text/plain', size_bytes: name.length,
+      channel_id: 'chn_test', uploader_id: 'usr_test_self', scope_kind: 'conversation', scope_id: 'cnv_group_1',
+      media_url: '/api/v1/media/attachments/server_' + name + '?mt=short-lived' }
+  }
+
+  function receiveQueued(store: ReturnType<typeof useWorkspaceStore>) {
+    const base = store.messages[0]!
+    let seq = 2
+    return vi.spyOn(realApi, 'postConversationMessage').mockImplementation(async (conversationId, payload) => ({
+      ...base, ...payload, kind: 'text', seq: ++seq, id: 'received_' + seq, conversation_id: conversationId,
+      client_msg_id: payload.client_msg_id!, sender_id: store.selfUserId, sender_kind: 'user',
+      payload_json: payload.payload_json ?? {},
+    }))
+  }
+
+  it('persists partial uploads and replays after a lost message response without uploading again', async () => {
+    let store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const first = pickedFile('a.txt')
+    const second = pickedFile('b.txt')
+    const upload = vi.spyOn(realApi, 'uploadConversationAttachment')
+      .mockResolvedValueOnce(uploadedFile(first.name)).mockRejectedValueOnce(new Error('interrupted'))
+      .mockResolvedValueOnce(uploadedFile(second.name))
+    const post = receiveQueued(store).mockRejectedValueOnce(new Error('message offline'))
+    const local = store.sendMessage('two files', { attachments: [first, second] })!
+    await vi.waitFor(() => expect(store.failedActiveMessages[0]?.error).toBe('interrupted'))
+    expect(post).not.toHaveBeenCalled()
+    const [partial] = await listScopedOutboxRecords(getActiveCacheScope())
+    expect(partial!.attachmentSources?.[0]).toBe('server_a.txt')
+    expect(await (partial!.attachmentSources?.[1] as Blob).text()).toBe(second.name)
+    expect(await store.retryFailedMessage(local.id)).toBe(false)
+    expect(upload.mock.calls.map(([, p]) => p.fileName)).toEqual(['a.txt', 'b.txt', 'b.txt'])
+    const [ready] = await listScopedOutboxRecords(getActiveCacheScope())
+    expect(ready!.attachmentSources).toEqual(['server_a.txt', 'server_b.txt'])
+    expect(JSON.stringify(ready!.payloadJson)).not.toMatch(/blob:|short-lived/)
+    store.$dispose()
+    setActivePinia(createPinia())
+    store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    await refreshOutbox()
+    expect(store.failedActiveMessages[0]?.messageId).toBe(local.id)
+    expect((await replayScopedOutbox()).acked).toBe(1)
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(post.mock.calls[1]![1]).toMatchObject({ client_msg_id: local.client_msg_id,
+      payload_json: { attachments: [{ id: 'server_a.txt' }, { id: 'server_b.txt' }] } })
+    expect(post.mock.calls[1]![1]).toEqual(post.mock.calls[0]![1])
+    expect(upload).toHaveBeenCalledTimes(3)
+    expect(store.failedActiveMessages).toEqual([])
+    expect(await refreshOutbox()).toEqual([])
+  })
+
+  it('keeps one owner when automatic and manual retries race during an upload', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const pending = Promise.withResolvers<realApi.UploadedAttachmentDto>()
+    const upload = vi.spyOn(realApi, 'uploadConversationAttachment').mockRejectedValueOnce(new Error('offline'))
+      .mockReturnValueOnce(pending.promise)
+    const post = receiveQueued(store)
+    const file = pickedFile('race.txt')
+    const local = store.sendMessage('', { attachments: [file] })!
+    await vi.waitFor(() => expect(store.failedActiveMessages[0]?.messageId).toBe(local.id))
+    const auto = replayScopedOutbox()
+    await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(2))
+    const manual = store.retryFailedMessage(local.id)
+    pending.resolve(uploadedFile(file.name))
+    await Promise.all([auto, manual])
+    expect(upload).toHaveBeenCalledTimes(2)
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0]![1].client_msg_id).toBe(local.client_msg_id)
+    expect(await refreshOutbox()).toEqual([])
+  })
+
+  it.each(['discard', 'deleted', 'archive', 'switch', 'replaced', 'wire'])('cannot send after %s races upload', async (action) => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const old = { ...store.activeConversation! }
+    const pending = Promise.withResolvers<realApi.UploadedAttachmentDto>()
+    const upload = vi.spyOn(realApi, 'uploadConversationAttachment').mockReturnValueOnce(pending.promise)
+    const post = receiveQueued(store)
+    const file = pickedFile('held.txt')
+    const local = store.sendMessage('held', { attachments: [file] })!
+    await vi.waitFor(() => expect(upload).toHaveBeenCalledTimes(1))
+    const signal = upload.mock.calls[0]![2]?.signal
+    store.activeConvId = ''
+    if (action === 'deleted') wire('conversation.deleted', { channel_id: old.channel_id, conversation_id: old.id })
+    if (action === 'archive') wire('conversation.updated', { conversation: { ...old, archived: true } })
+    if (action === 'switch') store.$dispose()
+    if (action === 'wire') wire('im.event', { message: { ...local, id: 'received', seq: 3 } })
+    if (action === 'discard') expect(store.discardFailedMessage(local.id)).toBe(true)
+    if (action === 'replaced') {
+      await enqueueScopedOutboxMessage({ conversationId: old.id, clientMsgId: local.client_msg_id,
+        localMessageId: 'new', body: 'new', previewText: 'new', payloadJson: {} })
+    }
+    expect(signal?.aborted).toBe(true)
+    pending.resolve(uploadedFile(file.name))
+    await pending.promise
+    await vi.waitFor(async () => {
+      const rows = await listScopedOutboxRecords(getActiveCacheScope())
+      if (action === 'archive' || action === 'switch') {
+        expect(rows).toMatchObject([{ status: 'pending', attempts: 0, body: 'held' }])
+      } else if (action === 'replaced') expect(rows).toMatchObject([{ body: 'new', status: 'pending' }])
+      else expect(rows).toEqual([])
+    })
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it.each(['att_looks_remote', '7f965140-95f9-469d-ae9c-b68df45c4fa0'])('stops an unrecoverable legacy attachment %s with working discard', async (id) => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const send = receiveQueued(store)
+    const upload = vi.spyOn(realApi, 'uploadConversationAttachment')
+    await enqueueScopedOutboxMessage({ conversationId: store.activeConvId, clientMsgId: 'legacy', localMessageId: 'local_legacy',
+      body: 'old', previewText: 'old', payloadJson: { attachments: [{ id, name: 'old', url: 'blob:expired' }] } })
+    expect((await replayScopedOutbox()).permanentFailed).toBe(1)
+    expect(store.failedActiveMessages[0]?.error).toContain('重新选择')
+    expect(await store.retryFailedMessage('local_legacy')).toBe(false)
+    expect(send).not.toHaveBeenCalled()
+    expect(upload).not.toHaveBeenCalled()
+    expect(store.discardFailedMessage('local_legacy')).toBe(true)
+    expect(await refreshOutbox()).toEqual([])
+  })
+
+  it.each([{ scope_id: 'other' }, { uploader_id: 'other' }, { channel_id: 'other' }, { size_bytes: 0 }, { id: '' }])(
+    'does not post invalid upload proof %o', async (wrong) => {
+      const store = useWorkspaceStore()
+      hydrateTestFixtures(store)
+      realtime.token = 'session'
+      const file = pickedFile('proof.txt')
+      vi.spyOn(realApi, 'uploadConversationAttachment').mockResolvedValue({ ...uploadedFile(file.name), ...wrong })
+      const send = receiveQueued(store)
+      const root = store.startNewTopic('proof', '', [], [file])!
+      await vi.waitFor(() => expect(store.failedActiveMessages[0]?.messageId).toBe(root.id))
+      expect(send).not.toHaveBeenCalled()
+      const [record] = await listScopedOutboxRecords(getActiveCacheScope())
+      expect(record?.status).toBe('permanent_failed')
+      expect(record?.attachmentSources?.[0]).toBeInstanceOf(Blob)
+    },
+  )
+
+  it('delivers the real attachment to the thread and main chat with distinct receipts', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    await store.openThread('msg_2')
+    realtime.token = 'session'
+    const file = pickedFile('topic.txt')
+    const upload = vi.spyOn(realApi, 'uploadConversationAttachment').mockResolvedValue(uploadedFile(file.name))
+    const post = receiveQueued(store)
+    store.sendThreadReply('msg_2', '', { attachments: [file], alsoSendToMain: true })
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2))
+    expect(upload).toHaveBeenCalledTimes(1)
+    const payloads = post.mock.calls.map(([, payload]) => payload)
+    expect(new Set(payloads.map((m) => m.thread_root_id))).toEqual(new Set([undefined, 'msg_2']))
+    expect(payloads[0]!.client_msg_id).not.toBe(payloads[1]!.client_msg_id)
+    for (const message of payloads) expect(message.payload_json?.attachments).toMatchObject([
+      { id: 'server_topic.txt', name: 'topic.txt', url: '/api/v1/media/attachments/server_topic.txt' },
+    ])
+    await vi.waitFor(async () => expect(await refreshOutbox()).toEqual([]))
+  })
+
   it('keeps a peer echo separate through HTTP failure and accepts only our retry ACK once', async () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
@@ -405,7 +575,7 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     const mine = { ...local, id: 'mine', seq: 4, payload_json: {} }
     reply.resolve(mine)
     await reply.promise
-    expect(store.activeTopicReplies.map((m) => m.id)).toEqual([older.id, peer.id, mine.id])
+    await vi.waitFor(() => expect(store.activeTopicReplies.map((m) => m.id)).toEqual([older.id, peer.id, mine.id]))
     expect(store.thread?.replies.map((m) => m.id)).toEqual([older.id, peer.id, mine.id])
     expect(store.topicSummariesByMsgId.msg_2?.replyCount).toBe(3)
     expect(await refreshOutbox()).toEqual([])
@@ -502,6 +672,85 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     }
   })
 
+  it('reconciles only confirmed offline deletions, including topic, queue, history and cursor-only groups', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    store.activeConvId = ''
+    realtime.token = 'session'
+    const scope = getActiveCacheScope()
+    const history = { ...scope, conversationId: 'history' }
+    const cursor = { ...scope, conversationId: 'cursor' }
+    const foreign = { ...scope, userId: 'other', conversationId: 'history' }
+    const message = { ...store.messages[0]!, conversation_id: 'history' }
+    await putScopedMessages(history, [message])
+    await putScopedMessages(foreign, [message])
+    await putScopedSyncCursor(cursor, { lastReadSeq: 5 })
+    await enqueueScopedOutboxMessage({ conversationId: 'queued', clientMsgId: 'cli', localMessageId: 'local_cli',
+      body: 'pending', previewText: 'pending', payloadJson: {} })
+    const key = store.conversationDraftKey('draft')
+    const topic = store.conversationDraftKey('topic', 'root')
+    const temporary = store.conversationDraftKey('removed')
+    const visible = store.conversationDraftKey(store.conversations[0]!.id)
+    const archived = store.conversationDraftKey('archived')
+    const dm = store.conversationDraftKey('dmc_peer')
+    for (const draft of [key, temporary, visible, archived, dm]) saveChatDraft(draft, 'keep')
+    clearAllMemoryChatDrafts()
+    saveChatDraft(topic, 'memory topic', null)
+    const groups = [...store.conversations, { ...store.conversations[0]!, id: 'archived', archived: true }]
+    vi.spyOn(realApi, 'listConversations').mockResolvedValue({ items: groups })
+    const proof = vi.spyOn(realApi, 'confirmedConversationDeletions')
+      .mockRejectedValueOnce(new realApi.ApiRequestError('legacy server', 404))
+      .mockResolvedValueOnce(['topic', 'draft', 'history', 'cursor', 'queued'])
+    wire('ctrl.hello_ok', {})
+    await vi.waitFor(() => expect(proof).toHaveBeenCalledTimes(1))
+    const [user, channel, ids] = proof.mock.calls[0]!
+    expect([user, channel]).toEqual([scope.userId, scope.channelId])
+    expect([...ids].sort()).toEqual(['cursor', 'draft', 'history', 'queued', 'removed', 'topic'])
+    expect(loadChatDraft(key)).toBe('keep')
+    expect(loadChatDraft(topic)).toBe('memory topic')
+    expect((await refreshOutbox()).map((r) => r.body)).toEqual(['pending'])
+    expect((await getScopedMessages(history)).map((r) => r.id)).toEqual([message.id])
+    wire('ctrl.hello_ok', {})
+    await vi.waitFor(() => expect(loadChatDraft(topic)).toBe(''))
+    expect(loadChatDraft(key)).toBe('')
+    expect(await getScopedMessages(history)).toEqual([])
+    expect(await getScopedSyncCursor(cursor)).toBeNull()
+    expect(await refreshOutbox()).toEqual([])
+    expect((await getScopedMessages(foreign)).map((r) => r.id)).toEqual([message.id])
+    for (const draft of [temporary, visible, archived, dm]) expect(loadChatDraft(draft)).toBe('keep')
+  })
+
+  it.each(['rejoined', 'switched', 'newer snapshot'])('ignores late deletion proof after %s', async (order) => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    store.activeConvId = ''
+    realtime.token = 'session'
+    const group = { ...store.conversations[0]! }
+    const key = store.conversationDraftKey(group.id)
+    saveChatDraft(key, 'before')
+    const second = store.conversations[1]!
+    const list = vi.spyOn(realApi, 'listConversations').mockResolvedValue({ items: [second] })
+    const result = Promise.withResolvers<string[]>()
+    const proof = vi.spyOn(realApi, 'confirmedConversationDeletions').mockReturnValueOnce(result.promise).mockResolvedValue([])
+    wire('ctrl.hello_ok', {})
+    await vi.waitFor(() => expect(proof).toHaveBeenCalledTimes(1))
+    if (order === 'switched') {
+      store.resetWorkspace()
+    } else if (order === 'rejoined') {
+      list.mockResolvedValue({ items: [group, second] })
+      await store.findAvailableConversation(group.id, new AbortController().signal)
+    } else {
+      wire('ctrl.hello_ok', {})
+      await vi.waitFor(() => expect(proof).toHaveBeenCalledTimes(2))
+    }
+    saveChatDraft(key, 'new draft')
+    result.resolve([group.id])
+    await result.promise
+    await nextTick()
+    expect(loadChatDraft(key)).toBe('new draft')
+    if (order === 'rejoined') expect(store.conversations.some((c) => c.id === group.id)).toBe(true)
+  })
+
   it('accepts only our matching hidden thread receipt without restoring its timeline', async () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
@@ -560,8 +809,10 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     const reply = Promise.withResolvers<Awaited<ReturnType<typeof realApi.postConversationMessage>>>()
     const post = vi.spyOn(realApi, 'postConversationMessage').mockReturnValueOnce(reply.promise)
     const local = store.sendMessage('archiving')!
-    await replayScopedOutbox()
-    expect(post).toHaveBeenCalledTimes(1)
+    const replay = await replayScopedOutbox()
+    expect(replay).toEqual({ acked: 0, retried: 0, permanentFailed: 0 })
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+    expect(await refreshOutbox()).toMatchObject([{ attempts: 0, status: 'sending' }])
     store.activeConvId = store.conversations[1]!.id
     wire('conversation.updated', { conversation: { ...conv, archived: true } })
     reply.resolve({ ...local, id: 'persisted', seq: 4, payload_json: {} })

@@ -19,6 +19,7 @@ import {
   triggerP2pFallbackUpload,
 } from './p2pTransfer'
 import {
+  downloadAuthenticatedAttachment,
   pinMessage,
   resolveAuthenticatedAttachmentUrl,
   resolveMediaAssetUrl,
@@ -323,6 +324,46 @@ describe('TinadecDenv Light+Heavy Modules 1-4 (client-web)', () => {
     expect(resolveMediaAssetUrl('/api/v1/media/avatars/avt_1', 'http://127.0.0.1:8090')).toBe(
       'http://127.0.0.1:8090/api/v1/media/avatars/avt_1',
     )
+  })
+
+  it('authorizes only local attachment media and drops completed downloads on account changes', async () => {
+    const click = vi.fn()
+    vi.stubGlobal('window', { location: { origin: 'https://chat.example' } })
+    vi.stubGlobal('document', {
+      baseURI: 'https://chat.example/', body: { appendChild: vi.fn() },
+      createElement: () => ({ click, style: {}, remove: vi.fn() }),
+    })
+    session.saveAuth('current', '', 'u1')
+    const payload = Promise.withResolvers<Blob>()
+    const sent = vi.fn(async (_url: RequestInfo | URL, _opts?: RequestInit) => new Response('ok'))
+    globalThis.fetch = sent
+    await downloadAuthenticatedAttachment({ url: 'https://files.example/file.txt' })
+    await downloadAuthenticatedAttachment({ url: '/api/v1/media/attachments/item?mt=temporary' })
+    await downloadAuthenticatedAttachment({ url: '/api/v1/media/attachments/item' })
+    expect(sent.mock.calls.map(([, opts]) => new Headers(opts?.headers).has('Authorization'))).toEqual([false, false, true])
+    expect(click).toHaveBeenCalledTimes(3)
+    const reading = Promise.withResolvers<void>()
+    sent.mockResolvedValueOnce({ ok: true, blob: () => { reading.resolve(); return payload.promise } } as Response)
+    const download = downloadAuthenticatedAttachment({ url: '/api/v1/media/attachments/pending' })
+    await reading.promise
+    session.saveAuth('other', '', 'u2')
+    payload.resolve(new Blob(['received']))
+    await download
+    await downloadAuthenticatedAttachment({ url: 'javascript:void(0)' })
+    expect(click).toHaveBeenCalledTimes(3)
+    expect(sent).toHaveBeenCalledTimes(4)
+  })
+
+  it('does not reuse media authorization for the same attachment ID under a different account', async () => {
+    const issue = vi.fn(async () => jsonResponse({ attachment_id: 'same', expires_at: Date.now() + 90_000,
+      media_url: '/api/v1/media/attachments/same?viewer=' + session.userId }))
+    globalThis.fetch = issue as typeof fetch
+    const att = { id: 'same', url: '/api/v1/media/attachments/same' }
+    for (const uid of ['userA', 'userB']) {
+      session.saveAuth('test-' + uid, '', uid)
+      expect(await resolveAuthenticatedAttachmentUrl(att)).toBe(att.url + '?viewer=' + uid)
+    }
+    expect(issue).toHaveBeenCalledTimes(2)
   })
 
   it('computes WebCrypto SHA-256 and falls back P2P transfer cleanly to BlobStore when signaling/NAT unavailable', async () => {

@@ -30,7 +30,7 @@ import { formatWorkPriorityLabel, formatWorkStatusLabel } from '../lib/labels'
 import { syncedCompanions } from '../lib/officeBridge'
 import { readonly } from '../lib/perm'
 import { usePrefs } from '../lib/prefs'
-import type { CompanionPolicy, ConversationDetailDto } from '../lib/realApi'
+import { downloadAuthenticatedAttachment, resolveAuthenticatedAttachmentUrl, type CompanionPolicy, type ConversationDetailDto } from '../lib/realApi'
 import {
   activeRtcCall,
   joinRtcCall,
@@ -637,6 +637,8 @@ onMounted(() => {
             :disabled="readonly"
             :send-on-enter="prefs.sendOnEnter"
             :default-also-send-to-main="prefs.topicReplyAlsoBroadcast"
+            :resolve-attachment-url="resolveAuthenticatedAttachmentUrl"
+            :download-attachment="downloadAuthenticatedAttachment"
             :active-call-room-id="activeRtcCall?.roomId ?? null"
             :locale="locale"
             @close="workspace.closeThread"
@@ -677,6 +679,7 @@ onMounted(() => {
                 variant="outline"
                 size="xs"
                 class="inspector-inline-btn"
+                :disabled="readonly"
                 @click="workspace.retryFailedMessage(item.messageId)"
               >
                 <RotateCcw :size="11" aria-hidden="true" />

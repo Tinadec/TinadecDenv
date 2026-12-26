@@ -269,7 +269,8 @@ watch(
     currentTimeSec.value = 0
     detectedDurationSec.value = 0
     errorText.value = ''
-    resolvedSrc.value = next && isSafeMediaUrl(next) ? next : ''
+    loading.value = false
+    resolvedSrc.value = !props.resolveUrl && next && isSafeMediaUrl(next) ? next : ''
   },
   { immediate: true },
 )

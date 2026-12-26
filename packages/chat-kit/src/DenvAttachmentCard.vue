@@ -140,25 +140,20 @@ async function refreshUrl(): Promise<void> {
   const seq = ++resolveSeq
   imageBroken.value = false
   const direct = props.attachment.previewUrl || props.attachment.url || ''
-
-  if (direct && isSafeMediaUrl(direct)) {
-    resolvedUrl.value = direct
+  if (!props.resolveUrl || (kind.value !== 'image' && kind.value !== 'video') ||
+      direct.startsWith('blob:') || direct.startsWith('data:')) {
+    resolvedUrl.value = isSafeMediaUrl(direct) ? direct : ''
     return
   }
 
-  if (props.resolveUrl && (kind.value === 'image' || kind.value === 'video')) {
-    try {
-      const next = await props.resolveUrl(props.attachment)
-      if (seq !== resolveSeq) return
-      resolvedUrl.value = isSafeMediaUrl(next) ? next : ''
-    } catch {
-      if (seq !== resolveSeq) return
-      resolvedUrl.value = ''
-    }
-    return
-  }
-
+  // Durable media paths are not public URLs. Resolve them before mounting img/video.
   resolvedUrl.value = ''
+  try {
+    const next = await props.resolveUrl(props.attachment)
+    if (seq === resolveSeq && isSafeMediaUrl(next)) resolvedUrl.value = next
+  } catch {
+    // Keep the file action available if preview authorization failed.
+  }
 }
 
 function onVideoLoadedMetadata(event: Event): void {

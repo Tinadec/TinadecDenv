@@ -859,7 +859,7 @@ async function handleMainSubmit(payload: DenvComposerSubmitPayload): Promise<voi
     }
     return
   } else if (composingTopic.value) {
-    workspace.startNewTopic(newTopicTitle.value, payload.body, payload.mentionedIds)
+    workspace.startNewTopic(newTopicTitle.value, payload.body, payload.mentionedIds, payload.attachments)
     draft.value = ''
     newTopicTitle.value = ''
     composingTopic.value = false
@@ -1287,6 +1287,7 @@ function handleFocusTopicTitle(title: string): void {
                 variant="outline"
                 size="xs"
                 class="delivery-failed-btn"
+                :disabled="readonly"
                 data-testid="retry-failed-reply-btn"
                 @click="workspace.retryFailedMessage(item.messageId)"
               >
@@ -1827,6 +1828,7 @@ function handleFocusTopicTitle(title: string): void {
                 variant="outline"
                 size="xs"
                 class="delivery-failed-btn"
+                :disabled="readonly"
                 data-testid="retry-failed-msg-btn"
                 @click="workspace.retryFailedMessage(item.messageId)"
               >

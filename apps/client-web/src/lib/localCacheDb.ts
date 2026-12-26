@@ -98,6 +98,8 @@ export interface ScopedOutboxRecord {
   body: string
   previewText: string
   payloadJson: Record<string, unknown>
+  // One slot per attachment: original bytes until the upload receipt replaces them with its server ID.
+  attachmentSources?: (Blob | string | null)[]
   topicTitle?: string
   status: OutboxDeliveryStatus
   attempts: number
@@ -296,6 +298,7 @@ function idbTxDone(tx: IDBTransaction): Promise<void> {
 function cacheValue<T>(value: T): T {
   if (!value || typeof value !== 'object') return value
   const raw = toRaw(value)
+  if (typeof Blob !== 'undefined' && raw instanceof Blob) return raw
   let result = raw
   for (const key in raw) {
     const child = cacheValue(raw[key])
@@ -306,26 +309,27 @@ function cacheValue<T>(value: T): T {
   return result
 }
 
-// A group can disappear without ending the whole channel session.
-export async function clearConversationData(scope: ConversationCacheScope, purgeDrafts = true): Promise<void> {
+// A temporary omission hides the summary. History, cursors and pending work need confirmed removal.
+export async function clearConversationData(scope: ConversationCacheScope, purge = true): Promise<void> {
   if (!isValidScope(scope) || !scope.conversationId.trim()) return
   const key = buildConvScopePrefix(scope)
   const db = await openDb()
   if (!db) {
     memBacking.conversations.delete(key)
+    if (!purge) return
     memBacking.sync_cursors.delete(key)
     for (const rows of [memBacking.messages, memBacking.drafts_and_outbox]) {
-      if (!purgeDrafts && rows === memBacking.drafts_and_outbox) continue
       for (const [id, record] of rows) if (record.convScopePrefix === key) rows.delete(id)
     }
     return
   }
-  const tx = db.transaction([STORE_CONVERSATIONS, STORE_MESSAGES, STORE_SYNC_CURSORS, STORE_DRAFTS_OUTBOX], 'readwrite')
+  const stores = purge ? [STORE_CONVERSATIONS, STORE_MESSAGES, STORE_SYNC_CURSORS, STORE_DRAFTS_OUTBOX] : [STORE_CONVERSATIONS]
+  const tx = db.transaction(stores, 'readwrite')
   const done = idbTxDone(tx)
   tx.objectStore(STORE_CONVERSATIONS).delete(key)
+  if (!purge) return done
   tx.objectStore(STORE_SYNC_CURSORS).delete(key)
   for (const name of [STORE_MESSAGES, STORE_DRAFTS_OUTBOX]) {
-    if (!purgeDrafts && name === STORE_DRAFTS_OUTBOX) continue
     const rows = tx.objectStore(name)
     const request = rows.index('convScopePrefix').openKeyCursor(IDBKeyRange.only(key))
     request.onsuccess = () => {
@@ -559,6 +563,20 @@ export async function getScopedSyncCursor(
 
 // ---- Scoped Drafts & Outbox Store ----
 
+export function outboxKey(scope: ConversationCacheScope, clientMsgId: string): string {
+  return `${buildConvScopePrefix(scope)}|outbox|${encodeURIComponent(clientMsgId.trim())}`
+}
+
+export async function getScopedOutboxRecord(
+  scope: ConversationCacheScope, clientMsgId: string,
+): Promise<ScopedOutboxRecord | undefined> {
+  if (!isValidScope(scope) || !scope.conversationId.trim() || !clientMsgId.trim()) return
+  const key = outboxKey(scope, clientMsgId)
+  const db = await openDb()
+  if (!db) return memBacking.drafts_and_outbox.get(key)
+  return idbReq(db.transaction(STORE_DRAFTS_OUTBOX).objectStore(STORE_DRAFTS_OUTBOX).get(key))
+}
+
 // Compare and mutate in the same transaction. A retry owns one version; an
 // ACK settles the entire enqueue, even after a subsequent retry.
 async function mutateOutbox(
@@ -616,6 +634,72 @@ export async function listScopedOutboxRecords(
   return rows
     .filter((r) => r.scopePrefix === prefix && r.kind === kind)
     .sort((a, b) => a.createdAt - b.createdAt)
+}
+
+// ---- Scoped Conversation ID Enumeration ----
+
+// Encoded IDs never sort above this terminator, so it bounds a prefix range.
+const SCOPE_PREFIX_RANGE_END = String.fromCharCode(0xffff)
+
+function collectConversationIds(
+  target: Set<string>, scopePrefix: string, primaryKey: IDBValidKey | undefined,
+): void {
+  const key = String(primaryKey ?? '')
+  const boundary = `${scopePrefix}|`
+  if (!key.startsWith(boundary)) return
+  const fragment = key.slice(boundary.length)
+  if (!fragment) return
+  try {
+    target.add(decodeURIComponent(fragment))
+  } catch {
+    // Undecodable key fragments belong to no conversation.
+  }
+}
+
+export async function listScopedConversationIds(scope: CacheScope): Promise<string[]> {
+  if (!isValidScope(scope)) return []
+  const scopePrefix = buildScopePrefix(scope)
+  const ids = new Set<string>()
+  const db = await openDb()
+  if (!db) {
+    const maps: Array<ReadonlyMap<string, { scopePrefix: string; conversationId: string }>> = [
+      memBacking.conversations, memBacking.messages, memBacking.sync_cursors, memBacking.drafts_and_outbox,
+    ]
+    for (const rows of maps) {
+      for (const row of rows.values()) {
+        if (row.scopePrefix !== scopePrefix) continue
+        if (row.conversationId) ids.add(row.conversationId)
+      }
+    }
+    return [...ids]
+  }
+  const range = IDBKeyRange.bound(`${scopePrefix}|`, `${scopePrefix}|${SCOPE_PREFIX_RANGE_END}`)
+  const tx = db.transaction([STORE_CONVERSATIONS, STORE_MESSAGES, STORE_SYNC_CURSORS, STORE_DRAFTS_OUTBOX], 'readonly')
+  const done = idbTxDone(tx)
+  // Conversations and sync cursors carry the conversation ID in their primary key.
+  for (const name of [STORE_CONVERSATIONS, STORE_SYNC_CURSORS]) {
+    const store = tx.objectStore(name)
+    const request = store.openKeyCursor(range)
+    request.onsuccess = () => {
+      const cursor = request.result
+      if (!cursor) return
+      collectConversationIds(ids, scopePrefix, cursor.primaryKey)
+      cursor.continue()
+    }
+  }
+  // Messages and drafts/outbox index the full conversation prefix.
+  for (const name of [STORE_MESSAGES, STORE_DRAFTS_OUTBOX]) {
+    const store = tx.objectStore(name)
+    const request = store.index('convScopePrefix').openKeyCursor(range, 'nextunique')
+    request.onsuccess = () => {
+      const cursor = request.result
+      if (!cursor) return
+      collectConversationIds(ids, scopePrefix, cursor.key)
+      cursor.continue()
+    }
+  }
+  await done
+  return [...ids]
 }
 
 // ---- Atomic Scope Purge (Logout / Account Switch / Server Switch) ----
