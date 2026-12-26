@@ -58,6 +58,48 @@ func groupUI(t *testing.T, m *AppModel, width int) (*ui.Tester, func(string)) {
 	return screen, click
 }
 
+func TestConversationReadOnlyControlsAndDraftOnRenewal(t *testing.T) {
+	for _, width := range []int{320, 360, 1220} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			m, _ := groupModel(t, "https://chat.example")
+			item, err := m.localStore.QueueDraft("cnv_eng", core.OutboxItem{ConvID: "cnv_eng", SenderID: m.SelfUser.ID, Body: "pending"})
+			if err != nil || !m.localStore.MarkOutboxFailed(item.ConvID, item.LocalID, "offline") {
+				t.Fatalf("could not queue the pending message: %v", err)
+			}
+			m.Messages = m.localStore.GetMessages(item.ConvID)
+			m.ComposerInput.Set("unchanged")
+			screen, _ := groupUI(t, m, width)
+			if m.MobileMode && !m.MobileInChat {
+				m.showConversation(item.ConvID)
+				m.bumpLocked()
+				screen.Advance(time.Second)
+			}
+			policyHello(t, m, m.SelfUser.ID, "chn_one", "chn_one", protocol.LicenseStateReadonlyExpired)
+			screen.Advance(time.Second)
+			field, ok := screen.AccessNamed("消息输入框")
+			if !ok || !field.ReadOnly || !screen.HasText(readonlyNotice) || slices.Contains(screen.Texts(), "重试") || !slices.Contains(screen.Texts(), "移除") {
+				t.Fatalf("read-only chat controls: %+v %v", field, screen.Texts())
+			}
+			if err := screen.Focus("消息输入框"); err != nil {
+				t.Fatal(err)
+			}
+			screen.Type("blocked")
+			screen.Key(0, ui.KeyEnter)
+			screen.Frame()
+			if m.ComposerInput.Peek() != "unchanged" || len(m.pendingMessages()) != 1 {
+				t.Fatal("read-only keyboard input replaced or submitted the draft")
+			}
+			m.setChannelReadOnly(false)
+			m.bumpLocked()
+			screen.Advance(time.Second)
+			field, ok = screen.AccessNamed("消息输入框")
+			if !ok || field.ReadOnly || screen.HasText(readonlyNotice) || !slices.Contains(screen.Texts(), "重试") || m.ComposerInput.Peek() != "unchanged" {
+				t.Fatalf("renewed controls or draft missing: %+v %v", field, screen.Texts())
+			}
+		})
+	}
+}
+
 func TestConversationPickerAndRetry(t *testing.T) {
 	for _, width := range []int{1220, 360} {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {

@@ -103,6 +103,15 @@ func (m *AppModel) Render() {
 					})
 					return
 				}
+				ui.DynamicOn(m.watchChannelReadOnly, func(locked bool) {
+					if !locked {
+						return
+					}
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Padding(4, 12), style.Shrink(0)).Children(func() {
+						ui.Text(readonlyNotice).Style(style.Grow(1), style.MinWidth(0), style.TextColor(tokens.TextSecondary), style.FontSize(tokens.Type.Body))
+						tinadecui.IconButton(c, tinadecui.IconRefresh, "刷新频道许可", m.RefreshWorkspaceAsync)
+					})
+				})
 				if m.MobileMode {
 					ui.DynamicOn(m.StageKeySig.Get, func(string) {
 						m.renderMobileShell(c, tokens)
@@ -587,17 +596,21 @@ func (m *AppModel) renderDesktopShell(c *ui.Context, t tinadecui.Tokens) {
 										ui.Animate(&ui.Transition{Animation: tinadecui.SpringMicro}),
 									).
 									Role(ui.RoleButton).
-									Tooltip(ch.Name + "（右键换图标）").
+									Tooltip(ch.Name).
 									Focusable().
 									OnClick(func() { m.SwitchChannelEntry(ch) }).
 									ContextMenu(func(menu *ui.Menu) {
 										menu.Item("进入频道: " + ch.Name).OnClick(func() { m.SwitchChannelEntry(ch) })
-										menu.Item("更换频道图标…").OnClick(func() {
-											if !isActive {
-												m.SwitchChannelEntry(ch)
-											}
-											m.PickAndUploadChannelAvatarAsync()
-										})
+										if !isActive || !m.channelReadOnly {
+											menu.Item("更换频道图标…").OnClick(func() {
+												if ch.ID != m.ActiveEntryID {
+													m.SwitchChannelEntry(ch)
+												}
+												if ch.ID == m.ActiveEntryID {
+													m.PickAndUploadChannelAvatarAsync()
+												}
+											})
+										}
 										menu.Separator()
 										menu.Item("打开频道看板").OnClick(func() {
 											if !isActive {
@@ -680,7 +693,7 @@ func (m *AppModel) renderDesktopSidebar(c *ui.Context, t tinadecui.Tokens) {
 							style.MaxLines(1),
 						)
 					})
-					if m.activeClient.ChannelID() != "" && m.BaseRole != "guest" {
+					if !m.channelReadOnly && m.activeClient.ChannelID() != "" && m.BaseRole != "guest" {
 						tinadecui.IconButton(c, tinadecui.IconPlus, "新建群聊", m.openGroup)
 					}
 				})
@@ -854,14 +867,24 @@ func renderConversationPreview(t tinadecui.Tokens, conv protocol.ConversationDto
 	ui.Text(text).Style(style.FontSize(size), style.TextColor(color), style.MaxLines(1))
 }
 
+func (m *AppModel) watchChannelReadOnly() bool {
+	m.Rev.Get()
+	return m.channelReadOnly
+}
+
 func (m *AppModel) renderMobileConversationList(c *ui.Context, t tinadecui.Tokens) {
 	tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
 		Title:    m.ActiveChannelName(),
 		Subtitle: m.ActiveChannelBadge(),
 		Trailing: func() {
-			if m.activeClient.ChannelID() != "" && m.BaseRole != "guest" {
-				tinadecui.IconButton(c, tinadecui.IconPlus, "新建群聊", m.openGroup)
-			}
+			ui.DynamicOn(func() bool {
+				m.SidebarRev.Get()
+				return !m.channelReadOnly && m.activeClient.ChannelID() != "" && m.BaseRole != "guest"
+			}, func(canCreate bool) {
+				if canCreate {
+					tinadecui.IconButton(c, tinadecui.IconPlus, "新建群聊", m.openGroup)
+				}
+			})
 			tinadecui.IconButton(c, tinadecui.IconCloud, "切换官方频道或接入自部署", func() {
 				m.SelectMobileTab("me")
 			})
@@ -1324,7 +1347,7 @@ func (m *AppModel) renderChannelsAndAccountView(c *ui.Context, t tinadecui.Token
 				})
 
 				// Active Channel Name & Icon Sync Card (Owner/Admin)
-				if m.IsChannelAdmin() {
+				if !m.channelReadOnly && m.IsChannelAdmin() {
 					tinadecui.SectionCard(
 						c,
 						"当前频道名称与图标（全端实时同步）",

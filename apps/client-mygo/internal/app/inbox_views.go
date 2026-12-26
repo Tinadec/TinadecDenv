@@ -120,8 +120,8 @@ func (m *AppModel) renderApprovalActions(c *ui.Context, id string) {
 		return
 	}
 	ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
-		tinadecui.ButtonWith(c, "批准执行", tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, Disabled: m.approvalBusy[id], OnClick: func() { m.DecideInlineApprovalAsync(id, true) }})
-		tinadecui.ButtonWith(c, "拒绝", tinadecui.ButtonOptions{Variant: tinadecui.ButtonSecondary, Size: tinadecui.SizeSM, Disabled: m.approvalBusy[id], OnClick: func() { m.DecideInlineApprovalAsync(id, false) }})
+		tinadecui.ButtonWith(c, "批准执行", tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, Disabled: m.channelReadOnly || m.approvalBusy[id], OnClick: func() { m.DecideInlineApprovalAsync(id, true) }})
+		tinadecui.ButtonWith(c, "拒绝", tinadecui.ButtonOptions{Variant: tinadecui.ButtonSecondary, Size: tinadecui.SizeSM, Disabled: m.channelReadOnly || m.approvalBusy[id], OnClick: func() { m.DecideInlineApprovalAsync(id, false) }})
 	})
 }
 
@@ -144,7 +144,9 @@ func (m *AppModel) renderThread(c *ui.Context, t tinadecui.Tokens) {
 		if atts := MessageAttachments(msg); len(atts) > 0 {
 			m.renderAttachmentsPlanA(c, t, atts)
 		}
-		m.renderMiniMsgAction(c, t, "转为任务", func() { m.CreateTaskFromMessageAsync(msg) })
+		if !m.channelReadOnly {
+			m.renderMiniMsgAction(c, t, "转为任务", func() { m.CreateTaskFromMessageAsync(msg) })
+		}
 	}
 	ui.Column().Style(style.Width(style.Fill), style.Gap(tinadecui.Space(3)), style.Padding(8)).Children(func() {
 		tinadecui.SectionCard(c, m.AuthorDisplayName(root.SenderID), fmt.Sprintf("话题主消息 · 已加载 %d 条回复", len(m.ThreadReplies)), nil, func() { body(root) })
@@ -195,8 +197,8 @@ func (m *AppModel) renderThreadComposer(c *ui.Context) {
 			return
 		}
 		ui.Row().Style(style.Width(style.Fill), style.Gap(6), style.Align(style.Center)).Children(func() {
-			ui.TextInput(m.ThreadReplyInput).Placeholder("回复此话题…").OnSubmit(m.SendThreadReplyAsync).Label("话题回复输入框").Style(style.MinWidth(0), style.Grow(1), style.Height(34))
-			tinadecui.ButtonWith(c, "发送回复", tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, OnClick: m.SendThreadReplyAsync})
+			ui.TextInput(m.ThreadReplyInput).ReadOnly(m.watchChannelReadOnly).Placeholder("回复此话题…").OnSubmit(m.SendThreadReplyAsync).Label("话题回复输入框").Style(style.MinWidth(0), style.Grow(1), style.Height(34))
+			tinadecui.ButtonWith(c, "发送回复", tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, OnClick: m.SendThreadReplyAsync}).Disabled(m.watchChannelReadOnly)
 			if !m.MobileMode {
 				tinadecui.IconButton(c, tinadecui.IconClose, "关闭话题", m.CloseThread)
 			}

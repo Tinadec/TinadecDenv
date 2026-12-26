@@ -97,7 +97,9 @@ func (m *AppModel) renderBoard(c *ui.Context, t tinadecui.Tokens, mobile, standa
 			})
 		}
 		ui.Row().Style(style.Width(style.Fill), style.Padding(8, 12), style.Gap(8), style.Align(style.Center), style.Shrink(0)).Children(func() {
-			if m.BaseRole == string(protocol.BaseRoleGuest) {
+			if m.channelReadOnly {
+				boardMeta(t, "仅可查看任务和评论")
+			} else if m.BaseRole == string(protocol.BaseRoleGuest) {
 				boardMeta(t, "访客仅可查看任务和评论")
 			} else {
 				placeholder := "新建频道任务"
@@ -250,7 +252,7 @@ func (m *AppModel) renderBoardCards(c *ui.Context, t tinadecui.Tokens, col board
 
 func (m *AppModel) renderBoardAction(c *ui.Context, item *protocol.WorkItemDto) {
 	_, action, next := boardStep(item.Status)
-	if next == "" || m.BaseRole == string(protocol.BaseRoleGuest) {
+	if m.channelReadOnly || next == "" || m.BaseRole == string(protocol.BaseRoleGuest) {
 		return
 	}
 	id := item.ID
@@ -351,7 +353,7 @@ func (m *AppModel) renderBoardDetail(c *ui.Context, t tinadecui.Tokens, d *board
 			}
 		})
 	})
-	if m.BaseRole == string(protocol.BaseRoleGuest) {
+	if m.channelReadOnly || m.BaseRole == string(protocol.BaseRoleGuest) {
 		return
 	}
 	if d.draft.err != "" {

@@ -122,7 +122,7 @@ func (g *groupDraft) editProfile() {
 }
 
 func (m *AppModel) editingGroup(g *groupDraft) bool {
-	return m.newGroup.Peek() == g && g.mode.Peek() == "settings" && !g.busy.Peek() && m.managesGroup(g)
+	return !m.channelReadOnly && m.newGroup.Peek() == g && g.mode.Peek() == "settings" && !g.busy.Peek() && m.managesGroup(g)
 }
 
 func (m *AppModel) finishGroupUpdate(g *groupDraft, updated *protocol.ConversationDto, err error) bool {
@@ -249,7 +249,7 @@ func (m *AppModel) reconcileGroupRole() {
 }
 
 func (m *AppModel) confirmGroupRemoval(g *groupDraft, mode string) {
-	if m.newGroup.Peek() != g || g.mode.Peek() != mode || g.busy.Peek() || m.SelfUser == nil || m.conversation(g.id) == nil {
+	if m.channelReadOnly || m.newGroup.Peek() != g || g.mode.Peek() != mode || g.busy.Peek() || m.SelfUser == nil || m.conversation(g.id) == nil {
 		return
 	}
 	target := g.removing
@@ -398,7 +398,7 @@ func (m *AppModel) renderGroupMembers(c *ui.Context, t tinadecui.Tokens, g *grou
 							} else if member.Role == "guest" {
 								ui.Text("访客").Style(style.TextColor(t.TextSecondary), style.FontSize(t.Type.Meta))
 							}
-							if m.mayRemoveMember(g, member) {
+							if !m.channelReadOnly && m.mayRemoveMember(g, member) {
 								ref := protocol.PrincipalRef{Kind: member.Kind, ID: member.ID}
 								tinadecui.ButtonWith(c, "移除", tinadecui.ButtonOptions{Variant: tinadecui.ButtonGhost, Size: tinadecui.SizeSM, Disabled: busy, OnClick: func() {
 									g.removing = ref
@@ -409,12 +409,12 @@ func (m *AppModel) renderGroupMembers(c *ui.Context, t tinadecui.Tokens, g *grou
 						})
 					}
 				})
-				if m.managesGroup(g) {
+				if !m.channelReadOnly && m.managesGroup(g) {
 					button("邀请成员", func() { g.mode.Set("invite") })
 					button("编辑群资料", g.editProfile)
 					button("解散群聊", func() { g.mode.Set("dissolve") })
 				}
-				if g.role != "" && g.role != "owner" {
+				if !m.channelReadOnly && g.role != "" && g.role != "owner" {
 					button("退出群聊", func() { g.mode.Set("leave") })
 				}
 			} else if busy {

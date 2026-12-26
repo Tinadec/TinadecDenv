@@ -24,8 +24,19 @@ func (m *AppModel) renderConversationDialogs(c *ui.Context, t tinadecui.Tokens) 
 				ui.Text(problem).Style(style.TextColor(t.Danger), style.MaxLines(2), style.FontSize(t.Type.Meta))
 			}
 		})
-		ui.DynamicOn(group.mode.Get, func(mode string) {
+		ui.DynamicOn(func() string {
+			if m.watchChannelReadOnly() {
+				if group.id == "" {
+					return "readonly"
+				}
+				return "members"
+			}
+			return group.mode.Get()
+		}, func(mode string) {
 			switch mode {
+			case "readonly":
+				ui.Text(readonlyNotice).Style(style.TextColor(t.TextSecondary))
+				tinadecui.ButtonWith(c, "取消", tinadecui.ButtonOptions{Variant: tinadecui.ButtonSecondary, OnClick: func() { m.newGroup.Set(nil) }}).Disabled(group.busy.Get)
 			case "settings":
 				m.renderGroupSettings(c, t, group)
 			case "members", "leave", "dissolve", "remove":

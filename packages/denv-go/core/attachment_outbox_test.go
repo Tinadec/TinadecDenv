@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"tinadec.dev/denv/go-sdk/protocol"
+	"tinadec.dev/denv/go-sdk/testutil"
 )
 
 const fileScope = "server|channel|alice"
@@ -48,7 +49,7 @@ func checkStagedCount(t *testing.T, s *LocalStore, want int) {
 }
 
 func TestAttachmentRestartAndUpload(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.CacheDir(t)
 	s := NewLocalStore(dir)
 	s.SwitchScope(fileScope)
 	s.SaveDraft("chat", "still composing")
@@ -99,7 +100,7 @@ func (fn duringFileRead) Read(p []byte) (int, error) {
 }
 
 func TestAttachmentInterruptedStaging(t *testing.T) {
-	s := NewLocalStore(t.TempDir())
+	s := NewLocalStore(testutil.CacheDir(t))
 	s.SwitchScope(fileScope)
 	item := fileSend("chat")
 	for _, size := range []int64{0, 2, 4, (64 << 20) + 1} {
@@ -125,7 +126,7 @@ func TestAttachmentInterruptedStaging(t *testing.T) {
 }
 
 func TestAttachmentCancelledAttemptCannotConfirmRetry(t *testing.T) {
-	s := NewLocalStore(t.TempDir())
+	s := NewLocalStore(testutil.CacheDir(t))
 	s.SwitchScope(fileScope)
 	item := queueFileSend(t, s, "chat")
 	other := queueFileSend(t, s, "other")
@@ -145,7 +146,7 @@ func TestAttachmentCancelledAttemptCannotConfirmRetry(t *testing.T) {
 }
 
 func TestAttachmentSnapshotFailure(t *testing.T) {
-	s := NewLocalStore(t.TempDir())
+	s := NewLocalStore(testutil.CacheDir(t))
 	s.SwitchScope(fileScope)
 	item := queueFileSend(t, s, "chat")
 	path := filepath.Join(s.dir, scopeFilename(fileScope))
@@ -181,7 +182,7 @@ func TestAttachmentSnapshotFailure(t *testing.T) {
 }
 
 func TestAttachmentRetirement(t *testing.T) {
-	s := NewLocalStore(t.TempDir())
+	s := NewLocalStore(testutil.CacheDir(t))
 	s.SwitchScope(fileScope)
 	keep := queueFileSend(t, s, "keep")
 	for _, action := range []string{"ack", "push", "history", "hidden", "discard", "forget"} {

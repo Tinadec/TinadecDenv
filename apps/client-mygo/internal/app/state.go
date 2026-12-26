@@ -52,6 +52,8 @@ type AppModel struct {
 	fileTransfers        map[string]fileTransferScope
 	stopWorkspace        context.CancelFunc
 	workspaceRev         uint64
+	policyRev            uint64
+	channelReadOnly      bool
 	listLoading          bool
 	listRefreshPending   bool
 	refreshOnConnect     bool
@@ -376,6 +378,9 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			return
 		}
 		m.BaseRole, m.roleFromWire = string(hello.EffectiveRole), true
+		if p := hello.QuotaState; p.ChannelID == *hello.ChannelID && p.State == protocol.LicenseStateReadonlyExpired {
+			m.setChannelReadOnly(true)
+		}
 		m.reconcileGroupRole()
 		m.bumpLocked()
 	case protocol.WireOpIMEvent, "message.updated":
@@ -973,7 +978,7 @@ func (m *AppModel) DiscardOutboxMessage(localID string) {
 
 // BeginReply selects a message to quote in the next outgoing reply.
 func (m *AppModel) BeginReply(msg protocol.MessageDto) {
-	if msg.ConversationID != m.ActiveConvID || IsMessageRecalled(msg) || strings.HasPrefix(msg.ID, "local_") {
+	if m.conversationReadOnly(msg.ConversationID) || msg.ConversationID != m.ActiveConvID || IsMessageRecalled(msg) || strings.HasPrefix(msg.ID, "local_") {
 		return
 	}
 	m.restoreDraft()
@@ -1005,7 +1010,7 @@ func (m *AppModel) BeginEdit(msg protocol.MessageDto) {
 }
 
 func (m *AppModel) canEdit(msg protocol.MessageDto) bool {
-	return m.SelfUser != nil && msg.SenderID == m.SelfUser.ID && msg.ConversationID == m.ActiveConvID &&
+	return !m.channelReadOnly && m.SelfUser != nil && msg.SenderID == m.SelfUser.ID && msg.ConversationID == m.ActiveConvID &&
 		!sdk.IsGlobalDMID(msg.ConversationID) && !strings.HasPrefix(msg.ID, "local_") && !IsMessageRecalled(msg)
 }
 

@@ -33,7 +33,7 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 		convID := conv.ID
 		chatStage.
 			OnFileDragOver(func(over bool) {
-				m.DragOverChat.Set(over)
+				m.DragOverChat.Set(over && !m.channelReadOnly)
 			}).
 			OnFileDrop(func(files []string) {
 				m.DragOverChat.Set(false)
@@ -160,7 +160,11 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 
 		// Floating Island Multiline Composer (stays mounted while messages stream in!)
 		if conv != nil {
-			m.renderComposerPlanA(c, t, conv)
+			ui.DynamicOn(func() bool {
+				return !sdk.IsGlobalDMID(conv.ID) && m.watchChannelReadOnly()
+			}, func(locked bool) {
+				m.renderComposerPlanA(c, t, conv, locked)
+			})
 		}
 	})
 }
@@ -191,7 +195,9 @@ func (m *AppModel) renderOutboxStatus(c *ui.Context, t tinadecui.Tokens, item co
 			label = "回复未确认"
 		}
 		tinadecui.Badge(c, label, tinadecui.ToneDanger)
-		m.renderMiniMsgAction(c, t, "重试", func() { m.RetryOutboxMessageAsync(item.LocalID) })
+		if !m.conversationReadOnly(item.ConvID) {
+			m.renderMiniMsgAction(c, t, "重试", func() { m.RetryOutboxMessageAsync(item.LocalID) })
+		}
 		m.renderMiniMsgAction(c, t, "移除", func() { m.DiscardOutboxMessage(item.LocalID) })
 	})
 }
@@ -280,6 +286,10 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 		msgCopy := msg
 		row.ContextMenu(func(menu *ui.Menu) {
 			if !sdk.IsGlobalDMID(msgCopy.ConversationID) {
+				if m.channelReadOnly {
+					menu.Item("查看话题").OnClick(func() { m.OpenThreadAsync(msgCopy) })
+					return
+				}
 				menu.Submenu("快捷表态", func(sub *ui.Menu) {
 					for _, em := range []string{"👍", "❤️", "😂", "🎉", "🚀", "👀"} {
 						em := em
@@ -408,6 +418,10 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 
 			if isMobile && !recalled && !isOutbox {
 				ui.Row().Style(style.Gap(8)).Children(func() {
+					if m.conversationReadOnly(msg.ConversationID) {
+						m.renderMiniMsgAction(c, t, "话题", func() { m.OpenThreadAsync(msg) })
+						return
+					}
 					m.renderMiniMsgAction(c, t, "引用", func() { m.BeginReply(msg) })
 					if !sdk.IsGlobalDMID(msg.ConversationID) {
 						m.renderMiniMsgAction(c, t, "话题", func() { m.OpenThreadAsync(msg) })
@@ -423,6 +437,10 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 				ui.Row().Style(style.Gap(5), style.Align(style.Center), style.Padding(2, 0, 0, 0)).Children(func() {
 					for _, r := range reactions {
 						r := r
+						if m.channelReadOnly || sdk.IsGlobalDMID(msg.ConversationID) {
+							ui.Text(fmt.Sprintf("%s %d", r.Emoji, r.Count)).Style(style.TextColor(t.TextSecondary), style.FontSize(t.Type.Meta))
+							continue
+						}
 						tinadecui.TagPill(c, fmt.Sprintf("%s %d", r.Emoji, r.Count), false, func() {
 							m.ToggleReactionAsync(msg.ID, r.Emoji)
 						})
@@ -443,6 +461,10 @@ func (m *AppModel) renderMessageRowPlanA(c *ui.Context, t tinadecui.Tokens, msg 
 					style.Gap(2),
 					style.Align(style.Center),
 				).Children(func() {
+					if m.channelReadOnly {
+						m.renderMiniMsgAction(c, t, "话题", func() { m.OpenThreadAsync(msgCopy) })
+						return
+					}
 					m.renderMiniMsgAction(c, t, "👍", func() { m.ToggleReactionAsync(msgCopy.ID, "👍") })
 					m.renderMiniMsgAction(c, t, "❤️", func() { m.ToggleReactionAsync(msgCopy.ID, "❤️") })
 					m.renderMiniMsgAction(c, t, "🚀", func() { m.ToggleReactionAsync(msgCopy.ID, "🚀") })
@@ -557,7 +579,7 @@ func quotedText(msg protocol.MessageDto) string {
 	return msg.BodyText
 }
 
-func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *protocol.ConversationDto) {
+func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *protocol.ConversationDto, locked bool) {
 	ui.Column().Style(
 		style.Width(style.Fill),
 		style.Padding(tinadecui.Space(2), tinadecui.Space(4), tinadecui.Space(3)),
@@ -619,9 +641,12 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 			Radius:     tinadecui.RadiusIsland,
 			Background: t.Panel,
 		}, func() {
-			placeholder := fmt.Sprintf("发消息到 %s（Enter 发送，Shift+Enter 换行，拖入文件上传）", conv.Title)
-			if sdk.IsGlobalDMID(conv.ID) || m.MobileMode {
+			placeholder := "频道只读"
+			if !locked {
 				placeholder = "发消息到 " + conv.Title
+				if !sdk.IsGlobalDMID(conv.ID) && !m.MobileMode {
+					placeholder += "（Enter 发送，Shift+Enter 换行，拖入文件上传）"
+				}
 			}
 			ta := ui.TextArea(m.ComposerInput).
 				Lines(1, 6).
@@ -655,7 +680,7 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 					}
 					return false
 				})
-			ta.Style(
+			ta.ReadOnly(locked).Label("消息输入框").Style(
 				style.Width(style.Fill),
 				style.MinHeight(26),
 				style.Background(style.Transparent),
@@ -665,13 +690,15 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 
 			// Composer bottom utility bar
 			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(1)+2)).Children(func() {
-				if !sdk.IsGlobalDMID(conv.ID) {
-					tinadecui.IconButton(c, tinadecui.IconPlus, "选择本机图片或文件发送", m.PickAndUploadAttachmentAsync)
+				if !locked {
+					if !sdk.IsGlobalDMID(conv.ID) {
+						tinadecui.IconButton(c, tinadecui.IconPlus, "选择本机图片或文件发送", m.PickAndUploadAttachmentAsync)
+					}
+					m.renderMiniMsgAction(c, t, "@伙伴", func() {
+						cur := m.ComposerInput.Peek()
+						m.ComposerInput.Set(cur + "@")
+					})
 				}
-				m.renderMiniMsgAction(c, t, "@伙伴", func() {
-					cur := m.ComposerInput.Peek()
-					m.ComposerInput.Set(cur + "@")
-				})
 				m.renderMiniMsgAction(c, t, "Ctrl+K 跳转", func() {
 					m.QuickSwitcherQuery.Set("")
 					m.QuickSwitcherOpen.Set(true)
@@ -682,7 +709,7 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 					if m.EditingMessage != nil {
 						cta = "保存"
 					}
-					tinadecui.ButtonWith(c, cta, tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, Icon: tinadecui.IconSend, Disabled: m.SendBusy, OnClick: m.SendMessageAsync})
+					tinadecui.ButtonWith(c, cta, tinadecui.ButtonOptions{Variant: tinadecui.ButtonPrimary, Size: tinadecui.SizeSM, Icon: tinadecui.IconSend, Disabled: locked || m.SendBusy, OnClick: m.SendMessageAsync})
 				})
 			})
 		}).Style(

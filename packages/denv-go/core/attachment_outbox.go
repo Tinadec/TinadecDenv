@@ -84,15 +84,15 @@ func (s *LocalStore) QueueAttachment(ctx context.Context, scopeKey string, item 
 	defer root.Close()
 	item = newOutboxItem(item)
 	item.Body = a.Name
+	// Only the committed snapshot publishes this unique file to readers.
 	name := stagedFilename(item.LocalID)
-	tmp := name + ".tmp"
-	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return OutboxItem{}, err
 	}
 	defer func() {
-		if tmp != "" {
-			_ = root.Remove(tmp)
+		if name != "" {
+			_ = root.Remove(name)
 		}
 	}()
 	n, err := io.Copy(f, io.LimitReader(attachmentReader{ctx, src}, a.Size+1))
@@ -117,13 +117,9 @@ func (s *LocalStore) QueueAttachment(ctx context.Context, scopeKey string, item 
 	if s.scopeKey != scopeKey || s.userID != item.SenderID {
 		return OutboxItem{}, errors.New("inactive attachment scope")
 	}
-	if err := root.Rename(tmp, name); err != nil {
-		return OutboxItem{}, err
-	}
-	tmp = name
 	queued, err := s.queueLocked(item)
 	if err == nil {
-		tmp = ""
+		name = ""
 	}
 	return queued, err
 }
@@ -199,17 +195,22 @@ func (s *LocalStore) ConfirmAttachmentUpload(ctx context.Context, item OutboxIte
 func (s *LocalStore) PauseAttachmentSends(convID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if convID != "" && s.pauseAttachmentSendsLocked(convID) {
+		s.persistLocked()
+	}
+}
+
+// An empty ID pauses all uploads in the active scope.
+func (s *LocalStore) pauseAttachmentSendsLocked(convID string) bool {
 	changed := false
 	for i := range s.snap.Outbox {
 		item := &s.snap.Outbox[i]
-		if item.ConvID == convID && item.Attachment.Name != "" && item.Status == OutboxSending {
+		if (convID == "" || item.ConvID == convID) && item.Attachment.Name != "" && item.Status == OutboxSending {
 			item.Status, item.Error = OutboxFailed, "文件发送中断，请重试"
 			changed = true
 		}
 	}
-	if changed {
-		s.persistLocked()
-	}
+	return changed
 }
 
 func (s *LocalStore) retireAttachmentLocked(item OutboxItem) {

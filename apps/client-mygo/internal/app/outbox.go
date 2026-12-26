@@ -41,7 +41,7 @@ func (m *AppModel) queueText(ctx context.Context, async bool, text, reply, root 
 
 func (m *AppModel) RetryOutboxMessageAsync(localID string) {
 	item, ok := m.localStore.FindOutbox(m.ActiveConvID, localID)
-	if !ok || m.conversation(item.ConvID) == nil || item.Status != core.OutboxFailed || m.SelfUser == nil || item.SenderID != m.SelfUser.ID {
+	if !ok || m.conversationReadOnly(item.ConvID) || m.conversation(item.ConvID) == nil || item.Status != core.OutboxFailed || m.SelfUser == nil || item.SenderID != m.SelfUser.ID {
 		return
 	}
 	item.Status, item.Error = core.OutboxSending, ""
@@ -92,6 +92,11 @@ func (m *AppModel) deliverOutbox(parent context.Context, client *sdk.Client, ite
 		if err != nil {
 			// Pausing a file already failed the old attempt. A rejoin may have retried it.
 			if retired {
+				return
+			}
+			if item.Attachment.Name != "" && isReadonlyExpired(err) {
+				m.setChannelReadOnly(true)
+				m.bumpLocked()
 				return
 			}
 			// A push or a REST page can win the race with a timed-out POST.

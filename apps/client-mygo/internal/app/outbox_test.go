@@ -291,7 +291,7 @@ func TestAttachmentOutboxRetriesOriginalFileAndReusesUpload(t *testing.T) {
 }
 
 func TestAttachmentUploadCannotPostAfterMembershipEnds(t *testing.T) {
-	for _, action := range []string{"deleted", "left", "hidden", "rejoined", "reactivated"} {
+	for _, action := range []string{"deleted", "left", "hidden", "rejoined", "reactivated", "expired"} {
 		t.Run(action, func(t *testing.T) {
 			purge := action == "deleted" || action == "left"
 			started, release := make(chan struct{}), make(chan struct{})
@@ -333,7 +333,9 @@ func TestAttachmentUploadCannotPostAfterMembershipEnds(t *testing.T) {
 			localID := m.pendingMessages()[0].ID
 			group := *m.ActiveConversation()
 			m.showConversation("cnv_other")
-			if action == "reactivated" {
+			if action == "expired" {
+				m.setChannelReadOnly(true)
+			} else if action == "reactivated" {
 				m.localStore.SaveConversations(m.Conversations)
 				m.resetWorkspace()
 				m.hydrateWorkspace()

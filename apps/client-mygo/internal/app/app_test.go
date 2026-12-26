@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
+	"tinadec.dev/denv/go-sdk/testutil"
 )
 
 func startMockOfficialAndSelfHost(t *testing.T) (officialSrv *httptest.Server, selfHostSrv *httptest.Server) {
@@ -265,7 +266,7 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 		OfficialURL: officialSrv.URL,
 		StatePath:   "memory",
 		PostToUI:    post,
-		CacheDir:    t.TempDir(),
+		CacheDir:    testutil.CacheDir(t),
 		Window: &WindowControls{
 			Minimize:    func() { minimized = true },
 			ToggleMax:   func() { maximized = !maximized },

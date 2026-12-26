@@ -28,6 +28,9 @@ type groupDraft struct {
 }
 
 func (m *AppModel) openGroup() {
+	if m.channelReadOnly {
+		return
+	}
 	if m.activeClient.ChannelID() == "" {
 		m.ShowToast("请先选择频道")
 		return
@@ -61,6 +64,9 @@ func (m *AppModel) canInvite(group *groupDraft, member sdk.DirectoryMember) bool
 func (m *AppModel) groupRequest(group *groupDraft) (protocol.CreateConversationRequest, error) {
 	visibility := protocol.ConversationVisibilityPrivate
 	req := protocol.CreateConversationRequest{Kind: protocol.ConversationKindGroup, Title: strings.TrimSpace(group.title.Peek()), Visibility: &visibility}
+	if m.channelReadOnly {
+		return req, errors.New(readonlyNotice)
+	}
 	if m.BaseRole == "guest" || m.activeClient.ChannelID() == "" {
 		return req, errors.New("当前频道身份无权管理群聊")
 	}

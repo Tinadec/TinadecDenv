@@ -74,16 +74,17 @@ func (o OutboxItem) ToOptimisticMessage() protocol.MessageDto {
 
 // ScopeSnapshot is the persisted local-first cache for one (serverURL, channelID, userID) scope.
 type ScopeSnapshot struct {
-	Version        int                              `json:"version"`
-	UpdatedAt      int64                            `json:"updated_at"`
-	Conversations  []protocol.ConversationDto       `json:"conversations,omitempty"`
-	MessagesByConv map[string][]protocol.MessageDto `json:"messages_by_conv,omitempty"`
-	Outbox         []OutboxItem                     `json:"outbox,omitempty"`
-	Drafts         map[string]string                `json:"drafts,omitempty"`
-	Members        []sdk.DirectoryMember            `json:"members,omitempty"`
-	Agents         []protocol.AgentProfileDto       `json:"agents,omitempty"`
-	WorkItems      []protocol.WorkItemDto           `json:"work_items,omitempty"`
-	WorkThreads    []protocol.WorkThreadDto         `json:"work_threads,omitempty"`
+	Version         int                              `json:"version"`
+	UpdatedAt       int64                            `json:"updated_at"`
+	ReadonlyExpired bool                             `json:"readonly_expired,omitempty"`
+	Conversations   []protocol.ConversationDto       `json:"conversations,omitempty"`
+	MessagesByConv  map[string][]protocol.MessageDto `json:"messages_by_conv,omitempty"`
+	Outbox          []OutboxItem                     `json:"outbox,omitempty"`
+	Drafts          map[string]string                `json:"drafts,omitempty"`
+	Members         []sdk.DirectoryMember            `json:"members,omitempty"`
+	Agents          []protocol.AgentProfileDto       `json:"agents,omitempty"`
+	WorkItems       []protocol.WorkItemDto           `json:"work_items,omitempty"`
+	WorkThreads     []protocol.WorkThreadDto         `json:"work_threads,omitempty"`
 }
 
 // LocalStore provides QQNT/Feishu-style local-first storage for instant 0ms cold open,
@@ -172,6 +173,21 @@ func (s *LocalStore) SwitchScope(scopeKey string) ScopeSnapshot {
 		}
 	}
 	return s.cloneSnapshotLocked()
+}
+
+// SetReadonlyExpired records the last confirmed write restriction in this scope.
+// Interrupt staged uploads in the same snapshot, retaining their bytes or receipts.
+func (s *LocalStore) SetReadonlyExpired(expired bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snap.ReadonlyExpired == expired {
+		return nil
+	}
+	s.snap.ReadonlyExpired = expired
+	if expired {
+		s.pauseAttachmentSendsLocked("")
+	}
+	return s.persistLocked()
 }
 
 // SaveDraft persists only text. Edit targets, quote references and local paths
@@ -744,15 +760,16 @@ func (s *LocalStore) timelineWithOutboxLocked(convID string) []protocol.MessageD
 
 func (s *LocalStore) cloneSnapshotLocked() ScopeSnapshot {
 	cp := ScopeSnapshot{
-		Version:        s.snap.Version,
-		UpdatedAt:      s.snap.UpdatedAt,
-		Conversations:  append([]protocol.ConversationDto(nil), s.snap.Conversations...),
-		MessagesByConv: make(map[string][]protocol.MessageDto, len(s.snap.MessagesByConv)),
-		Outbox:         append([]OutboxItem(nil), s.snap.Outbox...),
-		Members:        append([]sdk.DirectoryMember(nil), s.snap.Members...),
-		Agents:         append([]protocol.AgentProfileDto(nil), s.snap.Agents...),
-		WorkItems:      append([]protocol.WorkItemDto(nil), s.snap.WorkItems...),
-		WorkThreads:    append([]protocol.WorkThreadDto(nil), s.snap.WorkThreads...),
+		Version:         s.snap.Version,
+		UpdatedAt:       s.snap.UpdatedAt,
+		ReadonlyExpired: s.snap.ReadonlyExpired,
+		Conversations:   append([]protocol.ConversationDto(nil), s.snap.Conversations...),
+		MessagesByConv:  make(map[string][]protocol.MessageDto, len(s.snap.MessagesByConv)),
+		Outbox:          append([]OutboxItem(nil), s.snap.Outbox...),
+		Members:         append([]sdk.DirectoryMember(nil), s.snap.Members...),
+		Agents:          append([]protocol.AgentProfileDto(nil), s.snap.Agents...),
+		WorkItems:       append([]protocol.WorkItemDto(nil), s.snap.WorkItems...),
+		WorkThreads:     append([]protocol.WorkThreadDto(nil), s.snap.WorkThreads...),
 	}
 	if len(s.snap.Drafts) > 0 {
 		cp.Drafts = make(map[string]string, len(s.snap.Drafts))

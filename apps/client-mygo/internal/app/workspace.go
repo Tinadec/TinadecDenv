@@ -56,6 +56,50 @@ func (m *AppModel) bindRefresh(client *sdk.Client, entryID string) {
 	})
 }
 
+const readonlyNotice = "频道许可已过期，当前只读"
+
+func (m *AppModel) conversationReadOnly(id string) bool {
+	return m.channelReadOnly && !sdk.IsGlobalDMID(id)
+}
+
+// A new expiry invalidates older in-flight channel reads, even when already
+// locked. Only a subsequent channel read can lift the lock: the handshake
+// may fall back to an active free policy when a lookup fails.
+func (m *AppModel) setChannelReadOnly(expired bool) {
+	if !expired && !m.channelReadOnly {
+		return
+	}
+	m.policyRev++
+	if m.channelReadOnly == expired {
+		return
+	}
+	m.channelReadOnly = expired
+	if expired {
+		m.DragOverChat.Set(false)
+		for _, transfer := range m.fileTransfers {
+			transfer.cancel()
+		}
+		if _, staging := m.fileTransfers[m.ActiveConvID]; staging {
+			m.Messages = m.localStore.GetMessages(m.ActiveConvID)
+		}
+		clear(m.fileTransfers)
+	}
+	if err := m.localStore.SetReadonlyExpired(expired); err != nil {
+		m.ErrorMessage = "频道状态未能保存到本机：" + err.Error()
+	}
+}
+
+func isReadonlyExpired(err error) bool {
+	var problem *sdk.APIError
+	return errors.As(err, &problem) && problem.StatusCode == http.StatusForbidden && problem.Code == string(protocol.LicenseStateReadonlyExpired)
+}
+
+func (m *AppModel) noteWriteFailure(rev uint64, err error) {
+	if rev == m.policyRev && isReadonlyExpired(err) && m.activeClient.ChannelID() != "" {
+		m.setChannelReadOnly(true)
+	}
+}
+
 func (m *AppModel) hydrateWorkspace() {
 	if m.SelfUser == nil || m.SelfUser.ID == "" {
 		return
@@ -63,6 +107,7 @@ func (m *AppModel) hydrateWorkspace() {
 	scope := m.scopeKeyLocked()
 	m.mediaCache = core.NewScopedMediaCache(m.cacheDir, scope, m.activeClient.ChannelID())
 	snap := m.localStore.SwitchScope(scope)
+	m.channelReadOnly = snap.ReadonlyExpired
 	m.Conversations, m.Members, m.Agents, m.WorkItems = snap.Conversations, snap.Members, snap.Agents, snap.WorkItems
 	for i := range m.Conversations {
 		c := &m.Conversations[i]
@@ -90,6 +135,8 @@ func (m *AppModel) resetWorkspace() {
 	m.WSConnected, m.JoinBusy = false, false
 	m.BaseRole, m.StatusMessage, m.ErrorMessage = "", "", ""
 	m.roleFromWire = false
+	m.channelReadOnly = false
+	m.policyRev++
 	m.ActiveChannel, m.Spaces, m.Conversations = nil, nil, nil
 	m.Members, m.Agents, m.InboxItems = nil, nil, nil
 	m.InboxUnreadCount = 0
@@ -447,7 +494,7 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 	var userID string
 	var inboxRev uint64
 	var filter inboxFilter
-	var boardRev uint64
+	var boardRev, policyRev uint64
 	ready := false
 	m.onClient(client, func() {
 		if request != m.workspaceRev || ctx.Err() != nil {
@@ -467,6 +514,7 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 			userID = m.SelfUser.ID
 		}
 		inboxRev, boardRev = m.inboxRev, m.boardRevision()
+		policyRev = m.policyRev
 		clear(m.listEdits)
 		m.listLoading = client.ChannelID() != ""
 		filter = m.inboxFilter
@@ -527,6 +575,9 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 		}
 		if chanResp != nil && chanResp.Channel.ID == client.ChannelID() && client.ChannelID() != "" {
 			m.applyChannelUpdateLocked(chanResp.Channel)
+			if p := chanResp.Policy; policyRev == m.policyRev && p.ChannelID == chanResp.Channel.ID && p.State.Valid() {
+				m.setChannelReadOnly(p.State == protocol.LicenseStateReadonlyExpired)
+			}
 			if m.ChannelNameInput.Peek() == "" {
 				m.ChannelNameInput.Set(chanResp.Channel.Name)
 			}

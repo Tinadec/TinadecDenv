@@ -14,6 +14,7 @@ import (
 	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
+	"tinadec.dev/denv/go-sdk/testutil"
 )
 
 // Deliver each network completion on the test thread, so navigation can happen
@@ -22,7 +23,7 @@ func newChatTestModel(t *testing.T, serverURL string) (*AppModel, func()) {
 	t.Helper()
 	posted := make(chan func(), 2)
 	m := NewAppModel(Options{
-		StatePath: "memory", CacheDir: t.TempDir(), OfficialURL: serverURL,
+		StatePath: "memory", CacheDir: testutil.CacheDir(t), OfficialURL: serverURL,
 		PostToUI: func(fn func()) { posted <- fn },
 	})
 	t.Cleanup(m.Close)

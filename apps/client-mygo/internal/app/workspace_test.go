@@ -15,6 +15,7 @@ import (
 	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
+	"tinadec.dev/denv/go-sdk/testutil"
 )
 
 func refreshedGroupModel(t *testing.T, handler http.HandlerFunc) *AppModel {
@@ -246,12 +247,134 @@ func TestDesktopLoginRequiresAuthenticatedIdentity(t *testing.T) {
 				}
 			}))
 			defer hub.Close()
-			m := NewAppModel(Options{StatePath: "memory", CacheDir: t.TempDir(), OfficialURL: hub.URL})
+			m := NewAppModel(Options{StatePath: "memory", CacheDir: testutil.CacheDir(t), OfficialURL: hub.URL})
 			defer m.Close()
 			if err := m.CompleteOfficialGitHubCodeSync(context.Background(), "one-time"); err == nil || m.Authenticated || m.SelfUser != nil || m.officialClient.AccessToken() != "" {
 				t.Fatalf("unverified identity activated: err=%v auth=%v", err, m.Authenticated)
 			}
 		})
+	}
+}
+
+func policyHello(t *testing.T, m *AppModel, user, channel, scope string, state protocol.LicenseState) {
+	t.Helper()
+	data, err := json.Marshal(protocol.CtrlHelloOkPayload{
+		User: protocol.UserSummaryDto{ID: user}, ChannelID: &channel, EffectiveRole: protocol.BaseRoleMember,
+		QuotaState: protocol.EffectivePolicy{ChannelID: scope, State: state},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.handleWireEvent(sdk.WireEvent{Op: protocol.WireOpCtrlHelloOk, Data: data})
+}
+
+func TestWorkspaceExpiredPolicySurvivesStaleRefreshAndRestart(t *testing.T) {
+	const channel = "chn_one"
+	const user = "usr_ada"
+	const expired = protocol.LicenseStateReadonlyExpired
+	var phase atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/official/my-channels":
+			fmt.Fprint(w, `{"member_channels":[{"id":"chn_one","host_mode":"official"}]}`)
+		case "/api/v1/channel":
+			resp := protocol.ChannelGetResponse{Channel: protocol.ChannelDto{ID: channel}, Policy: protocol.EffectivePolicy{ChannelID: channel, State: protocol.LicenseStateActive}}
+			switch phase.Add(1) {
+			case 1:
+				close(started)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			case 2:
+				http.Error(w, "offline", http.StatusServiceUnavailable)
+				return
+			case 3:
+				resp.Policy.ChannelID = "other"
+			case 4:
+				resp.Policy.State = ""
+			case 5:
+				resp.Policy.State = protocol.LicenseStateGrace
+			case 6:
+				resp.Policy.State = expired
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		case "/api/v1/conversations":
+			fmt.Fprint(w, `{"items":[{"id":"cnv_eng","channel_id":"chn_one"}]}`)
+		default:
+			fmt.Fprint(w, `{"items":[]}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	m, _ := groupModel(t, srv.URL)
+	policyHello(t, m, "other", channel, channel, expired)
+	policyHello(t, m, user, "other", channel, expired)
+	policyHello(t, m, user, channel, "other", expired)
+	if m.channelReadOnly {
+		t.Fatal("foreign policy locked this channel")
+	}
+	m.ComposerInput.Set("keep me")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	post, calls := testUIQueue(ctx)
+	m.postToUI = post
+	waiting := started
+	done := make(chan struct{})
+	go func() { m.RefreshWorkspaceSync(ctx); close(done) }()
+refresh:
+	for {
+		select {
+		case fn := <-calls:
+			fn()
+		case <-waiting:
+			policyHello(t, m, user, channel, channel, expired)
+			close(release)
+			waiting = nil
+		case <-done:
+			break refresh
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	if !m.channelReadOnly || m.ComposerInput.Peek() != "keep me" {
+		t.Fatal("an older active response unlocked the channel or lost the draft")
+	}
+	m.postToUI = func(fn func()) { fn() }
+	policyHello(t, m, user, channel, channel, protocol.LicenseStateActive)
+	if !m.channelReadOnly {
+		t.Fatal("a fallback handshake lifted the restriction")
+	}
+	m.resetWorkspace()
+	reopened := NewAppModel(Options{StatePath: "memory", CacheDir: m.cacheDir, OfficialURL: srv.URL})
+	defer reopened.Close()
+	activate := func(uid, id string) {
+		reopened.Authenticated = true
+		reopened.SelfUser = &protocol.UserDto{ID: uid}
+		reopened.activateChannelEntryLocked(sdk.SavedChannelEntry{ID: "official:" + id, ChannelID: id})
+	}
+	activate("another", channel)
+	if reopened.channelReadOnly {
+		t.Fatal("another account inherited the restriction")
+	}
+	activate(user, "chn_next")
+	if reopened.channelReadOnly {
+		t.Fatal("another channel inherited the restriction")
+	}
+	activate(user, channel)
+	if !reopened.channelReadOnly || reopened.localStore.Draft("cnv_eng") != "keep me" {
+		t.Fatal("offline startup lost the known restriction or draft")
+	}
+	for _, want := range []bool{true, true, true, false, true, false} {
+		reopened.RefreshWorkspaceSync(t.Context())
+		if reopened.channelReadOnly != want {
+			t.Fatalf("channel query %d: read-only=%t, want %t", phase.Load(), reopened.channelReadOnly, want)
+		}
+	}
+	activate(user, channel)
+	if reopened.channelReadOnly {
+		t.Fatal("renewed channel stayed locked after reactivation")
 	}
 }
 
@@ -269,7 +392,7 @@ func TestWorkspaceRolesAreScopedAndWireDowngradeWins(t *testing.T) {
 		}
 	}))
 	defer hub.Close()
-	m := NewAppModel(Options{StatePath: "memory", CacheDir: t.TempDir(), OfficialURL: hub.URL})
+	m := NewAppModel(Options{StatePath: "memory", CacheDir: testutil.CacheDir(t), OfficialURL: hub.URL})
 	defer m.Close()
 	m.Authenticated, m.SelfUser = true, &protocol.UserDto{ID: "ada"}
 	m.officialClient.SetAuth("access", "refresh", "")
@@ -297,6 +420,64 @@ func TestWorkspaceRolesAreScopedAndWireDowngradeWins(t *testing.T) {
 	}
 }
 
+func TestWorkspaceWriteDenialsPreserveRetriesAndGlobalDMs(t *testing.T) {
+	var attempts, direct atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/conversations/cnv_eng/messages":
+			w.WriteHeader(http.StatusForbidden)
+			if attempts.Add(1) == 1 {
+				fmt.Fprint(w, `{"code":"forbidden"}`)
+			} else {
+				fmt.Fprint(w, `{"code":"readonly_expired"}`)
+			}
+		case "/api/v1/dms/dmc_friend/messages":
+			direct.Add(1)
+			fmt.Fprint(w, `{"id":"dm_accepted","seq":1,"body_text":"private"}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	m, _ := groupModel(t, srv.URL)
+	m.postToUI = func(fn func()) { fn() }
+	for i, text := range []string{"first", "second"} {
+		m.ComposerInput.Set(text)
+		if err := m.SendMessageSync(t.Context()); err == nil || m.channelReadOnly != (i == 1) {
+			t.Fatalf("denial %d: err=%v read-only=%t", i, err, m.channelReadOnly)
+		}
+	}
+	if len(m.pendingMessages()) != 2 {
+		t.Fatal("denied sends must remain in the outbox")
+	}
+	id := m.pendingMessages()[1].ID
+	m.ComposerInput.Set("draft")
+	m.ActiveThreadRoot = &protocol.MessageDto{ID: "root", ConversationID: "cnv_eng"}
+	m.ThreadReplyInput.Set("thread draft")
+	m.QuickTaskInput.Set("task")
+	m.RetryOutboxMessageAsync(id)
+	m.SendMessageAsync()
+	m.SendThreadReplyAsync()
+	m.CreateQuickTaskAsync()
+	m.DecideInlineApprovalAsync("approval", true)
+	m.openGroup()
+	if item, ok := m.OutboxStatusFor(id); !ok || item.Status != core.OutboxFailed || len(m.pendingMessages()) != 2 || attempts.Load() != 2 ||
+		m.ComposerInput.Peek() != "draft" || m.ThreadReplyInput.Peek() != "thread draft" || m.board.saving("new") || m.approvalBusy["approval"] || m.newGroup.Peek() != nil {
+		t.Fatal("a blocked write changed the draft, pending state, or submitted a request")
+	}
+	m.DiscardOutboxMessage(id)
+	if len(m.pendingMessages()) != 1 {
+		t.Fatal("local removal was disabled")
+	}
+	m.Conversations = append(m.Conversations, protocol.ConversationDto{ID: "dmc_friend"})
+	m.showConversation("dmc_friend")
+	m.ComposerInput.Set("private")
+	if err := m.SendMessageSync(t.Context()); err != nil || direct.Load() != 1 || len(m.Messages) != 1 || m.Messages[0].ID != "dm_accepted" {
+		t.Fatalf("global DM was blocked by channel policy: %v", err)
+	}
+}
+
 func TestSelfHostRestoreWithoutHubAndWorkspaceDraftIsolation(t *testing.T) {
 	var hubCalls atomic.Int32
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -315,7 +496,7 @@ func TestSelfHostRestoreWithoutHubAndWorkspaceDraftIsolation(t *testing.T) {
 		fmt.Fprint(w, `{"items":[]}`)
 	}))
 	defer local.Close()
-	dir := t.TempDir()
+	dir := testutil.CacheDir(t)
 	state := filepath.Join(dir, "client.json")
 	entry := sdk.SavedChannelEntry{ID: "local", HostMode: "selfhost", ChannelID: "same", ServerURL: local.URL, AccessToken: "local-access", RefreshToken: "local-refresh"}
 	if err := sdk.SaveState(state, sdk.PersistentState{OfficialURL: hub.URL, OfficialAccessToken: "cloud-access", OfficialRefreshToken: "cloud-refresh", ActiveEntryID: entry.ID, Channels: []sdk.SavedChannelEntry{entry}, ServerURL: local.URL, ChannelID: entry.ChannelID, UserID: "ada", DeviceID: "desktop"}); err != nil {

@@ -19,12 +19,15 @@ import (
 // Prepare actions on the UI thread before starting I/O. A selection change cannot
 // redirect a queued send, and a retired client cannot write into the new workspace.
 func (m *AppModel) request(ctx context.Context, async bool, action string, run func(context.Context, *sdk.Client) error) error {
-	client := m.activeClient
+	client, policyRev := m.activeClient, m.policyRev
 	do := func(ctx context.Context) error {
 		err := run(ctx, client)
-		if action != "" && err != nil && !errors.Is(err, context.Canceled) {
+		if err != nil && !errors.Is(err, context.Canceled) && (action != "" || isReadonlyExpired(err)) {
 			m.onClient(client, func() {
-				m.ErrorMessage = action + "失败: " + err.Error()
+				m.noteWriteFailure(policyRev, err)
+				if action != "" {
+					m.ErrorMessage = action + "失败: " + err.Error()
+				}
 				m.bumpLocked()
 			})
 		}
@@ -480,7 +483,7 @@ func (m *AppModel) applyReaction(convID string, delta protocol.ReactionToggleDto
 
 func (m *AppModel) send(ctx context.Context, async bool) error {
 	id, text := m.ActiveConvID, strings.TrimSpace(m.ComposerInput.Peek())
-	if text == "" || id == "" || m.SendBusy || m.SelfUser == nil {
+	if m.conversationReadOnly(id) || text == "" || id == "" || m.SendBusy || m.SelfUser == nil {
 		return nil
 	}
 	if edit := m.EditingMessage; edit != nil {

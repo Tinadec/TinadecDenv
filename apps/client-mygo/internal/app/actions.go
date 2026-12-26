@@ -93,7 +93,7 @@ func (m *AppModel) CloseThread() {
 func (m *AppModel) sendThreadReply(ctx context.Context, async bool) error {
 	root := m.ActiveThreadRoot
 	text := strings.TrimSpace(m.ThreadReplyInput.Peek())
-	if root == nil || root.ConversationID != m.ActiveConvID || text == "" || m.SelfUser == nil {
+	if m.channelReadOnly || root == nil || root.ConversationID != m.ActiveConvID || text == "" || m.SelfUser == nil {
 		return nil
 	}
 	return m.queueText(ctx, async, text, root.ID, root.ID)
@@ -105,7 +105,7 @@ func (m *AppModel) SendThreadReplySync(ctx context.Context) error {
 func (m *AppModel) SendThreadReplyAsync() { _ = m.sendThreadReply(nil, true) }
 
 func (m *AppModel) changeMessage(ctx context.Context, async bool, msg protocol.MessageDto, recall bool) error {
-	if msg.ConversationID != m.ActiveConvID || sdk.IsGlobalDMID(msg.ConversationID) {
+	if m.channelReadOnly || msg.ConversationID != m.ActiveConvID || sdk.IsGlobalDMID(msg.ConversationID) {
 		return nil
 	}
 	action := "置顶操作"
@@ -144,7 +144,7 @@ func (m *AppModel) TogglePinMessageAsync(msg protocol.MessageDto) {
 
 func (m *AppModel) react(ctx context.Context, async bool, id, emoji string) error {
 	convID := m.ActiveConvID
-	if sdk.IsGlobalDMID(convID) || m.MessageByID(id) == nil {
+	if m.channelReadOnly || sdk.IsGlobalDMID(convID) || m.MessageByID(id) == nil {
 		return nil
 	}
 	key := id + ":" + emoji
@@ -235,6 +235,9 @@ func (m *AppModel) startConversation(group *groupDraft, peer string) {
 func (m *AppModel) StartDirectDMAsync(peer string) { m.startConversation(nil, peer) }
 
 func (m *AppModel) saveChannel(ctx context.Context, async bool) error {
+	if m.channelReadOnly {
+		return nil
+	}
 	name, avatar := strings.TrimSpace(m.ChannelNameInput.Peek()), strings.TrimSpace(m.ChannelAvatarInput.Peek())
 	patch := protocol.ChannelPatchRequest{}
 	if name != "" {
@@ -431,7 +434,7 @@ func (m *AppModel) openInboxItem(item sdk.InboxItem) {
 }
 
 func (m *AppModel) DecideInlineApprovalAsync(id string, approve bool) {
-	if id == "" || m.approvalBusy[id] || m.decisions[id] != "" {
+	if m.channelReadOnly || id == "" || m.approvalBusy[id] || m.decisions[id] != "" {
 		return
 	}
 	decision, label := protocol.ApprovalDecisionValueRejected, "已拒绝"

@@ -134,18 +134,21 @@ func (m *AppModel) renderRealAvatar(c *ui.Context, t tinadecui.Tokens, rawURL, f
 }
 
 func (m *AppModel) pickUpload(title string, avatar bool, selected func([]string)) {
+	if m.channelReadOnly {
+		return
+	}
 	picker := m.pickFiles
 	if picker == nil {
 		m.ShowToast("当前环境不支持文件选择器")
 		return
 	}
-	client := m.activeClient
+	client, policyRev := m.activeClient, m.policyRev
 	go func() {
 		paths, err := picker(title, avatar)
 		m.onClient(client, func() {
 			if err != nil {
 				m.ShowToast(err.Error())
-			} else if len(paths) != 0 {
+			} else if len(paths) != 0 && policyRev == m.policyRev {
 				selected(paths)
 			}
 		})
@@ -154,7 +157,7 @@ func (m *AppModel) pickUpload(title string, avatar bool, selected func([]string)
 
 func (m *AppModel) PickAndUploadAttachmentAsync() {
 	id := m.ActiveConvID
-	if id == "" || sdk.IsGlobalDMID(id) || m.conversation(id) == nil {
+	if m.channelReadOnly || id == "" || sdk.IsGlobalDMID(id) || m.conversation(id) == nil {
 		return
 	}
 	ctx := m.fileContext(id)
@@ -244,7 +247,7 @@ func (m *AppModel) fileContext(id string) context.Context {
 
 func (m *AppModel) UploadFilesFromPathsAsync(paths []string) {
 	id := m.ActiveConvID
-	if len(paths) == 0 || id == "" || sdk.IsGlobalDMID(id) || m.SelfUser == nil || m.conversation(id) == nil {
+	if m.channelReadOnly || len(paths) == 0 || id == "" || sdk.IsGlobalDMID(id) || m.SelfUser == nil || m.conversation(id) == nil {
 		return
 	}
 	client, parent, store := m.activeClient, m.fileContext(id), m.localStore

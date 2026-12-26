@@ -31,8 +31,9 @@ type boardState struct {
 // A write owns both the busy state and any subsequent error for its action.
 // Resetting the workspace retires all outstanding write identities.
 type boardWrite struct {
-	key string
-	err string
+	policyRev uint64
+	key       string
+	err       string
 }
 
 type boardDetail struct {
@@ -183,13 +184,13 @@ func (b *boardState) saving(key string) bool {
 // Prepare the operation on the UI thread: the worker must not read live signals,
 // selection, or credentials after a channel switch.
 func (m *AppModel) beginBoardWrite(key string) *boardWrite {
-	if m.board.saving(key) {
+	if m.channelReadOnly || m.board.saving(key) {
 		return nil
 	}
 	if m.board.writes == nil {
 		m.board.writes = make(map[string]*boardWrite)
 	}
-	w := &boardWrite{key: key}
+	w := &boardWrite{key: key, policyRev: m.policyRev}
 	m.board.writes[key], m.board.follow = w, w
 	m.bumpLocked()
 	return w
@@ -200,6 +201,7 @@ func (m *AppModel) finishBoardWrite(client *sdk.Client, w *boardWrite, item *pro
 		return false
 	}
 	if err != nil {
+		m.noteWriteFailure(w.policyRev, err)
 		w.err = err.Error()
 	} else {
 		delete(m.board.writes, w.key)
@@ -443,7 +445,7 @@ func (d *boardDetail) addComment(comment sdk.WorkItemComment) {
 }
 
 func (m *AppModel) sendBoardComment(d *boardDetail) {
-	if d != m.board.detail || d.loading || d.draft.sending || m.boardItem(d.id) == nil {
+	if m.channelReadOnly || d != m.board.detail || d.loading || d.draft.sending || m.boardItem(d.id) == nil {
 		return
 	}
 	draft := d.draft
@@ -458,6 +460,7 @@ func (m *AppModel) sendBoardComment(d *boardDetail) {
 		draft.clientID, draft.body = rand.Text(), body
 	}
 	client, key := m.activeClient, draft.clientID
+	policyRev := m.policyRev
 	draft.sending, draft.err = true, ""
 	m.bumpLocked()
 	m.runBoardRequest(func(ctx context.Context) {
@@ -468,6 +471,7 @@ func (m *AppModel) sendBoardComment(d *boardDetail) {
 			}
 			draft.sending = false
 			if err != nil {
+				m.noteWriteFailure(policyRev, err)
 				draft.err = "评论发送失败，可重试：" + err.Error()
 			} else {
 				draft.clientID, draft.body = "", ""
