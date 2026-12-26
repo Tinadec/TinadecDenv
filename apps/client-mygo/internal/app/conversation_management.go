@@ -209,7 +209,7 @@ func (m *AppModel) submitInvitation(g *groupDraft) {
 }
 
 func (m *AppModel) mayRemoveMember(g *groupDraft, member *sdk.ConversationMember) bool {
-	return member != nil && member.Role != "owner" && m.managesGroup(g) &&
+	return member != nil && member.Role != "owner" && member.Role != "guest" && m.managesGroup(g) &&
 		(member.Kind != protocol.PrincipalKindUser || member.ID != m.SelfUser.ID)
 }
 
@@ -279,13 +279,19 @@ func (m *AppModel) confirmGroupRemoval(g *groupDraft, mode string) {
 		} else {
 			err = client.RemoveConversationMember(ctx, g.id, target)
 		}
+		if err == nil && mode != "remove" {
+			m.onClient(client, func() {
+				// A push or snapshot may already have closed the dialog. Do not
+				// apply an old leave receipt to a new membership in the same group.
+				if mode == "dissolve" || m.newGroup.Peek() == g || m.conversation(g.id) == nil {
+					m.removeConversation(g.id, mode == "dissolve", true)
+				}
+			})
+			return nil
+		}
 		m.onGroupResult(client, g, func() {
 			if err != nil {
 				g.problem.Set("操作未确认：" + err.Error())
-				return
-			}
-			if mode != "remove" {
-				m.removeConversation(g.id, mode == "dissolve", true)
 				return
 			}
 			g.mode.Set("members")
@@ -389,6 +395,8 @@ func (m *AppModel) renderGroupMembers(c *ui.Context, t tinadecui.Tokens, g *grou
 								ui.Text("群主").Style(style.TextColor(t.TextSecondary), style.FontSize(t.Type.Meta))
 							} else if member.Role == "admin" {
 								ui.Text("管理员").Style(style.TextColor(t.TextSecondary), style.FontSize(t.Type.Meta))
+							} else if member.Role == "guest" {
+								ui.Text("访客").Style(style.TextColor(t.TextSecondary), style.FontSize(t.Type.Meta))
 							}
 							if m.mayRemoveMember(g, member) {
 								ref := protocol.PrincipalRef{Kind: member.Kind, ID: member.ID}

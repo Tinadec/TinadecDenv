@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
 )
@@ -254,7 +255,7 @@ func TestConversationGroupManagement(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /api/v1/conversations/cnv_eng":
-					fmt.Fprintf(w, `{"id":"cnv_eng","channel_id":"chn_one","kind":"group","title":"Team","members":[{"member_kind":"user","member_id":"usr_ada","display_name":"Ada","role":%q},{"member_kind":"user","member_id":"usr_tao","display_name":"Tao"}]}`, role)
+					fmt.Fprintf(w, `{"id":"cnv_eng","channel_id":"chn_one","kind":"group","title":"Team","members":[{"member_kind":"user","member_id":"usr_ada","display_name":"Ada","role":%q},{"member_kind":"user","member_id":"usr_tao","display_name":"Tao"},{"member_kind":"user","member_id":"usr_granted","display_name":"Drew","role":"guest"}]}`, role)
 				case "POST /api/v1/conversations/cnv_eng/members":
 					var body struct {
 						Refs   []protocol.PrincipalRef `json:"member_refs"`
@@ -292,13 +293,16 @@ func TestConversationGroupManagement(t *testing.T) {
 			click("群成员与管理")
 			deliver()
 			screen.Advance(time.Second)
+			if _, ok := screen.Find("移除 Drew"); ok || !screen.HasText("访客") {
+				t.Fatal("guest access is managed by the visibility policy")
+			}
 			if _, ok := screen.Find("移除 Tao"); ok != owner || screen.HasText("编辑群资料") != owner || !screen.HasText("Tao") || screen.HasText("邀请成员") != owner || screen.HasText("解散群聊") != owner {
 				t.Fatalf("unexpected management permissions: %v", screen.Texts())
 			}
 			if owner {
 				click("邀请成员")
-				if screen.HasText("Tao") {
-					t.Fatal("already in group but offered invitation")
+				if screen.HasText("Tao") || screen.HasText("Visitor") {
+					t.Fatal("offered an existing member or administrator-managed guest")
 				}
 				click("邀请 Lin")
 				click("确认邀请")
@@ -416,6 +420,74 @@ func TestConversationRemoveByKindAndRefreshWhileBusy(t *testing.T) {
 			click("邀请成员")
 			if screen.HasText("Lin") {
 				t.Fatal("same-ID human offered for reinvitation")
+			}
+		})
+	}
+}
+
+func TestConversationLeaveRequiresConfirmedRemoval(t *testing.T) {
+	for _, action := range []string{"refresh", "leave", "rejoin"} {
+		t.Run(action, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v1/conversations/cnv_eng":
+					fmt.Fprint(w, `{"id":"cnv_eng","channel_id":"chn_one","kind":"group","title":"Team","members":[{"member_kind":"user","member_id":"usr_ada","role":"member"}]}`)
+				case "DELETE /api/v1/conversations/cnv_eng/members/usr_ada":
+					if action == "refresh" {
+						t.Error("leave submitted before confirmation")
+					}
+					fmt.Fprint(w, `{"removed":true,"conversation_id":"cnv_eng","member_kind":"user","member_id":"usr_ada"}`)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			m, deliver := groupModel(t, srv.URL)
+			group := *m.ActiveConversation()
+			m.showConversation("cnv_other")
+			m.localStore.SaveDraft("cnv_other", "keep")
+			if _, err := m.localStore.QueueDraft(group.ID, core.OutboxItem{ConvID: group.ID, SenderID: m.SelfUser.ID, Body: "queued"}); err != nil {
+				t.Fatal(err)
+			}
+			m.localStore.SaveDraft(group.ID, "draft")
+			screen, click := groupUI(t, m, 1220)
+			click("会话选项：Team")
+			click("群成员与管理")
+			deliver()
+			screen.Advance(time.Second)
+			click("退出群聊")
+			if action == "refresh" {
+				m.handleWireEvent(sdk.WireEvent{Op: "conversation.members_changed", Data: json.RawMessage(`{"channel_id":"chn_one","conversation_id":"cnv_eng"}`)})
+				if !m.newGroup.Peek().busy.Peek() {
+					t.Fatal("expected an outstanding member refresh")
+				}
+				m.handleWireEvent(sdk.WireEvent{Op: "conversation.membership_removed", Data: json.RawMessage(`{"channel_id":"chn_one","conversation_id":"cnv_eng","user_id":"usr_ada"}`)})
+			} else {
+				click("确认退出")
+				m.removeConversation(group.ID, false, false)
+				if action == "rejoin" {
+					m.Conversations = append(m.Conversations, group)
+					m.localStore.SaveDraft(group.ID, "new membership")
+				}
+				deliver()
+			}
+			cold := core.NewLocalStore(m.cacheDir).SwitchScope(m.scopeKeyLocked())
+			if cold.Drafts["cnv_other"] != "keep" || m.newGroup.Peek() != nil {
+				t.Fatal("removal affected the wrong conversation")
+			}
+			switch action {
+			case "refresh":
+				if m.conversation(group.ID) != nil || cold.Drafts[group.ID] != "draft" || len(cold.Outbox) != 1 || cold.Outbox[0].Body != "queued" {
+					t.Fatal("external removal discarded unsent content without confirmation")
+				}
+			case "leave":
+				if cold.Drafts[group.ID] != "" || len(cold.Outbox) != 0 {
+					t.Fatal("closing the panel lost the successful leave receipt")
+				}
+			case "rejoin":
+				if m.conversation(group.ID) == nil || cold.Drafts[group.ID] != "new membership" {
+					t.Fatal("old leave receipt erased a new membership")
+				}
 			}
 		})
 	}

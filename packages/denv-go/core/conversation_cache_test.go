@@ -6,6 +6,62 @@ import (
 	"tinadec.dev/denv/go-sdk/protocol"
 )
 
+func TestHiddenSendRequiresMatchingReceipt(t *testing.T) {
+	dir := t.TempDir()
+	s := NewLocalStore(dir)
+	s.SwitchScope("me")
+	send, err := s.QueueDraft(ThreadDraftKey("a", "root"), OutboxItem{ConvID: "a", SenderID: "me", ThreadRootID: "root", Body: "draft"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := send.ToOptimisticMessage()
+	msg.ID = "accepted"
+	for _, change := range []func(*protocol.MessageDto){
+		func(m *protocol.MessageDto) { m.SenderID = "peer" },
+		func(m *protocol.MessageDto) { m.ConversationID = "b" },
+		func(m *protocol.MessageDto) { m.ClientMsgID = "other" },
+		func(m *protocol.MessageDto) { m.ThreadRootID = nil },
+	} {
+		other := msg
+		change(&other)
+		s.ConfirmHiddenSend(&other)
+		if _, ok := s.FindOutbox("a", send.LocalID); !ok {
+			t.Fatalf("unrelated receipt consumed the send: %+v", other)
+		}
+	}
+	s.ConfirmHiddenSend(&msg)
+	s.ConfirmHiddenSend(&msg)
+	cold := NewLocalStore(dir).SwitchScope("me")
+	if len(cold.Outbox) != 0 || len(cold.MessagesByConv) != 0 {
+		t.Fatal("hidden acknowledgment must retire only the pending send")
+	}
+}
+
+func TestClosedThreadDraftOutsideWindowSurvivesOnlyWhileJoined(t *testing.T) {
+	dir := t.TempDir()
+	s := NewLocalStore(dir)
+	s.SwitchScope("one")
+	s.SaveDraft("thread:old", "before upgrade")
+	s.SaveDraft("thread:unidentified", "unknown group")
+	if s.LoadThreadDraft("cnv_a", "old") != "before upgrade" {
+		t.Fatal("verified root lost its legacy draft")
+	}
+	s.SaveDraft(ThreadDraftKey("cnv_a", "offscreen"), "first")
+	s.SaveDraft(ThreadDraftKey("cnv_ab", "offscreen"), "second")
+	s = NewLocalStore(dir)
+	s.SwitchScope("one")
+	if s.Draft("thread:old") != "" || s.LoadThreadDraft("cnv_a", "old") != "before upgrade" || s.LoadThreadDraft("cnv_a", "offscreen") != "first" {
+		t.Fatal("closed thread drafts did not survive restart")
+	}
+	if err := s.ForgetConversation("cnv_a", ""); err != nil {
+		t.Fatal(err)
+	}
+	snap := NewLocalStore(dir).SwitchScope("one")
+	if len(snap.Drafts) != 2 || snap.Drafts[ThreadDraftKey("cnv_ab", "offscreen")] != "second" || snap.Drafts["thread:unidentified"] != "unknown group" {
+		t.Fatalf("wrong drafts after leave: %+v", snap.Drafts)
+	}
+}
+
 func TestForgetConversationClearsTargetAndKeepsOthersAcrossRestartAndAccounts(t *testing.T) {
 	dir := t.TempDir()
 	const (

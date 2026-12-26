@@ -129,6 +129,45 @@ func TestOutboxWrongSenderThenPushBeforeTimeout(t *testing.T) {
 	}
 }
 
+func TestOutboxReceiptWhileGroupHidden(t *testing.T) {
+	for _, action := range []string{"archived", "deleted", "rejoined"} {
+		t.Run(action, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/conversations/cnv_eng/messages" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				_ = json.NewEncoder(w).Encode(protocol.MessageDto{ID: "accepted", Seq: 1, BodyText: "sent"})
+			}))
+			t.Cleanup(srv.Close)
+			m, deliver := groupModel(t, srv.URL)
+			group := *m.ActiveConversation()
+			m.ComposerInput.Set("sent")
+			m.SendMessageAsync()
+			local := m.pendingMessages()[0]
+			m.showConversation("cnv_other")
+			m.removeConversation(group.ID, action == "deleted", action != "archived")
+			if action == "rejoined" {
+				m.Conversations = append(m.Conversations, group)
+			}
+			deliver()
+			if m.ActiveConvID != "cnv_other" || len(m.Messages) != 0 || (m.conversation(group.ID) != nil) != (action == "rejoined") {
+				t.Fatal("receipt changed visible conversations")
+			}
+			if _, ok := m.localStore.FindOutbox(group.ID, local.ID); ok {
+				t.Fatal("accepted message is still sending")
+			}
+			if action == "archived" {
+				m.localStore.MergeMessages(group.ID, []protocol.MessageDto{{ConversationID: group.ID, ID: "newer", Seq: 120}}, true)
+			}
+			cold := core.NewLocalStore(m.cacheDir).SwitchScope(m.scopeKeyLocked())
+			history := cold.MessagesByConv[group.ID]
+			if len(cold.Outbox) != 0 || (action == "archived" && (len(history) != 1 || history[0].ID != "newer")) || (action != "archived" && len(history) != 0) {
+				t.Fatal("late receipt resurrected content or left a retry after restart")
+			}
+		})
+	}
+}
+
 func TestReplyPageConfirmsOnlyMatchingPendingSend(t *testing.T) {
 	root := protocol.MessageDto{ID: "root", ConversationID: "cnv_eng", Seq: 1}
 	var page protocol.ThreadResponse
@@ -137,7 +176,7 @@ func TestReplyPageConfirmsOnlyMatchingPendingSend(t *testing.T) {
 	}))
 	defer srv.Close()
 	m, deliver := newChatTestModel(t, srv.URL)
-	item, err := m.localStore.QueueDraft(threadDraftKey(root.ID), core.OutboxItem{ConvID: root.ConversationID, SenderID: m.SelfUser.ID, ThreadRootID: root.ID, ReplyToID: root.ID, Body: "mine"})
+	item, err := m.localStore.QueueDraft(core.ThreadDraftKey(root.ConversationID, root.ID), core.OutboxItem{ConvID: root.ConversationID, SenderID: m.SelfUser.ID, ThreadRootID: root.ID, ReplyToID: root.ID, Body: "mine"})
 	if err != nil {
 		t.Fatal(err)
 	}

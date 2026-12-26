@@ -195,6 +195,26 @@ func (s *LocalStore) Draft(convID string) string {
 	return s.snap.Drafts[convID]
 }
 
+// ThreadDraftKey scopes a reply even after its root leaves the cached message window.
+func ThreadDraftKey(convID, rootID string) string {
+	return "thread/" + convID + "/" + rootID
+}
+
+// LoadThreadDraft can associate a legacy draft once the server has confirmed its root.
+func (s *LocalStore) LoadThreadDraft(convID, rootID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key, legacy := ThreadDraftKey(convID, rootID), "thread:"+rootID
+	if text, ok := s.snap.Drafts[legacy]; ok {
+		if _, exists := s.snap.Drafts[key]; !exists {
+			s.snap.Drafts[key] = text
+		}
+		delete(s.snap.Drafts, legacy)
+		s.persistLocked()
+	}
+	return s.snap.Drafts[key]
+}
+
 // SaveConversations updates cached conversations and persists.
 func (s *LocalStore) SaveConversations(convs []protocol.ConversationDto) {
 	s.mu.Lock()
@@ -214,6 +234,13 @@ func (s *LocalStore) ForgetConversation(id, activeRoot string) error {
 		delete(s.snap.Drafts, "thread:"+activeRoot)
 	}
 	if len(s.snap.Drafts) > 0 {
+		prefix := ThreadDraftKey(id, "")
+		for key := range s.snap.Drafts {
+			if strings.HasPrefix(key, prefix) {
+				delete(s.snap.Drafts, key)
+			}
+		}
+		// Older drafts have no owner until opened. Only remove known roots.
 		for _, msg := range s.snap.MessagesByConv[id] {
 			delete(s.snap.Drafts, "thread:"+msg.ID)
 			if msg.ThreadRootID != nil {
@@ -484,6 +511,28 @@ func (s *LocalStore) MarkOutboxFailed(convID, localID, reason string) bool {
 	item.Status, item.Error = OutboxFailed, reason
 	s.persistLocked()
 	return true
+}
+
+// ConfirmHiddenSend retires a matching send without restoring a hidden timeline.
+func (s *LocalStore) ConfirmHiddenSend(msg *protocol.MessageDto) {
+	if msg.ID == "" || strings.HasPrefix(msg.ID, "local_") || msg.ClientMsgID == "" || msg.SenderID == "" ||
+		(msg.SenderKind != "" && msg.SenderKind != protocol.MessageSenderKindUser) {
+		return
+	}
+	root := ""
+	if msg.ThreadRootID != nil {
+		root = *msg.ThreadRootID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.snap.Outbox {
+		o := &s.snap.Outbox[i]
+		if o.ConvID == msg.ConversationID && o.SenderID == msg.SenderID && o.ClientMsgID == msg.ClientMsgID && o.ThreadRootID == root {
+			s.snap.Outbox = slices.Delete(s.snap.Outbox, i, i+1)
+			s.persistLocked()
+			return
+		}
+	}
 }
 
 // AckOutbox accepts a direct HTTP receipt. Only a unique matching send can

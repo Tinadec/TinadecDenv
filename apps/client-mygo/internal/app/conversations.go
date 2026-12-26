@@ -55,7 +55,7 @@ func newGroupDraft() *groupDraft {
 func (m *AppModel) canInvite(group *groupDraft, member sdk.DirectoryMember) bool {
 	return member.UserID != "" && m.SelfUser != nil && member.UserID != m.SelfUser.ID &&
 		member.ChannelID == m.activeClient.ChannelID() && (member.Status == "" || member.Status == "active") &&
-		(member.BaseRole != "guest" || group.id != "") && !group.existing[member.UserID]
+		member.BaseRole != "guest" && !group.existing[member.UserID]
 }
 
 func (m *AppModel) groupRequest(group *groupDraft) (protocol.CreateConversationRequest, error) {

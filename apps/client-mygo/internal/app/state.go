@@ -395,6 +395,7 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			return
 		}
 		if m.conversation(msg.ConversationID) == nil {
+			m.localStore.ConfirmHiddenSend(msg)
 			m.RefreshWorkspaceAsync()
 			return
 		}
@@ -442,10 +443,8 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			if change.UserID != "" && (m.SelfUser == nil || change.UserID != m.SelfUser.ID) {
 				return
 			}
-			if g := m.newGroup.Peek(); g != nil && g.id == id && g.mode.Peek() == "leave" && g.busy.Peek() {
-				m.removeConversation(id, false, true)
-				return
-			}
+			// A refresh can be busy on the leave confirmation screen. Only a
+			// successful leave request proves this device chose to discard drafts.
 			m.removeConversation(id, false, false)
 			m.RefreshWorkspaceAsync()
 		} else if m.conversation(id) == nil {

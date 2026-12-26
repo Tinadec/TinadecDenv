@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
 	"tinadec.dev/denv/go-sdk/sdk"
 )
@@ -35,7 +36,7 @@ func (m *AppModel) openThread(ctx context.Context, async bool, msg protocol.Mess
 			}
 			if m.ActiveThreadRoot == nil || m.ActiveThreadRoot.ID != root {
 				m.saveThreadDraft()
-				m.ThreadReplyInput.Set(m.localStore.Draft(threadDraftKey(root)))
+				m.ThreadReplyInput.Set(m.localStore.LoadThreadDraft(msg.ConversationID, root))
 			}
 			m.ActiveThreadRoot, m.ThreadReplies = &res.RootMessage, res.Replies
 			m.threadPage = nextReplyPage(res)
@@ -65,11 +66,10 @@ func (m *AppModel) OpenThreadSync(ctx context.Context, msg protocol.MessageDto) 
 	return m.openThread(ctx, false, msg)
 }
 func (m *AppModel) OpenThreadAsync(msg protocol.MessageDto) { _ = m.openThread(nil, true, msg) }
-func threadDraftKey(root string) string                     { return "thread:" + root }
 
 func (m *AppModel) saveThreadDraft() {
-	if m.ActiveThreadRoot != nil {
-		m.localStore.SaveDraft(threadDraftKey(m.ActiveThreadRoot.ID), m.ThreadReplyInput.Peek())
+	if root := m.ActiveThreadRoot; root != nil {
+		m.localStore.SaveDraft(core.ThreadDraftKey(root.ConversationID, root.ID), m.ThreadReplyInput.Peek())
 	}
 }
 

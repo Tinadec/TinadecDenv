@@ -13,7 +13,7 @@ import (
 func (m *AppModel) queueText(ctx context.Context, async bool, text, reply, root string) error {
 	key := m.ActiveConvID
 	if root != "" {
-		key = threadDraftKey(root)
+		key = core.ThreadDraftKey(m.ActiveConvID, root)
 	}
 	item, err := m.localStore.QueueDraft(key, core.OutboxItem{
 		ConvID: m.ActiveConvID, SenderID: m.SelfUser.ID, Body: text, ReplyToID: reply, ThreadRootID: root,
@@ -57,7 +57,8 @@ func (m *AppModel) sendOutbox(ctx context.Context, async bool, item core.OutboxI
 		msg, err := client.SendMessageWithOptions(ctx, item.ConvID, sdk.SendMessageOptions{
 			ClientMsgID: item.ClientMsgID, BodyText: item.Body, ReplyToID: item.ReplyToID, ThreadRootID: item.ThreadRootID,
 		})
-		if err == nil && msg.SenderID != "" && msg.SenderID != item.SenderID {
+		if err == nil && ((msg.SenderID != "" && msg.SenderID != item.SenderID) ||
+			(msg.SenderKind != "" && msg.SenderKind != protocol.MessageSenderKindUser)) {
 			err = errors.New("server returned a receipt for another sender")
 		}
 		m.onClient(client, func() {
@@ -73,6 +74,13 @@ func (m *AppModel) sendOutbox(ctx context.Context, async bool, item core.OutboxI
 				}
 			} else {
 				msg.SenderID = item.SenderID
+				if m.conversation(item.ConvID) == nil {
+					m.localStore.ConfirmHiddenSend(msg)
+					return
+				}
+				if _, pending := m.localStore.FindOutbox(item.ConvID, item.LocalID); !pending {
+					return
+				}
 				m.upsertMessageLocked(*msg)
 			}
 			m.bumpLocked()

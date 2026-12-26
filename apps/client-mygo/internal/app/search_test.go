@@ -220,7 +220,7 @@ func TestSearchReplyViewportSurvivesRefreshAndReturn(t *testing.T) {
 	tt.Key(ui.Ctrl, ui.KeyF)
 	tt.Advance(time.Second)
 	tt.Type("next")
-	if m.MsgSearchInput.Peek() != "next" || m.localStore.Draft(threadDraftKey(root.ID)) != "another draft" {
+	if m.MsgSearchInput.Peek() != "next" || m.localStore.LoadThreadDraft(root.ConversationID, root.ID) != "another draft" {
 		t.Fatal("search remained hidden behind the thread or lost the reply draft")
 	}
 	tt.Key(0, ui.KeyEscape)
