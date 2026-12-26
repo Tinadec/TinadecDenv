@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"tinadec.dev/denv/go-sdk/protocol"
@@ -243,10 +244,28 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	maximized := false
 	closed := false
 
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	post, calls := testUIQueue(ctx)
+	run := func(action func(context.Context) error) error {
+		done := make(chan error, 1)
+		go func() { done <- action(ctx) }()
+		for {
+			select {
+			case fn := <-calls:
+				fn()
+			case err := <-done:
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
 	m := NewAppModel(Options{
 		OfficialURL: officialSrv.URL,
 		StatePath:   "memory",
-		PostToUI:    func(fn func()) { fn() },
+		PostToUI:    post,
+		CacheDir:    t.TempDir(),
 		Window: &WindowControls{
 			Minimize:    func() { minimized = true },
 			ToggleMax:   func() { maximized = !maximized },
@@ -258,6 +277,7 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 
 	// 1. Pre-login renders Brand Landing with GitHub-only auth + frameless custom titlebar
 	tt := ui.NewTester(m.Render, 1280, 820)
+	defer tt.Close()
 	tt.Frame()
 	if m.Authenticated {
 		t.Fatal("expected unauthenticated initial state")
@@ -271,7 +291,7 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	}
 
 	// 2. Complete Official GitHub desktop_login code exchange
-	if err := m.CompleteOfficialGitHubCodeSync(context.Background(), "ohc_test_code"); err != nil {
+	if err := run(func(ctx context.Context) error { return m.CompleteOfficialGitHubCodeSync(ctx, "ohc_test_code") }); err != nil {
 		t.Fatalf("CompleteOfficialGitHubCodeSync failed: %v", err)
 	}
 	if !m.Authenticated || len(m.OfficialChannels) != 1 || len(m.Conversations) != 1 {
@@ -286,7 +306,7 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	// 2b. Full IM pipeline: Quote Reply -> Edit -> Reaction -> Pin -> Search -> Recall -> Channel Icon Patch
 	m.BeginReply(m.Messages[0])
 	m.ComposerInput.Set("引用回复测试消息")
-	if err := m.SendMessageSync(context.Background()); err != nil {
+	if err := run(m.SendMessageSync); err != nil {
 		t.Fatalf("SendMessageSync failed: %v", err)
 	}
 	if len(m.Messages) != 2 || m.Messages[1].ID != "msg_2" || m.Messages[1].ReplyToID == nil {
@@ -296,44 +316,44 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 
 	m.BeginEdit(m.Messages[1])
 	m.ComposerInput.Set("已编辑消息")
-	if err := m.SendMessageSync(context.Background()); err != nil {
+	if err := run(m.SendMessageSync); err != nil {
 		t.Fatalf("EditMessage via SendMessageSync failed: %v", err)
 	}
 	if m.Messages[1].BodyText != "已编辑消息" {
 		t.Fatalf("expected edited text, got %q", m.Messages[1].BodyText)
 	}
-	if err := m.ToggleReactionSync(context.Background(), "msg_2", "👍"); err != nil {
+	if err := run(func(ctx context.Context) error { return m.ToggleReactionSync(ctx, "msg_2", "👍") }); err != nil {
 		t.Fatalf("ToggleReactionSync failed: %v", err)
 	}
 	if reactions := MessageReactions(m.Messages[1]); len(reactions) != 1 || reactions[0].Count != 1 || m.Messages[1].BodyText != "已编辑消息" {
 		t.Fatalf("reaction replaced the message: %+v", m.Messages[1])
 	}
-	if err := m.TogglePinMessageSync(context.Background(), m.Messages[1]); err != nil || len(m.PinnedMessages()) != 1 {
+	if err := run(func(ctx context.Context) error { return m.TogglePinMessageSync(ctx, m.Messages[1]) }); err != nil || len(m.PinnedMessages()) != 1 {
 		t.Fatalf("TogglePinMessageSync failed: err=%v pinned=%d", err, len(m.PinnedMessages()))
 	}
 	tt.Frame()
 
 	m.MsgSearchInput.Set("TinadecDenv")
-	if err := m.SearchMessagesSync(context.Background()); err != nil {
+	if err := run(m.SearchMessagesSync); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.msgSearch.results; len(got) != 1 || got[0].ID != "msg_1" {
 		t.Fatalf("unexpected search results: %+v", got)
 	}
-	if err := m.RecallMessageSync(context.Background(), m.Messages[1]); err != nil || !IsMessageRecalled(m.Messages[1]) {
+	if err := run(func(ctx context.Context) error { return m.RecallMessageSync(ctx, m.Messages[1]) }); err != nil || !IsMessageRecalled(m.Messages[1]) {
 		t.Fatalf("RecallMessageSync failed: err=%v recalled=%v", err, IsMessageRecalled(m.Messages[1]))
 	}
 	m.ChannelNameInput.Set("Tinadec Cloud HQ Pro")
 	m.ChannelAvatarInput.Set("https://cdn.example.com/hq-icon.png")
-	if err := m.SaveChannelProfileSync(context.Background()); err != nil || m.ActiveChannelAvatarURL() != "https://cdn.example.com/hq-icon.png" {
+	if err := run(m.SaveChannelProfileSync); err != nil || m.ActiveChannelAvatarURL() != "https://cdn.example.com/hq-icon.png" {
 		t.Fatalf("SaveChannelProfileSync failed: err=%v avatar=%q", err, m.ActiveChannelAvatarURL())
 	}
 	// 2c. Thread drawer + Inbox + Group rename + Typing indicator
-	if err := m.OpenThreadSync(context.Background(), m.Messages[0]); err != nil || m.ActiveThreadRoot == nil {
+	if err := run(func(ctx context.Context) error { return m.OpenThreadSync(ctx, m.Messages[0]) }); err != nil || m.ActiveThreadRoot == nil {
 		t.Fatalf("OpenThreadSync failed: %v", err)
 	}
 	m.ThreadReplyInput.Set("话题内回复")
-	if err := m.SendThreadReplySync(context.Background()); err != nil || len(m.ThreadReplies) != 1 {
+	if err := run(m.SendThreadReplySync); err != nil || len(m.ThreadReplies) != 1 {
 		t.Fatalf("SendThreadReplySync failed: err=%v replies=%d", err, len(m.ThreadReplies))
 	}
 	tt.Frame()
@@ -345,16 +365,16 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	m.newGroup.Set(group)
 	group.editProfile()
 	group.editTitle.Set("官方云协作群 Pro")
-	if err := m.saveGroup(t.Context(), false, group); err != nil || m.ActiveConversation().Title != "官方云协作群 Pro" {
+	if err := run(func(ctx context.Context) error { return m.saveGroup(ctx, false, group) }); err != nil || m.ActiveConversation().Title != "官方云协作群 Pro" {
 		t.Fatalf("save group: %v; group: %+v", err, m.ActiveConversation())
 	}
 	m.newGroup.Set(nil)
 	m.ShellState.SelectSection("inbox")
-	if err := m.RefreshInboxSync(context.Background()); err != nil || m.InboxUnreadCount != 1 {
+	if err := run(m.RefreshInboxSync); err != nil || m.InboxUnreadCount != 1 {
 		t.Fatalf("RefreshInboxSync failed: err=%v unread=%d", err, m.InboxUnreadCount)
 	}
 	tt.Frame()
-	if err := m.MarkAllInboxReadSync(context.Background()); err != nil || m.InboxUnreadCount != 0 {
+	if err := run(m.MarkAllInboxReadSync); err != nil || m.InboxUnreadCount != 0 {
 		t.Fatalf("MarkAllInboxReadSync failed: err=%v unread=%d", err, m.InboxUnreadCount)
 	}
 	tt.Frame()
@@ -362,7 +382,7 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	// 3. Inline Agent Task Board & Contacts
 	m.StageMode = "board"
 	m.QuickTaskInput.Set("接入自部署频道")
-	if err := m.CreateQuickTaskSync(context.Background()); err != nil {
+	if err := run(m.CreateQuickTaskSync); err != nil {
 		t.Fatalf("CreateQuickTaskSync failed: %v", err)
 	}
 	if len(m.WorkItems) != 2 {
@@ -374,7 +394,7 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	m.ShellState.SelectSection("channels")
 	tt.Frame()
 	m.JoinSelfHostURL.Set(selfHostSrv.URL)
-	if err := m.JoinSelfHostViaOfficialSync(context.Background()); err != nil {
+	if err := run(m.JoinSelfHostViaOfficialSync); err != nil {
 		t.Fatalf("JoinSelfHostViaOfficialSync failed: %v", err)
 	}
 	if m.ActiveChannelName() != "团队自部署工作区" || m.ActiveChannelBadge() != "官方授权自部署" {
@@ -390,7 +410,17 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	m.ToggleMobilePreview()
 	tt.Resize(420, 820)
 	for _, tab := range []string{"messages", "board", "contacts", "me"} {
-		m.SelectMobileTab(tab)
+		if err := run(func(context.Context) error { m.SelectMobileTab(tab); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		for m.board.loading {
+			select {
+			case fn := <-calls:
+				fn()
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
 		tt.Frame()
 	}
 	m.SelectConversation("cnv_sh_1")

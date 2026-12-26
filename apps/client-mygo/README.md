@@ -20,7 +20,8 @@ Unified pure-Go (`CGO_ENABLED=0`) native desktop (Windows / macOS / Linux) and m
 
 - Press **Ctrl+F** (macOS: **Cmd+F**) to search channel messages. Filter by conversation, page through results, then select a hit to open its context. **回到最新消息** returns to the live conversation. Global direct messages have separate history and are not in channel search.
 - Text messages, quotes and thread replies are saved on this device before sending. The conversation and each thread have separate drafts. A failed or interrupted send shows **待重试** in the conversation list after reopening the same workspace. Open the conversation or thread and choose **重试** to resend with the original delivery ID, or **移除** to discard only the local entry. Removing an entry does not recall a message that reached the server.
-- Retries are manual. A confirmed copy in message history or search context clears its retry prompt without marking later messages read. File uploads and message edits are not queued. If the local cache cannot be written, the client keeps the text in the composer and does not send it.
+- Select **+** in a channel conversation or drop files onto it to send each file separately (non-empty, up to 64 MiB each). Files are copied into the local outbox before upload, so retries use the selected bytes even if the original moves. Once an upload is confirmed, a retry reuses the uploaded file. Sending a file keeps the current text draft. Files are not supported in global direct messages.
+- Retries are manual. A confirmed copy in message history or search context clears its retry prompt without marking later messages read. Message edits are not queued. If the local cache cannot be written, the client does not send the file or clear the text in the composer.
 
 ## Quick Start (Local MyGo — No Emulator Needed)
 

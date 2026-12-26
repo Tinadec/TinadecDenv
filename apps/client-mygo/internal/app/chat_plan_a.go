@@ -30,13 +30,16 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 		)
 
 	if conv != nil && !sdk.IsGlobalDMID(conv.ID) {
+		convID := conv.ID
 		chatStage.
 			OnFileDragOver(func(over bool) {
 				m.DragOverChat.Set(over)
 			}).
 			OnFileDrop(func(files []string) {
 				m.DragOverChat.Set(false)
-				m.UploadFilesFromPathsAsync(files)
+				if m.ActiveConvID == convID {
+					m.UploadFilesFromPathsAsync(files)
+				}
 			})
 	}
 

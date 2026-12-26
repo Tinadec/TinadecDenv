@@ -115,6 +115,25 @@ func TestWorkspaceRejoinRetiresPendingRequestsOnlyOnSuccessfulOmission(t *testin
 	}
 }
 
+// Keep worker callbacks off MyGO's frame stack. As with RunOnMain, a
+// worker can use the result of its callback as soon as post returns.
+func testUIQueue(ctx context.Context) (func(func()), <-chan func()) {
+	calls := make(chan func())
+	post := func(fn func()) {
+		done := make(chan struct{})
+		select {
+		case calls <- func() { fn(); close(done) }:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+	return post, calls
+}
+
 func TestWorkspaceInvitationDuringReconnectRefreshesOnce(t *testing.T) {
 	var lists atomic.Int32
 	m := refreshedGroupModel(t, func(w http.ResponseWriter, r *http.Request) {
@@ -131,20 +150,8 @@ func TestWorkspaceInvitationDuringReconnectRefreshesOnce(t *testing.T) {
 	if _, err := m.localStore.QueueDraft("cnv_eng", core.OutboxItem{ConvID: "cnv_eng", SenderID: m.SelfUser.ID, Body: "send later"}); err != nil {
 		t.Fatal(err)
 	}
-	// Match the desktop's synchronous UI dispatcher, pausing just before list application.
-	calls := make(chan func())
-	m.postToUI = func(fn func()) {
-		done := make(chan struct{})
-		select {
-		case calls <- func() { fn(); close(done) }:
-		case <-m.bgCtx.Done():
-			return
-		}
-		select {
-		case <-done:
-		case <-m.bgCtx.Done():
-		}
-	}
+	post, calls := testUIQueue(m.bgCtx)
+	m.postToUI = post
 	m.handleWireStatus(false)
 	m.handleWireStatus(true)
 	injected := false

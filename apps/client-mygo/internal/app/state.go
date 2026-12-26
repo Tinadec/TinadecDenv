@@ -49,6 +49,7 @@ type Options struct {
 type AppModel struct {
 	cacheDir             string
 	workspaceCtx         context.Context
+	fileTransfers        map[string]fileTransferScope
 	stopWorkspace        context.CancelFunc
 	workspaceRev         uint64
 	listLoading          bool

@@ -31,16 +31,17 @@ const (
 
 // OutboxItem represents a local optimistic message awaiting server ack or retry.
 type OutboxItem struct {
-	LocalID      string       `json:"local_id"`
-	ClientMsgID  string       `json:"client_msg_id"`
-	ConvID       string       `json:"conv_id"`
-	SenderID     string       `json:"sender_id"`
-	Body         string       `json:"body"`
-	ReplyToID    string       `json:"reply_to_id,omitempty"`
-	ThreadRootID string       `json:"thread_root_id,omitempty"`
-	Status       OutboxStatus `json:"status"`
-	Error        string       `json:"error,omitempty"`
-	CreatedAt    int64        `json:"created_at"`
+	LocalID      string           `json:"local_id"`
+	ClientMsgID  string           `json:"client_msg_id"`
+	ConvID       string           `json:"conv_id"`
+	SenderID     string           `json:"sender_id"`
+	Body         string           `json:"body"`
+	Attachment   OutboxAttachment `json:"attachment,omitzero"`
+	ReplyToID    string           `json:"reply_to_id,omitempty"`
+	ThreadRootID string           `json:"thread_root_id,omitempty"`
+	Status       OutboxStatus     `json:"status"`
+	Error        string           `json:"error,omitempty"`
+	CreatedAt    int64            `json:"created_at"`
 }
 
 // ToOptimisticMessage converts an OutboxItem into a renderable MessageDto so
@@ -95,6 +96,7 @@ type LocalStore struct {
 	userID    string
 	snap      ScopeSnapshot
 	dirty     bool
+	retired   []string // Staged file IDs to remove only after this scope's snapshot commits.
 }
 
 // DefaultCacheDir returns the OS-standard cache directory for TinadecDenv Go clients.
@@ -134,6 +136,7 @@ func (s *LocalStore) SwitchScope(scopeKey string) ScopeSnapshot {
 	if s.dirty && s.scopeKey != "" {
 		_ = s.flushLocked()
 	}
+	s.retired = nil
 	s.scopeKey = strings.TrimSpace(scopeKey)
 	_, identity, _ := strings.Cut(s.scopeKey, "|")
 	s.channelID, s.userID, _ = strings.Cut(identity, "|")
@@ -300,6 +303,7 @@ func (s *LocalStore) ForgetConversation(id, activeRoot string) error {
 		if item.ThreadRootID != "" {
 			delete(s.snap.Drafts, "thread:"+item.ThreadRootID)
 		}
+		s.retireAttachmentLocked(item)
 		return true
 	})
 	return s.persistLocked()
@@ -503,21 +507,42 @@ func (s *LocalStore) QueueDraft(draftKey string, item OutboxItem) (OutboxItem, e
 	if s.scopeKey == "" {
 		return OutboxItem{}, errors.New("no active workspace cache")
 	}
+	if item.Attachment != (OutboxAttachment{}) {
+		return OutboxItem{}, errors.New("attachments require staging")
+	}
+	draft, hadDraft := s.snap.Drafts[draftKey]
+	delete(s.snap.Drafts, draftKey)
+	queued, err := s.queueLocked(newOutboxItem(item))
+	if err != nil && hadDraft {
+		s.snap.Drafts[draftKey] = draft
+	}
+	return queued, err
+}
+
+func newOutboxItem(item OutboxItem) OutboxItem {
 	item.ClientMsgID = "mygo_" + rand.Text()
 	item.LocalID = "local_" + item.ClientMsgID
 	item.CreatedAt = time.Now().UnixMilli()
 	item.Status, item.Error = OutboxSending, ""
-	draft, hadDraft := s.snap.Drafts[draftKey]
-	delete(s.snap.Drafts, draftKey)
+	return item
+}
+
+func (s *LocalStore) queueLocked(item OutboxItem) (OutboxItem, error) {
 	s.snap.Outbox = append(s.snap.Outbox, item)
-	if err := s.persistLocked(); err != nil {
+	if err := s.persistOutboxLocked(); err != nil {
 		s.snap.Outbox = slices.Delete(s.snap.Outbox, len(s.snap.Outbox)-1, len(s.snap.Outbox))
-		if hadDraft {
-			s.snap.Drafts[draftKey] = draft
-		}
 		return OutboxItem{}, err
 	}
 	return item, nil
+}
+
+func (s *LocalStore) persistOutboxLocked() error {
+	updated, dirty := s.snap.UpdatedAt, s.dirty
+	if err := s.persistLocked(); err != nil {
+		s.snap.UpdatedAt, s.dirty = updated, dirty
+		return err
+	}
+	return nil
 }
 
 // FailedOutboxPreviews gives conversation lists the latest failed text without
@@ -555,7 +580,15 @@ func (s *LocalStore) EnqueueOutbox(item OutboxItem) []protocol.MessageDto {
 		return o.ConvID == item.ConvID && o.SenderID == item.SenderID && o.ThreadRootID == item.ThreadRootID &&
 			((item.LocalID != "" && o.LocalID == item.LocalID) || (item.ClientMsgID != "" && o.ClientMsgID == item.ClientMsgID))
 	})
-	if idx >= 0 {
+	if item.Attachment.Name != "" || (idx >= 0 && s.snap.Outbox[idx].Attachment.Name != "") {
+		// A retry can change state, never recreate a retired send or replace its upload proof.
+		if idx < 0 || s.snap.Outbox[idx].Status != OutboxFailed || item.SenderID != s.userID ||
+			s.snap.Outbox[idx].LocalID != item.LocalID || s.snap.Outbox[idx].ClientMsgID != item.ClientMsgID ||
+			s.snap.Outbox[idx].Attachment != item.Attachment {
+			return s.timelineWithOutboxLocked(item.ConvID)
+		}
+		s.snap.Outbox[idx].Status, s.snap.Outbox[idx].Error = OutboxSending, ""
+	} else if idx >= 0 {
 		s.snap.Outbox[idx] = item
 	} else {
 		s.snap.Outbox = append(s.snap.Outbox, item)
@@ -608,6 +641,7 @@ func (s *LocalStore) confirmReceiptsLocked(convID string, page []protocol.Messag
 		for i := range page {
 			m := &page[i]
 			if m.ClientMsgID == o.ClientMsgID && m.ConversationID == convID && s.validServerMessage(m) && messageKey(m) == o.deliveryKey() {
+				s.retireAttachmentLocked(o)
 				return true
 			}
 		}
@@ -654,6 +688,7 @@ func (s *LocalStore) AckOutbox(localID string, msg protocol.MessageDto) []protoc
 			root := o.ThreadRootID
 			msg.ThreadRootID = &root
 		}
+		s.retireAttachmentLocked(o)
 		s.snap.Outbox = slices.Delete(s.snap.Outbox, match, match+1)
 	} else if conflict {
 		return nil
@@ -666,6 +701,7 @@ func (s *LocalStore) DiscardOutbox(convID, localID string) []protocol.MessageDto
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if i := s.pendingIndex(convID, localID); i >= 0 && s.snap.Outbox[i].Status == OutboxFailed {
+		s.retireAttachmentLocked(s.snap.Outbox[i])
 		s.snap.Outbox = slices.Delete(s.snap.Outbox, i, i+1)
 		s.persistLocked()
 	}
@@ -740,5 +776,8 @@ func (s *LocalStore) flushLocked() error {
 	}
 	err = atomicfile.Write(filepath.Join(s.dir, scopeFilename(s.scopeKey)), raw)
 	s.dirty = err != nil
+	if err == nil && len(s.retired) != 0 {
+		s.cleanAttachmentsLocked()
+	}
 	return err
 }

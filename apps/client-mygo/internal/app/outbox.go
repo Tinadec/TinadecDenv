@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
@@ -31,11 +32,7 @@ func (m *AppModel) queueText(ctx context.Context, async bool, text, reply, root 
 	} else {
 		m.ComposerInput.Set("")
 		m.ReplyToMessage = nil
-		if m.contextView.historical() || m.contextView.paging {
-			m.timelineRequest++
-			m.contextView = messageContext{}
-		}
-		m.scrollToEnd()
+		m.followNewSend()
 	}
 	m.ErrorMessage = ""
 	m.bumpTimelineLocked()
@@ -44,51 +41,88 @@ func (m *AppModel) queueText(ctx context.Context, async bool, text, reply, root 
 
 func (m *AppModel) RetryOutboxMessageAsync(localID string) {
 	item, ok := m.localStore.FindOutbox(m.ActiveConvID, localID)
-	if !ok || item.Status != core.OutboxFailed || m.SelfUser == nil || item.SenderID != m.SelfUser.ID {
+	if !ok || m.conversation(item.ConvID) == nil || item.Status != core.OutboxFailed || m.SelfUser == nil || item.SenderID != m.SelfUser.ID {
 		return
 	}
 	item.Status, item.Error = core.OutboxSending, ""
 	m.Messages = m.localStore.EnqueueOutbox(item)
 	m.bumpLocked()
+	if item.Attachment.Name != "" {
+		go m.deliverOutbox(m.fileContext(item.ConvID), m.activeClient, item)
+		return
+	}
 	_ = m.sendOutbox(nil, true, item)
+}
+
+func (m *AppModel) followNewSend() {
+	if m.contextView.historical() || m.contextView.paging {
+		m.timelineRequest++
+		m.contextView = messageContext{}
+	}
+	m.scrollToEnd()
 }
 
 func (m *AppModel) sendOutbox(ctx context.Context, async bool, item core.OutboxItem) error {
 	return m.request(ctx, async, "", func(ctx context.Context, client *sdk.Client) error {
-		msg, err := client.SendMessageWithOptions(ctx, item.ConvID, sdk.SendMessageOptions{
-			ClientMsgID: item.ClientMsgID, BodyText: item.Body, ReplyToID: item.ReplyToID, ThreadRootID: item.ThreadRootID,
-		})
-		if err == nil && ((msg.SenderID != "" && msg.SenderID != item.SenderID) ||
-			(msg.SenderKind != "" && msg.SenderKind != protocol.MessageSenderKindUser) ||
-			(msg.ChannelID != "" && msg.ChannelID != client.ChannelID())) {
-			err = errors.New("server returned a receipt for another sender or channel")
-		}
-		m.onClient(client, func() {
-			if err != nil {
-				// A push or a REST page can win the race with a timed-out POST.
-				if !m.localStore.MarkOutboxFailed(item.ConvID, item.LocalID, err.Error()) {
-					return
-				}
-				if !m.readable(item.ConvID) && (m.ActiveThreadRoot == nil || m.ActiveThreadRoot.ID != item.ThreadRootID) {
-					if conv := m.conversation(item.ConvID); conv != nil {
-						m.ShowToast(conv.Title + "：消息未确认，请返回会话重试")
-					}
-				}
-			} else {
-				msg.SenderID = item.SenderID
-				if m.conversation(item.ConvID) == nil {
-					m.localStore.ConfirmHiddenSend(msg)
-					return
-				}
-				if _, pending := m.localStore.FindOutbox(item.ConvID, item.LocalID); !pending {
-					return
-				}
-				m.upsertMessageLocked(*msg)
-			}
-			m.bumpLocked()
-		})
-		return err
+		return m.deliverOutbox(ctx, client, item)
 	})
+}
+
+func (m *AppModel) deliverOutbox(parent context.Context, client *sdk.Client, item core.OutboxItem) error {
+	ctx := parent
+	opts := sdk.SendMessageOptions{ClientMsgID: item.ClientMsgID, BodyText: item.Body, ReplyToID: item.ReplyToID, ThreadRootID: item.ThreadRootID}
+	var msg *protocol.MessageDto
+	var err error
+	if item.Attachment.Name != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, 45*time.Second)
+		defer cancel()
+		opts.PayloadJSON, err = m.attachmentPayload(ctx, client, item)
+	}
+	if err == nil {
+		msg, err = client.SendMessageWithOptions(ctx, item.ConvID, opts)
+	}
+	if err == nil && ((msg.SenderID != "" && msg.SenderID != item.SenderID) ||
+		(msg.SenderKind != "" && msg.SenderKind != protocol.MessageSenderKindUser) ||
+		(msg.ChannelID != "" && msg.ChannelID != client.ChannelID())) {
+		err = errors.New("server returned a receipt for another sender or channel")
+	}
+	m.onClient(client, func() {
+		retired := item.Attachment.Name != "" && parent.Err() != nil
+		if err != nil {
+			// Pausing a file already failed the old attempt. A rejoin may have retried it.
+			if retired {
+				return
+			}
+			// A push or a REST page can win the race with a timed-out POST.
+			if !m.localStore.MarkOutboxFailed(item.ConvID, item.LocalID, err.Error()) {
+				return
+			}
+			if !m.readable(item.ConvID) && (m.ActiveThreadRoot == nil || m.ActiveThreadRoot.ID != item.ThreadRootID) {
+				if conv := m.conversation(item.ConvID); conv != nil {
+					m.ShowToast(conv.Title + "：消息未确认，请返回会话重试")
+				}
+			}
+		} else {
+			msg.SenderID = item.SenderID
+			if retired && item.ConvID == m.ActiveConvID {
+				if m.reconcileHistory([]protocol.MessageDto{*msg}) {
+					m.bumpLocked()
+				}
+				return
+			}
+			if m.conversation(item.ConvID) == nil || retired {
+				m.localStore.ConfirmHiddenSend(msg)
+				return
+			}
+			if _, pending := m.localStore.FindOutbox(item.ConvID, item.LocalID); !pending {
+				return
+			}
+			m.upsertMessageLocked(*msg)
+		}
+		m.bumpLocked()
+	})
+	return err
 }
 
 // The local store appends pending sends after the ordered server messages.

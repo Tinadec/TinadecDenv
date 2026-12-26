@@ -2,10 +2,13 @@ package app
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +17,358 @@ import (
 	"tinadec.dev/denv/go-sdk/core"
 	"tinadec.dev/denv/go-sdk/protocol"
 )
+
+func TestAttachmentBatchStagedBeforeUploadAndBoundToOriginalRoom(t *testing.T) {
+	started, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	var uploads, posts atomic.Int32
+	names := []string{"first.txt", "second.txt"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/attachments/upload":
+			i := int(uploads.Add(1)) - 1
+			if i == 0 {
+				close(started)
+				<-resume
+			}
+			data, err := io.ReadAll(r.Body)
+			if i >= len(names) || err != nil || string(data) != names[i] || r.URL.Query().Get("file_name") != names[i] || r.URL.Query().Get("scope_id") != "cnv_eng" {
+				t.Errorf("wrong file, order or conversation on upload %d: %v", i, err)
+				http.Error(w, "wrong upload", 400)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": "att_" + names[i], "uploader_id": "usr_ada"})
+		case "/api/v1/conversations/cnv_eng/messages":
+			i := int(posts.Add(1)) - 1
+			var msg protocol.MessageDto
+			if i >= len(names) || json.NewDecoder(r.Body).Decode(&msg) != nil || msg.BodyText != names[i] {
+				t.Errorf("wrong message on post %d", i)
+				http.Error(w, "wrong post", 400)
+				return
+			}
+			msg.ID, msg.Seq = "msg_"+names[i], int64(i+1)
+			_ = json.NewEncoder(w).Encode(msg)
+		default:
+			t.Errorf("wrong room: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer release()
+	m, deliver := newChatTestModel(t, srv.URL)
+	m.BeginReply(protocol.MessageDto{ID: "quoted", ConversationID: "cnv_eng"})
+	m.ComposerInput.Set("still composing")
+	dir := t.TempDir()
+	paths := []string{filepath.Join(dir, names[0]), filepath.Join(dir, names[1])}
+	for i, p := range paths {
+		if err := os.WriteFile(p, []byte(names[i]), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.UploadFilesFromPathsAsync(paths)
+	paths[1] = paths[0]
+	deliver()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first upload did not start")
+	}
+	if len(m.pendingMessages()) != 2 || m.ReplyToMessage == nil || m.ReplyToMessage.ID != "quoted" || m.ComposerInput.Peek() != "still composing" {
+		t.Fatal("a blocked upload lost the batch, draft or quote")
+	}
+	if err := os.Remove(filepath.Join(dir, names[1])); err != nil {
+		t.Fatal(err)
+	}
+	m.showConversation("cnv_other")
+	m.ComposerInput.Set("other draft")
+	release()
+	deliver()
+	deliver()
+	sent := m.localStore.GetMessages("cnv_eng")
+	if len(m.Messages) != 0 || m.ComposerInput.Peek() != "other draft" || uploads.Load() != 2 || posts.Load() != 2 || len(sent) != 2 || len(m.localStore.OutboxMapForConv("cnv_eng")) != 0 {
+		t.Fatalf("batch crossed rooms or did not finish: %d uploads, %d posts", uploads.Load(), posts.Load())
+	}
+	for i, msg := range sent {
+		a := MessageAttachments(msg)
+		if msg.ID != "msg_"+names[i] || len(a) != 1 || a[0].ID != "att_"+names[i] {
+			t.Fatalf("wrong delivered attachment at %d", i)
+		}
+	}
+}
+
+func TestAttachmentForeignUploaderKeepsOriginalForRetry(t *testing.T) {
+	var uploads, posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/attachments/upload" {
+			data, err := io.ReadAll(r.Body)
+			if err != nil || string(data) != "kept" {
+				t.Errorf("wrong retry data: %v", err)
+			}
+			if uploads.Add(1) == 1 {
+				io.WriteString(w, `{"id":"foreign","uploader_id":"other"}`)
+				return
+			}
+			io.WriteString(w, `{"id":"ours","uploader_id":"usr_ada"}`)
+			return
+		}
+		posts.Add(1)
+		var msg protocol.MessageDto
+		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+			t.Error(err)
+		}
+		msg.ID, msg.Seq = "confirmed", 1
+		_ = json.NewEncoder(w).Encode(msg)
+	}))
+	defer srv.Close()
+	m, deliver := newChatTestModel(t, srv.URL)
+	path := filepath.Join(t.TempDir(), "draft.txt")
+	if err := os.WriteFile(path, []byte("kept"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.UploadFilesFromPathsAsync([]string{path})
+	deliver()
+	deliver()
+	if len(m.pendingMessages()) != 1 || posts.Load() != 0 {
+		t.Fatal("foreign upload produced a message")
+	}
+	item, ok := m.OutboxStatusFor(m.pendingMessages()[0].ID)
+	if !ok || item.Attachment.ID != "" || item.Status != core.OutboxFailed {
+		t.Fatal("foreign receipt consumed the local file")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	m.RetryOutboxMessageAsync(item.LocalID)
+	deliver()
+	if len(m.Messages) != 1 || uploads.Load() != 2 || posts.Load() != 1 || m.Messages[0].ClientMsgID != item.ClientMsgID {
+		t.Fatal("retry did not reuse the queued bytes and identity")
+	}
+	if a := MessageAttachments(m.Messages[0]); len(a) != 1 || a[0].ID != "ours" {
+		t.Fatal("message referenced a foreign attachment")
+	}
+}
+
+func TestAttachmentPickerCannotFollowSelection(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); http.NotFound(w, r) }))
+	defer srv.Close()
+	m, deliver := newChatTestModel(t, srv.URL)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "selected.txt")
+	if err := os.WriteFile(path, []byte("picked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var picks atomic.Int32
+	m.SetFilePicker(func(string, bool) ([]string, error) { picks.Add(1); return []string{path}, nil })
+	m.PickAndUploadAttachmentAsync()
+	m.showConversation("cnv_other")
+	deliver()
+	if _, started := m.fileTransfers["cnv_other"]; started || len(m.localStore.OutboxMapForConv("cnv_other")) != 0 {
+		t.Fatal("the file picker targeted the newly selected conversation")
+	}
+	m.Conversations = append(m.Conversations, protocol.ConversationDto{ID: "dmc_personal"})
+	m.showConversation("dmc_personal")
+	m.PickAndUploadAttachmentAsync()
+	m.UploadFilesFromPathsAsync([]string{path})
+	if _, started := m.fileTransfers["dmc_personal"]; started || requests.Load() != 0 || picks.Load() != 1 || len(m.pendingMessages()) != 0 {
+		t.Fatal("global DM opened the picker or began sending a file")
+	}
+}
+
+func TestAttachmentInvalidSourceAndUnwritableCache(t *testing.T) {
+	m, _ := newChatTestModel(t, "https://chat.example")
+	m.ComposerInput.Set("keep this")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "selected.txt")
+	reject := func(p string) {
+		t.Helper()
+		if _, err := stageAttachment(t.Context(), m.localStore, m.scopeKeyLocked(), m.ActiveConvID, m.SelfUser.ID, p); err == nil {
+			t.Fatalf("staged an unavailable file: %s", p)
+		}
+	}
+	reject(dir)
+	reject(path)
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject(path)
+	if err := os.Truncate(path, (64<<20)+1); err != nil {
+		t.Fatal(err)
+	}
+	reject(path)
+	if err := os.WriteFile(path, []byte("selected"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.cacheDir, "scopes"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject(path)
+	if len(m.localStore.OutboxMapForConv("cnv_eng")) != 0 || m.ComposerInput.Peek() != "keep this" {
+		t.Fatal("failed staging queued a send or lost the draft")
+	}
+}
+
+func TestAttachmentOutboxRetriesOriginalFileAndReusesUpload(t *testing.T) {
+	const content = "original attachment"
+	var uploads, posts atomic.Int32
+	ids := make(chan string, 3)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/attachments/upload":
+			data, err := io.ReadAll(r.Body)
+			if err != nil || string(data) != content || r.URL.Query().Get("scope_id") != "cnv_eng" || r.URL.Query().Get("file_name") != "release.txt" {
+				t.Errorf("unexpected upload: %q, %v", data, err)
+			}
+			if uploads.Add(1) == 1 {
+				http.Error(w, "offline", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.AttachmentDto{ID: "att_release", UploaderID: "usr_ada", SizeBytes: int64(len(data)), ScopeKind: protocol.AttachmentScopeKindConversation, ScopeID: "cnv_eng", FileName: "release.txt"})
+		case "/api/v1/conversations/cnv_eng/messages":
+			var req protocol.MessageDto
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				http.Error(w, "bad body", 400)
+				return
+			}
+			a := MessageAttachments(req)
+			if req.ClientMsgID == "" || req.BodyText != "release.txt" || len(a) != 1 || a[0].ID != "att_release" || a[0].Name != "release.txt" || !strings.HasPrefix(a[0].Mime, "text/plain") {
+				t.Errorf("unexpected attachment: %+v", req)
+			}
+			ids <- req.ClientMsgID
+			if posts.Add(1) == 1 {
+				http.Error(w, "timeout", http.StatusGatewayTimeout)
+				return
+			}
+			req.ID, req.SenderID, req.Seq = "accepted", "usr_ada", 1
+			_ = json.NewEncoder(w).Encode(req)
+		default:
+			t.Errorf("unexpected route %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	m, deliver := newChatTestModel(t, srv.URL)
+	m.localStore.SaveConversations(m.Conversations)
+	m.ComposerInput.Set("unsent note")
+	m.saveDraft()
+	name := filepath.Join(t.TempDir(), "release.txt")
+	if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.UploadFilesFromPathsAsync([]string{name})
+	deliver() // staged
+	deliver() // upload unavailable
+	if len(m.pendingMessages()) != 1 || m.ComposerInput.Peek() != "unsent note" || posts.Load() != 0 {
+		t.Fatal("lost draft or posted text without its file")
+	}
+	original := m.pendingMessages()[0]
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	reopen := func() {
+		t.Helper()
+		m.resetWorkspace()
+		m.hydrateWorkspace()
+		if !m.showConversation("cnv_eng") || m.ComposerInput.Peek() != "unsent note" {
+			t.Fatal("draft or group lost after restart")
+		}
+	}
+	reopen()
+	m.RetryOutboxMessageAsync(original.ID)
+	m.RetryOutboxMessageAsync(original.ID)
+	deliver()
+	pending, ok := m.OutboxStatusFor(original.ID)
+	if !ok || pending.Status != core.OutboxFailed || pending.Attachment.ID != "att_release" || posts.Load() != 1 {
+		t.Fatalf("no durable upload receipt after POST failure: %+v", pending)
+	}
+	reopen()
+	m.RetryOutboxMessageAsync(original.ID)
+	deliver()
+	if len(m.Messages) != 1 || m.Messages[0].ID != "accepted" || len(MessageAttachments(m.Messages[0])) != 1 || uploads.Load() != 2 || posts.Load() != 2 || len(ids) != 2 || <-ids != original.ClientMsgID || <-ids != original.ClientMsgID {
+		t.Fatalf("retry lost identity or reuploaded: uploads=%d posts=%d messages=%+v", uploads.Load(), posts.Load(), m.Messages)
+	}
+}
+
+func TestAttachmentUploadCannotPostAfterMembershipEnds(t *testing.T) {
+	for _, action := range []string{"deleted", "left", "hidden", "rejoined", "reactivated"} {
+		t.Run(action, func(t *testing.T) {
+			purge := action == "deleted" || action == "left"
+			started, release := make(chan struct{}), make(chan struct{})
+			var attempts atomic.Int32
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/attachments/upload" {
+					posts.Add(1)
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				if attempts.Add(1) != 1 {
+					http.Error(w, "new attempt unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				close(started)
+				<-release
+				_ = json.NewEncoder(w).Encode(protocol.AttachmentDto{ID: "att_late", UploaderID: "usr_ada", SizeBytes: 4, ScopeKind: protocol.AttachmentScopeKindConversation, ScopeID: "cnv_eng"})
+			}))
+			defer srv.Close()
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			m, deliver := newChatTestModel(t, srv.URL)
+			name := filepath.Join(t.TempDir(), "staged.txt")
+			if err := os.WriteFile(name, []byte("data"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			m.UploadFilesFromPathsAsync([]string{name})
+			deliver()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("upload never started")
+			}
+			if len(m.pendingMessages()) != 1 {
+				t.Fatal("missing staged item")
+			}
+			localID := m.pendingMessages()[0].ID
+			group := *m.ActiveConversation()
+			m.showConversation("cnv_other")
+			if action == "reactivated" {
+				m.localStore.SaveConversations(m.Conversations)
+				m.resetWorkspace()
+				m.hydrateWorkspace()
+				m.showConversation("cnv_other")
+			} else {
+				m.removeConversation(group.ID, action == "deleted", purge)
+				if action == "rejoined" {
+					m.Conversations = append(m.Conversations, group)
+				}
+			}
+			before, exists := m.localStore.FindOutbox(group.ID, localID)
+			if exists == purge || (exists && (before.Status != core.OutboxFailed || before.Attachment.ID != "")) {
+				t.Fatalf("unusable send after membership change: %+v", before)
+			}
+			if action == "rejoined" {
+				m.showConversation(group.ID)
+				m.RetryOutboxMessageAsync(localID)
+			}
+			unblock()
+			deliver()
+			item, found := m.localStore.FindOutbox("cnv_eng", localID)
+			if action == "rejoined" {
+				deliver()
+				item, found = m.localStore.FindOutbox(group.ID, localID)
+				if posts.Load() != 0 || !found || item.Status != core.OutboxFailed || !strings.Contains(item.Error, "new attempt unavailable") || item.Attachment.ID != "" || attempts.Load() != 2 {
+					t.Fatalf("old upload replaced the retry: %+v", item)
+				}
+				return
+			}
+			if posts.Load() != 0 || item != before || found == purge || (found && item.Status != core.OutboxFailed) || len(m.Messages) != 0 {
+				t.Fatalf("late upload escaped its membership: posts=%d found=%t item=%+v", posts.Load(), found, item)
+			}
+		})
+	}
+}
 
 func TestFailedReplyReappearsInThreadWithOriginalIdentity(t *testing.T) {
 	root := protocol.MessageDto{ID: "msg_root", ConversationID: "cnv_eng", Seq: 1, SenderID: "Ben", BodyText: "Review"}

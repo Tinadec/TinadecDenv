@@ -80,6 +80,7 @@ func (m *AppModel) hydrateWorkspace() {
 func (m *AppModel) resetWorkspace() {
 	m.saveDraft()
 	m.stopWorkspace()
+	clear(m.fileTransfers)
 	m.workspaceCtx, m.stopWorkspace = context.WithCancel(m.bgCtx)
 	if m.wire != nil {
 		m.wire.Stop()

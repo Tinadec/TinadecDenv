@@ -3,7 +3,10 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"mime"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -151,8 +154,12 @@ func (m *AppModel) pickUpload(title string, avatar bool, selected func([]string)
 
 func (m *AppModel) PickAndUploadAttachmentAsync() {
 	id := m.ActiveConvID
+	if id == "" || sdk.IsGlobalDMID(id) || m.conversation(id) == nil {
+		return
+	}
+	ctx := m.fileContext(id)
 	m.pickUpload("选择图片或文件", false, func(paths []string) {
-		if id == m.ActiveConvID {
+		if ctx.Err() == nil && id == m.ActiveConvID {
 			m.UploadFilesFromPathsAsync(paths)
 		}
 	})
@@ -208,51 +215,135 @@ func (m *AppModel) pickGroupAvatar(g *groupDraft) {
 	})
 }
 
+// Keep work bound to the membership that initiated it. Selecting another chat
+// doesn't cancel a transfer, but losing access or switching workspaces does.
+type fileTransferScope struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (m *AppModel) pauseFileTransfers(id string) {
+	if transfer, ok := m.fileTransfers[id]; ok {
+		transfer.cancel()
+		delete(m.fileTransfers, id)
+		m.localStore.PauseAttachmentSends(id)
+	}
+}
+
+func (m *AppModel) fileContext(id string) context.Context {
+	if scope, ok := m.fileTransfers[id]; ok {
+		return scope.ctx
+	}
+	if m.fileTransfers == nil {
+		m.fileTransfers = make(map[string]fileTransferScope)
+	}
+	ctx, cancel := context.WithCancel(m.workspaceCtx)
+	m.fileTransfers[id] = fileTransferScope{ctx, cancel}
+	return ctx
+}
+
 func (m *AppModel) UploadFilesFromPathsAsync(paths []string) {
 	id := m.ActiveConvID
-	if len(paths) == 0 || id == "" || sdk.IsGlobalDMID(id) {
+	if len(paths) == 0 || id == "" || sdk.IsGlobalDMID(id) || m.SelfUser == nil || m.conversation(id) == nil {
 		return
 	}
-	client, parent := m.activeClient, m.workspaceCtx
-	go func() {
+	client, parent, store := m.activeClient, m.fileContext(id), m.localStore
+	scope, user, request := m.scopeKeyLocked(), m.SelfUser.ID, m.timelineRequest
+	// Retain drop paths only until staging. A slow upload must not keep the
+	// rest of the selection out of the durable queue.
+	go func(paths []string) {
+		items := make([]core.OutboxItem, 0, len(paths))
 		for _, path := range paths {
 			if parent.Err() != nil {
 				return
 			}
-			ctx, cancel := context.WithTimeout(parent, 45*time.Second)
-			msg, err := sendAttachment(ctx, client, id, path)
-			cancel()
-			m.onClient(client, func() {
-				if err != nil {
-					m.ShowToast(filepath.Base(path) + " 发送失败: " + err.Error())
-					return
-				}
-				m.upsertMessageLocked(*msg)
-				m.bumpLocked()
-			})
+			item, err := stageAttachment(parent, store, scope, id, user, path)
+			if err != nil {
+				m.onClient(client, func() {
+					if parent.Err() == nil {
+						m.ShowToast(filepath.Base(path) + "：" + err.Error())
+					}
+				})
+				continue
+			}
+			items = append(items, item)
 		}
-	}()
+		if len(items) == 0 || parent.Err() != nil {
+			return
+		}
+		m.onClient(client, func() {
+			if parent.Err() != nil || m.ActiveConvID != id {
+				return
+			}
+			m.Messages = store.GetMessages(id)
+			if m.timelineRequest == request {
+				m.followNewSend()
+			}
+			m.bumpTimelineLocked()
+		})
+		for _, item := range items {
+			if parent.Err() != nil {
+				return
+			}
+			_ = m.deliverOutbox(parent, client, item)
+		}
+	}(slices.Clone(paths))
 }
 
-func sendAttachment(ctx context.Context, client *sdk.Client, id, path string) (*protocol.MessageDto, error) {
+func stageAttachment(ctx context.Context, store *core.LocalStore, scope, id, user, path string) (core.OutboxItem, error) {
+	stat, err := os.Stat(path)
+	if err != nil || !stat.Mode().IsRegular() {
+		return core.OutboxItem{}, errors.New("请选择可读取的普通文件")
+	}
+	if stat.Size() <= 0 || stat.Size() > 64<<20 {
+		return core.OutboxItem{}, errors.New("请选择非空且不超过 64 MiB 的文件")
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return core.OutboxItem{}, errors.New("无法打开所选文件")
 	}
 	defer f.Close()
-	stat, err := f.Stat()
+	kind := mime.TypeByExtension(filepath.Ext(path))
+	if kind == "" {
+		kind = mimeFromFileExt(path)
+	}
+	item, err := store.QueueAttachment(ctx, scope, core.OutboxItem{
+		ConvID: id, SenderID: user, Attachment: core.OutboxAttachment{Name: stat.Name(), Size: stat.Size(), MimeType: kind},
+	}, f)
 	if err != nil {
+		return core.OutboxItem{}, errors.New("无法保存待发文件，请检查文件和本机存储空间")
+	}
+	return item, nil
+}
+
+func (m *AppModel) attachmentPayload(ctx context.Context, client *sdk.Client, item core.OutboxItem) (map[string]any, error) {
+	a := item.Attachment
+	if a.ID == "" {
+		f, err := m.localStore.OpenQueuedAttachment(item)
+		if err != nil {
+			return nil, errors.New("无法读取待发文件，请移除后重新选择")
+		}
+		att, err := client.UploadAttachment(ctx, item.ConvID, a.Name, a.MimeType, f, a.Size)
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		if att.UploaderID != "" && att.UploaderID != item.SenderID {
+			return nil, errors.New("附件上传者不匹配")
+		}
+		saved, err := m.localStore.ConfirmAttachmentUpload(ctx, item, att.ID)
+		if err != nil {
+			return nil, err
+		}
+		a = saved.Attachment
+	} else if current, ok := m.localStore.FindOutbox(item.ConvID, item.LocalID); !ok || current != item {
+		return nil, context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !stat.Mode().IsRegular() {
-		return nil, fmt.Errorf("请选择普通文件")
-	}
-	att, err := client.UploadAttachment(ctx, id, stat.Name(), mimeFromFileExt(path), f, stat.Size())
-	if err != nil {
-		return nil, err
-	}
-	meta := map[string]any{"id": att.ID, "name": stat.Name(), "mimeType": att.MimeType, "size": att.SizeBytes, "url": "/api/v1/media/attachments/" + att.ID}
-	return client.SendMessageWithOptions(ctx, id, sdk.SendMessageOptions{BodyText: stat.Name(), PayloadJSON: map[string]any{"attachments": []any{meta}}})
+	meta := map[string]any{"id": a.ID, "name": a.Name, "mimeType": a.MimeType, "size": a.Size, "url": "/api/v1/media/attachments/" + url.PathEscape(a.ID)}
+	return map[string]any{"attachments": []any{meta}}, nil
 }
 
 func (m *AppModel) downloadAttachment(c *ui.Context, att AttachmentSummary) {

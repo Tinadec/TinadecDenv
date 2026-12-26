@@ -1423,11 +1423,14 @@ func (c *Client) GetThreadAfterSeq(ctx context.Context, conversationID, rootMess
 	return &res, nil
 }
 
-// UploadAttachment sends raw file bytes, without expanding them to base64. A
-// section reader lets the one authenticated retry start at offset zero.
+// UploadAttachment streams a file and replays it from offset zero on an authenticated retry.
 func (c *Client) UploadAttachment(ctx context.Context, convID, name, mime string, file io.ReaderAt, size int64) (*protocol.AttachmentDto, error) {
 	if size <= 0 || size > 64<<20 {
 		return nil, errors.New("请选择非空且不超过 64 MiB 的文件")
+	}
+	convID = strings.TrimSpace(convID)
+	if convID == "" || IsGlobalDMID(convID) || file == nil {
+		return nil, errors.New("请选择频道会话和有效文件")
 	}
 	scope := c.authSnapshot()
 	q := url.Values{"scope_kind": {string(protocol.AttachmentScopeKindConversation)}, "scope_id": {convID}, "file_name": {name}, "mime_type": {mime}}
@@ -1447,28 +1450,75 @@ func (c *Client) UploadAttachment(ctx context.Context, convID, name, mime string
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, parseAPIError(resp.StatusCode, raw)
 	}
-	var att protocol.AttachmentDto
-	if err := json.NewDecoder(resp.Body).Decode(&att); err != nil {
+	// Older servers return just the ID. Seed omitted fields from the request;
+	// explicit null clears a pointer and explicit zero overwrites its value.
+	att := protocol.AttachmentDto{ChannelID: scope.channelID, ScopeKind: protocol.AttachmentScopeKindConversation, ScopeID: convID, SizeBytes: size}
+	receipt := struct {
+		*protocol.AttachmentDto
+		UploaderID json.RawMessage               `json:"uploader_id"`
+		ChannelID  *string                       `json:"channel_id"`
+		ScopeKind  *protocol.AttachmentScopeKind `json:"scope_kind"`
+		ScopeID    *string                       `json:"scope_id"`
+		SizeBytes  *int64                        `json:"size_bytes"`
+	}{AttachmentDto: &att, ChannelID: &att.ChannelID, ScopeKind: &att.ScopeKind, ScopeID: &att.ScopeID, SizeBytes: &att.SizeBytes}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
 		return nil, err
 	}
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !c.current(scope) {
+		return nil, context.Canceled
+	}
+	att.ID = strings.TrimSpace(att.ID)
 	if att.ID == "" {
 		return nil, errors.New("服务器未返回附件标识")
+	}
+	if receipt.ChannelID == nil || (scope.channelID != "" && att.ChannelID != scope.channelID) {
+		return nil, errors.New("服务器返回的附件属于另一个频道")
+	}
+	if receipt.ScopeKind == nil || att.ScopeKind != protocol.AttachmentScopeKindConversation || receipt.ScopeID == nil || att.ScopeID != convID {
+		return nil, errors.New("服务器返回的附件不属于当前会话")
+	}
+	if receipt.SizeBytes == nil || att.SizeBytes != size {
+		return nil, errors.New("服务器返回的附件大小与上传文件不一致")
+	}
+	if receipt.UploaderID != nil {
+		if err := json.Unmarshal(receipt.UploaderID, &att.UploaderID); err != nil || strings.TrimSpace(att.UploaderID) == "" {
+			return nil, errors.New("服务器返回的附件上传者无效")
+		}
 	}
 	return &att, nil
 }
 
-// AttachmentDownloadURL requests a fresh, resource-specific browser link.
+// AttachmentDownloadURL requests a fresh, resource-specific browser link. The
+// link is always built on this client's own server origin: a media/download URL
+// offered by the server is never adopted as the destination.
 func (c *Client) AttachmentDownloadURL(ctx context.Context, id string) (string, error) {
-	var result struct {
-		Token string `json:"media_token"`
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", errors.New("附件标识为空，无法获取下载链接")
 	}
+	var result struct {
+		AttachmentID *string `json:"attachment_id"`
+		Token        string  `json:"media_token"`
+	}
+	result.AttachmentID = new(id)
 	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/attachments/"+url.PathEscape(id)+"/media-token", true, nil, &result); err != nil {
 		return "", err
 	}
-	if result.Token == "" {
+	if result.AttachmentID == nil || *result.AttachmentID != id {
+		return "", errors.New("服务器返回的下载凭证属于另一个附件")
+	}
+	token := strings.TrimSpace(result.Token)
+	if token == "" {
 		return "", errors.New("服务器未返回下载凭证")
 	}
-	return c.BaseURL() + "/api/v1/media/attachments/" + url.PathEscape(id) + "?download=1&mt=" + url.QueryEscape(result.Token), nil
+	return c.BaseURL() + "/api/v1/media/attachments/" + url.PathEscape(id) + "?download=1&mt=" + url.QueryEscape(token), nil
 }
 
 // ListDirectoryMembers fetches human contacts in the current channel.
