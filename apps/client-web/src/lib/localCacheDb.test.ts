@@ -3,6 +3,8 @@ import { reactive } from 'vue'
 import type { MessageDto } from '@denv/ui-core/generated/contracts.gen'
 import {
   clearAllLocalCacheForTest, getScopedMessages, getScopedSyncCursor,
+  buildScopePrefix, buildConvScopePrefix, clearConversationData, getScopedConversations,
+  listScopedOutboxRecords, putScopedConversation, putScopedOutboxRecord,
   mergeScopedMessages, putScopedMessages, putScopedSyncCursor, type ConversationCacheScope,
 } from './localCacheDb'
 
@@ -81,6 +83,38 @@ describe('scoped incremental message cache', () => {
     await putScopedMessages(scope, [], 0)
     expect(await getScopedMessages(scope)).toEqual([])
     expect((await getScopedSyncCursor(scope))?.lastSeq).toBe(0)
+  })
+
+  it('purges only the dissolved conversation, preserving sibling drafts and other accounts', async () => {
+    const targets = [scope, { ...scope, conversationId: 'conversation:two' }, { ...scope, userId: 'peer' },
+      { ...scope, channelId: 'other' }, { ...scope, serverOrigin: 'https://another.example' }]
+    for (const target of targets) {
+      const id = target.conversationId
+      await putScopedConversation(target, {
+        id, channel_id: target.channelId, title: id, kind: 'group', visibility: 'private', created_at: 1, updated_at: 1,
+        last_seq: 1, read_seq: 0, mention_unread: 0, pinned: false, muted: false,
+      })
+      await putScopedMessages(target, [message(1, { conversation_id: id, channel_id: target.channelId })])
+      const prefix = buildConvScopePrefix(target)
+      for (const kind of ['draft', 'outbox'] as const) {
+        await putScopedOutboxRecord({ ...target, key: prefix + kind, scopePrefix: buildScopePrefix(target), convScopePrefix: prefix,
+          kind, clientMsgId: 'pending', localMessageId: 'local_pending', body: 'unsent', previewText: 'unsent', payloadJson: {},
+          status: 'pending', attempts: 0, maxAttempts: 3, nextRetryAt: 0, createdAt: 1, updatedAt: 1 })
+      }
+    }
+    await clearConversationData(scope, false)
+    expect((await listScopedOutboxRecords(scope)).map((r) => r.conversationId)).toEqual(['conversation', 'conversation:two'])
+    await clearConversationData(scope)
+    for (const target of targets) {
+      const retained = target !== scope
+      expect((await getScopedConversations(target)).some((c) => c.id === target.conversationId)).toBe(retained)
+      expect((await getScopedMessages(target)).map((m) => m.seq)).toEqual(retained ? [1] : [])
+      expect((await getScopedSyncCursor(target))?.lastSeq).toBe(retained ? 1 : undefined)
+      for (const kind of ['draft', 'outbox'] as const) {
+        const rows = await listScopedOutboxRecords(target, kind)
+        expect(rows.some((r) => r.conversationId === target.conversationId && r.body === 'unsent')).toBe(retained)
+      }
+    }
   })
 
   it('isolates every server, user, channel and conversation dimension during parallel writes', async () => {

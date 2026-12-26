@@ -13,7 +13,7 @@ export interface QuickSwitcherItem {
   kind?: string
   spaceId?: string
   convId?: string
-  agentId?: string
+  agent?: { kind: 'agent' | 'companion'; id: string }
   action?: 'home' | 'inbox' | 'members' | 'work' | 'settings' | 'toggle-left' | 'toggle-right'
 }
 

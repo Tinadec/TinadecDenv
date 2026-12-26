@@ -54,11 +54,14 @@ import {
 import {
   avatarKindForConversation,
   conversationUnreadCount,
+  conversationVisibilityOptions,
   formatBadgeCount,
   groupConversations,
   type ConvGroupKey,
 } from '../lib/chrome'
 import { syncedCompanions } from '../lib/officeBridge'
+import { isGlobalDmConversationId } from '../lib/realApi'
+import { readonly } from '../lib/perm'
 import {
   activeThreadsForConversation,
   activeWorkThreadId,
@@ -248,15 +251,22 @@ const menuPopoverRef = ref<HTMLElement | null>(null)
 const copiedConvId = ref<string | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
-const menuConv = computed<ConversationDto | null>(() => {
+const menuConv = computed(() => {
   if (!menuConvId.value) return null
   return workspace.conversations.find((c) => c.id === menuConvId.value) ?? null
+})
+
+const canLeave = computed(() => {
+  const conv = menuConv.value
+  if (!conv || (conv.kind !== 'group' && conv.kind !== 'announcement')) return false
+  const member = workspace.selfMembership(conv)
+  return member && member.role !== 'owner'
 })
 
 function positionMenuAt(clientX: number, clientY: number): void {
   if (typeof window === 'undefined') return
   const menuW = 196
-  const menuH = 240
+  const menuH = 320
   const left = Math.max(8, Math.min(clientX, window.innerWidth - menuW - 8))
   const top = Math.max(8, Math.min(clientY, window.innerHeight - menuH - 8))
   menuPos.value = { left: `${Math.round(left)}px`, top: `${Math.round(top)}px` }
@@ -287,14 +297,35 @@ function closeConvMenu(): void {
   menuConvId.value = null
 }
 
+const menuError = ref('')
+const menuBusy = ref(false)
+let menuGeneration = 0
+watch(menuConvId, (id) => {
+  menuGeneration++
+  menuError.value = ''
+  menuBusy.value = false
+  if (id && !isGlobalDmConversationId(id) && !workspace.conversationMembersByConvId[id]) void workspace.loadConversationDetails(id)
+}, { flush: 'sync' })
+watch(menuConv, (conv) => { if (!conv) closeConvMenu() })
+
+async function runMenuAction(action: () => Promise<boolean>, error: string): Promise<void> {
+  if (menuBusy.value) return
+  const generation = menuGeneration
+  menuBusy.value = true
+  menuError.value = ''
+  const ok = await action()
+  if (generation !== menuGeneration) return
+  menuBusy.value = false
+  if (ok) closeConvMenu()
+  else menuError.value = error
+}
+
 function handleTogglePin(conv: ConversationDto): void {
-  workspace.togglePinConversation(conv.id)
-  closeConvMenu()
+  void runMenuAction(() => workspace.togglePinConversation(conv.id), copy('未能保存置顶设置', 'Could not save pin'))
 }
 
 function handleToggleMute(conv: ConversationDto): void {
-  workspace.toggleMuteConversation(conv.id)
-  closeConvMenu()
+  void runMenuAction(() => workspace.toggleMuteConversation(conv.id), copy('未能保存通知设置', 'Could not save notifications'))
 }
 
 function handleMarkRead(conv: ConversationDto): void {
@@ -303,27 +334,30 @@ function handleMarkRead(conv: ConversationDto): void {
 }
 
 async function handleCopyLink(conv: ConversationDto): Promise<void> {
-  const base =
-    typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : ''
+  const base = window.location.origin + window.location.pathname
   const link = `${base}#/space/${encodeURIComponent(conv.channel_id)}/conv/${encodeURIComponent(conv.id)}`
+  const generation = menuGeneration
   try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(link)
-    }
+    await navigator.clipboard.writeText(link)
   } catch {
-    // Clipboard unavailable in insecure / headless contexts.
+    if (generation === menuGeneration) menuError.value = copy('复制失败，请检查剪贴板权限', 'Copy failed. Check clipboard permissions.')
+    return
   }
+  if (generation !== menuGeneration) return
   copiedConvId.value = conv.id
   if (copiedTimer) clearTimeout(copiedTimer)
-  copiedTimer = setTimeout(() => {
-    copiedConvId.value = null
-  }, 1500)
+  copiedTimer = setTimeout(() => { copiedConvId.value = null }, 1500)
   closeConvMenu()
 }
 
 function handleLeaveConv(conv: ConversationDto): void {
-  workspace.leaveConversation(conv.id)
-  closeConvMenu()
+  if (!window.confirm(copy(`退出“${conv.title}”并清除本机未发送的内容？`, `Leave “${conv.title}” and discard local unsent messages?`))) return
+  void runMenuAction(() => workspace.leaveConversation(conv.id), copy('退出失败，请重试', 'Could not leave. Try again.'))
+}
+
+function handleDissolve(conv: ConversationDto): void {
+  if (!window.confirm(copy(`为所有人解散“${conv.title}”？此操作无法撤销。`, `Dissolve “${conv.title}” for everyone? This cannot be undone.`))) return
+  void runMenuAction(() => workspace.dissolveConversation(conv.id), copy('解散失败，请重试', 'Could not dissolve the group. Try again.'))
 }
 
 // ---- Rename Conversation Dialog ----
@@ -331,6 +365,8 @@ const renameDialogOpen = ref(false)
 const renameTargetId = ref<string | null>(null)
 const renameTitle = ref('')
 const renameError = ref('')
+const renaming = ref(false)
+let dialogGeneration = 0
 const renameInputWrapperRef = ref<HTMLElement | null>(null)
 
 function openRenameDialog(conv: ConversationDto): void {
@@ -347,12 +383,14 @@ function openRenameDialog(conv: ConversationDto): void {
 }
 
 function closeRenameDialog(): void {
+  if (renaming.value) return
   renameDialogOpen.value = false
   renameTargetId.value = null
   renameError.value = ''
 }
 
-function submitRenameConversation(): void {
+async function submitRenameConversation(): Promise<void> {
+  if (renaming.value) return
   const id = renameTargetId.value
   const trimmed = renameTitle.value.trim()
   if (!id) return
@@ -360,15 +398,21 @@ function submitRenameConversation(): void {
     renameError.value = copy('会话名称不能为空', 'Conversation title cannot be empty')
     return
   }
-  workspace.renameConversation(id, trimmed)
-  closeRenameDialog()
+  const generation = dialogGeneration
+  renaming.value = true
+  renameError.value = ''
+  const saved = await workspace.renameConversation(id, trimmed)
+  if (generation !== dialogGeneration || id !== renameTargetId.value) return
+  renaming.value = false
+  if (saved) closeRenameDialog()
+  else renameError.value = copy('未能保存会话名称，请检查权限后重试', 'Could not rename. Check your permissions and retry.')
 }
 
 // ---- Create Conversation Dialog ----
 const createDialogOpen = ref(false)
 const newConvTitle = ref('')
 const newConvKind = ref<ConversationKind>('group')
-const newConvVisibility = ref<ConversationVisibility>('members')
+const newConvVisibility = ref<ConversationVisibility>('private')
 const createError = ref('')
 const creating = ref(false)
 const createTitleWrapperRef = ref<HTMLElement | null>(null)
@@ -386,14 +430,27 @@ watch(renameDialogOpen, (open, prev) => {
 const convKindOptions = computed(() => [
   { value: 'group', label: copy('群聊', 'Group chat') },
   { value: 'announcement', label: copy('公告频道', 'Announcement channel') },
-  { value: 'agent_dm', label: copy('智能体私聊', 'Agent DM') },
-  { value: 'member_dm', label: copy('成员私聊', 'Member DM') },
 ])
 
-const visibilityOptions = computed(() => [
-  { value: 'members', label: copy('频道成员可见', 'All channel members') },
-  { value: 'private', label: copy('仅受邀成员可见', 'Private (invite only)') },
-])
+const visibilityOptions = computed(() => conversationVisibilityOptions(copy))
+
+watch([() => workspace.activeChannelId, () => workspace.activeSpaceId, () => workspace.selfUserId], () => {
+  dialogGeneration++
+  creating.value = false
+  renaming.value = false
+  closeRenameDialog()
+  closeCreateDialog()
+  closeConvMenu()
+  copiedConvId.value = null
+}, { flush: 'sync' })
+
+watch(() => workspace.conversations.some((conv) => conv.id === renameTargetId.value), (exists) => {
+  if (renameTargetId.value && !exists) {
+    dialogGeneration++
+    renaming.value = false
+    closeRenameDialog()
+  }
+})
 
 // ---- "+" create menu ----
 const createMenuOpen = ref(false)
@@ -408,7 +465,7 @@ function openCreateDialog(): void {
   closeConvMenu()
   newConvTitle.value = ''
   newConvKind.value = 'group'
-  newConvVisibility.value = 'members'
+  newConvVisibility.value = 'private'
   createError.value = ''
   createDialogOpen.value = true
   void nextTick(() => {
@@ -423,12 +480,12 @@ function closeCreateDialog(): void {
 }
 
 function onKindChanged(next: string): void {
-  const kind = next as ConversationKind
-  newConvKind.value = kind
-  newConvVisibility.value = kind === 'member_dm' || kind === 'agent_dm' ? 'private' : 'members'
+  if (next === 'group' || next === 'announcement') newConvKind.value = next
 }
 
 async function submitCreateConversation(): Promise<void> {
+  if (creating.value) return
+  const generation = dialogGeneration
   const trimmed = newConvTitle.value.trim()
   if (trimmed === '') {
     createError.value = copy('请输入会话名称', 'Please enter a conversation title')
@@ -443,11 +500,11 @@ async function submitCreateConversation(): Promise<void> {
       kind: newConvKind.value,
       visibility: newConvVisibility.value,
     })
-    createDialogOpen.value = false
+    if (generation === dialogGeneration) createDialogOpen.value = false
   } catch (err: unknown) {
-    createError.value = err instanceof Error ? err.message : String(err)
+    if (generation === dialogGeneration) createError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    creating.value = false
+    if (generation === dialogGeneration) creating.value = false
   }
 }
 
@@ -486,6 +543,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  dialogGeneration++
+  menuGeneration++
   if (createDialogOpen.value) {
     shell.activeDialogCount.value = Math.max(0, shell.activeDialogCount.value - 1)
   }
@@ -557,6 +616,7 @@ onBeforeUnmount(() => {
           <Transition name="conv-menu-pop">
             <div v-if="createMenuOpen" class="conv-create-menu" role="menu" data-testid="conv-create-menu">
               <button
+                v-if="workspace.canCreateConversation && !readonly"
                 type="button"
                 role="menuitem"
                 class="conv-menu-item"
@@ -567,6 +627,7 @@ onBeforeUnmount(() => {
                 <span>{{ copy('新建会话', 'New conversation') }}</span>
               </button>
               <button
+                v-if="workspace.canCreateConversation && !readonly"
                 type="button"
                 role="menuitem"
                 class="conv-menu-item"
@@ -1005,9 +1066,12 @@ onBeforeUnmount(() => {
           class="conv-context-menu"
           role="menu"
           data-testid="conv-context-menu"
+          :inert="menuBusy"
+          :aria-busy="menuBusy"
           :style="menuPos"
         >
           <button
+            v-if="!isGlobalDmConversationId(menuConv.id)"
             type="button"
             role="menuitem"
             class="conv-menu-item"
@@ -1020,6 +1084,7 @@ onBeforeUnmount(() => {
           </button>
 
           <button
+            v-if="!isGlobalDmConversationId(menuConv.id)"
             type="button"
             role="menuitem"
             class="conv-menu-item"
@@ -1043,6 +1108,7 @@ onBeforeUnmount(() => {
           </button>
 
           <button
+            v-if="!isGlobalDmConversationId(menuConv.id)"
             type="button"
             role="menuitem"
             class="conv-menu-item"
@@ -1054,6 +1120,7 @@ onBeforeUnmount(() => {
           </button>
 
           <button
+            v-if="workspace.canManageGroup(menuConv) && !readonly"
             type="button"
             role="menuitem"
             class="conv-menu-item"
@@ -1064,9 +1131,10 @@ onBeforeUnmount(() => {
             <span>{{ copy('重命名', 'Rename') }}</span>
           </button>
 
-          <UiSeparator class="conv-menu-sep" />
+          <UiSeparator v-if="!readonly && (canLeave || workspace.canManageGroup(menuConv))" class="conv-menu-sep" />
 
           <button
+            v-if="canLeave && !readonly"
             type="button"
             role="menuitem"
             class="conv-menu-item conv-menu-item--danger"
@@ -1076,6 +1144,18 @@ onBeforeUnmount(() => {
             <LogOut :size="13" aria-hidden="true" />
             <span>{{ copy('离开会话', 'Leave conversation') }}</span>
           </button>
+          <button
+            v-if="workspace.canManageGroup(menuConv) && !readonly"
+            type="button"
+            role="menuitem"
+            class="conv-menu-item conv-menu-item--danger"
+            data-testid="conv-menu-dissolve"
+            @click="handleDissolve(menuConv)"
+          >
+            <X :size="13" aria-hidden="true" />
+            <span>{{ copy('解散会话', 'Dissolve conversation') }}</span>
+          </button>
+          <p v-if="menuError" class="chrome-form-error" role="alert">{{ menuError }}</p>
         </div>
       </Transition>
     </Teleport>
@@ -1116,7 +1196,7 @@ onBeforeUnmount(() => {
               </UiButton>
             </div>
 
-            <form class="chrome-modal-form" @submit.prevent="submitRenameConversation">
+            <form class="chrome-modal-form" :inert="renaming" @submit.prevent="submitRenameConversation">
               <div ref="renameInputWrapperRef" class="chrome-form-field">
                 <UiLabel for="rename-conv-title">
                   {{ copy('会话名称', 'Conversation title') }}
@@ -1192,7 +1272,7 @@ onBeforeUnmount(() => {
               </UiButton>
             </div>
 
-            <form class="chrome-modal-form" @submit.prevent="submitCreateConversation">
+            <form class="chrome-modal-form" :inert="creating" @submit.prevent="submitCreateConversation">
               <div ref="createTitleWrapperRef" class="chrome-form-field">
                 <UiLabel for="create-conv-title">
                   {{ copy('会话名称', 'Conversation title') }}
@@ -1766,6 +1846,8 @@ onBeforeUnmount(() => {
   position: fixed;
   z-index: 85;
   width: 188px;
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
   padding: 5px;
   border-radius: 10px;
   border: 1px solid var(--material-floating-border, var(--border-default));

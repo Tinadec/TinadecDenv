@@ -26,18 +26,12 @@ import {
   requestJson,
   revokeInvite as apiRevokeInvite,
   type RegistrationPolicy,
+  type SocialInviteDto,
 } from '../lib/realApi'
-
-interface AdmissionItem {
-  id: string
-  user_id?: string
-  handle?: string
-  display_name?: string
-  email?: string
-  note?: string
-  requested_role?: string
-  status: string
-}
+import type { AdminConversationDto, AdminMemberDto, AdmissionDto, KickDevicesResponse, PatchConversationRequest } from '@denv/ui-core/socialAdminClient'
+import { activeChannelEntry, channelScope } from '../lib/channelRegistry'
+import type { OfficeNodeDto } from '../lib/officeBridge'
+import { readonly as channelReadOnly } from '../lib/perm'
 import { currentBaseRole } from '../lib/sessionBoot'
 import { useWorkspaceStore } from '../stores/workspace'
 
@@ -57,10 +51,8 @@ const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
 const copy = (zh: string, en: string) => (isZh.value ? zh : en)
 const workspace = useWorkspaceStore()
 
-const isOwner = computed(() => currentBaseRole.value === 'owner')
-const isAdminOrOwner = computed(
-  () => currentBaseRole.value === 'owner' || currentBaseRole.value === 'admin',
-)
+const isAdminOrOwner = computed(() => !channelReadOnly.value && ['owner', 'admin'].includes(currentBaseRole.value))
+const isOwner = computed(() => isAdminOrOwner.value && currentBaseRole.value === 'owner')
 
 const activeTab = ref<TabKey>('general')
 const loading = ref(false)
@@ -75,293 +67,316 @@ const descDraft = ref('')
 const regPolicy = ref<RegistrationPolicy>('open')
 const transferTargetId = ref('')
 
-// Tab 2: Members & Admissions
-const members = ref<Array<Record<string, unknown>>>([])
-const admissions = ref<AdmissionItem[]>([])
-
-// Tab 3: Groups
-const groups = ref<Array<Record<string, unknown>>>([])
-const editingGroupId = ref<string | null>(null)
+const basePolicy = ref<RegistrationPolicy | null>(null)
+const members = ref<AdminMemberDto[]>([])
+const admissions = ref<AdmissionDto[]>([])
+const groups = ref<AdminConversationDto[]>([])
+const editingGroup = ref<AdminConversationDto | null>(null)
 const editingGroupTitle = ref('')
 const editingGroupAvatar = ref('')
-
-// Tab 4: Invites & Nodes
-const invites = ref<Array<Record<string, unknown>>>([])
-const nodes = ref<Array<Record<string, unknown>>>([])
+const invites = ref<SocialInviteDto[]>([])
+const nodes = ref<OfficeNodeDto[]>([])
 const newInviteRole = ref<'member' | 'guest' | 'admin'>('member')
 const copiedCode = ref('')
+let generation = 0
+let flashTimer: ReturnType<typeof setTimeout> | undefined
+let copyTimer: ReturnType<typeof setTimeout> | undefined
 
-function setFlash(msg: string): void {
-  notice.value = msg
-  error.value = ''
-  setTimeout(() => {
-    if (notice.value === msg) notice.value = ''
-  }, 2400)
+function reset(): void {
+  generation++
+  clearTimeout(flashTimer)
+  clearTimeout(copyTimer)
+  busy.value = loading.value = false
+  notice.value = error.value = copiedCode.value = ''
+  activeTab.value = 'general'
+  channel.value = editingGroup.value = null
+  nameDraft.value = descDraft.value = transferTargetId.value = ''
+  editingGroupTitle.value = editingGroupAvatar.value = ''
+  basePolicy.value = null
+  newInviteRole.value = 'member'
+  members.value = []
+  admissions.value = []
+  groups.value = []
+  invites.value = []
+  nodes.value = []
+}
+
+function close(): void {
+  if (!busy.value) emit('close')
+}
+
+function requireReceipt(matched: boolean): void {
+  if (!matched) throw new Error(copy('服务端未确认该操作，请刷新后核对。', 'Unexpected response. Refresh to verify the change.'))
 }
 
 async function loadAll(): Promise<void> {
+  if (!props.open || busy.value || loading.value) return
+  const epoch = generation
   loading.value = true
-  error.value = ''
+  error.value = notice.value = ''
   try {
-    const chRes = await getPrimaryChannel()
-    channel.value = chRes.channel
-    nameDraft.value = chRes.channel.name || ''
-    descDraft.value = chRes.channel.description || ''
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
-
-  if (isAdminOrOwner.value) {
-    await Promise.allSettled([
-      requestJson<{ policy?: RegistrationPolicy }>('/api/v1/admin/registration-policy').then((r) => {
-        if (r?.policy) regPolicy.value = r.policy
-      }),
-      requestJson<{ items?: Array<Record<string, unknown>> }>('/api/v1/admin/members').then((r) => {
-        members.value = r.items ?? []
-      }),
-      requestJson<{ items?: AdmissionItem[] }>('/api/v1/admin/admissions').then((r) => {
-        admissions.value = r.items ?? []
-      }),
-      requestJson<{ items?: Array<Record<string, unknown>> }>('/api/v1/admin/conversations').then((r) => {
-        groups.value = (r.items ?? []).filter((g) => g.kind !== 'agent_dm' && g.kind !== 'member_dm')
-      }),
-      listInvites().then((r) => {
-        invites.value = (r.items ?? []) as unknown as Array<Record<string, unknown>>
-      }),
-      requestJson<{ items?: Array<Record<string, unknown>> }>('/api/v1/admin/office-bridge/nodes').then((r) => {
-        nodes.value = r.items ?? []
-      }),
+    const { channel: next } = await getPrimaryChannel()
+    if (epoch !== generation) return
+    requireReceipt(!!next?.id && next.id === workspace.activeChannelId)
+    if (!channel.value || nameDraft.value === channel.value.name) nameDraft.value = next.name
+    if (!channel.value || descDraft.value === channel.value.description) descDraft.value = next.description ?? ''
+    channel.value = next
+    if (!isAdminOrOwner.value) return
+    const [policy, people, pending, catalog, codes, devices] = await Promise.allSettled([
+      requestJson<{ policy: RegistrationPolicy }>('/api/v1/admin/registration-policy'),
+      requestJson<{ items: AdminMemberDto[] }>('/api/v1/admin/members'),
+      requestJson<{ items: AdmissionDto[] }>('/api/v1/admin/admissions'),
+      requestJson<{ items: AdminConversationDto[] }>('/api/v1/admin/conversations'),
+      listInvites(),
+      requestJson<{ items: OfficeNodeDto[] }>('/api/v1/admin/office-bridge/nodes'),
     ])
+    if (epoch !== generation) return
+    if (policy.status === 'fulfilled' && policy.value.policy) {
+      if (!basePolicy.value || regPolicy.value === basePolicy.value) regPolicy.value = policy.value.policy
+      basePolicy.value = policy.value.policy
+    } else basePolicy.value = null
+    members.value = people.status === 'fulfilled' ? people.value.items ?? [] : []
+    admissions.value = pending.status === 'fulfilled' ? pending.value.items ?? [] : []
+    groups.value = catalog.status === 'fulfilled' ? (catalog.value.items ?? []).filter((g) =>
+      g.channel_id === next.id && (g.kind === 'group' || g.kind === 'announcement')) : []
+    invites.value = codes.status === 'fulfilled' ? codes.value.items ?? [] : []
+    nodes.value = devices.status === 'fulfilled' ? devices.value.items ?? [] : []
+    if ([policy, people, pending, catalog, codes, devices].some((r) => r.status === 'rejected')) {
+      error.value = copy('部分管理信息未能加载，请刷新重试。', 'Some settings failed to load. Refresh to retry.')
+    }
+  } catch (err) {
+    if (epoch === generation) error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (epoch === generation) loading.value = false
   }
-  loading.value = false
 }
 
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) {
-      notice.value = ''
-      error.value = ''
-      void loadAll()
-    }
-  },
-)
+watch(() => props.open, (open) => {
+  reset()
+  if (open) void loadAll()
+}, { immediate: true, flush: 'sync' })
 
-async function saveGeneral(): Promise<void> {
-  if (busy.value || !nameDraft.value.trim()) return
+watch([() => channelScope(activeChannelEntry.value), () => workspace.activeChannelId,
+  () => workspace.activeSpaceId, () => workspace.activeBackendSpaceId, () => workspace.selfUserId,
+  currentBaseRole, channelReadOnly], () => {
+  if (!props.open) return
+  reset()
+  emit('close')
+}, { flush: 'sync' })
+
+async function writeChange(action: (isCurrent: () => boolean) => Promise<string>): Promise<void> {
+  if (!props.open || !isAdminOrOwner.value || !channel.value || loading.value || busy.value) return
+  const epoch = generation
+  const isCurrent = () => generation === epoch && props.open && isAdminOrOwner.value
   busy.value = true
-  error.value = ''
+  error.value = notice.value = ''
+  clearTimeout(flashTimer)
   try {
-    const res = await patchChannelProfile({
-      name: nameDraft.value.trim(),
-      description: descDraft.value.trim(),
-    })
-    channel.value = res.channel
-    workspace.applyChannelDtoUpdate(res.channel)
-    if (isAdminOrOwner.value) {
-      await requestJson('/api/v1/admin/registration-policy', {
-        method: 'PUT',
-        body: { policy: regPolicy.value },
+    const message = await action(isCurrent)
+    if (!isCurrent()) return
+    notice.value = message
+    if (message) flashTimer = setTimeout(() => { notice.value = '' }, 2400)
+  } catch (err) {
+    if (isCurrent()) error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (isCurrent()) busy.value = false
+  }
+}
+
+function saveGeneral(): void {
+  const original = channel.value
+  if (!original || !nameDraft.value.trim()) return
+  const patch: Parameters<typeof patchChannelProfile>[0] = {}
+  if (nameDraft.value.trim() !== original.name) patch.name = nameDraft.value.trim()
+  if (descDraft.value.trim() !== original.description) patch.description = descDraft.value.trim()
+  const policy = basePolicy.value && regPolicy.value !== basePolicy.value ? regPolicy.value : null
+  if (!Object.keys(patch).length && !policy) return
+  void writeChange(async (current) => {
+    if (patch.name !== undefined || patch.description !== undefined) {
+      const { channel: saved } = await patchChannelProfile(patch)
+      if (!current()) return ''
+      requireReceipt(saved?.id === original.id && (patch.name === undefined || saved.name === patch.name) &&
+        (patch.description === undefined || saved.description === patch.description))
+      channel.value = saved
+      nameDraft.value = saved.name
+      descDraft.value = saved.description
+      workspace.applyChannelDtoUpdate(saved)
+    }
+    if (policy) {
+      const saved = await requestJson<{ policy: RegistrationPolicy }>('/api/v1/admin/registration-policy', {
+        method: 'PUT', body: { policy },
       })
+      if (!current()) return ''
+      requireReceipt(saved?.policy === policy)
+      basePolicy.value = policy
     }
-    setFlash(copy('频道设置已保存', 'Channel settings saved'))
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    busy.value = false
-  }
+    return copy('频道设置已保存', 'Channel settings saved')
+  })
 }
 
-async function saveChannelAvatarUrl(url: string): Promise<void> {
-  busy.value = true
-  error.value = ''
-  try {
-    const res = await patchChannelProfile({ avatar_url: url })
-    channel.value = res.channel
-    workspace.applyChannelDtoUpdate(res.channel)
-    setFlash(copy('频道图标已更新', 'Channel icon updated'))
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    busy.value = false
-  }
+function setChannelAvatar(value: File | string): void {
+  void writeChange(async (current) => {
+    const url = typeof value === 'string' ? await workspace.updateActiveChannelIconUrl(value)
+      : await workspace.uploadActiveChannelIcon(value, value.type)
+    if (current() && channel.value) channel.value.avatar_url = url
+    return copy('频道图标已更新', 'Channel icon updated')
+  })
 }
 
-async function handleChannelAvatarFile(file: File): Promise<void> {
-  busy.value = true
-  error.value = ''
-  try {
-    await workspace.uploadActiveChannelIcon(file, file.type)
-    const chRes = await getPrimaryChannel()
-    channel.value = chRes.channel
-    setFlash(copy('频道图标已上传', 'Channel icon uploaded'))
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    busy.value = false
-  }
-}
-
-async function transferOwnership(): Promise<void> {
-  if (!transferTargetId.value || busy.value) return
-  if (!window.confirm(copy('确认将频道所有权转让给该成员？你将变为管理员。', 'Transfer channel ownership to this member? You will become an admin.'))) {
-    return
-  }
-  busy.value = true
-  error.value = ''
-  try {
-    await requestJson('/api/v1/channel/transfer-ownership', {
-      method: 'POST',
-      body: { new_owner_user_id: transferTargetId.value },
-    })
-    transferTargetId.value = ''
-    setFlash(copy('所有权已转让', 'Ownership transferred'))
-    await loadAll()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    busy.value = false
-  }
-}
-
-async function changeMemberRole(userId: string, role: string): Promise<void> {
-  error.value = ''
-  try {
-    await requestJson(`/api/v1/admin/members/${encodeURIComponent(userId)}`, {
-      method: 'PATCH',
-      body: { base_role: role },
-    })
-    setFlash(copy('成员角色已更新', 'Member role updated'))
-    await loadAll()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
-async function kickMemberDevices(userId: string): Promise<void> {
-  error.value = ''
-  try {
-    await requestJson(`/api/v1/admin/members/${encodeURIComponent(userId)}/kick-devices`, {
-      method: 'POST',
-    })
-    setFlash(copy('已强制下线该成员设备', 'Member devices disconnected'))
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
-async function handleAdmission(id: string, approve: boolean): Promise<void> {
-  error.value = ''
-  try {
-    await requestJson(
-      `/api/v1/admin/admissions/${encodeURIComponent(id)}/${approve ? 'approve' : 'reject'}`,
-      { method: 'POST' },
+function transferOwnership(): void {
+  const id = transferTargetId.value
+  if (!isOwner.value || !members.value.some((m) => m.user_id === id && m.status === 'active' &&
+      m.base_role !== 'owner' && m.base_role !== 'guest')) return
+  if (!window.confirm(copy('转让频道所有权后，你将变为管理员。确认转让？', 'Transfer ownership and become an admin?'))) return
+  void writeChange(async (current) => {
+    const ack = await requestJson<{ transferred: boolean; channel_id: string; previous_owner_id: string; new_owner_user_id: string }>(
+      '/api/v1/channel/transfer-ownership', { method: 'POST', body: { new_owner_user_id: id } },
     )
-    setFlash(approve ? copy('已批准加入', 'Approved') : copy('已拒绝申请', 'Rejected'))
-    await loadAll()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
+    if (!current()) return ''
+    requireReceipt(ack?.transferred === true && ack.channel_id === workspace.activeChannelId &&
+      ack.previous_owner_id === workspace.selfUserId && ack.new_owner_user_id === id)
+    if (channel.value) workspace.applyChannelDtoUpdate({ ...channel.value, owner_user_id: id })
+    currentBaseRole.value = 'admin'
+    void workspace.refreshDirectory()
+    return ''
+  })
 }
 
-function startEditGroup(g: Record<string, unknown>): void {
-  editingGroupId.value = String(g.id)
-  editingGroupTitle.value = String(g.title || '')
-  editingGroupAvatar.value = String(g.avatar_url || '')
-}
-
-async function saveGroupEdit(groupId: string): Promise<void> {
-  error.value = ''
-  try {
-    await patchConversation(groupId, {
-      title: editingGroupTitle.value.trim(),
-      avatar_url: editingGroupAvatar.value.trim(),
+function changeMemberRole(userId: string, role: string): void {
+  const member = members.value.find((m) => m.user_id === userId)
+  if (!member || member.base_role === 'owner' || userId === workspace.selfUserId ||
+      member.base_role === role || !['member', 'admin', 'guest'].includes(role)) return
+  void writeChange(async (current) => {
+    const saved = await requestJson<AdminMemberDto>(`/api/v1/admin/members/${encodeURIComponent(userId)}`, {
+      method: 'PATCH', body: { base_role: role },
     })
-    editingGroupId.value = null
-    setFlash(copy('群聊已更新', 'Group updated'))
-    await loadAll()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
+    if (!current()) return ''
+    requireReceipt(saved?.channel_id === workspace.activeChannelId && saved.user_id === userId && saved.base_role === role)
+    Object.assign(member, saved)
+    void workspace.refreshDirectory()
+    return copy('成员角色已更新', 'Member role updated')
+  })
 }
 
-async function toggleGroupArchive(g: Record<string, unknown>): Promise<void> {
-  error.value = ''
-  const next = !Boolean(g.archived)
-  try {
-    await requestJson(`/api/v1/conversations/${encodeURIComponent(String(g.id))}`, {
-      method: 'PATCH',
-      body: { archived: next },
-    })
-    setFlash(next ? copy('群聊已归档', 'Group archived') : copy('群聊已恢复', 'Group restored'))
-    await loadAll()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
+function kickMemberDevices(userId: string): void {
+  if (userId === workspace.selfUserId || !members.value.some((m) => m.user_id === userId && m.base_role !== 'owner')) return
+  if (!window.confirm(copy('确认让该成员的所有设备下线？', 'Disconnect all devices for this member?'))) return
+  void writeChange(async () => {
+    const ack = await requestJson<KickDevicesResponse>(`/api/v1/admin/members/${encodeURIComponent(userId)}/kick-devices`, { method: 'POST' })
+    requireReceipt(ack?.user_id === userId)
+    return copy('已强制下线该成员设备', 'Member devices disconnected')
+  })
 }
 
-async function deleteGroup(g: Record<string, unknown>): Promise<void> {
-  if (!window.confirm(copy(`确认解散并删除群聊「${g.title}」？此操作不可恢复。`, `Delete group "${g.title}"? This cannot be undone.`))) {
+function handleAdmission(id: string, approve: boolean): void {
+  void writeChange(async (current) => {
+    const ack = await requestJson<AdmissionDto>(
+      `/api/v1/admin/admissions/${encodeURIComponent(id)}/${approve ? 'approve' : 'reject'}`, { method: 'POST', body: {} },
+    )
+    if (!current()) return ''
+    requireReceipt(ack?.id === id && ack.channel_id === workspace.activeChannelId && ack.status === (approve ? 'approved' : 'rejected'))
+    admissions.value = admissions.value.filter((a) => a.id !== id)
+    if (approve) {
+      void workspace.refreshDirectory()
+      const res = await requestJson<{ items: AdminMemberDto[] }>('/api/v1/admin/members')
+      if (current()) members.value = res.items ?? []
+    }
+    return approve ? copy('已批准加入', 'Approved') : copy('已拒绝申请', 'Rejected')
+  })
+}
+
+function startEditGroup(group: AdminConversationDto): void {
+  if (!isAdminOrOwner.value || loading.value || busy.value || editingGroup.value) return
+  editingGroup.value = group
+  editingGroupTitle.value = group.title
+  editingGroupAvatar.value = group.avatar_url ?? ''
+  error.value = notice.value = ''
+}
+
+function saveGroupEdit(groupId: string): void {
+  const group = editingGroup.value
+  if (!group || group.id !== groupId || !editingGroupTitle.value.trim()) return
+  const patch: PatchConversationRequest = {}
+  if (editingGroupTitle.value.trim() !== group.title) patch.title = editingGroupTitle.value.trim()
+  if (editingGroupAvatar.value.trim() !== (group.avatar_url ?? '')) patch.avatar_url = editingGroupAvatar.value.trim()
+  if (!Object.keys(patch).length) {
+    editingGroup.value = null
     return
   }
-  error.value = ''
-  try {
-    await requestJson(`/api/v1/conversations/${encodeURIComponent(String(g.id))}`, {
-      method: 'DELETE',
-    })
-    setFlash(copy('群聊已解散', 'Group deleted'))
-    await loadAll()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
+  updateGroup(group, patch)
 }
 
-async function createInvite(): Promise<void> {
-  error.value = ''
-  try {
-    await apiCreateInvite({ default_role: newInviteRole.value })
-    setFlash(copy('邀请码已生成', 'Invite created'))
-    await loadAll()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
+function updateGroup(group: AdminConversationDto, patch: PatchConversationRequest): void {
+  if (group.channel_id !== workspace.activeChannelId || !groups.value.includes(group)) return
+  void writeChange(async (current) => {
+    const updated = await patchConversation(group.id, patch)
+    if (!current()) return ''
+    requireReceipt(updated.channel_id === group.channel_id && updated.kind === group.kind && updated.updated_at >= group.updated_at)
+    Object.assign(group, updated, { avatar_url: updated.avatar_url ?? '' })
+    workspace.applyConversationSignal(updated)
+    if (patch.archived !== undefined) {
+      return patch.archived ? copy('群聊已归档', 'Group archived') : copy('群聊已恢复', 'Group restored')
+    }
+    editingGroup.value = null
+    return copy('群聊已更新', 'Group updated')
+  })
 }
 
-async function revokeInvite(id: string): Promise<void> {
-  error.value = ''
-  try {
-    await apiRevokeInvite(id)
-    setFlash(copy('邀请码已撤销', 'Invite revoked'))
-    await loadAll()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
+function deleteGroup(group: AdminConversationDto): void {
+  if (editingGroup.value || busy.value || !isAdminOrOwner.value || group.channel_id !== workspace.activeChannelId) return
+  if (!window.confirm(copy(`确认解散群聊「${group.title}」？此操作不可恢复。`, `Delete group “${group.title}”? This cannot be undone.`))) return
+  void writeChange(async (current) => {
+    const deleted = await workspace.dissolveConversation(group.id)
+    if (!current()) return ''
+    requireReceipt(deleted)
+    groups.value = groups.value.filter((item) => item.id !== group.id)
+    return copy('群聊已解散', 'Group deleted')
+  })
+}
+
+function createInvite(): void {
+  const role = newInviteRole.value
+  void writeChange(async (current) => {
+    const invite = await apiCreateInvite({ default_role: role })
+    if (!current()) return ''
+    requireReceipt(!!invite?.id && invite.channel_id === workspace.activeChannelId && invite.default_role === role)
+    invites.value.unshift(invite)
+    return copy('邀请码已生成', 'Invite created')
+  })
+}
+
+function revokeInvite(id: string): void {
+  void writeChange(async (current) => {
+    const ack = await apiRevokeInvite(id)
+    if (!current()) return ''
+    requireReceipt(ack?.revoked === true && ack.id === id)
+    invites.value = invites.value.filter((invite) => invite.id !== id)
+    return copy('邀请码已撤销', 'Invite revoked')
+  })
 }
 
 async function copyInvite(code: string): Promise<void> {
+  const epoch = generation
   try {
     await navigator.clipboard.writeText(code)
+    if (epoch !== generation) return
     copiedCode.value = code
-    setTimeout(() => {
-      if (copiedCode.value === code) copiedCode.value = ''
-    }, 1500)
+    clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => { copiedCode.value = '' }, 1500)
   } catch {
-    // ignore
+    if (epoch === generation) error.value = copy('复制失败，请手动复制。', 'Copy failed. Copy the code manually.')
   }
 }
 
-async function revokeNode(nodeId: string): Promise<void> {
+function revokeNode(nodeId: string): void {
   if (!window.confirm(copy('确认撤销该 Office 桌面节点？', 'Revoke this Office desktop node?'))) return
-  error.value = ''
-  try {
-    await requestJson(`/api/v1/admin/office-bridge/nodes/${encodeURIComponent(nodeId)}/revoke`, {
-      method: 'POST',
-    })
-    setFlash(copy('节点已撤销', 'Node revoked'))
-    await loadAll()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
+  void writeChange(async (current) => {
+    const ack = await requestJson<{ node: OfficeNodeDto }>(`/api/v1/admin/office-bridge/nodes/${encodeURIComponent(nodeId)}/revoke`, { method: 'POST' })
+    if (!current()) return ''
+    requireReceipt(ack?.node?.node_id === nodeId)
+    nodes.value = nodes.value.filter((node) => node.node_id !== nodeId)
+    return copy('节点已撤销', 'Node revoked')
+  })
 }
 
 const regPolicyOptions = computed(() => [
@@ -375,7 +390,7 @@ const transferMemberOptions = computed(() => [
   ...members.value.map((m) => ({
     value: String(m.user_id),
     label: `${String(m.display_name || m.handle || m.user_id)} (${String(m.base_role || 'member')})`,
-    disabled: m.base_role === 'owner' || m.base_role === 'guest',
+    disabled: m.base_role === 'owner' || m.base_role === 'guest' || m.status !== 'active',
   })),
 ])
 
@@ -395,12 +410,15 @@ const inviteRoleOptions = computed(() => [
 function onKeydown(e: KeyboardEvent): void {
   if (e.key === 'Escape' && props.open) {
     if (document.querySelector('[role="listbox"]')) return
-    emit('close')
+    close()
   }
 }
 
 onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+onBeforeUnmount(() => {
+  reset()
+  window.removeEventListener('keydown', onKeydown)
+})
 
 function gVisibilityLabel(vis: unknown): string {
   const v = String(vis || 'members').toLowerCase()
@@ -418,7 +436,7 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
       v-if="open"
       class="cmm-backdrop"
       data-testid="channel-manage-modal"
-      @click.self="emit('close')"
+      @click.self="close"
     >
       <div class="cmm-dialog" role="dialog" aria-modal="true">
         <header class="cmm-head">
@@ -428,16 +446,16 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
             <span v-if="channel?.name || channelName" class="cmm-sub">{{ channel?.name || channelName }}</span>
           </div>
           <div class="cmm-head-actions">
-            <UiButton variant="ghost" size="xs" :disabled="loading" :aria-label="copy('刷新', 'Refresh')" @click="loadAll">
+            <UiButton variant="ghost" size="xs" :disabled="loading || busy || !!editingGroup" :aria-label="copy('刷新', 'Refresh')" @click="loadAll">
               <RefreshCw :size="13" :class="{ 'animate-spin': loading }" />
             </UiButton>
-            <UiButton variant="ghost" size="xs" :aria-label="copy('关闭', 'Close')" @click="emit('close')">
+            <UiButton variant="ghost" size="xs" :aria-label="copy('关闭', 'Close')" :disabled="busy" @click="close">
               <X :size="15" />
             </UiButton>
           </div>
         </header>
 
-        <nav class="cmm-tabs" role="tablist">
+        <nav class="cmm-tabs" role="tablist" :inert="busy">
           <button type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'general' }" @click="activeTab = 'general'">
             <Settings :size="13" /><span>{{ copy('概览与设置', 'General') }}</span>
           </button>
@@ -453,7 +471,7 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
           </button>
         </nav>
 
-        <div class="cmm-body">
+        <div class="cmm-body" :aria-busy="loading || busy">
           <div v-if="error" class="cmm-alert cmm-alert--error" role="alert">{{ error }}</div>
           <div v-else-if="notice" class="cmm-alert cmm-alert--ok" role="status">{{ notice }}</div>
 
@@ -462,8 +480,10 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
           </div>
 
           <!-- Tab 1: General -->
-          <section v-if="activeTab === 'general'" class="cmm-section">
-            <AvatarUrlEditor
+          <section v-show="activeTab === 'general'" class="cmm-section" :inert="loading || busy || !channel">
+            <DenvAvatar v-if="!isAdminOrOwner" :id="channel?.id || 'channel'" :name="channel?.name || channelName || 'Channel'"
+              :avatar="channel?.avatar_url || null" kind="channel" rounded="rounded" :size="48" />
+            <AvatarUrlEditor v-else
               :id="channel?.id || 'channel'"
               :name="channel?.name || channelName || 'Channel'"
               :avatar-url="channel?.avatar_url || ''"
@@ -471,8 +491,8 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
               rounded="rounded"
               :size="48"
               :busy="busy"
-              @save-url="saveChannelAvatarUrl"
-              @upload-file="handleChannelAvatarFile"
+              @save-url="setChannelAvatar"
+              @upload-file="setChannelAvatar"
             />
             <div class="cmm-field">
               <label class="cmm-label">{{ copy('频道名称', 'Channel name') }}</label>
@@ -484,10 +504,10 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
             </div>
             <div v-if="isAdminOrOwner" class="cmm-field">
               <label class="cmm-label">{{ copy('加入策略', 'Join policy') }}</label>
-              <UiSelectField v-model="regPolicy" :options="regPolicyOptions" />
+              <UiSelectField v-model="regPolicy" :disabled="!basePolicy || busy" :options="regPolicyOptions" />
             </div>
             <div v-if="isAdminOrOwner" class="cmm-actions">
-              <UiButton size="sm" :disabled="busy" @click="saveGeneral">
+              <UiButton size="sm" :disabled="busy || !nameDraft.trim()" @click="saveGeneral">
                 {{ copy('保存设置', 'Save settings') }}
               </UiButton>
             </div>
@@ -506,7 +526,7 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
           </section>
 
           <!-- Tab 2: Members & Admissions -->
-          <section v-else-if="activeTab === 'members'" class="cmm-section">
+          <section v-if="isAdminOrOwner && activeTab === 'members'" :inert="busy || loading" class="cmm-section">
             <div v-if="pendingAdmissions.length" class="cmm-subcard">
               <div class="cmm-label">{{ copy('待审批加入申请', 'Pending Admissions') }}</div>
               <div v-for="adm in pendingAdmissions" :key="adm.id" class="cmm-list-row">
@@ -539,14 +559,14 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
               <div class="cmm-row-actions">
                 <div style="min-width: 112px;">
                   <UiSelectField
-                    :value="String(m.base_role || 'member')"
-                    :disabled="m.base_role === 'owner'"
+                    :model-value="m.base_role"
+                    :disabled="busy || m.base_role === 'owner' || m.user_id === workspace.selfUserId"
                     :options="memberRoleSelectOptions"
-                    @change="(val: string) => changeMemberRole(String(m.user_id), val)"
+                    @update:model-value="(val: string) => changeMemberRole(m.user_id, val)"
                   />
                 </div>
                 <UiButton
-                  v-if="m.base_role !== 'owner'"
+                  v-if="m.base_role !== 'owner' && m.user_id !== workspace.selfUserId"
                   variant="ghost"
                   size="xs"
                   :title="copy('强制下线所有设备', 'Kick devices')"
@@ -559,9 +579,9 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
           </section>
 
           <!-- Tab 3: Groups -->
-          <section v-else-if="activeTab === 'groups'" class="cmm-section">
+          <section v-else-if="isAdminOrOwner && activeTab === 'groups'" :inert="busy || loading" class="cmm-section">
             <div v-if="groups.length === 0" class="cmm-muted">{{ copy('暂无群聊', 'No groups yet') }}</div>
-            <article v-for="g in groups" :key="String(g.id)" class="cmm-subcard">
+            <article v-for="g in groups" :key="g.id" :data-testid="`channel-group-${g.id}`" class="cmm-subcard">
               <div class="cmm-list-row">
                 <div class="cmm-row-left">
                   <DenvAvatar
@@ -582,29 +602,29 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
                   </div>
                 </div>
                 <div class="cmm-row-actions">
-                  <UiButton variant="outline" size="xs" @click="startEditGroup(g)">{{ copy('编辑', 'Edit') }}</UiButton>
-                  <UiButton variant="outline" size="xs" @click="toggleGroupArchive(g)">
+                  <UiButton variant="outline" size="xs" :disabled="!!editingGroup || busy" @click="startEditGroup(g)">{{ copy('编辑', 'Edit') }}</UiButton>
+                  <UiButton variant="outline" size="xs" :disabled="!!editingGroup || busy" @click="updateGroup(g, { archived: !g.archived })">
                     {{ g.archived ? copy('恢复', 'Restore') : copy('归档', 'Archive') }}
                   </UiButton>
-                  <UiButton variant="ghost" size="xs" @click="deleteGroup(g)">
+                  <UiButton variant="ghost" size="xs" :disabled="!!editingGroup || busy" :aria-label="copy('解散', 'Delete') + ' ' + g.title" @click="deleteGroup(g)">
                     <Trash2 :size="13" />
                   </UiButton>
                 </div>
               </div>
 
-              <div v-if="editingGroupId === String(g.id)" class="cmm-inline-edit">
+              <div v-if="editingGroup?.id === g.id" class="cmm-inline-edit">
                 <UiInput v-model="editingGroupTitle" :placeholder="copy('群名称', 'Group title')" />
                 <UiInput v-model="editingGroupAvatar" type="url" :placeholder="copy('群头像图片链接（https://...）', 'Group avatar URL')" />
                 <div class="cmm-row-actions">
-                  <UiButton size="xs" @click="saveGroupEdit(String(g.id))">{{ copy('保存', 'Save') }}</UiButton>
-                  <UiButton variant="ghost" size="xs" @click="editingGroupId = null">{{ copy('取消', 'Cancel') }}</UiButton>
+                  <UiButton size="xs" :disabled="busy || !editingGroupTitle.trim()" @click="saveGroupEdit(g.id)">{{ copy('保存', 'Save') }}</UiButton>
+                  <UiButton variant="ghost" size="xs" :disabled="busy" @click="editingGroup = null">{{ copy('取消', 'Cancel') }}</UiButton>
                 </div>
               </div>
             </article>
           </section>
 
           <!-- Tab 4: Invites & Office Nodes -->
-          <section v-else-if="activeTab === 'invites'" class="cmm-section">
+          <section v-else-if="isAdminOrOwner && activeTab === 'invites'" :inert="busy || loading" class="cmm-section">
             <div class="cmm-subcard">
               <div class="cmm-row">
                 <span class="cmm-label">{{ copy('生成邀请码', 'Create invite') }}</span>
@@ -619,11 +639,11 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
                   <span class="cmm-muted">{{ inv.default_role || 'member' }}</span>
                 </div>
                 <div class="cmm-row-actions">
-                  <UiButton variant="ghost" size="xs" @click="copyInvite(String(inv.code || inv.token))">
+                  <UiButton variant="ghost" size="xs" :disabled="inv.status !== 'active'" :aria-label="copy('复制邀请码', 'Copy invite')" @click="copyInvite(inv.code || inv.token)">
                     <Check v-if="copiedCode === String(inv.code || inv.token)" :size="12" />
                     <Copy v-else :size="12" />
                   </UiButton>
-                  <UiButton variant="ghost" size="xs" @click="revokeInvite(String(inv.id))">
+                  <UiButton variant="ghost" size="xs" v-if="inv.status === 'active'" :aria-label="copy('撤销邀请码', 'Revoke invite')" @click="revokeInvite(inv.id)">
                     <Trash2 :size="12" />
                   </UiButton>
                 </div>
@@ -833,6 +853,17 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
 .cmm-alert--ok {
   background: color-mix(in srgb, var(--accent-primary, #0d64f4) 12%, transparent);
   color: var(--accent-primary, #0d64f4);
+}
+.cmm-row-meta {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 540px) {
+  .cmm-list-row, .cmm-row, .cmm-row-actions {
+    flex-wrap: wrap;
+  }
+  .cmm-row-actions {
+    margin-inline-start: auto;
+  }
 }
 .cmm-alert--muted {
   background: var(--surface-raised);

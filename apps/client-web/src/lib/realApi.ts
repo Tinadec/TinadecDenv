@@ -9,11 +9,13 @@ import type {
   ConversationVisibility,
   DmConversationDto,
   EffectivePolicy,
+  GuestVisibilityDto,
   MessageDto,
   ReactionToggleDto,
   ThreadResponse,
   UserDto,
 } from '@denv/ui-core/generated/contracts.gen'
+import { confirmConversationPatch, confirmGuestVisibility, type ConversationRemovalReceipt, type PatchConversationRequest } from '@denv/ui-core/socialAdminClient'
 import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl } from './channelRegistry'
 import { deviceId, fetchWithSession, officialAccount, session } from './client'
 
@@ -239,6 +241,11 @@ export interface ConversationMemberDetailDto {
   avatar_url?: string
   role?: string
   online?: boolean
+}
+
+export function conversationMemberKey(member: ConversationMemberDetailDto): string {
+  const kind = member.member_kind ?? member.kind ?? (member.user_id ? 'user' : member.companion_id ? 'companion' : undefined)
+  return `${kind}:${member.member_id ?? member.user_id ?? member.companion_id ?? member.id}`
 }
 
 export type ConversationNotificationPref = 'all' | 'mentions' | 'muted'
@@ -637,6 +644,16 @@ export function createOfficialChannel(
   })
 }
 
+export async function getGuestVisibility(userId: string, signal?: AbortSignal): Promise<GuestVisibilityDto> {
+  const saved = await requestJson<GuestVisibilityDto>(`/api/v1/guests/${encodeURIComponent(userId)}/visibility`, { signal })
+  return confirmGuestVisibility(userId, saved)
+}
+
+export async function putGuestVisibility(userId: string, body: GuestVisibilityDto): Promise<GuestVisibilityDto> {
+  const saved = await requestJson<GuestVisibilityDto>(`/api/v1/guests/${encodeURIComponent(userId)}/visibility`, { method: 'PUT', body })
+  return confirmGuestVisibility(userId, saved, body)
+}
+
 // ---- Directory & DMs ----
 
 export function listDirectoryMembers(
@@ -817,8 +834,8 @@ export function createConversation(
   })
 }
 
-function isGlobalDmConversationId(conversationId: string): boolean {
-  return conversationId.startsWith('dmc_')
+export function isGlobalDmConversationId(conversationId: string): boolean {
+  return conversationId.startsWith('dmc_') || conversationId.startsWith('dm_')
 }
 
 interface RawDmMessageDto {
@@ -918,24 +935,20 @@ export async function getConversationDetail(
   )
 }
 
-export function patchConversation(
+export async function patchConversation(
   conversationId: string,
-  patch: {
-    title?: string
-    topic?: string
-    description?: string
-    avatar_url?: string
-    visibility?: ConversationVisibility
-    space_id?: string
-    allowed_companion_ids?: string[]
-    companion_policy?: CompanionPolicy
-  },
+  patch: PatchConversationRequest,
   opts: RequestTargetOpts = {},
 ): Promise<ConversationDetailDto> {
-  return requestJson<ConversationDetailDto>(
+  const updated = await requestJson<ConversationDetailDto>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
     { method: 'PATCH', body: patch, baseUrl: opts.baseUrl, token: opts.token },
   )
+  return confirmConversationPatch(conversationId, patch, updated)
+}
+
+export function deleteConversation(conversationId: string): Promise<{ deleted: boolean; conversation_id: string }> {
+  return requestJson(`/api/v1/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE' })
 }
 
 export async function listConversationMembers(
@@ -977,10 +990,10 @@ export function addConversationMembers(
 export function removeConversationMember(
   conversationId: string,
   memberId: string,
-  opts: RequestTargetOpts = {},
-): Promise<{ removed: boolean; conversation_id: string; member_id: string }> {
+  opts: RequestTargetOpts & { kind: ConversationRemovalReceipt['member_kind'] },
+): Promise<ConversationRemovalReceipt> {
   return requestJson(
-    `/api/v1/conversations/${encodeURIComponent(conversationId)}/members/${encodeURIComponent(memberId)}`,
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/members/${encodeURIComponent(memberId)}?kind=${opts.kind}`,
     { method: 'DELETE', baseUrl: opts.baseUrl, token: opts.token },
   )
 }
@@ -1525,7 +1538,7 @@ export interface ConversationAvatarUploadResponseDto {
   size_bytes: number
   width: number
   height: number
-  conversation?: ConversationDetailDto
+  conversation: ConversationDetailDto
 }
 
 export function uploadConversationAvatar(

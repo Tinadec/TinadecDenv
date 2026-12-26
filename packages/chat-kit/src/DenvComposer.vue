@@ -364,7 +364,8 @@ watch(
   () => props.draftKey,
   (nextKey, prevKey) => {
     if (prevKey && prevKey !== nextKey) {
-      if (!suppressDraftSave) saveChatDraft(prevKey, props.modelValue)
+      // Edits are persisted by the model watcher. A key change can follow a
+      // confirmed deletion; writing the previous value here would revive it.
       clearStagedAttachments(true)
       voiceRecordingOpen.value = false
       dragDepth.value = 0

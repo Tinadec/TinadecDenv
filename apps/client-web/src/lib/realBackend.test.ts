@@ -19,7 +19,7 @@ import {
   syncedCompanions,
   workSessionBackflows,
 } from './officeBridge'
-import { createDirectDm, getConversationDetail, listConversationMessages, listConversations, postConversationReadAck, redeemInvite } from './realApi'
+import { createDirectDm, getConversationDetail, getGuestVisibility, putGuestVisibility, listConversationMessages, listConversations, postConversationReadAck, redeemInvite } from './realApi'
 import { mergeScopedMessages } from './localCacheDb'
 import { feeds, homeBadgeCount, loadToday, markActivityRead, markInboxSelection, todayItems } from './home'
 import { approvalStates, decideApproval } from './exec'
@@ -40,6 +40,8 @@ import {
 } from './globalDirectory'
 import { createPwaWasmWorkerAdapter } from '@denv/ui-core/adapter'
 import { adapter, session, startAdapter, stopAdapter } from './client'
+import { loadPolicy, loadRoles, policy, readonly as channelReadOnly, roles } from './perm'
+import { currentBaseRole, currentRoleTagIds } from './sessionBoot'
 import { useWorkspaceStore } from '../stores/workspace'
 
 const memoryStorage = new Map<string, string>()
@@ -313,6 +315,15 @@ describe('Office Bridge SSE streaming, P2-9 error preservation, and P2-11 header
   })
 })
 
+function channelWorkspace() {
+  const store = useWorkspaceStore()
+  store.channels = [{
+    id: 'chn_1', name: 'Channel', description: '', default_chat_style: 'compact',
+    owner_user_id: 'usr_owner', created_at: 1, updated_at: 1,
+  }]
+  return store
+}
+
 describe('Workspace P2-8 optimistic delivery failure/retry/discard & P2-10 DM fallback scoping', () => {
   const originalFetch = globalThis.fetch
 
@@ -329,7 +340,7 @@ describe('Workspace P2-8 optimistic delivery failure/retry/discard & P2-10 DM fa
 
   it('P2-8: marks failed optimistic message & thread reply as failed, supports Retry -> persisted and Discard', async () => {
     session.saveAuth('jwt_tok', 'ref_tok', 'usr_1')
-    const store = useWorkspaceStore()
+    const store = channelWorkspace()
     store.spaces = [
       { id: 'home', name: 'Home', kind: 'home' },
       { id: 'spc_1', name: 'Space 1', kind: 'channel' },
@@ -409,6 +420,21 @@ describe('Workspace P2-8 optimistic delivery failure/retry/discard & P2-10 DM fa
     expect(store.discardFailedMessage(failedReply!.id)).toBe(true)
     expect(store.failedActiveTopicReplies).toHaveLength(0)
     expect(store.activeTopicReplies.some((r) => r.id === failedReply!.id)).toBe(false)
+  })
+
+  it('never treats a partial, foreign or mismatched guest policy as saved', async () => {
+    const policy = { user_id: 'visitor', conversation_ids: ['a', 'b'], work_item_ids: ['task'], milestone_ids: [] }
+    globalThis.fetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ ...policy, work_item_ids: null }))
+      .mockResolvedValueOnce(jsonResponse({ ...policy, user_id: 'other' }))
+      .mockResolvedValueOnce(jsonResponse({ ...policy, conversation_ids: ['a', 'a'] }))
+      .mockResolvedValueOnce(jsonResponse({ ...policy, conversation_ids: ['b', 'a'] }))
+    await expect(getGuestVisibility('visitor')).rejects.toThrow(/完整/)
+    await expect(getGuestVisibility('visitor')).rejects.toThrow(/身份/)
+    await expect(putGuestVisibility('visitor', policy)).rejects.toThrow(/未获确认/)
+    const saved = await putGuestVisibility('visitor', policy)
+    expect(saved.conversation_ids).toEqual(['b', 'a'])
+    expect(saved.work_item_ids).toEqual(['task'])
   })
 
   it('uses our membership on both DM endpoints and reports the saved acknowledgement, not the request', async () => {
@@ -495,7 +521,7 @@ describe('Workspace P2-8 optimistic delivery failure/retry/discard & P2-10 DM fa
 
   it('E2E-2 & E2E-3: parses member_id/member_kind on conversation detail and never fetches threads for optimistic local_ root IDs', async () => {
     session.saveAuth('jwt_tok', 'ref_tok', 'usr_alice')
-    const store = useWorkspaceStore()
+    const store = channelWorkspace()
     store.spaces = [
       { id: 'home', name: 'Home', kind: 'home' },
       { id: 'spc_1', name: 'Space 1', kind: 'channel' },
@@ -730,6 +756,70 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
     expect(homeBadgeCount.value).toBe(0)
   })
 
+  it('keeps policy and delegated roles scoped even across a return to the same channel', async () => {
+    const entry = upsertJoinedChannel({ name: 'Team', description: '', hostMode: 'official', baseUrl: '', channelId: 'team',
+      userId: 'me', displayName: 'Me', handle: 'me', accessToken: 'session', refreshToken: 'rotate',
+      online: true, unreadCount: 0, lastError: null })
+    setActiveChannelEntry(entry.id)
+    session.saveAuth(entry.accessToken, entry.refreshToken, entry.userId)
+    const active = { channel: { id: 'team' }, policy: { channel_id: 'team', state: 'active' } }
+    const expired = { channel: active.channel, policy: { channel_id: 'team', state: 'readonly_expired' } }
+    const oldPolicy = Promise.withResolvers<Response>()
+    const oldRoles = Promise.withResolvers<Response>()
+    const calls = vi.fn<typeof fetch>()
+      .mockReturnValueOnce(oldPolicy.promise)
+      .mockReturnValueOnce(oldRoles.promise)
+      .mockResolvedValueOnce(jsonResponse(expired))
+      .mockResolvedValueOnce(jsonResponse({ items: [{ id: 'new', channel_id: 'team' }] }))
+      .mockResolvedValueOnce(jsonResponse({ message: 'offline' }, 503))
+      .mockResolvedValueOnce(jsonResponse({ ...active, policy: { ...active.policy, channel_id: 'foreign' } }))
+      .mockResolvedValueOnce(jsonResponse(active))
+    globalThis.fetch = calls
+    const stale = Promise.all([loadPolicy(), loadRoles()])
+    const elsewhere = upsertJoinedChannel({ ...entry, id: 'elsewhere', channelId: 'other' })
+    setActiveChannelEntry(elsewhere.id)
+    setActiveChannelEntry(entry.id)
+    await Promise.all([loadPolicy(), loadRoles()])
+    oldPolicy.resolve(jsonResponse(active))
+    oldRoles.resolve(jsonResponse({ items: [{ id: 'old', channel_id: 'team' }] }))
+    await stale
+    expect(channelReadOnly.value).toBe(true)
+    expect(roles.value.map((r) => r.id)).toEqual(['new'])
+    await loadPolicy()
+    expect(channelReadOnly.value).toBe(true)
+    await loadPolicy()
+    expect(channelReadOnly.value).toBe(true)
+    await loadPolicy()
+    expect(channelReadOnly.value).toBe(false)
+    session.saveAuth('different', 'different-rotate', 'someone-else')
+    expect(policy.value).toBeNull()
+    expect(roles.value).toEqual([])
+  })
+
+  it('refreshes just our active channel role tags, including removal and suspension', async () => {
+    session.saveAuth('session', 'rotate', 'me')
+    const store = channelWorkspace()
+    const self = { user_id: 'me', channel_id: 'chn_1', base_role: 'member', status: 'active', role_tag_ids: ['assigned'] }
+    const load = async (row: typeof self) => {
+      globalThis.fetch = vi.fn(async () => jsonResponse({ items: [
+        { ...self, user_id: 'other', base_role: 'owner' }, { ...self, channel_id: 'foreign', base_role: 'admin' }, row,
+      ] })) as typeof fetch
+      await store.refreshDirectory()
+    }
+    try {
+      await load(self)
+      expect(currentBaseRole.value).toBe('member')
+      expect(currentRoleTagIds.value).toEqual(['assigned'])
+      await load({ ...self, role_tag_ids: [] })
+      expect(currentRoleTagIds.value).toEqual([])
+      await load({ ...self, status: 'suspended', base_role: 'admin' })
+      expect(currentBaseRole.value).toBe('member')
+      expect(currentRoleTagIds.value).toEqual([])
+    } finally {
+      store.$dispose()
+    }
+  })
+
   it('keeps the actual approval outcome scoped, with conflicts terminal and failures retryable', async () => {
     const entry = upsertJoinedChannel({ name: 'A', description: '', hostMode: 'official', baseUrl: '', channelId: 'chn_A',
       userId: 'usr_1', displayName: 'Lee', handle: 'lee', accessToken: 'token', refreshToken: 'rotate',
@@ -764,7 +854,7 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
 
   it('keeps the selected conversation loading when a previous request fails and reuses in-flight history', async () => {
     session.saveAuth('active', 'refresh', 'usr_me')
-    const store = useWorkspaceStore()
+    const store = channelWorkspace()
     const requests = new Map<string, (value: Response) => void>()
     let calls = 0
     globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
@@ -784,7 +874,7 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
     await first
     expect(store.messagesLoading).toBe(true)
     expect(store.messagesFailed).toBe(false)
-    requests.get('cnv_other')!(jsonResponse({ items: [{ id: 'msg_1', conversation_id: 'cnv_other', seq: 1, body_text: 'Visible' }] }))
+    requests.get('cnv_other')!(jsonResponse({ items: [{ id: 'msg_1', channel_id: 'chn_1', conversation_id: 'cnv_other', seq: 1, body_text: 'Visible' }] }))
     await second
     expect(store.messagesLoading).toBe(false)
     expect(store.activeMessages.map((m) => m.body_text)).toEqual(['Visible'])
@@ -956,6 +1046,7 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
         return jsonResponse({
           conversation_id: 'cnv_grp',
           added: 1,
+          members: [{ member_kind: 'companion', member_id: 'cmp_coder', display_name: 'Coder' }],
           notice_message: {
             id: 'msg_notice_1',
             channel_id: 'chn_1',
@@ -975,7 +1066,7 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
       return jsonResponse({ items: [] })
     }) as typeof fetch
 
-    await store.addMembersToConversation('cnv_grp', [], ['cmp_coder'], true)
+    await store.addMembersToConversation('cnv_grp', [], [{ kind: 'companion', id: 'cmp_coder' }], true)
     expect(capturedBodies[0]?.emit_notice).toBe(true)
     expect(store.activeMessages.some((m) => m.id === 'msg_notice_1')).toBe(true)
   })

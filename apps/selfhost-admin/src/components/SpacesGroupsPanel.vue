@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Archive,
   ArchiveRestore,
@@ -31,7 +31,13 @@ import {
   type CompanionPolicyMode,
   type SyncedCompanionDto,
 } from '@/lib/api'
-import { settlePanelLoads, shouldShowEmptyState } from '@/lib/panelLoad'
+import {
+  adminSessionScopeKey,
+  changedGroupFields,
+  filterAdminManagedConversations,
+  isManageableConversationKind,
+} from '@/lib/adminConversationScope'
+import { createKeyedRequestGate, createPanelDataGate, settlePanelLoads, shouldShowEmptyState } from '@/lib/panelLoad'
 import { useAdminSessionStore } from '@/stores/adminSession'
 
 const store = useAdminSessionStore()
@@ -43,8 +49,12 @@ const convsLoaded = ref(false)
 const convsLoadFailed = ref(false)
 const creatingSpace = ref(false)
 const archivingSpaceId = ref<string | null>(null)
+const archivingConvId = ref<string | null>(null)
 const transferringOwner = ref(false)
 const savingConv = ref(false)
+const dataGate = createPanelDataGate()
+const spaceWriteGate = createKeyedRequestGate()
+const convWriteGate = createKeyedRequestGate()
 
 const feedbackError = ref<string | null>(null)
 const feedbackOk = ref<string | null>(null)
@@ -88,10 +98,8 @@ const spaceFilterOptions = computed(() => [
 ])
 
 const kindFilterOptions = [
-  { value: 'all', label: '全部类型' },
-  { value: 'channel', label: '频道 (channel)' },
+  { value: 'all', label: '全部群聊 / 公告' },
   { value: 'group', label: '群聊 (group)' },
-  { value: 'dm', label: '私聊 (dm)' },
   { value: 'announcement', label: '公告 (announcement)' },
 ] as const
 
@@ -128,9 +136,17 @@ const filteredConversations = computed(() => {
   })
 })
 
+function currentScope(): string {
+  return adminSessionScopeKey(store.session)
+}
+
 function setStatus(ok: string | null, err: string | null): void {
   feedbackOk.value = ok
   feedbackError.value = err
+}
+
+function stillCurrent(scopeAtStart: string, latest: boolean): boolean {
+  return latest && currentScope() === scopeAtStart
 }
 
 function spaceNameOf(spaceId?: string): string {
@@ -150,6 +166,9 @@ function formatTime(ms?: number | null): string {
 }
 
 async function loadAll(): Promise<void> {
+  if (loading.value || archivingConvId.value || savingConv.value) return
+  const snapshot = dataGate.beginLoad()
+  const scope = currentScope()
   loading.value = true
   feedbackError.value = null
   let spacesOk = false
@@ -160,6 +179,7 @@ async function loadAll(): Promise<void> {
         label: '协作空间列表',
         run: () => store.api.listAdminSpaces(),
         onSuccess: (res) => {
+          if (!dataGate.canApplyLoad(snapshot) || currentScope() !== scope) return
           spaces.value = res.items ?? []
           spacesLoaded.value = true
           spacesOk = true
@@ -169,7 +189,8 @@ async function loadAll(): Promise<void> {
         label: '会话与群组列表',
         run: () => store.api.listAdminConversations(),
         onSuccess: (res) => {
-          conversations.value = res.items ?? []
+          if (!dataGate.canApplyLoad(snapshot) || currentScope() !== scope) return
+          conversations.value = filterAdminManagedConversations(res.items ?? [])
           convsLoaded.value = true
           convsOk = true
         },
@@ -178,6 +199,7 @@ async function loadAll(): Promise<void> {
         label: '组织成员列表',
         run: () => store.api.listMembers(),
         onSuccess: (res) => {
+          if (!dataGate.canApplyLoad(snapshot) || currentScope() !== scope) return
           members.value = res.items ?? []
         },
       },
@@ -185,17 +207,21 @@ async function loadAll(): Promise<void> {
         label: '已同步 AI 伙伴列表',
         run: () => store.api.listSyncedCompanions({ include_offline: true }),
         onSuccess: (res) => {
+          if (!dataGate.canApplyLoad(snapshot) || currentScope() !== scope) return
           companions.value = res.items ?? []
         },
       },
     ])
+    if (!dataGate.canApplyLoad(snapshot) || currentScope() !== scope) return
     spacesLoadFailed.value = !spacesOk
     convsLoadFailed.value = !convsOk
     if (!outcome.allSucceeded) {
       feedbackError.value = outcome.errorMessage
     }
   } finally {
-    loading.value = false
+    if (dataGate.isCurrentLoad(snapshot) && currentScope() === scope) {
+      loading.value = false
+    }
   }
 }
 
@@ -218,10 +244,14 @@ const showConvsEmpty = computed(() =>
 )
 
 async function handleCreateSpace(): Promise<void> {
+  if (creatingSpace.value) return
   if (!newSpaceName.value.trim()) {
     setStatus(null, '请输入空间名称。')
     return
   }
+  const token = spaceWriteGate.begin('create')
+  const scope = currentScope()
+  dataGate.invalidate()
   creatingSpace.value = true
   setStatus(null, null)
   try {
@@ -229,24 +259,33 @@ async function handleCreateSpace(): Promise<void> {
       name: newSpaceName.value.trim(),
       description: newSpaceDesc.value.trim() || undefined,
     })
+    if (!stillCurrent(scope, spaceWriteGate.isLatest('create', token))) return
     spaces.value = [created, ...spaces.value]
     newSpaceName.value = ''
     newSpaceDesc.value = ''
     createSpaceOpen.value = false
     setStatus(`已创建协作空间「${created.name}」。`, null)
   } catch (err) {
+    if (!stillCurrent(scope, spaceWriteGate.isLatest('create', token))) return
     setStatus(null, formatApiError(err))
   } finally {
-    creatingSpace.value = false
+    if (stillCurrent(scope, spaceWriteGate.isLatest('create', token))) {
+      creatingSpace.value = false
+    }
   }
 }
 
 async function handleToggleArchive(space: AdminSpaceItem): Promise<void> {
+  if (archivingSpaceId.value) return
+  const token = spaceWriteGate.begin(space.id)
+  const scope = currentScope()
+  dataGate.invalidate()
   archivingSpaceId.value = space.id
   setStatus(null, null)
   try {
     const nextArchived = !space.archived
     const updated = await store.api.archiveSpace(space.id, nextArchived)
+    if (!stillCurrent(scope, spaceWriteGate.isLatest(space.id, token))) return
     spaces.value = spaces.value.map((s) => (s.id === space.id ? { ...s, ...updated } : s))
     setStatus(
       nextArchived
@@ -255,9 +294,12 @@ async function handleToggleArchive(space: AdminSpaceItem): Promise<void> {
       null,
     )
   } catch (err) {
+    if (!stillCurrent(scope, spaceWriteGate.isLatest(space.id, token))) return
     setStatus(null, formatApiError(err))
   } finally {
-    archivingSpaceId.value = null
+    if (stillCurrent(scope, spaceWriteGate.isLatest(space.id, token))) {
+      archivingSpaceId.value = null
+    }
   }
 }
 
@@ -268,27 +310,34 @@ function openTransferModal(space: AdminSpaceItem): void {
 }
 
 async function handleTransferOwner(): Promise<void> {
+  if (transferringOwner.value) return
   if (!transferSpace.value || !transferNewOwnerId.value) return
+  const spaceId = transferSpace.value.id
+  const spaceName = transferSpace.value.name
+  const token = spaceWriteGate.begin(spaceId)
+  const scope = currentScope()
+  dataGate.invalidate()
   transferringOwner.value = true
   setStatus(null, null)
   try {
-    const updated = await store.api.transferSpaceOwner(
-      transferSpace.value.id,
-      transferNewOwnerId.value,
-    )
-    spaces.value = spaces.value.map((s) =>
-      s.id === transferSpace.value?.id ? { ...s, ...updated } : s,
-    )
-    setStatus(`已将空间「${transferSpace.value.name}」的所有者成功移交。`, null)
+    const updated = await store.api.transferSpaceOwner(spaceId, transferNewOwnerId.value)
+    if (!stillCurrent(scope, spaceWriteGate.isLatest(spaceId, token))) return
+    spaces.value = spaces.value.map((s) => (s.id === spaceId ? { ...s, ...updated } : s))
+    setStatus(`已将空间「${spaceName}」的所有者成功移交。`, null)
     transferSpace.value = null
   } catch (err) {
+    if (!stillCurrent(scope, spaceWriteGate.isLatest(spaceId, token))) return
     setStatus(null, formatApiError(err))
   } finally {
-    transferringOwner.value = false
+    if (stillCurrent(scope, spaceWriteGate.isLatest(spaceId, token))) {
+      transferringOwner.value = false
+    }
   }
 }
 
 function openEditConvModal(conv: AdminConversationItem): void {
+  if (loading.value || savingConv.value || archivingConvId.value || !isManageableConversationKind(conv.kind)) return
+  setStatus(null, null)
   editingConv.value = conv
   editConvTitle.value = conv.title
   editConvTopic.value = conv.topic ?? ''
@@ -304,34 +353,123 @@ function toggleAllowedCompanion(companionId: string, checked: boolean): void {
   editConvAllowedCompanions.value = [...set]
 }
 
+async function handleToggleConversationArchive(conv: AdminConversationItem): Promise<void> {
+  if (loading.value || savingConv.value || editingConv.value || archivingConvId.value || !isManageableConversationKind(conv.kind)) return
+  const nextArchived = conv.archived !== true
+  const token = convWriteGate.begin(conv.id)
+  const scope = currentScope()
+  dataGate.invalidate()
+  archivingConvId.value = conv.id
+  setStatus(null, null)
+  try {
+    const updated = await store.api.archiveConversation(conv.id, nextArchived)
+    if (!stillCurrent(scope, convWriteGate.isLatest(conv.id, token))) return
+    if (updated.channel_id !== conv.channel_id || updated.kind !== conv.kind) throw new Error('群组归档目标不匹配。')
+    conversations.value = conversations.value.map((c) => c.id === conv.id ? { ...c, ...updated } : c)
+    setStatus(
+      nextArchived ? `已归档群组「${conv.title}」。` : `已恢复群组「${conv.title}」。`,
+      null,
+    )
+  } catch (err) {
+    if (!stillCurrent(scope, convWriteGate.isLatest(conv.id, token))) return
+    setStatus(null, formatApiError(err))
+  } finally {
+    if (stillCurrent(scope, convWriteGate.isLatest(conv.id, token))) {
+      archivingConvId.value = null
+    }
+  }
+}
+
 async function handleSaveConversation(): Promise<void> {
-  if (!editingConv.value) return
+  const original = editingConv.value
+  if (!original || loading.value || savingConv.value || archivingConvId.value) return
+  if (!isManageableConversationKind(original.kind)) {
+    setStatus(null, '只能管理群聊和公告，私聊不在此列表。')
+    return
+  }
   if (!editConvTitle.value.trim()) {
     setStatus(null, '会话/群组标题不能为空。')
     return
   }
+  const convId = original.id
+  const patch = changedGroupFields(original, {
+    title: editConvTitle.value,
+    topic: editConvTopic.value,
+    description: editConvDesc.value,
+    companion_policy: editConvPolicy.value,
+    allowed_companion_ids: editConvAllowedCompanions.value,
+  })
+  if (!Object.keys(patch).length) {
+    editingConv.value = null
+    return
+  }
+  const token = convWriteGate.begin(convId)
+  const scope = currentScope()
+  dataGate.invalidate()
   savingConv.value = true
   setStatus(null, null)
   try {
-    const updated = await store.api.patchConversation(editingConv.value.id, {
-      title: editConvTitle.value.trim(),
-      topic: editConvTopic.value.trim(),
-      description: editConvDesc.value.trim(),
-      companion_policy: editConvPolicy.value,
-      allowed_companion_ids:
-        editConvPolicy.value === 'allowlist' ? editConvAllowedCompanions.value : [],
-    })
-    conversations.value = conversations.value.map((c) =>
-      c.id === editingConv.value?.id ? { ...c, ...updated } : c,
-    )
+    const updated = await store.api.patchConversation(convId, patch)
+    if (!stillCurrent(scope, convWriteGate.isLatest(convId, token)) || editingConv.value !== original) return
+    if (updated.channel_id !== original.channel_id || updated.kind !== original.kind) throw new Error('群组资料目标不匹配。')
+    conversations.value = conversations.value.map((c) => (c.id === convId ? { ...c, ...updated } : c))
     setStatus(`已保存会话「${updated.title}」的资料与 AI 伙伴策略。`, null)
     editingConv.value = null
   } catch (err) {
+    if (!stillCurrent(scope, convWriteGate.isLatest(convId, token))) return
     setStatus(null, formatApiError(err))
   } finally {
-    savingConv.value = false
+    if (stillCurrent(scope, convWriteGate.isLatest(convId, token))) {
+      savingConv.value = false
+    }
   }
 }
+
+function resetPanelData(): void {
+  dataGate.invalidate()
+  spaceWriteGate.invalidateAll()
+  convWriteGate.invalidateAll()
+  loading.value = false
+  spacesLoaded.value = false
+  spacesLoadFailed.value = false
+  convsLoaded.value = false
+  convsLoadFailed.value = false
+  creatingSpace.value = false
+  archivingSpaceId.value = null
+  archivingConvId.value = null
+  transferringOwner.value = false
+  savingConv.value = false
+  feedbackError.value = null
+  feedbackOk.value = null
+  spaces.value = []
+  conversations.value = []
+  members.value = []
+  companions.value = []
+  convSearch.value = ''
+  convSpaceFilter.value = 'all'
+  convKindFilter.value = 'all'
+  createSpaceOpen.value = false
+  newSpaceName.value = ''
+  newSpaceDesc.value = ''
+  transferSpace.value = null
+  transferNewOwnerId.value = ''
+  editingConv.value = null
+  editConvTitle.value = ''
+  editConvTopic.value = ''
+  editConvDesc.value = ''
+  editConvPolicy.value = 'all'
+  editConvAllowedCompanions.value = []
+}
+
+watch(
+  () => adminSessionScopeKey(store.session),
+  (next, prev) => {
+    if (next === prev) return
+    resetPanelData()
+    if (next) void loadAll()
+  },
+  { flush: 'sync' },
+)
 
 function handleKeydown(e: KeyboardEvent): void {
   if (e.key !== 'Escape') return
@@ -537,7 +675,7 @@ onBeforeUnmount(() => {
             <span>会话与群组治理 (Conversations &amp; Groups)</span>
           </h2>
           <p class="settings-group-desc">
-            查看全站频道、群聊与私聊规模，细粒度配置每个群组允许调用的 AI 伙伴白名单策略。
+            仅管理群聊与公告，含已归档项；私聊不在此列表。归档和恢复是单独操作，不改资料与 AI 伙伴策略。
           </p>
         </div>
         <UiBadge variant="secondary">{{ filteredConversations.length }} 条匹配</UiBadge>
@@ -615,6 +753,7 @@ onBeforeUnmount(() => {
                   <div class="flex items-center gap-1.5">
                     <UiBadge variant="secondary">{{ conv.kind }}</UiBadge>
                     <UiBadge variant="outline">{{ conv.visibility }}</UiBadge>
+                    <UiBadge v-if="conv.archived" variant="outline">已归档</UiBadge>
                   </div>
                 </td>
                 <td>
@@ -649,10 +788,22 @@ onBeforeUnmount(() => {
                   </span>
                 </td>
                 <td>
-                  <div class="flex items-center justify-end">
+                  <div class="flex items-center justify-end gap-1.5">
                     <UiButton
                       variant="outline"
                       size="xs"
+                      :disabled="loading || !!archivingConvId || savingConv"
+                      :data-testid="`conv-archive-btn-${conv.id}`"
+                      @click="handleToggleConversationArchive(conv)"
+                    >
+                      <ArchiveRestore v-if="conv.archived" :size="12" />
+                      <Archive v-else :size="12" />
+                      <span>{{ conv.archived ? '恢复' : '归档' }}</span>
+                    </UiButton>
+                    <UiButton
+                      variant="outline"
+                      size="xs"
+                      :disabled="loading || !!archivingConvId || savingConv"
                       :data-testid="`conv-policy-btn-${conv.id}`"
                       @click="openEditConvModal(conv)"
                     >
@@ -841,14 +992,15 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="settings-group-body">
+              <UiAlert v-if="feedbackError" variant="destructive" role="alert">{{ feedbackError }}</UiAlert>
               <div class="field-grid-2">
                 <div class="field-stack">
                   <span class="field-label">会话名称 *</span>
                   <UiInput v-model="editConvTitle" :disabled="savingConv" />
                 </div>
                 <div class="field-stack">
-                  <span class="field-label">话题标签 (Topic)</span>
-                  <UiInput v-model="editConvTopic" placeholder="可选话题说明" :disabled="savingConv" />
+                  <span class="field-label">群公告</span>
+                  <UiInput v-model="editConvTopic" placeholder="留空可清除公告" :disabled="savingConv" />
                 </div>
               </div>
 

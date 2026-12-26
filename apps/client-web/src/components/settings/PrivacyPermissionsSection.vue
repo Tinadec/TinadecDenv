@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { UiButton, UiInput, UiSelectField, UiSwitch } from '@denv/tinadec-ui/ui'
 import type { GuestVisibilityDto } from '@denv/ui-core/generated/contracts.gen'
-import { adapter } from '../../lib/client'
+import { activeChannelEntry, channelScope } from '../../lib/channelRegistry'
+import { loadRoles, policy, readonly as channelReadOnly, roles } from '../../lib/perm'
 import { usePrefs, type DmPolicy, type HighRiskToolPolicy } from '../../lib/prefs'
-import { settingsFailed, settingsSaved } from '../../lib/settings'
+import { getGuestVisibility, listDirectoryMembers, putGuestVisibility } from '../../lib/realApi'
+import { currentBaseRole, currentRoleTagIds } from '../../lib/sessionBoot'
+import { canManageGuestVisibility, clearSettingsFeedback, settingsFailed, settingsSaved } from '../../lib/settings'
 import { loadWorkViews, workItems, workMilestones } from '../../lib/work'
 import { useWorkspaceStore } from '../../stores/workspace'
 
@@ -14,29 +17,6 @@ const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
 const copy = (zh: string, en: string) => (isZh.value ? zh : en)
 const { prefs, setPref } = usePrefs()
 const workspace = useWorkspaceStore()
-
-const guestOptions = computed(() =>
-  workspace.directoryMembers
-    .filter((m) => (m.base_role || '').toLowerCase() === 'guest' || true)
-    .map((m) => ({
-      value: m.user_id,
-      label: m.display_name && m.handle ? `${m.display_name} (@${m.handle})` : (m.display_name || m.handle || m.user_id),
-    })),
-)
-
-const conversationOptions = computed(() =>
-  workspace.visibleConversations.filter((c) => !c.archived).map((c) => ({ id: c.id, label: c.title || c.id })),
-)
-
-onMounted(() => {
-  void workspace.refreshDirectory()
-  void loadWorkViews()
-})
-
-function toggleCsvToken(current: string, id: string): string {
-  const list = splitList(current)
-  return list.includes(id) ? list.filter((x) => x !== id).join(', ') : [...list, id].join(', ')
-}
 
 const dmPolicyOptions = computed(() => [
   { value: 'everyone', label: t('settings.dmPolicyEveryone') },
@@ -71,40 +51,128 @@ function updateHighRiskPolicy(value: string): void {
   }
 }
 
-// ---- Guest visibility scope (scoped resource sharing) ----
+const grantKeys = ['conversation_ids', 'work_item_ids', 'milestone_ids'] as const
+type GrantField = typeof grantKeys[number]
+const scope = computed(() => channelScope(activeChannelEntry.value))
+const canManageGuests = computed(() => {
+  const entry = activeChannelEntry.value
+  return !!workspace.selfUserId && (!entry?.userId || entry.userId === workspace.selfUserId) &&
+    policy.value?.channel_id === workspace.activeChannelId && !channelReadOnly.value &&
+    canManageGuestVisibility(workspace.activeChannelId, currentBaseRole.value, currentRoleTagIds.value, roles.value)
+})
+const guestOptions = shallowRef<{ value: string; label: string }[]>([])
 const guestUserId = ref('')
-const guestConversations = ref('')
-const guestWorkItems = ref('')
-const guestMilestones = ref('')
+const loaded = shallowRef<GuestVisibilityDto | null>(null)
+const draft = reactive<Record<GrantField, string>>({ conversation_ids: '', work_item_ids: '', milestone_ids: '' })
+const loading = ref(false)
 const savingGuest = ref(false)
+const loadFailed = ref(false)
+let request: AbortController | undefined
+
+const groups = computed(() => workspace.conversations.filter((c) =>
+  c.channel_id === workspace.activeChannelId && !c.archived && (c.kind === 'group' || c.kind === 'announcement'),
+))
+const grantFields = computed(() => [
+  { key: 'conversation_ids', name: 'conversations', title: t('settings.guestConversations'), items: groups.value },
+  { key: 'work_item_ids', name: 'work', title: t('settings.guestWorkItems'), items: workItems.value },
+  { key: 'milestone_ids', name: 'milestones', title: t('settings.guestMilestones'), items: workMilestones.value },
+] as const)
 
 function splitList(value: string): string[] {
-  return value
-    .split(/[\s,]+/)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry !== '')
+  return [...new Set(value.split(/[\s,，]+/).filter(Boolean))]
 }
 
-async function saveGuestVisibility(): Promise<void> {
-  const userId = guestUserId.value.trim()
-  if (userId === '' || savingGuest.value) return
-  savingGuest.value = true
-  const body: GuestVisibilityDto = {
-    user_id: userId,
-    conversation_ids: splitList(guestConversations.value),
-    work_item_ids: splitList(guestWorkItems.value),
-    milestone_ids: splitList(guestMilestones.value),
-  }
+const selection = computed(() => ({
+  conversation_ids: splitList(draft.conversation_ids),
+  work_item_ids: splitList(draft.work_item_ids),
+  milestone_ids: splitList(draft.milestone_ids),
+}))
+const invalidGroup = computed(() => selection.value.conversation_ids.some((id) =>
+  !loaded.value?.conversation_ids.includes(id) && !groups.value.some((c) => c.id === id),
+))
+const canSaveGuest = computed(() => {
+  const original = loaded.value
+  if (!original || !canManageGuests.value || savingGuest.value || original.user_id !== guestUserId.value || invalidGroup.value) return false
+  return grantKeys.some((key) => {
+    const ids = selection.value[key]
+    return ids.length !== original[key].length || ids.some((id) => !original[key].includes(id))
+  })
+})
+
+function toggleGrant(key: GrantField, id: string): void {
+  const ids = selection.value[key]
+  draft[key] = (ids.includes(id) ? ids.filter((v) => v !== id) : [...ids, id]).join(', ')
+}
+
+function applyGuestPolicy(next: GuestVisibilityDto | null): void {
+  loaded.value = next
+  for (const key of grantKeys) draft[key] = next?.[key].join(', ') ?? ''
+}
+
+async function loadGuest(): Promise<void> {
+  request?.abort()
+  applyGuestPolicy(null)
+  loadFailed.value = false
+  loading.value = false
+  savingGuest.value = false
+  if (!canManageGuests.value) return
+  const id = guestUserId.value
+  const controller = new AbortController()
+  request = controller
+  loading.value = true
   try {
-    await adapter.rest.call<GuestVisibilityDto, GuestVisibilityDto>('GuestVisibilityPut', {
-      path: { userId },
-      body,
-    })
+    if (id) {
+      const result = await getGuestVisibility(id, controller.signal)
+      if (!controller.signal.aborted) applyGuestPolicy(result)
+    } else {
+      const directory = await listDirectoryMembers({}, { signal: controller.signal })
+      if (controller.signal.aborted) return
+      guestOptions.value = (directory.items ?? [])
+        .filter((m) => m.channel_id === workspace.activeChannelId && m.base_role === 'guest' && m.status === 'active')
+        .map((m) => ({
+          value: m.user_id,
+          label: m.display_name && m.handle ? `${m.display_name} (@${m.handle})` : m.display_name || m.handle || m.user_id,
+        }))
+    }
+  } catch {
+    if (!controller.signal.aborted) loadFailed.value = true
+  } finally {
+    if (!controller.signal.aborted) loading.value = false
+  }
+}
+
+watch([scope, currentBaseRole, currentRoleTagIds], () => {
+  if (currentBaseRole.value === 'member' && currentRoleTagIds.value.length) void loadRoles()
+}, { immediate: true })
+
+watch([scope, () => workspace.selfUserId, () => workspace.activeChannelId, canManageGuests], () => {
+  guestOptions.value = []
+  if (guestUserId.value) guestUserId.value = ''
+  else void loadGuest()
+  if (canManageGuests.value) void loadWorkViews()
+}, { immediate: true, flush: 'sync' })
+
+watch(guestUserId, () => {
+  clearSettingsFeedback()
+  void loadGuest()
+}, { flush: 'sync' })
+
+onBeforeUnmount(() => request?.abort())
+
+async function saveGuestVisibility(): Promise<void> {
+  if (!canSaveGuest.value) return
+  const id = guestUserId.value
+  const owner = request
+  savingGuest.value = true
+  try {
+    const saved = await putGuestVisibility(id, { user_id: id, ...selection.value })
+    if (owner?.signal.aborted) return
+    applyGuestPolicy(saved)
     settingsSaved(t('settings.saved'))
   } catch (err: unknown) {
-    settingsFailed(err)
+    if (!owner?.signal.aborted) settingsFailed(err)
   } finally {
-    savingGuest.value = false
+    if (!owner?.signal.aborted) savingGuest.value = false
   }
 }
 </script>
@@ -215,8 +283,7 @@ async function saveGuestVisibility(): Promise<void> {
       </div>
     </div>
 
-    <!-- Card 3: Guest Visibility Scope -->
-    <div class="settings-card">
+    <div v-if="canManageGuests" class="settings-card" data-testid="settings-guest-scope">
       <div class="settings-card-head">
         <div>
           <h3>{{ t('settings.guestVisibilityTitle') }}</h3>
@@ -228,87 +295,55 @@ async function saveGuestVisibility(): Promise<void> {
         <div class="settings-field-col">
           <label class="settings-field-label" for="denv-guest-user">{{ t('settings.guestUser') }}</label>
           <UiSelectField
-            v-if="guestOptions.length > 0"
-            v-model="guestUserId"
-            :options="guestOptions"
-            :placeholder="copy('选择访客成员…', 'Select guest…')"
-            data-testid="settings-guest-user"
-          />
-          <UiInput
-            v-else
             id="denv-guest-user"
             v-model="guestUserId"
+            :options="guestOptions"
+            :disabled="savingGuest || guestOptions.length === 0"
+            :aria-label="t('settings.guestUser')"
+            :placeholder="copy('选择访客成员…', 'Select a guest…')"
             data-testid="settings-guest-user"
-            :placeholder="copy('输入访客 ID…', 'Enter guest user ID…')"
           />
         </div>
-        <div class="settings-field-col">
-          <label class="settings-field-label" for="denv-guest-convs">{{ t('settings.guestConversations') }}</label>
-          <UiInput
-            id="denv-guest-convs"
-            v-model="guestConversations"
-            data-testid="settings-guest-conversations"
-            :placeholder="copy('点选下方群聊或输入 ID', 'Pick rooms below or enter IDs')"
-          />
-          <div v-if="conversationOptions.length" class="guest-chip-picker">
-            <button
-              v-for="c in conversationOptions.slice(0, 8)"
-              :key="c.id"
-              type="button"
-              class="guest-chip"
-              :class="{ 'is-selected': splitList(guestConversations).includes(c.id) }"
-              @click="guestConversations = toggleCsvToken(guestConversations, c.id)"
-            >{{ c.label }}</button>
+        <div v-if="loading" class="settings-row-desc" role="status">{{ copy('正在加载…', 'Loading…') }}</div>
+        <div v-else-if="loadFailed" class="settings-field-col" role="alert">
+          {{ copy('读取失败，未变更授权。', 'Could not load guest access. No changes made.') }}
+          <UiButton variant="outline" size="sm" data-testid="settings-guest-retry" @click="loadGuest">
+            {{ copy('重新加载', 'Retry') }}
+          </UiButton>
+        </div>
+        <p v-else-if="!guestOptions.length" class="settings-row-desc">
+          {{ copy('当前频道没有活跃访客。', 'No active guests in this channel.') }}
+        </p>
+        <template v-if="loaded">
+          <div v-for="field in grantFields" :key="field.key" class="settings-field-col">
+            <label class="settings-field-label" :for="'denv-guest-' + field.name">{{ field.title }}</label>
+            <UiInput
+              :id="'denv-guest-' + field.name"
+              v-model="draft[field.key]"
+              :disabled="savingGuest"
+              :data-testid="'settings-guest-' + field.name"
+              :placeholder="copy('点选下方资源或输入 ID', 'Select resources below or enter IDs')"
+            />
+            <div v-if="field.items.length" class="guest-chip-picker">
+              <button
+                v-for="item in field.items"
+                :key="item.id"
+                type="button"
+                class="guest-chip"
+                :disabled="savingGuest"
+                :aria-pressed="selection[field.key].includes(item.id)"
+                @click="toggleGrant(field.key, item.id)"
+              >{{ item.title || item.id }}</button>
+            </div>
+            <span v-if="field.key === 'conversation_ids' && invalidGroup" role="alert" class="settings-row-desc">
+              {{ copy('只能新增当前频道的活跃群聊或公告。', 'Only active groups and announcements in this channel can be added.') }}
+            </span>
           </div>
-        </div>
-        <div class="settings-field-col">
-          <label class="settings-field-label" for="denv-guest-work">{{ t('settings.guestWorkItems') }}</label>
-          <UiInput
-            id="denv-guest-work"
-            v-model="guestWorkItems"
-            data-testid="settings-guest-work"
-            :placeholder="copy('点选下方工作项或输入 ID', 'Pick work items below or enter IDs')"
-          />
-          <div v-if="workItems.length" class="guest-chip-picker">
-            <button
-              v-for="w in workItems.slice(0, 8)"
-              :key="w.id"
-              type="button"
-              class="guest-chip"
-              :class="{ 'is-selected': splitList(guestWorkItems).includes(w.id) }"
-              @click="guestWorkItems = toggleCsvToken(guestWorkItems, w.id)"
-            >{{ w.title }}</button>
-          </div>
-        </div>
-        <div class="settings-field-col">
-          <label class="settings-field-label" for="denv-guest-ms">{{ t('settings.guestMilestones') }}</label>
-          <UiInput
-            id="denv-guest-ms"
-            v-model="guestMilestones"
-            data-testid="settings-guest-milestones"
-            :placeholder="copy('点选下方里程碑或输入 ID', 'Pick milestones below or enter IDs')"
-          />
-          <div v-if="workMilestones.length" class="guest-chip-picker">
-            <button
-              v-for="ms in workMilestones.slice(0, 8)"
-              :key="ms.id"
-              type="button"
-              class="guest-chip"
-              :class="{ 'is-selected': splitList(guestMilestones).includes(ms.id) }"
-              @click="guestMilestones = toggleCsvToken(guestMilestones, ms.id)"
-            >{{ ms.title }}</button>
-          </div>
-        </div>
+        </template>
       </div>
 
       <div class="settings-actions">
-        <UiButton
-          variant="outline"
-          size="sm"
-          :disabled="savingGuest || !guestUserId.trim()"
-          data-testid="settings-guest-save"
-          @click="saveGuestVisibility"
-        >
+        <UiButton variant="outline" size="sm" :disabled="!canSaveGuest" data-testid="settings-guest-save" @click="saveGuestVisibility">
           {{ t('settings.save') }}
         </UiButton>
       </div>
@@ -328,11 +363,17 @@ async function saveGuestVisibility(): Promise<void> {
 .guest-chip-picker {
   display: flex;
   flex-wrap: wrap;
+  max-height: 9rem;
+  overflow-y: auto;
   gap: 5px;
   margin-top: 6px;
 }
 
 .guest-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--border-card);
@@ -342,7 +383,7 @@ async function saveGuestVisibility(): Promise<void> {
   cursor: pointer;
 }
 
-.guest-chip.is-selected {
+.guest-chip[aria-pressed="true"] {
   border-color: var(--accent-primary);
   background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
   color: var(--text-primary);

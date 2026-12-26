@@ -1,4 +1,5 @@
 import { createRestClient, DenvApiError } from '@denv/ui-core/adapter'
+import { confirmConversationPatch, confirmGuestVisibility, type ConversationDetailDto, type PatchConversationRequest } from '@denv/ui-core/socialAdminClient'
 import type {
   AgentProfilesListResponse,
   AuthResponse,
@@ -567,6 +568,7 @@ export interface AdminConversationItem {
   space_id?: string
   kind: string
   title: string
+  avatar_url?: string
   topic?: string
   description?: string
   visibility: string
@@ -586,15 +588,7 @@ export interface AdminConversationsListResponse {
   items: AdminConversationItem[]
 }
 
-export interface PatchConversationAdminRequest {
-  title?: string
-  topic?: string
-  description?: string
-  visibility?: string
-  space_id?: string
-  allowed_companion_ids?: string[]
-  companion_policy?: CompanionPolicyMode
-}
+
 
 export type RolePermissionBranch = keyof RolePermissions
 
@@ -751,6 +745,7 @@ export interface SubscribeOfficeEventsOptions {
   onClose?: () => void
 }
 
+
 export interface SelfhostAdminApiConfig {
   baseUrl?: string
   getAccessToken: () => string | null
@@ -815,6 +810,13 @@ export function createSelfhostAdminApi(config: SelfhostAdminApiConfig) {
     }
     const out = sp.toString()
     return out ? `?${out}` : ''
+  }
+
+  async function patchConversation(id: string, body: PatchConversationRequest) {
+    const updated = await requestRaw<ConversationDetailDto>(
+      'PATCH', `/api/v1/conversations/${encodeURIComponent(id)}`, { body },
+    )
+    return confirmConversationPatch(id, body, updated)
   }
 
   return {
@@ -930,10 +932,8 @@ export function createSelfhostAdminApi(config: SelfhostAdminApiConfig) {
       ),
     listAdminConversations: () =>
       requestRaw<AdminConversationsListResponse>('GET', '/api/v1/admin/conversations'),
-    patchConversation: (id: string, body: PatchConversationAdminRequest) =>
-      requestRaw<AdminConversationItem>('PATCH', `/api/v1/conversations/${encodeURIComponent(id)}`, {
-        body,
-      }),
+    patchConversation,
+    archiveConversation: (id: string, archived: boolean) => patchConversation(id, { archived }),
 
     // Module 4: Roles, RBAC Matrix & NL Permission Compiler
     listRoles: () => rest.call<RoleListResponse>('RolesList'),
@@ -1100,13 +1100,14 @@ export function createSelfhostAdminApi(config: SelfhostAdminApiConfig) {
     listConversations: () => rest.call<ConversationsListResponse>('ConversationsList'),
     queryWorkViews: () => rest.call<WorkViewsQueryResponse>('WorkViewsQuery'),
     listMilestones: () => rest.call<WorkMilestonesListResponse>('WorkMilestonesList'),
-    getGuestVisibility: (userId: string) =>
-      requestRaw<GuestVisibilityDto>('GET', `/api/v1/guests/${encodeURIComponent(userId)}/visibility`),
-    putGuestVisibility: (userId: string, body: GuestVisibilityDto) =>
-      rest.call<GuestVisibilityDto, GuestVisibilityDto>('GuestVisibilityPut', {
-        path: { userId },
-        body,
-      }),
+    getGuestVisibility: async (userId: string) => {
+      const saved = await requestRaw<GuestVisibilityDto>('GET', `/api/v1/guests/${encodeURIComponent(userId)}/visibility`)
+      return confirmGuestVisibility(userId, saved)
+    },
+    putGuestVisibility: async (userId: string, body: GuestVisibilityDto) => {
+      const saved = await rest.call<GuestVisibilityDto, GuestVisibilityDto>('GuestVisibilityPut', { path: { userId }, body })
+      return confirmGuestVisibility(userId, saved, body)
+    },
 
     // Mail Gateway
     getEmailSettings: () => requestRaw<EmailSettingsSummary>('GET', '/api/v1/admin/email-settings'),
@@ -1138,16 +1139,38 @@ export function createSelfhostAdminApi(config: SelfhostAdminApiConfig) {
       requestRaw<AdminIntegrationsSummary['oidc']>('PUT', '/api/v1/admin/integrations/oidc', {
         body,
       }),
-    putIntegrationsConnector: (kind: string, body: PutAdminConnectorRequest) =>
-      requestRaw<AdminConnectorGroupItem>(
-        'PUT',
-        `/api/v1/admin/integrations/connectors/${encodeURIComponent(kind)}`,
-        { body },
-      ),
-    putIntegrationsScm: (body: PutAdminScmRequest) =>
-      requestRaw<AdminIntegrationsSummary['scm']>('PUT', '/api/v1/admin/integrations/scm', {
-        body,
-      }),
+    putIntegrationsConnector: async (kind: string, body: PutAdminConnectorRequest) => {
+      const { binding, connector } = await requestRaw<{
+        binding: AdminConnectorBindingItem | null
+        connector: AdminConnectorGroupItem
+      }>('PUT', `/api/v1/admin/integrations/connectors/${encodeURIComponent(kind)}`, { body })
+      if (connector?.kind !== kind || !Array.isArray(connector.bindings)) {
+        throw new Error('未收到对应平台的绑定列表，请刷新后核对。')
+      }
+      const row = connector.bindings.find((item) => item.id === (body.id ?? binding?.id))
+      if (body.delete ? !body.id || binding !== null || row :
+        !binding?.id || !row || binding.id !== row.id || row.conversation_id !== body.conversation_id ||
+        row.external_channel_id !== body.external_channel_id || row.enabled !== body.enabled ||
+        (body.sync_mode !== undefined && row.sync_mode !== body.sync_mode)) {
+        throw new Error('未能确认该频道绑定的变更，请刷新后核对。')
+      }
+      return connector
+    },
+    putIntegrationsScm: async (body: PutAdminScmRequest) => {
+      const { connection, scm } = await requestRaw<{
+        connection: AdminScmConnectionItem | null
+        scm: AdminIntegrationsSummary['scm']
+      }>('PUT', '/api/v1/admin/integrations/scm', { body })
+      if (!Array.isArray(scm?.connections)) throw new Error('未收到代码仓连接列表，请刷新后核对。')
+      const row = scm.connections.find((item) => item.id === (body.id ?? connection?.id))
+      if (body.delete ? !body.id || connection !== null || row :
+        !connection?.id || !row || connection.id !== row.id || row.provider !== body.provider ||
+        row.repo_full_name !== body.repo_full_name || (body.base_url && row.base_url !== body.base_url) ||
+        row.sync_issues !== body.sync_issues || row.sync_prs !== body.sync_prs) {
+        throw new Error('未能确认该代码仓连接的变更，请刷新后核对。')
+      }
+      return scm
+    },
 
     // Diagnostics & Workers
     getDiagnostics: () => requestRaw<AdminDiagnosticsResponse>('GET', '/api/v1/admin/diagnostics'),

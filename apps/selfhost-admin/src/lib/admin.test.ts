@@ -2,8 +2,18 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import {
+  adminSessionScopeKey,
+  buildConnectorDisablePayload,
+  changedGroupFields,
+  filterAdminManagedConversations,
+  guestConversationIdsForSave,
+  initialConnectorConversationId,
+  planGuestConversationGrants,
+  privateGrantBlockMessage,
+} from './adminConversationScope'
 import { createSelfhostAdminApi, DenvApiError, formatApiError } from './api'
-import { createLatestRequestGate, settlePanelLoads, shouldShowEmptyState } from './panelLoad'
+import { createKeyedRequestGate, createLatestRequestGate, createPanelDataGate, settlePanelLoads, shouldShowEmptyState } from './panelLoad'
 import { buildQrSvgPath, encodeQrMatrix } from './qr'
 import { ADMIN_MODULE_KEYS, parseAdminPath } from '../stores/adminSession'
 import {
@@ -36,6 +46,135 @@ describe('selfhost-admin latest request gate', () => {
     const third = gate.begin()
     expect(gate.isLatest(second)).toBe(false)
     expect(gate.isLatest(third)).toBe(true)
+  })
+
+  it('keeps per-entity writes independent and drops them after a scope reset', () => {
+    const gate = createKeyedRequestGate()
+    const group = gate.begin('cnv_group')
+    const announcement = gate.begin('cnv_announce')
+    expect(gate.isLatest('cnv_group', group)).toBe(true)
+    expect(gate.isLatest('cnv_announce', announcement)).toBe(true)
+    const retried = gate.begin('cnv_group')
+    expect(gate.isLatest('cnv_group', group)).toBe(false)
+    expect(gate.isLatest('cnv_group', retried)).toBe(true)
+    expect(gate.isLatest('cnv_announce', announcement)).toBe(true)
+    gate.invalidateAll()
+    expect(gate.isLatest('cnv_group', retried)).toBe(false)
+    expect(gate.isLatest('cnv_announce', announcement)).toBe(false)
+  })
+
+  it('does not let a stale list load overwrite a later mutation', () => {
+    const gate = createPanelDataGate()
+    const first = gate.beginLoad()
+    expect(gate.canApplyLoad(first)).toBe(true)
+    gate.invalidate()
+    expect(gate.canApplyLoad(first)).toBe(false)
+    expect(gate.isCurrentLoad(first)).toBe(true)
+    const second = gate.beginLoad()
+    expect(gate.isCurrentLoad(first)).toBe(false)
+    expect(gate.canApplyLoad(second)).toBe(true)
+  })
+})
+
+describe('admin conversation scope', () => {
+  const catalog = [
+    { id: 'cnv_group', kind: 'group', title: '产品群', archived: false },
+    { id: 'cnv_old', kind: 'announcement', title: '旧公告', archived: true },
+    { id: 'cnv_dm', kind: 'member_dm', title: '私聊', archived: false },
+    { id: 'cnv_agent', kind: 'agent_dm', title: '伙伴私聊' },
+  ]
+
+  it('lists archived groups and announcements but never private chats', () => {
+    expect(filterAdminManagedConversations(catalog).map((item) => item.id)).toEqual(['cnv_group', 'cnv_old'])
+  })
+
+  it('does not roll back a concurrent policy edit when clearing an announcement', () => {
+    const base = { title: 'Orchid', topic: 'Old', description: 'Team', companion_policy: 'allowlist' as const, allowed_companion_ids: ['one', 'two'] }
+    expect(changedGroupFields(base, { ...base, topic: ' ', allowed_companion_ids: ['two', 'one'] })).toEqual({ topic: '' })
+    expect(changedGroupFields(base, { ...base, companion_policy: 'none' })).toEqual({ companion_policy: 'none', allowed_companion_ids: [] })
+  })
+
+  it('rejects an archive without confirmation and does not treat an absent topic as a clear', async () => {
+    const group = { id: 'cnv_1', channel_id: 'chn_1', kind: 'group', archived: false }
+    const fetchImpl = vi.fn().mockResolvedValueOnce(jsonResp(group)).mockResolvedValueOnce(jsonResp(group))
+      .mockResolvedValueOnce(jsonResp({ ...group, topic: '' }))
+    const api = createSelfhostAdminApi({ getAccessToken: () => null, fetchImpl })
+    await expect(api.archiveConversation(group.id, true)).rejects.toThrow()
+    await expect(api.patchConversation(group.id, { topic: '' })).rejects.toThrow()
+    await expect(api.patchConversation(group.id, { topic: '' })).resolves.toMatchObject({ topic: '' })
+  })
+
+  it('keeps old archived grants, blocks private grants, and preserves the caller work items', () => {
+    const plan = planGuestConversationGrants(catalog, ['cnv_group', 'cnv_old', 'cnv_dm', 'cnv_missing'])
+    expect(plan.grantableActive.map((item) => item.id)).toEqual(['cnv_group'])
+    expect(plan.retainedArchived.map((item) => item.id)).toEqual(['cnv_old'])
+    expect(plan.privateGrants.map((item) => item.id)).toEqual(['cnv_dm', 'cnv_missing'])
+
+    const blocked = guestConversationIdsForSave({
+      selectedIds: ['cnv_group', 'cnv_old', 'cnv_dm'],
+      catalog,
+      grantedIds: ['cnv_group', 'cnv_old', 'cnv_dm', 'cnv_missing'],
+      revokedPrivateIds: [],
+    })
+    expect(blocked.conversationIds).toEqual([])
+    expect(privateGrantBlockMessage(blocked.blockedPrivate)).toContain('请先撤除')
+    expect(privateGrantBlockMessage(blocked.blockedPrivate)).toContain('工作项和里程碑会保留')
+
+    const saved = guestConversationIdsForSave({
+      selectedIds: ['cnv_group'],
+      catalog,
+      grantedIds: ['cnv_group', 'cnv_old', 'cnv_dm', 'cnv_missing'],
+      revokedPrivateIds: ['cnv_dm', 'cnv_missing'],
+    })
+    expect(saved.blockedPrivate).toEqual([])
+    expect(saved.conversationIds).toEqual(['cnv_group'])
+  })
+
+  it('refuses a different guest or a save which lost the guest’s work items', async () => {
+    const grant = { user_id: 'guest', conversation_ids: [], work_item_ids: ['work'], milestone_ids: [] }
+    const fetchImpl = vi.fn().mockResolvedValueOnce(jsonResp({ ...grant, user_id: 'other' }))
+      .mockResolvedValueOnce(jsonResp({ ...grant, work_item_ids: [] }))
+    const api = createSelfhostAdminApi({ baseUrl: 'http://127.0.0.1:8090', getAccessToken: () => null, fetchImpl })
+    await expect(api.getGuestVisibility('guest')).rejects.toThrow(/身份/)
+    await expect(api.putGuestVisibility('guest', grant)).rejects.toThrow(/未获确认/)
+  })
+
+  it('does not default a new connector to the first conversation and disables an old binding in place', () => {
+    expect(initialConnectorConversationId(null)).toBe('')
+    expect(initialConnectorConversationId({ conversation_id: 'cnv_old' })).toBe('cnv_old')
+    const payload = buildConnectorDisablePayload({
+      id: 'bnd_old',
+      conversation_id: 'cnv_dm',
+      external_channel_id: 'oc_dm',
+      sync_mode: 'inbound_only',
+    })
+    expect(payload).toEqual({
+      id: 'bnd_old',
+      conversation_id: 'cnv_dm',
+      external_channel_id: 'oc_dm',
+      sync_mode: 'inbound_only',
+      enabled: false,
+    })
+    expect(Object.keys(payload).sort()).toEqual([
+      'conversation_id',
+      'enabled',
+      'external_channel_id',
+      'id',
+      'sync_mode',
+    ])
+  })
+
+  it('changes scope on account or workspace switch, including a switch back', () => {
+    const alice = { authenticated: true, user_id: 'usr_a', channel_id: 'chn_1' }
+    const bob = { authenticated: true, user_id: 'usr_b', channel_id: 'chn_1' }
+    const otherWorkspace = { authenticated: true, user_id: 'usr_a', channel_id: 'chn_2' }
+    expect(adminSessionScopeKey(alice)).not.toBe(adminSessionScopeKey(bob))
+    expect(adminSessionScopeKey(alice)).not.toBe(adminSessionScopeKey(otherWorkspace))
+    expect(adminSessionScopeKey(null)).toBe('')
+    const away = adminSessionScopeKey(bob)
+    const back = adminSessionScopeKey(alice)
+    expect(away).not.toBe(back)
+    expect(back).toBe(adminSessionScopeKey(alice))
   })
 })
 
@@ -218,6 +357,9 @@ describe('selfhost-admin REST API client', () => {
           redemptions: [],
         })
       }
+      if (url.endsWith('/api/v1/conversations/cnv_group') && method === 'PATCH') {
+        return jsonResp({ id: 'cnv_group', channel_id: 'chn_1', kind: 'group', title: '产品群', archived: true })
+      }
       if (url.endsWith('/api/v1/admin/spaces/spc_1/transfer') && method === 'POST') {
         return jsonResp({ id: 'spc_1', owner_user_id: 'usr_2', archived: false })
       }
@@ -269,6 +411,11 @@ describe('selfhost-admin REST API client', () => {
     const sp = await api.transferSpaceOwner('spc_1', 'usr_2')
     expect(sp.owner_user_id).toBe('usr_2')
 
+    const archived = await api.archiveConversation('cnv_group', true)
+    expect(archived).toMatchObject({ id: 'cnv_group', archived: true })
+    const archiveCall = calls.find((call) => call.url.endsWith('/api/v1/conversations/cnv_group'))
+    expect(archiveCall).toMatchObject({ method: 'PATCH', body: { archived: true } })
+
     await api.putRbacMatrix({ roles: [] })
     await api.applyNlPermissions({
       target_type: 'role_tag',
@@ -288,7 +435,7 @@ describe('selfhost-admin REST API client', () => {
     const unbound = await api.unbindOfficeNode('nod_1')
     expect(unbound.ok).toBe(true)
 
-    expect(calls).toHaveLength(11)
+    expect(calls).toHaveLength(12)
   })
 
   it('invokes onUnauthorized on 401 and throws formatted DenvApiError on 403', async () => {

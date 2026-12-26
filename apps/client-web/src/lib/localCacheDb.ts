@@ -85,6 +85,8 @@ export interface ScopedOutboxRecord {
   scopePrefix: string
   convScopePrefix: string
   kind: 'outbox' | 'draft'
+  // Absent on legacy rows. Each new enqueue owns a distinct ID, even with the same key.
+  queueId?: string
   serverOrigin: string
   userId: string
   channelId: string
@@ -140,13 +142,17 @@ export function getActiveCacheScope(overrides?: Partial<CacheScope>): CacheScope
 
 // Older cached DTOs may lack any part of this key. Only their server ID is reliable.
 export function clientMessageKey(message: MessageDto): string | null {
-  const { conversation_id, sender_id, client_msg_id } = message
-  if (!conversation_id?.trim() || !sender_id?.trim() || !client_msg_id?.trim()) return null
-  return JSON.stringify([conversation_id, sender_id, client_msg_id])
+  const { channel_id, conversation_id, sender_kind, sender_id, client_msg_id } = message
+  if (typeof channel_id !== 'string' || !sender_kind || !conversation_id?.trim() || !sender_id?.trim() || !client_msg_id?.trim()) return null
+  return JSON.stringify([channel_id, conversation_id, sender_kind, sender_id, client_msg_id])
 }
 
-export function isMessageAck(message: MessageDto, conversationId: string, senderId: string, clientMsgId: string): boolean {
+export function isMessageAck(
+  message: MessageDto, conversationId: string, senderId: string, clientMsgId: string, channelId: string, threadRootId?: string,
+): boolean {
   return Boolean(message.id && !message.id.startsWith('local_') &&
+    message.channel_id === channelId && message.sender_kind === 'user' &&
+    (message.thread_root_id || undefined) === threadRootId &&
     senderId?.trim() && message.sender_id === senderId &&
     conversationId?.trim() && message.conversation_id === conversationId &&
     clientMsgId?.trim() && message.client_msg_id === clientMsgId)
@@ -175,7 +181,9 @@ export function mergeScopedMessages(
       msg = {
         ...older,
         ...newer,
+        channel_id: existing.channel_id ?? msg.channel_id,
         conversation_id: existing.conversation_id || msg.conversation_id,
+        sender_kind: existing.sender_kind || msg.sender_kind,
         sender_id: existing.sender_id || msg.sender_id,
         client_msg_id: existing.client_msg_id?.trim() ? existing.client_msg_id : msg.client_msg_id,
         payload_json: { ...older.payload_json, ...newer.payload_json },
@@ -298,26 +306,82 @@ function cacheValue<T>(value: T): T {
   return result
 }
 
+// A group can disappear without ending the whole channel session.
+export async function clearConversationData(scope: ConversationCacheScope, purgeDrafts = true): Promise<void> {
+  if (!isValidScope(scope) || !scope.conversationId.trim()) return
+  const key = buildConvScopePrefix(scope)
+  const db = await openDb()
+  if (!db) {
+    memBacking.conversations.delete(key)
+    memBacking.sync_cursors.delete(key)
+    for (const rows of [memBacking.messages, memBacking.drafts_and_outbox]) {
+      if (!purgeDrafts && rows === memBacking.drafts_and_outbox) continue
+      for (const [id, record] of rows) if (record.convScopePrefix === key) rows.delete(id)
+    }
+    return
+  }
+  const tx = db.transaction([STORE_CONVERSATIONS, STORE_MESSAGES, STORE_SYNC_CURSORS, STORE_DRAFTS_OUTBOX], 'readwrite')
+  const done = idbTxDone(tx)
+  tx.objectStore(STORE_CONVERSATIONS).delete(key)
+  tx.objectStore(STORE_SYNC_CURSORS).delete(key)
+  for (const name of [STORE_MESSAGES, STORE_DRAFTS_OUTBOX]) {
+    if (!purgeDrafts && name === STORE_DRAFTS_OUTBOX) continue
+    const rows = tx.objectStore(name)
+    const request = rows.index('convScopePrefix').openKeyCursor(IDBKeyRange.only(key))
+    request.onsuccess = () => {
+      const cursor = request.result
+      if (!cursor) return
+      rows.delete(cursor.primaryKey)
+      cursor.continue()
+    }
+  }
+  await done
+}
+
 // ---- Conversations Cache ----
+
+function conversationRecord(
+  scope: CacheScope,
+  data: ConversationDto,
+  prefix = buildScopePrefix(scope),
+  origin = normalizeScopeOrigin(scope.serverOrigin),
+  now = Date.now(),
+): ScopedConversationRecord {
+  return {
+    key: `${prefix}|${encodeURIComponent(data.id)}`,
+    scopePrefix: prefix,
+    serverOrigin: origin,
+    userId: scope.userId.trim(),
+    channelId: scope.channelId.trim(),
+    conversationId: data.id,
+    data: { ...cacheValue(data) },
+    updatedAt: now,
+  }
+}
+
+export async function putScopedConversation(scope: CacheScope, item: ConversationDto): Promise<void> {
+  if (!isValidScope(scope) || !item.id) return
+  const record = conversationRecord(scope, item)
+  const db = await openDb()
+  if (!db) {
+    memBacking.conversations.set(record.key, record)
+    return
+  }
+  const tx = db.transaction(STORE_CONVERSATIONS, 'readwrite')
+  const done = idbTxDone(tx)
+  tx.objectStore(STORE_CONVERSATIONS).put(record)
+  await done
+}
 
 export async function putScopedConversations(
   scope: CacheScope,
-  items: readonly (ConversationDto & Record<string, unknown>)[],
+  items: readonly ConversationDto[],
 ): Promise<void> {
   if (!isValidScope(scope)) return
   const prefix = buildScopePrefix(scope)
   const origin = normalizeScopeOrigin(scope.serverOrigin)
   const now = Date.now()
-  const records: ScopedConversationRecord[] = items.map((c) => ({
-    key: `${prefix}|${encodeURIComponent(c.id)}`,
-    scopePrefix: prefix,
-    serverOrigin: origin,
-    userId: scope.userId.trim(),
-    channelId: scope.channelId.trim(),
-    conversationId: c.id,
-    data: { ...cacheValue(c) },
-    updatedAt: now,
-  }))
+  const records = items.map((c) => conversationRecord(scope, c, prefix, origin, now))
 
   const db = await openDb()
   if (!db) {
@@ -495,34 +559,42 @@ export async function getScopedSyncCursor(
 
 // ---- Scoped Drafts & Outbox Store ----
 
-export async function putScopedOutboxRecord(record: ScopedOutboxRecord, mode: 'enqueue' | 'update' = 'enqueue'): Promise<boolean> {
-  if (!record.userId.trim() || !record.channelId.trim() || !record.conversationId.trim()) return false
+// Compare and mutate in the same transaction. A retry owns one version; an
+// ACK settles the entire enqueue, even after a subsequent retry.
+async function mutateOutbox(
+  key: string, next: ScopedOutboxRecord | undefined,
+  expected?: ScopedOutboxRecord | Pick<ScopedOutboxRecord, 'queueId'>,
+): Promise<boolean> {
+  const matches = (row: ScopedOutboxRecord | undefined) => row !== undefined && expected !== undefined &&
+    row.queueId === expected.queueId && (!('attempts' in expected) ||
+      (row.attempts === expected.attempts && row.status === expected.status && row.updatedAt === expected.updatedAt))
   const db = await openDb()
-  // A wire ACK may have deleted this send while its replay was in flight.
   if (!db) {
-    if (mode === 'update' && !memBacking.drafts_and_outbox.has(record.key)) return false
-    memBacking.drafts_and_outbox.set(record.key, cacheValue(record))
+    const rows = memBacking.drafts_and_outbox
+    if (expected && !matches(rows.get(key))) return false
+    if (next) rows.set(key, cacheValue(next))
+    else rows.delete(key)
     return true
   }
   const tx = db.transaction(STORE_DRAFTS_OUTBOX, 'readwrite')
   const done = idbTxDone(tx)
   const store = tx.objectStore(STORE_DRAFTS_OUTBOX)
-  const write = mode === 'enqueue' || await idbReq(store.getKey(record.key)) !== undefined
-  if (write) store.put(cacheValue(record))
+  const write = !expected || matches(await idbReq(store.get(key)))
+  if (write) {
+    if (next) store.put(cacheValue(next))
+    else store.delete(key)
+  }
   await done
   return write
 }
 
-export async function deleteScopedOutboxRecord(key: string): Promise<void> {
-  if (!key) return
-  const db = await openDb()
-  if (!db) {
-    memBacking.drafts_and_outbox.delete(key)
-    return
-  }
-  const tx = db.transaction(STORE_DRAFTS_OUTBOX, 'readwrite')
-  tx.objectStore(STORE_DRAFTS_OUTBOX).delete(key)
-  await idbTxDone(tx)
+export async function putScopedOutboxRecord(record: ScopedOutboxRecord, expected?: ScopedOutboxRecord): Promise<boolean> {
+  if (!record.userId.trim() || !record.channelId.trim() || !record.conversationId.trim()) return false
+  return mutateOutbox(record.key, record, expected)
+}
+
+export async function deleteScopedOutboxRecord(key: string, queueId: string | undefined): Promise<boolean> {
+  return mutateOutbox(key, undefined, { queueId })
 }
 
 export async function listScopedOutboxRecords(

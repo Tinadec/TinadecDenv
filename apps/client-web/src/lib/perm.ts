@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type {
   AgentProfileDto,
   AgentProfilesListResponse,
@@ -13,7 +13,8 @@ import type {
   RoleListResponse,
   RoleTagDto,
 } from '@denv/ui-core/generated/contracts.gen'
-import { adapter, channelBearer } from './client'
+import { activeChannelEntry, channelScope } from './channelRegistry'
+import { adapter, channelBearer, session } from './client'
 import { recordError } from './probe'
 
 export const policy = ref<EffectivePolicy | null>(null)
@@ -35,18 +36,37 @@ function describe(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+let policyRequest = 0
+let roleRequest = 0
+watch([() => channelScope(activeChannelEntry.value), () => session.userId, () => session.baseUrl], () => {
+  policyRequest++
+  roleRequest++
+  policy.value = null
+  roles.value = []
+}, { flush: 'sync' })
+
+// Hydration and reconnect can request the same channel in either order.
+export function beginPolicyLoad() {
+  const request = ++policyRequest
+  return (data: { channel: { id: string }; policy?: EffectivePolicy }) => {
+    const id = data.channel.id
+    const active = activeChannelEntry.value?.channelId
+    if (request === policyRequest && id && (!active || active === id) && data.policy?.channel_id === id) {
+      policy.value = data.policy
+    }
+  }
+}
+
 export async function loadPolicy(): Promise<void> {
-  // Channel policy is channel-scope: signed out there is nothing to read, and the
-  // call would only come back 401/409.
+  const apply = beginPolicyLoad()
   if (!channelBearer.value) {
     policy.value = null
     return
   }
   try {
-    const data = await adapter.rest.call<ChannelGetResponse>('ChannelGet')
-    policy.value = data.policy
+    apply(await adapter.rest.call<ChannelGetResponse>('ChannelGet'))
   } catch (err: unknown) {
-    policy.value = null
+    // A failed refresh must not re-enable writes on a known read-only channel.
     recordError('channel_get_failed', describe(err))
   }
 }
@@ -67,15 +87,18 @@ export async function loadAgents(): Promise<void> {
   }
 }
 
+
 export async function loadRoles(): Promise<void> {
+  const request = ++roleRequest
   if (!channelBearer.value) {
     roles.value = []
     return
   }
   try {
     const data = await adapter.rest.call<RoleListResponse>('RolesList')
-    roles.value = data.items ?? []
+    if (request === roleRequest) roles.value = data.items ?? []
   } catch (err: unknown) {
+    if (request !== roleRequest) return
     roles.value = []
     recordError('roles_list_failed', describe(err))
   }

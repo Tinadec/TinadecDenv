@@ -37,6 +37,8 @@ const shell = useShellLayout()
 
 const query = ref('')
 const activeIndex = ref(0)
+const dmError = ref('')
+const openingAgent = ref(false)
 const inputRef = ref<HTMLInputElement | null>(null)
 const listRef = ref<HTMLElement | null>(null)
 
@@ -88,15 +90,17 @@ const allItems = computed<QuickSwitcherItem[]>(() => {
   }
 
   // Agents
-  for (const candidate of workspace.mentionCandidates) {
-    if (candidate.kind !== 'agent') continue
+  for (const candidate of workspace.chatAgents) {
+    if (!candidate.sync_enabled) continue
+    const kind = 'member_kind' in candidate ? candidate.member_kind : 'companion'
+    const id = candidate.companion_id
     items.push({
-      id: `agent:${candidate.id}`,
+      id: `${kind}:${id}`,
       category: 'agent',
       title: candidate.name,
-      subtitle: `@${candidate.id}，${copy('智能体对话', 'Agent DM')}`,
-      keywords: ['agent', 'bot', 'ai', '智能体', candidate.id],
-      agentId: candidate.id,
+      subtitle: `${kind === 'agent' ? 'Worker' : 'Office'} · @${id}`,
+      keywords: ['agent', 'bot', 'ai', '智能体', id],
+      agent: { kind, id },
     })
   }
 
@@ -216,6 +220,7 @@ watch(
     if (open) {
       query.value = ''
       activeIndex.value = 0
+      dmError.value = ''
       void nextTick(() => {
         inputRef.value?.focus()
         inputRef.value?.select()
@@ -237,7 +242,21 @@ function scrollActiveIntoView(): void {
   })
 }
 
-function selectItem(item: QuickSwitcherItem): void {
+async function selectItem(item: QuickSwitcherItem): Promise<void> {
+  if (openingAgent.value) return
+  if (item.category === 'agent' && item.agent) {
+    openingAgent.value = true
+    dmError.value = ''
+    try {
+      await workspace.openAgentDm(item.agent)
+      shell.closeQuickSwitcher()
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) dmError.value = err instanceof Error ? err.message : String(err)
+    } finally {
+      openingAgent.value = false
+    }
+    return
+  }
   shell.closeQuickSwitcher()
   if (item.category === 'conversation' && item.convId) {
     if (item.spaceId && workspace.activeSpaceId !== item.spaceId) {
@@ -248,10 +267,6 @@ function selectItem(item: QuickSwitcherItem): void {
   }
   if (item.category === 'space' && item.spaceId) {
     workspace.selectSpace(item.spaceId)
-    return
-  }
-  if (item.category === 'agent' && item.agentId) {
-    workspace.openAgentDm(item.agentId)
     return
   }
   switch (item.action) {
@@ -352,6 +367,7 @@ function indexOfItem(item: QuickSwitcherItem): number {
             </button>
           </div>
 
+          <p v-if="dmError" role="alert">{{ dmError }}</p>
           <div ref="listRef" class="quick-switcher-list" role="listbox">
             <template v-if="groupedSections.length > 0">
               <div

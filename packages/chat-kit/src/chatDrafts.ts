@@ -85,6 +85,24 @@ export function clearChatDraft(
   }
 }
 
+export function clearChatDraftsByPrefix(prefix: string, storage?: Storage | null): void {
+  if (!prefix) return
+  const fullPrefix = makeKey(prefix)
+  for (const key of memoryFallback.keys()) {
+    if (key.startsWith(fullPrefix)) memoryFallback.delete(key)
+  }
+  const store = resolveStorage(storage)
+  if (!store) return
+  try {
+    for (let i = store.length - 1; i >= 0; i--) {
+      const key = store.key(i)
+      if (key?.startsWith(fullPrefix)) store.removeItem(key)
+    }
+  } catch {
+    // As with individual drafts, storage may be restricted.
+  }
+}
+
 export function clearAllMemoryChatDrafts(): void {
   memoryFallback.clear()
 }

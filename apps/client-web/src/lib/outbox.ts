@@ -15,6 +15,7 @@ import {
   type ScopedOutboxRecord,
 } from './localCacheDb'
 import { recordError } from './probe'
+import { isGlobalDmConversationId } from './realApi'
 
 /**
  * Strictly Multi-Scope Isolated Outbox State Machine (`apps/client-web` Pillar 1.2).
@@ -34,6 +35,7 @@ export const CATCHUP_GAP_THRESHOLD = 200
 
 export interface OutboxEntry {
   key: string
+  queue_id?: string
   local_id: string
   server_origin: string
   user_id: string
@@ -80,8 +82,10 @@ export const activeScopeOutboxCount = computed(() =>
 )
 
 let activeExecutor: OutboxSendExecutor | null = null
+let canReplay: ((record: ScopedOutboxRecord) => boolean) | undefined
 let activeScopeKey = ''
 let replayGeneration = 0
+let latestRefresh = 0
 let replayTimer: ReturnType<typeof setTimeout> | null = null
 let replayInFlight = false
 let onAckedCallback: ((record: ScopedOutboxRecord, persisted: MessageDto) => void) | null = null
@@ -90,6 +94,7 @@ let onFailedCallback: ((record: ScopedOutboxRecord, error: string, permanent: bo
 function recordToEntry(r: ScopedOutboxRecord): OutboxEntry {
   return {
     key: r.key,
+    queue_id: r.queueId,
     local_id: r.localMessageId,
     server_origin: r.serverOrigin,
     user_id: r.userId,
@@ -126,12 +131,14 @@ export function computeOutboxBackoffMs(attempt: number): number {
 
 export function configureOutboxCallbacks(opts: {
   executor?: OutboxSendExecutor
+  canReplay?: (record: ScopedOutboxRecord) => boolean
   onAcked?: (record: ScopedOutboxRecord, persisted: MessageDto) => void
   onFailed?: (record: ScopedOutboxRecord, error: string, permanent: boolean) => void
 }): void {
-  if (opts.executor) activeExecutor = opts.executor
-  if (opts.onAcked) onAckedCallback = opts.onAcked
-  if (opts.onFailed) onFailedCallback = opts.onFailed
+  activeExecutor = opts.executor ?? null
+  canReplay = opts.canReplay
+  onAckedCallback = opts.onAcked ?? null
+  onFailedCallback = opts.onFailed ?? null
 }
 
 function clearReplayTimer(): void {
@@ -150,14 +157,20 @@ export function stopOutboxReplay(): void {
   outboxGapReloadNotice.value = null
 }
 
+function ownsView(generation: number, prefix: string): boolean {
+  return generation === replayGeneration && (!activeScopeKey || prefix === activeScopeKey)
+}
+
 export async function refreshOutbox(explicitScope?: CacheScope): Promise<OutboxEntry[]> {
   const scope = explicitScope ?? getActiveCacheScope()
   if (!isValidScope(scope)) {
-    outboxPending.value = []
+    stopOutboxReplay()
     return []
   }
   const prefix = buildScopePrefix(scope)
+  if (activeScopeKey && activeScopeKey !== prefix) stopOutboxReplay()
   const generation = replayGeneration
+  const ticket = ++latestRefresh
   activeScopeKey = prefix
   try {
     const records = await listScopedOutboxRecords(scope, 'outbox')
@@ -165,7 +178,7 @@ export async function refreshOutbox(explicitScope?: CacheScope): Promise<OutboxE
       (r) => r.scopePrefix === prefix && r.status !== 'acked',
     )
     const entries = filtered.map(recordToEntry)
-    if (generation === replayGeneration && prefix === activeScopeKey) outboxPending.value = entries
+    if (ticket === latestRefresh && ownsView(generation, prefix)) outboxPending.value = entries
     return entries
   } catch (err: unknown) {
     recordError('outbox_list_failed', err instanceof Error ? err.message : String(err))
@@ -175,6 +188,7 @@ export async function refreshOutbox(explicitScope?: CacheScope): Promise<OutboxE
 
 export async function enqueueScopedOutboxMessage(params: {
   scope?: CacheScope
+  queueId?: string
   conversationId: string
   clientMsgId: string
   localMessageId: string
@@ -190,11 +204,13 @@ export async function enqueueScopedOutboxMessage(params: {
   if (!isValidScope(scope) || !params.conversationId.trim() || !params.clientMsgId.trim()) {
     return null
   }
+  const generation = replayGeneration
   const scopePrefix = buildScopePrefix(scope)
   const convScopePrefix = buildConvScopePrefix({ ...scope, conversationId: params.conversationId })
   const now = Date.now()
   const record: ScopedOutboxRecord = {
-    key: `${convScopePrefix}|outbox|${encodeURIComponent(params.clientMsgId)}`,
+    key: `${convScopePrefix}|outbox|${encodeURIComponent(params.clientMsgId.trim())}`,
+    queueId: params.queueId ?? crypto.randomUUID(),
     scopePrefix,
     convScopePrefix,
     kind: 'outbox',
@@ -218,29 +234,19 @@ export async function enqueueScopedOutboxMessage(params: {
     updatedAt: now,
   }
   await putScopedOutboxRecord(record)
-  await refreshOutbox(scope)
+  if (ownsView(generation, scopePrefix)) await refreshOutbox(scope)
   return record
 }
 
 export async function markOutboxAcked(
-  clientMsgId: string,
-  conversationId: string,
-  scope?: CacheScope,
-): Promise<void> {
-  const effective = scope ?? getActiveCacheScope()
-  if (!isValidScope(effective) || !conversationId.trim() || !clientMsgId.trim()) return
-  const convScopePrefix = buildConvScopePrefix({ ...effective, conversationId })
-  const key = `${convScopePrefix}|outbox|${encodeURIComponent(clientMsgId.trim())}`
-  await deleteScopedOutboxRecord(key)
-  await refreshOutbox(effective)
-}
-
-export async function discardOutboxItem(
-  clientMsgId: string,
-  conversationId: string,
-  scope?: CacheScope,
-): Promise<void> {
-  await markOutboxAcked(clientMsgId, conversationId, scope)
+  clientMsgId: string, conversationId: string, scope: CacheScope, queueId: string | undefined,
+): Promise<boolean> {
+  if (!isValidScope(scope) || !conversationId.trim() || !clientMsgId.trim()) return false
+  const generation = replayGeneration
+  const prefix = buildConvScopePrefix({ ...scope, conversationId })
+  const removed = await deleteScopedOutboxRecord(`${prefix}|outbox|${encodeURIComponent(clientMsgId.trim())}`, queueId)
+  if (removed && generation === replayGeneration && activeScopeKey === buildScopePrefix(scope)) await refreshOutbox(scope)
+  return removed
 }
 
 export async function replayScopedOutbox(
@@ -254,10 +260,13 @@ export async function replayScopedOutbox(
   }
   const scopePrefix = buildScopePrefix(scope)
   const gen = replayGeneration
-  if (replayInFlight) {
+  const current = () => ownsView(gen, scopePrefix)
+  const allowed = exec === activeExecutor ? canReplay : undefined
+  if (!current() || replayInFlight) {
     return { acked: 0, retried: 0, permanentFailed: 0 }
   }
 
+  activeScopeKey = scopePrefix
   replayInFlight = true
   clearReplayTimer()
   let acked = 0
@@ -269,10 +278,9 @@ export async function replayScopedOutbox(
     const records = await listScopedOutboxRecords(scope, 'outbox')
     const now = Date.now()
     for (const rec of records) {
-      if (gen !== replayGeneration) break
-      // Strict scope verification: NEVER replay records outside the active composite scope
-      if (rec.scopePrefix !== scopePrefix) continue
-      if (rec.status === 'acked' || rec.status === 'permanent_failed') continue
+      if (!current()) break
+      if (rec.scopePrefix !== scopePrefix || rec.status === 'acked' || rec.status === 'permanent_failed') continue
+      if (allowed && !allowed(rec)) continue
       if (rec.status === 'retry_wait' && rec.nextRetryAt > now) {
         earliestNextRetry = Math.min(earliestNextRetry, rec.nextRetryAt)
         continue
@@ -284,13 +292,16 @@ export async function replayScopedOutbox(
         attempts: rec.attempts + 1,
         updatedAt: Date.now(),
       }
-      if (!await putScopedOutboxRecord(sending, 'update')) continue
-      if (gen !== replayGeneration || (activeScopeKey && activeScopeKey !== scopePrefix)) break
-
+      if (!await putScopedOutboxRecord(sending, rec)) continue
+      if (!current() || (allowed && !allowed(sending))) {
+        await putScopedOutboxRecord(rec, sending)
+        continue
+      }
       let result: Awaited<ReturnType<OutboxSendExecutor>>
       try {
         result = await exec(sending)
-        if (result.ok && !isMessageAck(result.message, sending.conversationId, sending.userId, sending.clientMsgId)) {
+        if (result.ok && !isMessageAck(result.message, sending.conversationId, sending.userId, sending.clientMsgId,
+          isGlobalDmConversationId(sending.conversationId) ? '' : sending.channelId, sending.threadRootId)) {
           result = { ok: false, message: 'Message acknowledgement mismatch' }
         }
       } catch (err: unknown) {
@@ -300,57 +311,50 @@ export async function replayScopedOutbox(
         }
       }
 
-      // If logout / account-switch / server-switch occurred while request was in flight, abort silently!
-      if (gen !== replayGeneration || (activeScopeKey && activeScopeKey !== scopePrefix)) {
-        break
-      }
-
       if (result.ok) {
+        if (!await deleteScopedOutboxRecord(sending.key, sending.queueId)) continue
         acked += 1
-        await deleteScopedOutboxRecord(sending.key)
-        onAckedCallback?.(sending, result.message)
-      } else {
-        const isPermanent =
-          Boolean(result.permanent) ||
-          isPermanentFailureStatus(result.status) ||
-          sending.attempts >= sending.maxAttempts
-
-        if (isPermanent) {
-          const failedRec: ScopedOutboxRecord = {
-            ...sending,
-            status: 'permanent_failed',
-            lastError: result.message,
-            updatedAt: Date.now(),
-          }
-          if (!await putScopedOutboxRecord(failedRec, 'update')) continue
-          permanentFailed += 1
-          onFailedCallback?.(failedRec, result.message, true)
-        } else {
-          const nextAt = Date.now() + computeOutboxBackoffMs(sending.attempts)
-          const waitRec: ScopedOutboxRecord = {
-            ...sending,
-            status: 'retry_wait',
-            nextRetryAt: nextAt,
-            lastError: result.message,
-            updatedAt: Date.now(),
-          }
-          if (!await putScopedOutboxRecord(waitRec, 'update')) continue
-          retried += 1
-          earliestNextRetry = Math.min(earliestNextRetry, nextAt)
-          onFailedCallback?.(waitRec, result.message, false)
-        }
+        if (!current()) break
+        if (!allowed || allowed(sending)) onAckedCallback?.(sending, result.message)
+        continue
       }
+
+      // A group may have been archived while the POST was outstanding. Keep
+      // the prior retry budget, but never recreate an entry purged by a leave/ACK.
+      if (!current() || (allowed && !allowed(sending))) {
+        await putScopedOutboxRecord(rec, sending)
+        continue
+      }
+      const permanent = Boolean(result.permanent) || isPermanentFailureStatus(result.status) ||
+        sending.attempts >= sending.maxAttempts
+      const failedAt = Date.now()
+      const failed: ScopedOutboxRecord = {
+        ...sending,
+        status: permanent ? 'permanent_failed' : 'retry_wait',
+        nextRetryAt: permanent ? sending.nextRetryAt : failedAt + computeOutboxBackoffMs(sending.attempts),
+        lastError: result.message,
+        updatedAt: failedAt,
+      }
+      if (!await putScopedOutboxRecord(failed, sending)) continue
+      if (!current() || (allowed && !allowed(failed))) {
+        await putScopedOutboxRecord(rec, failed)
+        continue
+      }
+      if (permanent) permanentFailed += 1
+      else {
+        retried += 1
+        earliestNextRetry = Math.min(earliestNextRetry, failed.nextRetryAt)
+      }
+      onFailedCallback?.(failed, result.message, permanent)
     }
   } finally {
+    if (current()) await refreshOutbox(scope)
     if (gen === replayGeneration) {
       replayInFlight = false
-      await refreshOutbox(scope)
-      if (Number.isFinite(earliestNextRetry)) {
+      if (current() && Number.isFinite(earliestNextRetry)) {
         const delay = Math.max(250, earliestNextRetry - Date.now())
         replayTimer = setTimeout(() => {
-          if (gen === replayGeneration) {
-            void replayScopedOutbox(scope, exec)
-          }
+          if (current()) void replayScopedOutbox(scope, exec)
         }, delay)
       }
     }

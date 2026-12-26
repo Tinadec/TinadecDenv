@@ -212,8 +212,14 @@ async function handleGlobalHumanDm(member: AggregatedHumanMember): Promise<void>
   }
 }
 
-function handleGlobalCompanionDm(comp: AggregatedCompanion): void {
-  workspace.openAgentDm(comp.companion_id, comp.channelEntryId)
+async function handleGlobalCompanionDm(comp: AggregatedCompanion): Promise<void> {
+  dirActionError.value = ''
+  try {
+    await workspace.openAgentDm({ kind: 'companion', id: comp.companion_id }, comp.channelEntryId)
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    dirActionError.value = err instanceof Error ? err.message : String(err)
+  }
 }
 
 async function handleToggleGlobalStar(member: AggregatedHumanMember): Promise<void> {
@@ -311,7 +317,7 @@ onScopeDispose(onWireEvent('im.event', (_op, data) => {
 function mergeDmPage(id: string, page: MessageDto[], existing: MessageDto[]): void {
   dmLogs.value[id] = mergeScopedMessages(existing, page)
   const pending = failed.value[id]
-  if (pending && page.some((m) => isMessageAck(m, id, dmUserId.value, pending.client_msg_id))) delete failed.value[id]
+  if (pending && page.some((m) => isMessageAck(m, id, dmUserId.value, pending.client_msg_id, ''))) delete failed.value[id]
 }
 
 async function openDm(friend: { user: UserSummaryDto; dm_conversation_id?: string }): Promise<void> {
@@ -385,11 +391,11 @@ async function sendDm(id: string, send: { body: string; client_msg_id: string; q
       payload_json: send.quote ? { quoted_message: send.quote } : undefined,
     }, hubTarget())
     if (owner !== sending.value) return
-    if (!isMessageAck(saved, id, dmUserId.value, send.client_msg_id)) throw new Error('Message acknowledgement mismatch')
+    if (!isMessageAck(saved, id, dmUserId.value, send.client_msg_id, '')) throw new Error('Message acknowledgement mismatch')
     mergeDmPage(id, [saved], dmLogs.value[id] ?? [])
     if (activeDmId.value === id) await nextTick(() => dmStreamRef.value?.scrollToBottom())
   } catch {
-    if (owner === sending.value && !dmLogs.value[id]?.some((m) => isMessageAck(m, id, dmUserId.value, send.client_msg_id))) {
+    if (owner === sending.value && !dmLogs.value[id]?.some((m) => isMessageAck(m, id, dmUserId.value, send.client_msg_id, ''))) {
       failed.value[id] = send
     }
   } finally {

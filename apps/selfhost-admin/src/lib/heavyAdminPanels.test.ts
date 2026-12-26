@@ -271,17 +271,14 @@ describe('Module 5 Heavy Pluggable Admin REST APIs (Storage, RTC/AI Notes, Integ
         return jsonResp(body)
       }
       if (url.endsWith('/api/v1/admin/integrations/connectors/lark')) {
-        return jsonResp({
-          kind: 'lark',
-          label: '飞书 / Lark',
-          enabled: true,
-          configured: true,
-          bindings_count: 1,
-          bindings: [],
-        })
+        const binding = { id: 'bnd_2', conversation_id: 'cnv_1', external_channel_id: 'oc_999', sync_mode: 'bidirectional', enabled: true }
+        return jsonResp({ binding, connector: {
+          kind: 'lark', label: '飞书 / Lark', enabled: true, configured: true, bindings_count: 1, bindings: [binding],
+        } })
       }
       if (url.endsWith('/api/v1/admin/integrations/scm')) {
-        return jsonResp({ enabled: true, connections: [] })
+        const connection = { id: 'scm_2', provider: 'github', repo_full_name: 'tinadec/denv', sync_issues: true, sync_prs: true }
+        return jsonResp({ connection, scm: { enabled: true, connections: [connection] } })
       }
       return jsonResp({})
     })
@@ -298,19 +295,21 @@ describe('Module 5 Heavy Pluggable Admin REST APIs (Storage, RTC/AI Notes, Integ
     expect(sum.scm.connections[0].repo_full_name).toBe('tinadec/denv')
 
     await api.putIntegrationsOidc({ enabled: true, providers: sum.oidc.providers })
-    await api.putIntegrationsConnector('lark', {
+    const savedGroup = await api.putIntegrationsConnector('lark', {
       conversation_id: 'cnv_1',
       external_channel_id: 'oc_999',
       sync_mode: 'bidirectional',
       enabled: true,
     })
-    await api.putIntegrationsScm({
+    const savedScm = await api.putIntegrationsScm({
       provider: 'github',
       repo_full_name: 'tinadec/denv',
       sync_issues: true,
       sync_prs: true,
     })
 
+    expect(savedGroup.bindings[0]).toMatchObject({ id: 'bnd_2', external_channel_id: 'oc_999' })
+    expect(savedScm.connections[0]).toMatchObject({ id: 'scm_2', repo_full_name: 'tinadec/denv' })
     expect(calls).toHaveLength(4)
   })
 })
@@ -395,5 +394,9 @@ describe('Module 5 Heavy Pluggable Admin Panels SSR smoke & UI contracts', () =>
     const panelSrc = readFileSync(resolve(__dirname, '../components/IntegrationsPanel.vue'), 'utf8')
     expect(panelSrc).not.toContain('oidc.enabled || true')
     expect(panelSrc).toContain('buildOidcProviderSavePayload')
+    expect(panelSrc).not.toContain('conversations.value[0]')
+    expect(panelSrc).toContain('buildConnectorDisablePayload')
+    expect(panelSrc).toContain('请选择要桥接的群聊或公告')
+    expect(panelSrc).toContain('initialConnectorConversationId')
   })
 })

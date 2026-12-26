@@ -30,6 +30,7 @@ import {
   type ChatTopicSummary,
   type ConversationStyleKind,
 } from '@denv/chat-kit/layout'
+import { clearChatDraft, clearChatDraftsByPrefix } from '@denv/chat-kit/drafts'
 import type { ChatMentionCandidate } from '@denv/chat-kit/mentions'
 import type { DenvAvatarEntityKind } from '@denv/chat-kit/avatar'
 import {
@@ -51,6 +52,8 @@ import {
   getScopedConversations,
   getScopedMessages,
   getScopedSyncCursor,
+  clearConversationData,
+  putScopedConversation,
   isMessageAck,
   mergeScopedMessages,
   putScopedConversations,
@@ -76,7 +79,6 @@ import {
   CATCHUP_GAP_THRESHOLD,
   classifyJumpResult,
   configureOutboxCallbacks,
-  discardOutboxItem,
   enqueueScopedOutboxMessage,
   markOutboxAcked,
   outboxGapReloadNotice,
@@ -99,6 +101,9 @@ import {
   getConversationDetail,
   getConversationThread,
   getPrimaryChannel,
+  conversationMemberKey,
+  deleteConversation,
+  isGlobalDmConversationId,
   listConversationMembers,
   listConversationMessages,
   listConversations,
@@ -141,6 +146,7 @@ import {
   onWireEvent,
   sendWireFrame,
 } from '../lib/wireClient'
+import { beginPolicyLoad } from '../lib/perm'
 import { loadWorkViews, workItems } from '../lib/work'
 import { loadProjects } from '../lib/projects'
 import {
@@ -174,6 +180,7 @@ export type MessageDeliveryStatus = 'pending' | 'sent' | 'failed'
 
 export interface MessageDeliveryState {
   messageId: string
+  queueId: string
   clientMsgId: string
   conversationId: string
   threadRootId?: string
@@ -294,6 +301,52 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const homeTab = ref<'today' | 'directory' | 'friends' | 'discovery'>('today')
   const messageLoads = new Map<string, Promise<void>>()
   const pendingReads = new Map<string, number>()
+  type Preference = boolean | ConversationNotificationPref
+  interface PreferenceWrite {
+    confirmed: Preference
+    revision: number
+    pending?: Promise<boolean>
+    reconcile?: boolean
+  }
+  interface ConversationChanges {
+    pin?: PreferenceWrite
+    notifications?: PreferenceWrite
+    inserted?: number
+    metadata?: number
+    members?: number
+  }
+  let conversationRevision = 0
+  const changes = new Map<string, ConversationChanges>()
+  let lastList = 0
+  type Removal = 'absent' | 'archived' | 'left' | 'deleted'
+  const unavailable = new Map<string, { since: number; reason: Removal }>()
+  // A confirmed departure can outlive a temporary removal from the list.
+  const leavingConversations = new Map<string, symbol>()
+  function changeFor(id: string): ConversationChanges {
+    let state = changes.get(id)
+    if (!state) changes.set(id, state = {})
+    return state
+  }
+
+  function confirmedConversation(conv: ConversationDetailDto): ConversationDetailDto {
+    const state = changes.get(conv.id)
+    if (!state?.pin?.pending && !state?.notifications?.pending) return conv
+    const saved = { ...conv }
+    if (state.pin?.pending) saved.pinned = Boolean(state.pin.confirmed)
+    if (state.notifications?.pending) {
+      saved.notification_pref = state.notifications.confirmed as ConversationNotificationPref
+      saved.muted = saved.notification_pref === 'muted'
+      if (saved.muted) saved.mention_unread = 0
+    }
+    return saved
+  }
+
+  function cacheConversation(conv: ConversationDetailDto): void {
+    if (!session.accessToken || unavailable.has(conv.id)) return
+    void putScopedConversation(currentScope(), confirmedConversation(conv)).catch((err) => {
+      recordError('conversation_cache_write_failed', err instanceof Error ? err.message : String(err))
+    })
+  }
   // A confirmed send may arrive before its predecessor, or behind an unseen peer.
   const ownReceipts = new Map<string, Set<number>>()
   // The timeline and each topic are sparse views of the same conversation sequence.
@@ -481,6 +534,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function principalKind(id: string, senderKind?: string): DenvAvatarEntityKind {
+    if (senderKind === 'user') return 'user'
     if (
       senderKind === 'agent' ||
       senderKind === 'bot' ||
@@ -554,10 +608,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     syncPrincipalsFromCompanions(list)
   }, { immediate: true })
 
+  // Office and Worker messages share sender_kind=agent. Prefer the group roster,
+  // and never guess a recipient when the same ID has both identities.
+  function agentSenderKind(id: string): 'agent' | 'companion' | undefined {
+    let worker = false
+    let office = false
+    for (const member of activeConversationMembers.value) {
+      if ((member.member_id || member.companion_id || member.id) !== id) continue
+      const kind = member.member_kind ?? member.kind
+      if (kind === 'agent') worker = true
+      if (kind === 'companion' || (!kind && member.companion_id)) office = true
+    }
+    if (!worker && !office) {
+      worker = workerAgents.value.some((a) => a.id === id)
+      office = syncedCompanions.value.some((c) => c.companion_id === id)
+    }
+    if (worker === office) return undefined
+    return worker ? 'agent' : 'companion'
+  }
+
   const chatAgents = computed(() => [
     ...syncedCompanions.value,
     ...workerAgents.value.map((agent) => ({
       companion_id: agent.id,
+      member_kind: 'agent' as const,
       node_id: agent.worker_device_id,
       node_name: 'Worker',
       name: agent.display_name || agent.handle,
@@ -632,6 +706,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     channelKindOverrides.value = nextKind
   }
 
+  function conversationDraftKey(id: string, root?: string): string {
+    const base = `conv:${getActiveBaseUrl()}:${selfUserId.value}:${activeChannelId.value}:${id}`
+    return root === undefined ? base : `${base}:topic:${root}`
+  }
+
+  function selfMembership(conv: ConversationDetailDto) {
+    const members = conversationMembersByConvId.value[conv.id] ?? conv.members
+    return members?.find((m) => conversationMemberKey(m) === `user:${selfUserId.value}`)
+  }
+
+  const canCreateConversation = computed(() => currentBaseRole.value !== 'guest')
+
+  function canManageGroup(conv: ConversationDetailDto): boolean {
+    if ((conv.kind !== 'group' && conv.kind !== 'announcement') || !canCreateConversation.value) return false
+    if (currentBaseRole.value === 'owner' || currentBaseRole.value === 'admin') return true
+    const role = selfMembership(conv)?.role
+    return role === 'owner' || role === 'admin'
+  }
+
   function currentScope(): CacheScope {
     return getActiveCacheScope({
       serverOrigin: activeChannelEntry.value?.baseUrl ?? getActiveBaseUrl(),
@@ -676,8 +769,26 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   // A list/detail request can finish after a push or a read on another device.
-  function mergeProgress(next: ConversationDetailDto, current?: ConversationDetailDto): ConversationDetailDto {
+  function mergeProgress(next: ConversationDetailDto, current: ConversationDetailDto | undefined, started: number): ConversationDetailDto {
     if (!current) return next
+    const state = changes.get(next.id)
+    if (state?.pin?.pending || (state?.pin?.revision ?? 0) > started) next.pinned = current.pinned
+    if (state?.notifications?.pending || (state?.notifications?.revision ?? 0) > started) {
+      next.notification_pref = current.notification_pref
+      next.muted = current.muted
+    }
+    if ((state?.metadata ?? 0) > started || current.updated_at > next.updated_at) {
+      next.title = current.title
+      next.topic = current.topic
+      next.avatar_url = current.avatar_url
+      next.visibility = current.visibility
+      next.description = current.description
+      next.allowed_companion_ids = current.allowed_companion_ids
+      next.companion_policy = current.companion_policy
+      next.space_id = current.space_id
+      next.updated_at = current.updated_at
+    }
+    if ((state?.members ?? 0) > started || !next.members) next.members = current.members
     if (current.last_seq > next.last_seq) {
       next.last_seq = current.last_seq
       next.last_message_at = current.last_message_at
@@ -685,36 +796,70 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       next.mention_unread = current.mention_unread
     }
     advanceRead(next, current.read_seq)
+    if (state?.notifications?.pending) next.mention_unread = current.mention_unread
+    else if (next.muted) next.mention_unread = 0
     return next
   }
 
-  function replaceConversationList(items: ConversationDetailDto[]): void {
+  function replaceConversationList(items: ConversationDetailDto[], started: number): void {
+    if (started < lastList) return
+    lastList = started
     const previous = new Map(conversations.value.map((conv) => [conv.id, conv]))
-    const next = items.filter((conv) => !conv.archived).map((conv) => {
+    const next: ConversationDetailDto[] = []
+    for (const conv of items) {
+      if (conv.channel_id && conv.channel_id !== activeChannelId.value) continue
       const current = previous.get(conv.id)
-      previous.delete(conv.id)
-      return mergeProgress(conv, current)
-    })
-    // Global direct messages are not part of the channel list endpoint.
-    for (const conv of previous.values()) {
-      if (conv.id.startsWith('dmc_')) next.push(conv)
-      else {
-        ownReceipts.delete(conv.id)
-        seenMessages.delete(conv.id)
+      const removed = unavailable.get(conv.id)
+      if (removed && (removed.reason === 'deleted' || removed.since > started)) continue
+      if (conv.archived) {
+        if (current && (changes.get(conv.id)?.metadata ?? 0) <= started) {
+          previous.delete(conv.id)
+          clearConversationState(conv.id, 'archived')
+        }
+        continue
       }
+      if (unavailable.delete(conv.id)) leavingConversations.delete(conv.id)
+      previous.delete(conv.id)
+      next.push(mergeProgress(conv, current, started))
+    }
+    for (const conv of previous.values()) {
+      const state = changes.get(conv.id)
+      // Global direct messages are not returned by the channel list.
+      if (isGlobalDmConversationId(conv.id) || (state?.inserted ?? 0) > started || (state?.metadata ?? 0) > started) next.push(conv)
+      else clearConversationState(conv.id, 'absent')
     }
     conversations.value = next
   }
 
-  function mergeMessagesForConversation(convId: string, remoteItems: readonly MessageDto[], fromCache = false): void {
-    if (remoteItems.length === 0) return
+  async function findAvailableConversation(id: string, signal: AbortSignal): Promise<void> {
+    if (unavailable.get(id)?.reason === 'deleted') return
+    const assertCurrent = conversationRequestGuard()
+    const started = ++conversationRevision
+    const page = await listConversations({ signal })
+    assertCurrent()
+    const blocked = unavailable.get(id)
+    if (signal.aborted || lastList > started || (blocked && blocked.since > started) || conversations.value.some((c) => c.id === id)) return
+    const target = page.items?.find((c) => c.id === id && c.channel_id === activeChannelId.value && !c.archived)
+    if (!target) return
+    if (unavailable.delete(id)) leavingConversations.delete(id)
+    changeFor(id).inserted = ++conversationRevision
+    conversations.value.push(target)
+    cacheConversation(target)
+  }
+
+  function mergeMessagesForConversation(convId: string, remoteItems: readonly MessageDto[], source: 'remote' | 'cache' | 'outbox' = 'remote'): void {
+    if (remoteItems.length === 0 || unavailable.has(convId)) return
     const topLevelIncoming: MessageDto[] = []
     const replies = new Map<string, MessageDto[]>()
     const conv = conversations.value.find((c) => c.id === convId)
-    for (const item of remoteItems) {
-      if (item.conversation_id !== convId) continue
-      reconcileMessageDelivery(item)
-      if (conv && !fromCache) observeReceipt(conv, item)
+    const channel = isGlobalDmConversationId(convId) ? '' : activeChannelId.value
+    const belongs = (item: MessageDto) => item.conversation_id === convId && item.channel_id === channel
+    const items = remoteItems.every(belongs) ? remoteItems : remoteItems.filter(belongs)
+    for (const item of items) {
+      if (source !== 'cache') {
+        reconcileMessageDelivery(item, source === 'outbox')
+        if (conv) observeReceipt(conv, item)
+      }
       const rootId = item.thread_root_id
       if (!rootId) {
         topLevelIncoming.push(item)
@@ -736,38 +881,39 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       messages.value = [...others, ...mergeScopedMessages(existingConv, topLevelIncoming)]
     }
 
-    if (fromCache) return
+    if (source === 'cache' || !items.length) return
     const scope = currentScope()
     if (scope.userId && scope.channelId && convId) {
-      void putScopedMessages({ ...scope, conversationId: convId }, remoteItems).catch((err) => {
+      void putScopedMessages({ ...scope, conversationId: convId }, items).catch((err) => {
         recordError('message_cache_write_failed', err instanceof Error ? err.message : String(err))
       })
     }
   }
 
   function loadMessagesForConversation(convId: string): Promise<void> {
-    if (!convId || !session.accessToken) return Promise.resolve()
+    if (!convId || unavailable.has(convId) || !session.accessToken) return Promise.resolve()
     const existing = messageLoads.get(convId)
     if (existing) return existing
     const gen = switchGeneration
+    const state = changeFor(convId)
     const scope = currentScope()
     const cold = messageStates.value[convId] !== 'loaded'
     if (cold) messageStates.value[convId] = 'loading'
     // IndexedDB must neither delay the request nor overwrite a fresher page or live event.
     if (cold && scope.userId && scope.channelId && !messages.value.some((m) => m.conversation_id === convId)) {
       void getScopedMessages({ ...scope, conversationId: convId }).then((cached) => {
-        if (gen !== switchGeneration || messageStates.value[convId] === 'loaded' ||
+        if (gen !== switchGeneration || changes.get(convId) !== state || messageStates.value[convId] === 'loaded' ||
             messages.value.some((m) => m.conversation_id === convId)) return
-        mergeMessagesForConversation(convId, cached, true)
+        mergeMessagesForConversation(convId, cached, 'cache')
       }).catch(() => {})
     }
     const request = listConversationMessages(convId, { limit: 100 }).then((res) => {
-      if (gen !== switchGeneration) return
+      if (gen !== switchGeneration || changes.get(convId) !== state) return
       mergeMessagesForConversation(convId, res.items ?? [])
       hasMoreBeforeByConvId.value[convId] = Boolean(res.has_more_before ?? res.has_more ?? (res.items?.length ?? 0) >= 100)
       messageStates.value[convId] = 'loaded'
     }).catch((err: unknown) => {
-      if (gen !== switchGeneration) return
+      if (gen !== switchGeneration || changes.get(convId) !== state) return
       messageStates.value[convId] = 'error'
       recordError('conv_messages_load_failed', err instanceof Error ? err.message : String(err))
     }).finally(() => {
@@ -778,8 +924,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function loadOlderMessages(convId = activeConvId.value): Promise<number> {
-    if (!convId || !session.accessToken || loadingOlderByConvId.value[convId]) return 0
+    if (!convId || !session.accessToken || unavailable.has(convId) || loadingOlderByConvId.value[convId]) return 0
     const gen = switchGeneration
+    const state = changeFor(convId)
     // History pages include replies even though the main stream stores them separately.
     let oldestSeq = Number.POSITIVE_INFINITY
     function include(message: MessageDto) {
@@ -794,7 +941,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     loadingOlderByConvId.value = { ...loadingOlderByConvId.value, [convId]: true }
     try {
       const res = await listConversationMessages(convId, { before_seq: oldestSeq, limit: 60 })
-      if (gen !== switchGeneration) return 0
+      if (gen !== switchGeneration || changes.get(convId) !== state) return 0
       const items = res.items ?? []
       if (items.length > 0) {
         mergeMessagesForConversation(convId, items)
@@ -808,14 +955,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       recordError('conv_older_messages_failed', err instanceof Error ? err.message : String(err))
       return 0
     } finally {
-      if (gen === switchGeneration) loadingOlderByConvId.value[convId] = false
+      if (gen === switchGeneration && changes.get(convId) === state) loadingOlderByConvId.value[convId] = false
     }
   }
 
   async function catchUpConversationAfterSeq(convId = activeConvId.value): Promise<void> {
-    if (!convId || !session.accessToken) return
+    if (!convId || !session.accessToken || unavailable.has(convId)) return
     const scope = currentScope()
     const gen = switchGeneration
+    const state = changeFor(convId)
     const convMsgs = [...messages.value, ...Object.values(localThreadReplies.value).flat()]
       .filter((m) => m.conversation_id === convId && !m.id.startsWith('local_'))
     let afterSeq = convMsgs.reduce((max, m) => Math.max(max, m.seq), 0)
@@ -823,19 +971,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const cursor = await getScopedSyncCursor({ ...scope, conversationId: convId }).catch(() => null)
       afterSeq = cursor?.lastSeq ?? 0
     }
-    if (gen !== switchGeneration) return
+    if (gen !== switchGeneration || changes.get(convId) !== state) return
     if (afterSeq <= 0) {
       await loadMessagesForConversation(convId)
-      if (gen === switchGeneration) await replayScopedOutbox(scope)
+      if (gen === switchGeneration && changes.get(convId) === state) await replayScopedOutbox(scope)
       return
     }
     try {
       const res = await listConversationMessages(convId, { after_seq: afterSeq, limit: CATCHUP_GAP_THRESHOLD + 1 })
-      if (gen !== switchGeneration) return
+      if (gen !== switchGeneration || changes.get(convId) !== state) return
       const items = res.items ?? []
       if (items.length > CATCHUP_GAP_THRESHOLD || res.has_more_after) {
         const fresh = await listConversationMessages(convId, { limit: 100 })
-        if (gen !== switchGeneration) return
+        if (gen !== switchGeneration || changes.get(convId) !== state) return
         const latest = fresh.items ?? []
         messages.value = messages.value.filter((m) => m.conversation_id !== convId || m.id.startsWith('local_'))
         mergeMessagesForConversation(convId, latest)
@@ -847,7 +995,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       } else if (items.length > 0) {
         mergeMessagesForConversation(convId, items)
       }
-      if (gen === switchGeneration) await replayScopedOutbox(scope)
+      if (gen === switchGeneration && changes.get(convId) === state) await replayScopedOutbox(scope)
     } catch {
       // Non-fatal on offline catch-up
     }
@@ -864,6 +1012,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     targetSeq?: number,
     signal?: AbortSignal,
   ): Promise<JumpMessageResult | { state: 'cancelled' }> {
+    if (unavailable.has(convId)) return { state: 'cancelled' }
     if (convId && convId !== activeConvId.value) {
       selectConversation(convId)
     } else if (mainView.value !== 'chat') {
@@ -937,17 +1086,28 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function loadConversationDetails(convId: string): Promise<ConversationDetailDto | null> {
-    if (!convId || !session.accessToken) return null
+    if (!convId || unavailable.has(convId) || !session.accessToken) return null
     const gen = switchGeneration
+    const state = changeFor(convId)
+    const started = ++conversationRevision
+    const stale = () => gen !== switchGeneration || changes.get(convId) !== state || (state.members ?? 0) > started
     try {
       const detail = await getConversationDetail(convId)
-      if (gen !== switchGeneration) return null
+      if (stale() || detail.id !== convId) return null
       const idx = conversations.value.findIndex((c) => c.id === convId)
+      const channel = channels.value[0]?.id || activeChannelEntry.value?.channelId || conversations.value[idx]?.channel_id || activeChannelId.value
+      if (detail.channel_id && detail.channel_id !== channel && !isGlobalDmConversationId(convId)) return null
+      if (detail.archived) {
+        removeLocalConversation(convId, 'archived')
+        return null
+      }
       if (idx >= 0) {
         const current = conversations.value[idx]!
-        conversations.value[idx] = mergeProgress({ ...current, ...detail, channel_id: detail.channel_id || current.channel_id }, current)
+        conversations.value[idx] = mergeProgress({ ...current, ...detail,
+          avatar_url: detail.avatar_url ?? '', channel_id: detail.channel_id || current.channel_id }, current, started)
       }
       if (detail.members) {
+        state.members = started
         conversationMembersByConvId.value = {
           ...conversationMembersByConvId.value,
           [convId]: detail.members,
@@ -961,13 +1121,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         principals.value = nextNames
         principalAvatars.value = nextAvatars
+        if (idx >= 0) cacheConversation(conversations.value[idx]!)
       }
       return detail
     } catch {
-      if (gen !== switchGeneration) return null
+      if (stale()) return null
       try {
         const memRes = await listConversationMembers(convId)
-        if (gen !== switchGeneration) return null
+        if (stale()) return null
+        state.members = started
+        const conv = conversations.value.find((c) => c.id === convId)
+        if (conv) {
+          conv.members = memRes.items ?? []
+          cacheConversation(conv)
+        }
         conversationMembersByConvId.value = {
           ...conversationMembersByConvId.value,
           [convId]: memRes.items ?? [],
@@ -995,10 +1162,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!session.accessToken) return
     const gen = switchGeneration
     const request = ++directoryRequest
+    const scope = channelScope(activeChannelEntry.value)
     try {
       const res = await listDirectoryMembers({ q })
-      if (gen !== switchGeneration || request !== directoryRequest) return
+      if (gen !== switchGeneration || request !== directoryRequest || scope !== channelScope(activeChannelEntry.value)) return
       directoryMembers.value = res.items ?? []
+      const self = directoryMembers.value.find((member) => member.user_id === selfUserId.value && member.channel_id === activeChannelId.value)
+      if (self?.base_role) {
+        currentBaseRole.value = self.status === 'active' ? self.base_role : 'member'
+        const ids = self.status === 'active' ? self.role_tag_ids ?? [] : []
+        if (ids.length !== currentRoleTagIds.value.length || ids.some((id, i) => id !== currentRoleTagIds.value[i])) {
+          currentRoleTagIds.value = ids
+        }
+      }
       directoryGroups.value = res.groups ?? []
       const nextNames = { ...principals.value }
       const nextAvatars = { ...principalAvatars.value }
@@ -1031,6 +1207,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function hydrateWorkspace(expectedGen?: number): Promise<void> {
     if (!session.accessToken) return
     const gen = expectedGen ?? ++switchGeneration
+    changes.clear()
+    leavingConversations.clear()
     messageLoads.clear()
     pendingReads.clear()
     messageStates.value = {}
@@ -1073,12 +1251,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (conversations.value.length === 0 && initialScope.userId && initialScope.channelId) {
         const cachedConvs = await getScopedConversations(initialScope).catch(() => [])
         if (cachedConvs.length > 0 && gen === switchGeneration) {
-          conversations.value = cachedConvs as ConversationDetailDto[]
+          if (!conversations.value.length) conversations.value = cachedConvs.filter((c) => !unavailable.has(c.id)) as ConversationDetailDto[]
           for (const conv of conversations.value) conv.read_seq = Math.min(conv.read_seq, conv.last_seq)
         }
       }
 
       if (gen !== switchGeneration || initialChannelScope !== channelScope(activeChannelEntry.value)) return
+      const listStarted = ++conversationRevision
+      const applyPolicy = beginPolicyLoad()
       const [chanRes, convsRes, spacesRes, meRes] = await Promise.all([
         getPrimaryChannel({ baseUrl: targetBaseUrl, token: targetToken }),
         listConversations({ baseUrl: targetBaseUrl, token: targetToken }),
@@ -1113,6 +1293,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       backendSpaceId.value = resolvedBackendSpaceId
 
       if (chanRes?.channel) {
+        applyPolicy(chanRes)
         channels.value = [chanRes.channel]
         hydrateStyleOverridesForChannels([chanRes.channel])
         if (session.channelId !== chanRes.channel.id) {
@@ -1149,7 +1330,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         spaces.value = realSpaces
       }
 
-      replaceConversationList(convsRes.items ?? [])
+      replaceConversationList(convsRes.items ?? [], listStarted)
       hydratedEntryId.value = entry?.id ?? ''
       const hydratedScope = getActiveCacheScope({
         serverOrigin: targetBaseUrl,
@@ -1157,7 +1338,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         channelId: chanRes?.channel?.id || entry?.channelId || activeChannelId.value,
       })
       if (hydratedScope.userId && hydratedScope.channelId) {
-        void putScopedConversations(hydratedScope, conversations.value).catch(() => {})
+        void putScopedConversations(hydratedScope, conversations.value.map(confirmedConversation)).catch(() => {})
         void refreshOutbox(hydratedScope)
       }
 
@@ -1195,13 +1376,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
       if (gen !== switchGeneration) return
 
-      // Fallback role sync from directory if /auth/me was unavailable during switch
-      if (!meRes && selfUserId.value) {
-        const selfDir = directoryMembers.value.find((m) => m.user_id === selfUserId.value)
-        if (selfDir?.base_role) {
-          currentBaseRole.value = selfDir.base_role
-        }
-      }
 
       // Connect real-time Office Bridge SSE against the active channel server (Authorization header only!)
       setOfficeBridgeCallbacks({
@@ -1239,6 +1413,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function clearChannelState(): void {
+    changes.clear()
+    leavingConversations.clear()
+    unavailable.clear()
     messageLoads.clear()
     ownReceipts.clear()
     seenMessages.clear()
@@ -1350,13 +1527,41 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     // Reload conversations in case the server auto-created a default conversation for this space
     try {
+      const listStarted = ++conversationRevision
       const convRes = await listConversations()
-      if (gen === switchGeneration) replaceConversationList(convRes.items ?? [])
+      if (gen === switchGeneration) replaceConversationList(convRes.items ?? [], listStarted)
     } catch {
       // Non-fatal.
     }
     if (gen === switchGeneration) selectSpace(space.id)
     return space
+  }
+
+  function conversationRequestGuard() {
+    const gen = switchGeneration
+    const scope = channelScope(activeChannelEntry.value)
+    const channel = activeChannelId.value
+    const space = activeSpaceId.value
+    const backend = activeBackendSpaceId.value
+    const user = selfUserId.value
+    return () => {
+      if (gen !== switchGeneration || scope !== channelScope(activeChannelEntry.value) ||
+          channel !== activeChannelId.value || space !== activeSpaceId.value ||
+          backend !== activeBackendSpaceId.value || user !== selfUserId.value) {
+        throw new DOMException('Workspace changed', 'AbortError')
+      }
+    }
+  }
+
+  type AgentTarget = { kind: 'agent' | 'companion'; id: string }
+
+  function uniqueAgentTargets(targets: readonly AgentTarget[]): AgentTarget[] {
+    const unique = new Map<string, AgentTarget>()
+    for (const target of targets) {
+      const id = target.id.trim()
+      if (id) unique.set(`${target.kind}:${id}`, { kind: target.kind, id })
+    }
+    return [...unique.values()]
   }
 
   async function createRealConversation(input: {
@@ -1366,47 +1571,68 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     spaceId?: string
     topic?: string
     userIds?: string[]
-    companionIds?: string[]
+    agents?: AgentTarget[]
   }): Promise<ConversationDetailDto> {
+    const assertCurrent = conversationRequestGuard()
+    const started = conversationRevision
     const targetSpaceId =
       input.spaceId && input.spaceId !== 'home' && !isRegistrySpaceKey(input.spaceId)
         ? input.spaceId
         : activeBackendSpaceId.value
 
-    const workerIds = new Set(workerAgents.value.map((agent) => agent.id))
-    const officeIds = input.companionIds?.filter((id) => !workerIds.has(id)) ?? []
-    const memberRefs = input.companionIds?.filter((id) => workerIds.has(id)).map((id) => ({ kind: 'agent' as const, id }))
+    const userIds = [...new Set(input.userIds?.map((id) => id.trim()))]
+    const agents = uniqueAgentTargets(input.agents ?? [])
+    const companionIds = [...new Set(agents.map(({ id }) => id))]
+    const officeIds: string[] = []
+    const memberRefs: { kind: 'agent'; id: string }[] = []
+    for (const { kind, id } of agents) {
+      if (kind === 'agent') memberRefs.push({ kind, id })
+      else officeIds.push(id)
+    }
+    const direct = input.kind === 'member_dm' || input.kind === 'agent_dm'
+    const visibility = input.visibility ?? (direct || userIds.length || companionIds.length ? 'private' : 'members')
+    if (direct && (visibility !== 'private' || userIds.length + agents.length !== 1 ||
+        (input.kind === 'member_dm' ? !userIds[0] || userIds[0] === selfUserId.value : !agents[0]))) {
+      throw new Error('A private direct message requires one matching recipient')
+    }
     const created = await createConversation({
       title: input.title.trim(),
       kind: input.kind,
-      visibility: input.visibility ?? (input.kind === 'member_dm' || input.kind === 'agent_dm' ? 'private' : 'members'),
+      visibility,
       space_id: targetSpaceId,
       topic: input.topic?.trim() || undefined,
-      member_user_ids: input.userIds?.length ? input.userIds : undefined,
-      member_refs: memberRefs?.length ? memberRefs : undefined,
+      member_user_ids: userIds.length ? userIds : undefined,
+      member_refs: memberRefs.length ? memberRefs : undefined,
       companion_ids: officeIds.length ? officeIds : undefined,
-      allowed_companion_ids: input.companionIds?.length ? input.companionIds : undefined,
-      companion_policy: input.companionIds?.length ? 'allowlist' : 'all',
+      allowed_companion_ids: companionIds.length ? companionIds : undefined,
+      companion_policy: companionIds.length ? 'allowlist' : 'all',
+    }).catch((err: unknown) => {
+      assertCurrent()
+      throw err
     })
-
-    if ((input.userIds?.length || officeIds.length) && created.id) {
-      try {
-        const memRes = await addConversationMembers(created.id, {
-          user_ids: input.userIds?.length ? input.userIds : undefined,
-          companion_ids: officeIds.length ? officeIds : undefined,
-        })
-        conversationMembersByConvId.value = {
-          ...conversationMembersByConvId.value,
-          [created.id]: memRes.members ?? [],
-        }
-      } catch {
-        // Members may already have been added by createConversation.
+    assertCurrent()
+    if (!created?.id || created.visibility !== visibility || created.kind !== input.kind ||
+        unavailable.has(created.id) ||
+        (activeChannelId.value && created.channel_id !== activeChannelId.value) ||
+        (targetSpaceId && created.space_id && created.space_id !== targetSpaceId)) {
+      throw new Error('The server did not confirm the requested conversation')
+    }
+    if (userIds.length || companionIds.length) {
+      const confirmed = new Set(created.members?.map(conversationMemberKey))
+      if (userIds.some((id) => !confirmed.has(`user:${id}`)) ||
+          officeIds.some((id) => !confirmed.has(`companion:${id}`)) ||
+          memberRefs.some(({ id }) => !confirmed.has(`agent:${id}`))) {
+        throw new Error('The server did not confirm all selected conversation members')
       }
     }
-
-    if (!conversations.value.some((c) => c.id === created.id)) {
-      conversations.value.unshift(created)
-    }
+    const state = changeFor(created.id)
+    const existing = conversations.value.find((c) => c.id === created.id)
+    if (existing) mergeProgress(created, existing, started)
+    if (created.members) conversationMembersByConvId.value[created.id] = created.members
+    if (!existing) conversations.value.unshift(created)
+    else Object.assign(existing, created)
+    state.inserted = ++conversationRevision
+    cacheConversation(existing ?? created)
     const convSpace = created.space_id || targetSpaceId || primarySpaceId.value
     if (convSpace && activeSpaceId.value !== convSpace && spaces.value.some((s) => s.id === convSpace)) {
       activeSpaceId.value = convSpace
@@ -1426,58 +1652,88 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       companion_policy?: CompanionPolicy
     },
   ): Promise<ConversationDetailDto> {
+    const assertCurrent = conversationWriteGuard(convId)
     const updated = await patchConversation(convId, patch)
-    const idx = conversations.value.findIndex((c) => c.id === convId)
-    if (idx >= 0) {
-      conversations.value[idx] = { ...conversations.value[idx]!, ...updated }
-    }
-    if (updated.members) {
-      conversationMembersByConvId.value = {
-        ...conversationMembersByConvId.value,
-        [convId]: updated.members,
-      }
-    }
+    assertCurrent()
+    const current = conversations.value.find((item) => item.id === convId)
+    if (updated.id !== convId || updated.channel_id !== activeChannelId.value ||
+        (current && updated.updated_at < current.updated_at)) throw new Error('Stale conversation receipt')
+    applyConversationSignal(updated)
     return updated
+  }
+
+  function conversationWriteGuard(id: string) {
+    const check = conversationRequestGuard()
+    if (isGlobalDmConversationId(id) || unavailable.has(id)) throw new DOMException('Conversation unavailable', 'AbortError')
+    const state = changeFor(id)
+    return () => {
+      check()
+      if (changes.get(id) !== state) throw new DOMException('Conversation changed', 'AbortError')
+      return state
+    }
   }
 
   async function addMembersToConversation(
     convId: string,
     userIds: string[],
-    companionIds: string[],
+    targets: AgentTarget[],
     emitNotice = false,
   ): Promise<ConversationMemberDetailDto[]> {
-    const workerIds = new Set(workerAgents.value.map((agent) => agent.id))
+    const assertCurrent = conversationWriteGuard(convId)
+    const started = conversationRevision
+    const roster = conversationMembersByConvId.value[convId] ?? conversations.value.find((item) => item.id === convId)?.members
+    const known = new Set(roster?.map(conversationMemberKey))
+    const people = [...new Set(userIds.map((id) => id.trim()))].filter((id) => id && !known.has(`user:${id}`))
+    const agents = uniqueAgentTargets(targets).filter(({ kind, id }) => !known.has(`${kind}:${id}`))
+    if (!people.length && !agents.length) return roster ?? []
     const res = await addConversationMembers(convId, {
-      user_ids: userIds.length ? userIds : undefined,
-      members: companionIds.map((id) => ({ id, kind: workerIds.has(id) ? 'agent' : 'companion' })),
-      emit_notice: emitNotice || companionIds.length > 0,
+      user_ids: people.length ? people : undefined,
+      members: agents,
+      emit_notice: emitNotice || agents.length > 0,
+    }).catch((err: unknown) => {
+      assertCurrent()
+      throw err
     })
-    const members = res.members ?? []
-    conversationMembersByConvId.value = {
-      ...conversationMembersByConvId.value,
-      [convId]: members,
+    const state = assertCurrent()
+    if (res.conversation_id !== convId || !Array.isArray(res.members)) throw new Error('Invalid membership receipt')
+    const confirmed = new Set(res.members.map(conversationMemberKey))
+    if (people.some((id) => !confirmed.has(`user:${id}`)) || agents.some(({ kind, id }) => !confirmed.has(`${kind}:${id}`))) {
+      throw new Error('The server did not confirm all selected conversation members')
     }
-    if (res.notice_message) {
-      const exists = messages.value.some((m) => m.id === res.notice_message!.id)
-      if (!exists) {
-        messages.value.push(res.notice_message)
+    if ((state.members ?? 0) <= started) {
+      state.members = ++conversationRevision
+      conversationMembersByConvId.value[convId] = res.members
+      const conv = conversations.value.find((c) => c.id === convId)
+      if (conv) {
+        conv.members = res.members
+        cacheConversation(conv)
       }
     }
-    return members
+    if (res.notice_message?.conversation_id === convId) applyIncomingMessageDto(res.notice_message)
+    return res.members
   }
 
-  async function removeMemberFromConversation(convId: string, memberId: string): Promise<void> {
-    await removeConversationMember(convId, memberId)
-    const prev = conversationMembersByConvId.value[convId] ?? []
-    conversationMembersByConvId.value = {
-      ...conversationMembersByConvId.value,
-      [convId]: prev.filter(
-        (m) =>
-          m.member_id !== memberId &&
-          m.id !== memberId &&
-          m.user_id !== memberId &&
-          m.companion_id !== memberId,
-      ),
+  async function removeMemberFromConversation(convId: string, memberId: string, kind: 'user' | 'agent' | 'companion'): Promise<void> {
+    const assertCurrent = conversationWriteGuard(convId)
+    const started = conversationRevision
+    const ack = await removeConversationMember(convId, memberId, { kind })
+    const state = assertCurrent()
+    if (!ack.removed || ack.conversation_id !== convId || ack.member_id !== memberId || ack.member_kind !== kind) {
+      throw new Error('Invalid removal receipt')
+    }
+    if ((state.members ?? 0) > started) return
+    state.members = ++conversationRevision
+    const conv = conversations.value.find((c) => c.id === convId)
+    const members = conversationMembersByConvId.value[convId] ?? conv?.members
+    if (!members) {
+      await loadConversationDetails(convId)
+      return
+    }
+    const next = members.filter((m) => conversationMemberKey(m) !== `${kind}:${memberId}`)
+    conversationMembersByConvId.value[convId] = next
+    if (conv) {
+      conv.members = next
+      cacheConversation(conv)
     }
   }
 
@@ -1497,6 +1753,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       activeSpaceId.value = activeChannelEntryId.value
     }
 
+    if (userId === selfUserId.value) return null
     const member = directoryMembers.value.find((m) => m.user_id === userId)
     const title = member?.display_name || fallbackName || principalName(userId)
 
@@ -1504,7 +1761,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const existing = conversations.value.find(
       (c) =>
         (c.kind === 'member_dm' && (conversationMembersByConvId.value[c.id] ?? c.members)?.some(
-          (m) => (m.user_id || m.member_id) === userId,
+          (m) => conversationMemberKey(m) === `user:${userId}`,
         )) ||
         (member?.dm_conversation_id && c.id === member.dm_conversation_id),
     )
@@ -1513,74 +1770,32 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return existing
     }
 
-    if (session.accessToken) {
-      // Official Cloud Control Server routes directly to global DM (/api/v1/dms)
-      if (activeChannelEntry.value?.hostMode === 'official') {
-        const dm = await createDirectDm({
-          kind: 'direct',
-          member_user_ids: [userId],
-          target_user_id: userId,
-        })
-        if (dm?.id) {
-          const normalized: ConversationDetailDto = {
-            ...dm,
-            kind: dm.kind || 'member_dm',
-            title: dm.title || title,
-            channel_id: dm.channel_id || activeChannelId.value,
-          }
-          if (!conversations.value.some((c) => c.id === normalized.id)) {
-            conversations.value.unshift(normalized)
-          }
-          selectConversation(normalized.id)
-          return normalized
-        }
-        return null
-      }
-
+    if (!session.accessToken) return null
+    const assertCurrent = conversationRequestGuard()
+    if (activeChannelEntry.value?.hostMode !== 'official') {
       try {
-        const created = await createConversation({
-          kind: 'member_dm',
-          title,
-          visibility: 'private',
-          space_id: activeBackendSpaceId.value,
-          member_user_ids: [userId],
-        })
-        await addConversationMembers(created.id, { user_ids: [userId] }).catch(() => {})
-        if (!conversations.value.some((c) => c.id === created.id)) {
-          conversations.value.unshift(created)
-        }
-        selectConversation(created.id)
-        return created
+        return await createRealConversation({ kind: 'member_dm', title, visibility: 'private', userIds: [userId] })
       } catch (err: unknown) {
-        // P2-10: Only fall back to legacy /api/v1/dms on explicit 404 or 501.
-        // Propagate 401/403/409/5xx/network errors directly!
-        const isNotImplemented =
-          err instanceof ApiRequestError && (err.status === 404 || err.status === 501)
-        if (!isNotImplemented) {
+        assertCurrent()
+        // Only unsupported channel DM endpoints may fall back to global DMs.
+        if (!(err instanceof ApiRequestError && (err.status === 404 || err.status === 501))) {
           workspaceError.value = err instanceof Error ? err.message : String(err)
           throw err
         }
-        const dm = await createDirectDm({
-          kind: 'direct',
-          member_user_ids: [userId],
-          target_user_id: userId,
-        })
-        if (dm?.id) {
-          const normalized: ConversationDetailDto = {
-            ...dm,
-            kind: dm.kind || 'member_dm',
-            title: dm.title || title,
-            channel_id: dm.channel_id || activeChannelId.value,
-          }
-          if (!conversations.value.some((c) => c.id === normalized.id)) {
-            conversations.value.unshift(normalized)
-          }
-          selectConversation(normalized.id)
-          return normalized
-        }
       }
     }
-    return null
+    const dm = await createDirectDm({ kind: 'direct', member_user_ids: [userId], target_user_id: userId })
+    assertCurrent()
+    if (!dm?.id) return null
+    const normalized: ConversationDetailDto = {
+      ...dm,
+      kind: dm.kind || 'member_dm',
+      title: dm.title || title,
+      channel_id: dm.channel_id || activeChannelId.value,
+    }
+    if (!conversations.value.some((c) => c.id === normalized.id)) conversations.value.unshift(normalized)
+    selectConversation(normalized.id)
+    return normalized
   }
 
   const repliesByRoot = computed(() => {
@@ -1773,6 +1988,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function selectConversation(convId: string): void {
+    if (unavailable.has(convId)) return
     if (convId === activeConvId.value && mainView.value === 'chat' && !hasActiveFocusLayer.value && !messagesFailed.value) return
     activeConvId.value = convId
     safeStorageSet(ACTIVE_CONV_STORAGE_KEY, convId)
@@ -1797,33 +2013,80 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     homeTab.value = 'directory'
   }
 
-  function togglePinConversation(convId: string): boolean {
-    const conv = conversations.value.find((c) => c.id === convId)
-    if (!conv) return false
-    const prevPinned = Boolean(conv.pinned)
-    const prevUpdatedAt = conv.updated_at
-    const nextPinned = !prevPinned
-    conv.pinned = nextPinned
-    conv.updated_at = Date.now()
-    if (session.accessToken) {
-      void putConversationPinned(convId, nextPinned)
-        .then((res) => {
-          conv.pinned = Boolean(res.pinned)
-        })
-        .catch((err: unknown) => {
-          conv.pinned = prevPinned
-          conv.updated_at = prevUpdatedAt
-          recordError('conversation_pin_failed', err instanceof Error ? err.message : String(err))
-        })
+  function setPreferenceValue(conv: ConversationDetailDto, value: Preference, confirmed: boolean): void {
+    if (typeof value === 'boolean') {
+      conv.pinned = value
+    } else {
+      conv.notification_pref = value
+      conv.muted = value === 'muted'
+      if (confirmed && conv.muted) conv.mention_unread = 0
     }
-    return nextPinned
   }
 
-  function toggleMuteConversation(convId: string): boolean {
+  // Serialize each field. Roll back only the newest intent, to the last value
+  // confirmed by the server, even when a refresh replaced the original object.
+  function savePreference(conv: ConversationDetailDto, value: Preference): Promise<boolean> {
+    const id = conv.id
+    if (isGlobalDmConversationId(id)) return Promise.resolve(false)
+    if (!session.accessToken) {
+      setPreferenceValue(conv, value, true)
+      return Promise.resolve(true)
+    }
+    const field = typeof value === 'boolean' ? 'pin' : 'notifications'
+    const change = changeFor(id)
+    const previous = change[field]
+    const initial = field === 'pin' ? conv.pinned : conv.notification_pref ?? (conv.muted ? 'muted' : 'all')
+    const state: PreferenceWrite = previous?.pending ? previous : { confirmed: initial, revision: 0 }
+    change[field] = state
+    const revision = ++conversationRevision
+    state.revision = revision
+    const gen = switchGeneration
+    const current = () => gen === switchGeneration && changes.get(id)?.[field] === state
+    setPreferenceValue(conv, value, false)
+    const save = async (): Promise<boolean> => {
+      if (!current() || state.revision !== revision) return false
+      let ok = false
+      try {
+        if (typeof value === 'boolean') {
+          const res = await putConversationPinned(id, value)
+          if (res.conversation_id !== id || res.pinned !== value) throw new Error('Invalid pin receipt')
+        } else {
+          const res = await putConversationNotificationPref(id, value)
+          if (res.conversation_id !== id || res.preference !== value || res.muted !== (value === 'muted')) {
+            throw new Error('Invalid notification receipt')
+          }
+        }
+        if (!current()) return false
+        state.confirmed = value
+        ok = true
+      } catch (err: unknown) {
+        if (!current()) return false
+        recordError(field === 'pin' ? 'conversation_pin_failed' : 'notification_pref_failed', err instanceof Error ? err.message : String(err))
+      }
+      if (state.revision === revision) {
+        state.pending = undefined
+        state.revision = ++conversationRevision
+        const latest = conversations.value.find((c) => c.id === id)
+        if (state.reconcile && ok && latest) void loadConversationDetails(id)
+        if (latest) {
+          setPreferenceValue(latest, state.confirmed, true)
+          cacheConversation(latest)
+        }
+      }
+      return ok
+    }
+    state.pending = state.pending ? state.pending.then(save) : save()
+    return state.pending
+  }
+
+  async function togglePinConversation(convId: string): Promise<boolean> {
     const conv = conversations.value.find((c) => c.id === convId)
-    if (!conv) return false
-    void setConversationNotificationPref(convId, conv.muted ? 'all' : 'muted')
-    return conv.muted
+    return conv ? savePreference(conv, !conv.pinned) : false
+  }
+
+  async function toggleMuteConversation(convId: string): Promise<boolean> {
+    const conv = conversations.value.find((c) => c.id === convId)
+    return conv ? savePreference(conv, conv.muted ? 'all' : 'muted') : false
   }
 
   function markConversationRead(convId: string, through?: number): void {
@@ -1849,14 +2112,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     pendingReads.set(convId, seq)
     const gen = switchGeneration
+    const state = changeFor(convId)
+    const current = () => gen === switchGeneration && changes.get(convId) === state
     void postConversationReadAck(convId, seq).then((ack) => {
-      if (gen === switchGeneration && ack.conversation_id === convId) {
+      if (current() && ack.conversation_id === convId && Number.isSafeInteger(ack.read_seq) && ack.read_seq >= 0) {
         applyReadAckSync({ conversation_id: convId, last_read_seq: ack.read_seq })
       }
     }).catch((err) => {
       if (gen === switchGeneration) recordError('read_ack_failed', err instanceof Error ? err.message : String(err))
     }).finally(() => {
-      if (gen !== switchGeneration) return
+      if (!current()) return
       const next = pendingReads.get(convId)
       pendingReads.delete(convId)
       if (next && next > seq) markConversationRead(convId, next)
@@ -1886,97 +2151,184 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (seen.has(conv.read_seq + 1)) requestRead(conv, conv.read_seq + 1)
   }
 
-  function renameConversation(convId: string, nextTitle: string): boolean {
-    const trimmed = nextTitle.trim()
-    if (!trimmed) return false
+  async function renameConversation(convId: string, nextTitle: string): Promise<boolean> {
+    const title = nextTitle.trim()
     const conv = conversations.value.find((c) => c.id === convId)
-    if (!conv) return false
-    conv.title = trimmed
-    conv.updated_at = Date.now()
-    if (session.accessToken) {
-      void patchConversation(convId, { title: trimmed }).catch(() => {})
+    if (!title || !conv || isGlobalDmConversationId(convId)) return false
+    if (!session.accessToken) {
+      conv.title = title
+      conv.updated_at = Date.now()
+      return true
     }
-    return true
+    try {
+      await updateConversationSettings(convId, { title })
+      return true
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) recordError('conversation_rename_failed', String(err))
+      return false
+    }
   }
 
-  function leaveConversation(convId: string): boolean {
-    const idx = conversations.value.findIndex((c) => c.id === convId)
-    if (idx < 0) return false
-    const removed = conversations.value[idx]!
-    conversations.value.splice(idx, 1)
-
-    if (session.accessToken && selfUserId.value) {
-      void removeConversationMember(convId, selfUserId.value).catch(() => {})
+  function clearConversationState(id: string, reason: Removal): void {
+    unavailable.set(id, { since: ++conversationRevision, reason })
+    const purge = reason === 'deleted' || reason === 'left'
+    if (purge) {
+      clearChatDraft(conversationDraftKey(id))
+      clearChatDraftsByPrefix(conversationDraftKey(id, ''))
     }
-
-    if (threadRootId.value) {
-      const root = messages.value.find((m) => m.id === threadRootId.value)
-      if (!root || root.conversation_id === convId) {
-        closeThread()
+    changes.delete(id)
+    if (purge) leavingConversations.delete(id)
+    ownReceipts.delete(id)
+    seenMessages.delete(id)
+    pendingReads.delete(id)
+    messageLoads.delete(id)
+    delete conversationMembersByConvId.value[id]
+    delete typingUsersByConvId.value[id]
+    delete messageStates.value[id]
+    delete hasMoreBeforeByConvId.value[id]
+    delete loadingOlderByConvId.value[id]
+    delete savedChatScrollTopByConv.value[id]
+    if (thread.value?.root_message.conversation_id === id || (activeConvId.value === id && threadRootId.value)) closeThread()
+    let titlesChanged = false
+    for (const msg of messages.value) {
+      if (msg.conversation_id !== id) continue
+      delete localThreadReplies.value[msg.id]
+      delete mirroredTopicRefs.value[msg.id]
+      if (purge && Object.hasOwn(topicTitles.value, msg.id)) {
+        delete topicTitles.value[msg.id]
+        titlesChanged = true
       }
     }
+    if (titlesChanged) safeStorageSet(TOPIC_TITLES_STORAGE_KEY, JSON.stringify(topicTitles.value))
+    for (const [root, replies] of Object.entries(localThreadReplies.value)) {
+      if (replies[0]?.conversation_id === id) delete localThreadReplies.value[root]
+    }
+    messages.value = messages.value.filter((m) => m.conversation_id !== id)
+    for (const entry of Object.values(messageDeliveryById.value)) {
+      if (entry.conversationId === id) delete messageDeliveryById.value[entry.messageId]
+    }
+    const scope = currentScope()
+    const gen = switchGeneration
+    void clearConversationData({ ...scope, conversationId: id }, purge).then(() => {
+      if (gen === switchGeneration && outboxPending.value.some((item) => item.conversation_id === id)) {
+        void refreshOutbox(scope)
+      }
+    }).catch((err) => recordError('conversation_cache_clear_failed', String(err)))
+  }
 
-    if (activeConvId.value === convId) {
-      const nextInSpace = conversations.value.find((c) => c.channel_id === removed.channel_id)
-      if (nextInSpace) {
-        activeConvId.value = nextInSpace.id
-      } else {
-        const fallback = conversations.value[0]
-        if (fallback) {
-          activeSpaceId.value = fallback.space_id || fallback.channel_id
-          activeConvId.value = fallback.id
-        } else {
-          activeConvId.value = ''
-          activeSpaceId.value = 'home'
-          mainView.value = 'home'
+  function selectAfterRemoval(): void {
+    if (!activeConvId.value || activeConversation.value) return
+    quotedMessage.value = null
+    editingMessageId.value = null
+    activeConvId.value = ''
+    safeStorageSet(ACTIVE_CONV_STORAGE_KEY, '')
+    if (mainView.value !== 'chat') return
+    const next = conversations.value.find((c) => convBelongsToSpace(c, activeSpaceId.value))
+    if (next) selectConversation(next.id)
+    else mainView.value = activeSpaceId.value === 'home' ? 'home' : 'members'
+  }
+
+  function removeLocalConversation(id: string, reason: Removal): void {
+    if (unavailable.get(id)?.reason === 'deleted') return
+    const index = conversations.value.findIndex((c) => c.id === id)
+    if (index >= 0) conversations.value.splice(index, 1)
+    clearConversationState(id, reason)
+    selectAfterRemoval()
+  }
+
+  async function leaveConversation(convId: string): Promise<boolean> {
+    const conv = conversations.value.find((c) => c.id === convId)
+    if (!conv || isGlobalDmConversationId(convId) || leavingConversations.has(convId)) return false
+    if (!session.accessToken) {
+      removeLocalConversation(convId, 'left')
+      return true
+    }
+    const user = selfUserId.value
+    if (!user) return false
+    const request = Symbol('leave')
+    leavingConversations.set(convId, request)
+    try {
+      const ack = await removeConversationMember(convId, user, { kind: 'user' })
+      if (leavingConversations.get(convId) !== request) return false
+      if (!ack.removed || ack.conversation_id !== convId || ack.member_id !== user || ack.member_kind !== 'user') {
+        throw new Error('Invalid leave receipt')
+      }
+      removeLocalConversation(convId, 'left')
+      return true
+    } catch (err) {
+      if (leavingConversations.get(convId) === request) recordError('leave_conversation_failed', String(err))
+      return false
+    } finally {
+      if (leavingConversations.get(convId) === request) leavingConversations.delete(convId)
+    }
+  }
+
+  async function dissolveConversation(convId: string): Promise<boolean> {
+    const conv = conversations.value.find((c) => c.id === convId)
+    // Archived groups are only in the administrative directory.
+    const allowed = conv ? canManageGroup(conv) : ['owner', 'admin'].includes(currentBaseRole.value)
+    if (!convId || isGlobalDmConversationId(convId) || !session.accessToken || !allowed || leavingConversations.has(convId)) return false
+    const gen = switchGeneration
+    const request = Symbol('dissolve')
+    leavingConversations.set(convId, request)
+    try {
+      const ack = await deleteConversation(convId)
+      if (gen !== switchGeneration || !ack.deleted || ack.conversation_id !== convId) return false
+      removeLocalConversation(convId, 'deleted')
+      return true
+    } catch (err) {
+      if (gen === switchGeneration && unavailable.get(convId)?.reason === 'deleted') return true
+      if (gen === switchGeneration) recordError('conversation_delete_failed', String(err))
+      return false
+    } finally {
+      if (leavingConversations.get(convId) === request) leavingConversations.delete(convId)
+    }
+  }
+
+  async function openAgentDm(target: AgentTarget, targetChannelEntryId?: string): Promise<ConversationDetailDto | null> {
+    if (targetChannelEntryId && targetChannelEntryId !== hydratedEntryId.value) {
+      if (!await enterWorkspace(targetChannelEntryId)) return null
+    } else if (activeSpaceId.value === 'home' && activeChannelEntryId.value) {
+      activeSpaceId.value = activeChannelEntryId.value
+    }
+    const { id: agentId, kind } = target
+    const key = `${kind}:${agentId}`
+    const matches = (c: ConversationDetailDto) => c.kind === 'agent_dm' &&
+      (conversationMembersByConvId.value[c.id] ?? c.members)?.some((m) => conversationMemberKey(m) === key)
+    let existing = conversations.value.find(matches)
+    if (!existing && session.accessToken) {
+      // The list carries policy IDs, not recipient kinds. Resolve only plausible DMs.
+      const check = conversationRequestGuard()
+      for (const c of conversations.value) {
+        if (c.kind !== 'agent_dm' || !c.allowed_companion_ids?.includes(agentId) ||
+            conversationMembersByConvId.value[c.id] || c.members) continue
+        await loadConversationDetails(c.id)
+        check()
+        existing = conversations.value.find(matches)
+        if (existing) break
+        if (conversations.value.some((v) => v.id === c.id) && !conversationMembersByConvId.value[c.id]) {
+          throw new Error('Could not verify the direct message recipient')
         }
       }
     }
-    return true
-  }
-
-  function openAgentDm(agentId: string, targetChannelEntryId?: string): ConversationDto | null {
-    if (targetChannelEntryId && targetChannelEntryId !== hydratedEntryId.value) {
-      void enterWorkspace(targetChannelEntryId).then((ok) => {
-        if (ok) openAgentDm(agentId)
-      })
-      return null
-    }
-    if (activeSpaceId.value === 'home' && activeChannelEntryId.value) {
-      activeSpaceId.value = activeChannelEntryId.value
-    }
-
-    const comp = syncedCompanions.value.find((c) => c.companion_id === agentId)
-    const agentName = comp?.name || principalName(agentId)
-    const existing = conversations.value.find(
-      (c) =>
-        c.kind === 'agent_dm' &&
-        (c.allowed_companion_ids?.includes(agentId) ||
-          c.id === `cnv_agent_${agentId}` ||
-          (conversationMembersByConvId.value[c.id] ?? c.members)?.some((m) =>
-            (m.member_kind === 'agent' || m.member_kind === 'companion') && m.member_id === agentId)),
-    )
     if (existing) {
       selectConversation(existing.id)
       return existing
     }
 
+    const agent = chatAgents.value.find((c) => c.companion_id === agentId &&
+      ('member_kind' in c ? c.member_kind : 'companion') === kind)
+    const agentName = agent?.name || agentId
     if (session.accessToken) {
-      void createRealConversation({
-        title: agentName,
-        kind: 'agent_dm',
-        visibility: 'private',
-        companionIds: [agentId],
-      }).catch((err: unknown) => {
-        recordError('agent_dm_create_failed', err instanceof Error ? err.message : String(err))
+      return createRealConversation({
+        title: agentName, kind: 'agent_dm', visibility: 'private', agents: [target],
       })
-      return null
     }
 
     const channelId = activeChannelId.value || channels.value[0]?.id || ''
     const now = Date.now()
     const created: ConversationDetailDto = {
-      id: `cnv_agent_${agentId}`,
+      id: `cnv_${kind}_${agentId}`,
       channel_id: channelId,
       kind: 'agent_dm',
       title: agentName,
@@ -1992,6 +2344,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       updated_at: now,
       allowed_companion_ids: [agentId],
       companion_policy: 'allowlist',
+      members: [{ member_kind: kind, member_id: agentId, display_name: agentName }],
     }
     conversations.value.unshift(created)
     if (channelId) activeSpaceId.value = channelId
@@ -2113,28 +2466,28 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     preference: ConversationNotificationPref,
   ): Promise<boolean> {
     const conv = conversations.value.find((c) => c.id === convId)
-    const prevPref = conv?.notification_pref
-    const prevMuted = conv?.muted
-    if (conv) {
-      conv.notification_pref = preference
-      conv.muted = preference === 'muted'
+    return conv ? savePreference(conv, preference) : false
+  }
+
+  function applyRemotePreference(data: unknown): void {
+    if (!isRecord(data) || data.channel_id !== activeChannelId.value || data.user_id !== selfUserId.value) return
+    const conv = conversations.value.find((c) => c.id === data.conversation_id)
+    if (!conv || isGlobalDmConversationId(conv.id)) return
+    const value = typeof data.pinned === 'boolean' ? data.pinned : data.preference
+    if (typeof value !== 'boolean' && value !== 'all' && value !== 'mentions' && value !== 'muted') return
+    const state = changeFor(conv.id)
+    const field = typeof value === 'boolean' ? 'pin' : 'notifications'
+    const pending = state[field]
+    if (pending?.pending) {
+      pending.confirmed = value
+      pending.reconcile = true
+      if (value === 'muted') conv.mention_unread = 0
+      cacheConversation(conv)
+      return
     }
-    if (!session.accessToken) return true
-    try {
-      const res = await putConversationNotificationPref(convId, preference)
-      if (conv) {
-        conv.notification_pref = res.preference
-        conv.muted = res.muted
-      }
-      return true
-    } catch (err: unknown) {
-      if (conv) {
-        conv.notification_pref = prevPref
-        conv.muted = Boolean(prevMuted)
-      }
-      recordError('notification_pref_failed', err instanceof Error ? err.message : String(err))
-      return false
-    }
+    state[field] = { confirmed: value, revision: ++conversationRevision }
+    setPreferenceValue(conv, value, true)
+    cacheConversation(conv)
   }
 
   function applyReadAckSync(payload: {
@@ -2235,7 +2588,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     thread.value = remote
     // Only fold confirmed sends into the conversation window. An isolated topic
     // snapshot must not move the conversation's history pagination boundary.
-    const acknowledged = remote.replies.filter(reconcileMessageDelivery)
+    const acknowledged = remote.replies.filter((item) => reconcileMessageDelivery(item))
     if (acknowledged.length) {
       const rootId = remote.root_message.id
       localThreadReplies.value[rootId] = mergeScopedMessages(localThreadReplies.value[rootId] ?? [], acknowledged)
@@ -2412,7 +2765,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
     const reply: MessageDto = {
       id: localId,
-      channel_id: channelId,
+      channel_id: isGlobalDmConversationId(conversationId) ? '' : channelId,
       conversation_id: conversationId,
       seq,
       sender_kind: 'user',
@@ -2440,8 +2793,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
 
     if (session.accessToken) {
-      const deliveryEntry: MessageDeliveryState = {
+      startMessageDelivery({
         messageId: localId,
+        queueId: crypto.randomUUID(),
         clientMsgId,
         conversationId,
         threadRootId: rootMessageId,
@@ -2451,23 +2805,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         payloadJson,
         rawAttachments: options.attachments ? [...options.attachments] : undefined,
         status: 'pending',
-      }
-      messageDeliveryById.value = {
-        ...messageDeliveryById.value,
-        [localId]: deliveryEntry,
-      }
-      void enqueueScopedOutboxMessage({
-        scope: currentScope(),
-        conversationId,
-        clientMsgId,
-        localMessageId: localId,
-        body: text,
-        previewText: deliveryEntry.previewText,
-        payloadJson,
-        replyToId: deliveryEntry.replyToId,
-        threadRootId: rootMessageId,
       })
-      void deliverOptimisticMessage(deliveryEntry)
     }
 
     if (options.alsoSendToMain) {
@@ -2888,9 +3226,29 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
   }
 
+  function startMessageDelivery(entry: MessageDeliveryState): void {
+    void enqueueScopedOutboxMessage({
+      scope: currentScope(),
+      queueId: entry.queueId,
+      conversationId: entry.conversationId,
+      clientMsgId: entry.clientMsgId,
+      localMessageId: entry.messageId,
+      body: entry.body,
+      previewText: entry.previewText,
+      payloadJson: entry.payloadJson,
+      replyToId: entry.replyToId,
+      threadRootId: entry.threadRootId,
+      topicTitle: entry.topicTitle,
+    }).catch((err) => recordError('outbox_enqueue_failed', String(err)))
+    void deliverOptimisticMessage(entry)
+  }
+
   async function deliverOptimisticMessage(entry: MessageDeliveryState): Promise<boolean> {
     const gen = switchGeneration
+    const state = changeFor(entry.conversationId)
     const scope = currentScope()
+    const current = () => gen === switchGeneration && changes.get(entry.conversationId) === state &&
+      scope.userId === selfUserId.value && scope.channelId === activeChannelId.value
     const setDelivery = (status: MessageDeliveryStatus, error?: string) => {
       messageDeliveryById.value = {
         ...messageDeliveryById.value,
@@ -2919,7 +3277,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
               fileName: att.name,
               mimeType: att.mimeType || maybeFile.type || 'application/octet-stream',
             })
-            if (gen !== switchGeneration) return false
+            if (!current() || messageDeliveryById.value[entry.messageId]?.queueId !== entry.queueId) return false
             const mediaUrl = uploaded.media_url
               ? resolveMediaAssetUrl(uploaded.media_url)
               : uploaded.external_url || att.url || att.previewUrl || null
@@ -2951,16 +3309,26 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         payload_json: finalPayloadJson,
       })
 
-      if (gen !== switchGeneration) return false
-      if (!isMessageAck(persisted, entry.conversationId, scope.userId, entry.clientMsgId)) {
+      const channel = isGlobalDmConversationId(entry.conversationId) ? '' : scope.channelId
+      if (!isMessageAck(persisted, entry.conversationId, scope.userId, entry.clientMsgId, channel, entry.threadRootId)) {
         throw new Error('Message acknowledgement mismatch')
       }
+      if (!current()) {
+        // The send succeeded, but its conversation may now be hidden or on a different account.
+        await markOutboxAcked(entry.clientMsgId, entry.conversationId, scope, entry.queueId)
+        return false
+      }
+      const pending = messageDeliveryById.value[entry.messageId]
+      if (!pending) return true
+      if (pending.queueId !== entry.queueId) return false
       mergeMessagesForConversation(entry.conversationId, [persisted])
       return true
     } catch (err: unknown) {
-      if (gen !== switchGeneration) return false
-      // An authenticated wire ACK or snapshot may have settled the send before HTTP failed.
-      if (!messageDeliveryById.value[entry.messageId]) return true
+      if (!current()) return false
+      // Authenticated wire ACK or snapshot won the race against HTTP.
+      const pending = messageDeliveryById.value[entry.messageId]
+      if (!pending) return true
+      if (pending.queueId !== entry.queueId) return false
       const errMsg = err instanceof Error ? err.message : String(err)
       setDelivery('failed', errMsg)
       recordError(entry.threadRootId ? 'thread_reply_send_failed' : 'im_send_failed', errMsg)
@@ -2980,7 +3348,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const nextMap = { ...messageDeliveryById.value }
     delete nextMap[messageId]
     messageDeliveryById.value = nextMap
-    void discardOutboxItem(entry.clientMsgId, entry.conversationId, currentScope())
+    void markOutboxAcked(entry.clientMsgId, entry.conversationId, currentScope(), entry.queueId)
 
     if (entry.threadRootId) {
       const cur = localThreadReplies.value[entry.threadRootId] ?? []
@@ -3039,7 +3407,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const initialStatus: MessageDeliveryStatus = session.accessToken ? 'pending' : 'sent'
     const created: MessageDto = {
       id: localId,
-      channel_id: conv.channel_id,
+      channel_id: isGlobalDmConversationId(conv.id) ? '' : conv.channel_id,
       conversation_id: conv.id,
       seq,
       sender_kind: 'user',
@@ -3065,8 +3433,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     quotedMessage.value = null
 
     if (session.accessToken) {
-      const deliveryEntry: MessageDeliveryState = {
+      startMessageDelivery({
         messageId: localId,
+        queueId: crypto.randomUUID(),
         clientMsgId,
         conversationId: conv.id,
         replyToId: activeQuote?.messageId,
@@ -3076,23 +3445,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         rawAttachments: options.attachments ? [...options.attachments] : undefined,
         topicTitle: options.topicTitle,
         status: 'pending',
-      }
-      messageDeliveryById.value = {
-        ...messageDeliveryById.value,
-        [localId]: deliveryEntry,
-      }
-      void enqueueScopedOutboxMessage({
-        scope: currentScope(),
-        conversationId: conv.id,
-        clientMsgId,
-        localMessageId: localId,
-        body: text,
-        previewText,
-        payloadJson,
-        replyToId: activeQuote?.messageId,
-        topicTitle: options.topicTitle,
       })
-      void deliverOptimisticMessage(deliveryEntry)
     }
 
     emitTypingStatus(false)
@@ -3136,6 +3489,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function sendFileViaBlobStore(file: File, conversationId?: string): Promise<MessageDto | null> {
     const targetConvId = conversationId || activeConvId.value
+    if (!targetConvId || unavailable.has(targetConvId)) return null
     if (targetConvId && targetConvId !== activeConvId.value) {
       selectConversation(targetConvId)
     }
@@ -3267,7 +3621,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!isRecord(raw)) return
     const convId = typeof raw.conversation_id === 'string' ? raw.conversation_id : ''
     const userId = typeof raw.user_id === 'string' ? raw.user_id : ''
-    if (!convId || !userId || userId === selfUserId.value) return
+    if (!convId || unavailable.has(convId) || !userId || userId === selfUserId.value) return
     const isTyping = Boolean(raw.is_typing)
     const displayName =
       (typeof raw.display_name === 'string' && raw.display_name.trim()) ||
@@ -3315,16 +3669,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     })
   }
 
-  function reconcileMessageDelivery(message: MessageDto): boolean {
+  function reconcileMessageDelivery(message: MessageDto, alreadyRemoved = false): boolean {
     if (!isSelfSender(message.sender_id) || message.id.startsWith('local_') || !message.client_msg_id?.trim()) return false
+    const channel = isGlobalDmConversationId(message.conversation_id) ? '' : activeChannelId.value
     const entry = Object.values(messageDeliveryById.value).find((pending) =>
-      isMessageAck(message, pending.conversationId, selfUserId.value, pending.clientMsgId),
+      isMessageAck(message, pending.conversationId, selfUserId.value, pending.clientMsgId, channel, pending.threadRootId),
     )
-    // Restored outbox entries need not have an in-memory optimistic row.
-    if (!entry && !outboxPending.value.some((pending) =>
-      isMessageAck(message, pending.conversation_id, pending.user_id, pending.client_msg_id),
-    )) return false
-    void markOutboxAcked(message.client_msg_id, message.conversation_id, currentScope())
+    const restored = !entry && !alreadyRemoved ? outboxPending.value.find((pending) =>
+      isMessageAck(message, pending.conversation_id, pending.user_id, pending.client_msg_id, channel, pending.thread_root_id),
+    ) : undefined
+    if (!entry && !restored) return alreadyRemoved
+    if (!alreadyRemoved) {
+      void markOutboxAcked(message.client_msg_id, message.conversation_id, currentScope(), entry?.queueId ?? restored?.queue_id)
+    }
     if (!entry) return true
     delete messageDeliveryById.value[entry.messageId]
     if (entry.threadRootId) return true
@@ -3343,7 +3700,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function applyIncomingMessageDto(message: MessageDto): boolean {
-    if (message.channel_id && message.channel_id !== activeChannelId.value) return false
+    if (!message.conversation_id ||
+        message.channel_id !== (isGlobalDmConversationId(message.conversation_id) ? '' : activeChannelId.value)) return false
+    const hidden = unavailable.get(message.conversation_id)
+    if (hidden) {
+      if (hidden.reason === 'archived' || hidden.reason === 'absent') reconcileMessageDelivery(message)
+      return false
+    }
     mergeMessagesForConversation(message.conversation_id, [message])
     if (message.thread_root_id) return true
     if (thread.value && thread.value.root_message.id === message.id) {
@@ -3365,13 +3728,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function jumpToSearchResult(conversationId: string, messageId: string): Promise<string> {
+    if (unavailable.has(conversationId)) return ''
+    const gen = switchGeneration
     if (conversationId && conversationId !== activeConvId.value) {
       selectConversation(conversationId)
       await loadMessagesForConversation(conversationId)
     } else if (mainView.value !== 'chat') {
       mainView.value = 'chat'
     }
-    return messageId
+    return gen === switchGeneration && activeConvId.value === conversationId ? messageId : ''
   }
 
   let recovery: Promise<void> | null = null
@@ -3397,15 +3762,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         const scopeKey = buildScopePrefix(scope)
         const convId = activeConvId.value
         try {
+          const listStarted = ++conversationRevision
           const result = await listConversations()
           if (gen !== switchGeneration || scopeKey !== buildScopePrefix(currentScope())) continue
-          replaceConversationList(result.items ?? [])
-          void putScopedConversations(scope, conversations.value).catch((err) => {
+          replaceConversationList(result.items ?? [], listStarted)
+          selectAfterRemoval()
+          void putScopedConversations(scope, conversations.value.map(confirmedConversation)).catch((err) => {
             recordError('conversation_cache_write_failed', err instanceof Error ? err.message : String(err))
           })
           await Promise.all([
-            convId ? catchUpConversationAfterSeq(convId) : Promise.resolve(),
-            convId ? loadConversationDetails(convId) : Promise.resolve(),
+            convId && activeConvId.value === convId ? catchUpConversationAfterSeq(convId) : Promise.resolve(),
+            convId && activeConvId.value === convId ? loadConversationDetails(convId) : Promise.resolve(),
             refreshOutbox(scope),
           ])
           if (gen !== switchGeneration || scopeKey !== buildScopePrefix(currentScope())) continue
@@ -3414,7 +3781,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
             const refreshed = await getConversationThread(convId, rootId)
             if (gen === switchGeneration && threadRootId.value === rootId) applyThreadSnapshot(refreshed)
           }
-          if (!convId) await replayScopedOutbox(scope)
+          if (!convId || convId !== activeConvId.value) await replayScopedOutbox(scope)
         } catch (err) {
           recordError('realtime_recovery_failed', err instanceof Error ? err.message : String(err))
         }
@@ -3446,6 +3813,43 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } finally {
       wsAuthRefreshInFlight = false
     }
+  }
+
+  function applyConversationSignal(data: unknown): void {
+    if (!isRecord(data) || (data.channel_id && data.channel_id !== activeChannelId.value)) return
+    const raw = isRecord(data.conversation) ? data.conversation : data
+    if (typeof raw.id !== 'string' || !raw.id || isGlobalDmConversationId(raw.id) ||
+        (raw.channel_id && raw.channel_id !== activeChannelId.value)) return
+    const incoming = raw as unknown as ConversationDetailDto
+    const blocked = unavailable.get(incoming.id)
+    if (blocked) {
+      if (blocked.reason !== 'deleted' && !incoming.archived) recoverRealtimeSnapshot()
+      return
+    }
+    const index = conversations.value.findIndex((c) => c.id === incoming.id)
+    const current = conversations.value[index]
+    if (!current) {
+      if (!incoming.archived) recoverRealtimeSnapshot()
+      return
+    }
+    if (incoming.updated_at && incoming.updated_at < current.updated_at) return
+    if (incoming.archived) {
+      removeLocalConversation(incoming.id, 'archived')
+      return
+    }
+    // Profile responses may predate a membership change or carry the editor's preferences.
+    const complete = typeof incoming.topic === 'string' && typeof incoming.description === 'string' &&
+      typeof incoming.updated_at === 'number' && incoming.kind === current.kind
+    const next = {
+      ...current, ...incoming,
+      avatar_url: incoming.avatar_url ?? (complete ? '' : current.avatar_url),
+      members: current.members,
+      pinned: current.pinned, muted: current.muted, notification_pref: current.notification_pref,
+      read_seq: current.read_seq, mention_unread: current.mention_unread,
+    }
+    conversations.value[index] = mergeProgress(next, current, conversationRevision)
+    changeFor(incoming.id).metadata = ++conversationRevision
+    cacheConversation(next)
   }
 
   const realtimeDisposers = [
@@ -3484,11 +3888,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     onWireEvent(WireOp.SignalTyping, (_op, data) => handleTypingWirePayload(data)),
     onWireEvent(WireOp.ImReadAck, (_op, data) => {
       // Membership broadcasts include other readers; only our own cursor belongs in the sidebar.
-      if (!isRecord(data) || data.user_id !== selfUserId.value || typeof data.conversation_id !== 'string') return
+      if (!isRecord(data) || data.user_id !== selfUserId.value || typeof data.conversation_id !== 'string' ||
+          (data.channel_id && data.channel_id !== activeChannelId.value)) return
       if (typeof data.read_seq === 'number') applyReadAckSync({ conversation_id: data.conversation_id, last_read_seq: data.read_seq })
     }),
     onWireEvent('read_ack.sync', (_op, data) => {
-      if (isRecord(data)) {
+      if (isRecord(data) && (!data.channel_id || data.channel_id === activeChannelId.value) &&
+          (!data.user_id || data.user_id === selfUserId.value)) {
         applyReadAckSync(data as { conversation_id?: string; last_read_seq?: number; source_device_id?: string })
       }
     }),
@@ -3499,32 +3905,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         applyChannelDtoUpdate(raw as unknown as ChannelDto)
       }
     }),
-    onWireEvent('conversation.updated', (_op, data) => {
-      if (!isRecord(data)) return
-      const raw = isRecord(data.conversation) ? data.conversation : data
-      if (typeof raw.id !== 'string') return
-      const conv = raw as unknown as ConversationDetailDto
-      if (conv.archived) {
-        conversations.value = conversations.value.filter((c) => c.id !== conv.id)
-        return
-      }
-      const idx = conversations.value.findIndex((c) => c.id === conv.id)
-      if (idx >= 0) {
-        const current = conversations.value[idx]!
-        conversations.value[idx] = mergeProgress({ ...current, ...conv }, current)
-      } else {
-        conversations.value = [conv, ...conversations.value]
-      }
+    onWireEvent('conversation.updated', (_op, data) => applyConversationSignal(data)),
+    onWireEvent('conversation.created', (_op, data) => applyConversationSignal(data)),
+    onWireEvent('conversation.preference', (_op, data) => applyRemotePreference(data)),
+    onWireEvent('conversation.deleted', (_op, data) => {
+      if (!isRecord(data) || data.channel_id !== activeChannelId.value) return
+      const id = data.conversation_id
+      if (typeof id === 'string' && id && !isGlobalDmConversationId(id)) removeLocalConversation(id, 'deleted')
     }),
-    onWireEvent('conversation.created', (_op, data) => {
-      if (!isRecord(data)) return
-      const raw = isRecord(data.conversation) ? data.conversation : data
-      if (typeof raw.id !== 'string') return
-      const conv = raw as unknown as ConversationDetailDto
-      if (conv.archived) return
-      if (!conversations.value.some((c) => c.id === conv.id)) {
-        conversations.value = [conv, ...conversations.value]
-      }
+    onWireEvent('conversation.members_changed', (_op, data) => {
+      if (!isRecord(data) || data.channel_id !== activeChannelId.value || typeof data.conversation_id !== 'string') return
+      const id = data.conversation_id
+      if (!id || unavailable.get(id)?.reason === 'deleted') return
+      const conv = conversations.value.find((c) => c.id === id)
+      if (!conv) return recoverRealtimeSnapshot()
+      // A snapshot started before our re-invitation can still omit this group.
+      if (recovery || hydrating.value) recoverRealtimeSnapshot()
+      changeFor(id).members = ++conversationRevision
+      delete conversationMembersByConvId.value[id]
+      delete conv.members
+      cacheConversation(conv)
+      if (activeConvId.value === id) void loadConversationDetails(id)
+    }),
+    onWireEvent('conversation.membership_removed', (_op, data) => {
+      if (!isRecord(data) || data.channel_id !== activeChannelId.value || typeof data.conversation_id !== 'string' ||
+          (data.user_id && data.user_id !== selfUserId.value)) return
+      const id = data.conversation_id
+      if (!id || isGlobalDmConversationId(id) || unavailable.get(id)?.reason === 'deleted') return
+      removeLocalConversation(id, 'absent')
+      recoverRealtimeSnapshot()
     }),
     onWireEvent(WireOp.NodeManifestSync, (op, data) => handleNodeBusRealtimeEvent(op, data)),
     onWireEvent(WireOp.SessionDelta, (op, data) => handleNodeBusRealtimeEvent(op, data)),
@@ -3540,10 +3949,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     for (const dispose of realtimeDisposers) dispose()
     clearInterval(typingCleanupTimer ?? undefined)
     switchGeneration += 1
+    leavingConversations.clear()
     recoveryRequested = false
   })
 
   configureOutboxCallbacks({
+    canReplay: (rec) => rec.scopePrefix === buildScopePrefix(currentScope()) && !unavailable.has(rec.conversationId) &&
+      !leavingConversations.has(rec.conversationId) && messageDeliveryById.value[rec.localMessageId]?.status !== 'pending' &&
+      (isGlobalDmConversationId(rec.conversationId) || conversations.value.some((c) => c.id === rec.conversationId)),
     executor: async (rec) => {
       try {
         const persisted = await postConversationMessage(rec.conversationId, {
@@ -3565,23 +3978,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     },
     onAcked: (rec, persisted) => {
-      mergeMessagesForConversation(rec.conversationId, [persisted])
+      if (rec.scopePrefix !== buildScopePrefix(currentScope())) return
+      mergeMessagesForConversation(rec.conversationId, [persisted], 'outbox')
     },
   })
 
   function applyChannelDtoUpdate(ch: ChannelDto): void {
-    if (!ch || !ch.id) return
+    if (!ch?.id || (activeChannelId.value && ch.id !== activeChannelId.value)) return
     const idx = channels.value.findIndex((c) => c.id === ch.id)
     if (idx >= 0) {
-      channels.value[idx] = { ...channels.value[idx], ...ch }
+      const current = channels.value[idx]!
+      if (ch.updated_at < current.updated_at) return
+      channels.value[idx] = { ...current, ...ch, avatar_url: ch.avatar_url ?? '' }
     } else if (channels.value.length === 0) {
       channels.value = [ch]
     }
-    const matching = joinedChannels.value.filter(
-      (entry) => entry.channelId === ch.id || entry.id === activeChannelEntryId.value,
-    )
-    for (const entry of matching) {
-      if (entry.channelId && entry.channelId !== ch.id) continue
+    const entry = activeChannelEntry.value
+    if (entry && (!entry.channelId || entry.channelId === ch.id)) {
       updateChannelEntryStatus(entry.id, {
         name: ch.name || entry.name,
         description: ch.description ?? entry.description,
@@ -3605,35 +4018,37 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function uploadActiveChannelIcon(file: Blob, mimeType?: string): Promise<string> {
+    const assertCurrent = conversationRequestGuard()
     const res = await uploadChannelAvatar(file, mimeType)
-    if (res.channel) {
-      applyChannelDtoUpdate(res.channel)
+    assertCurrent()
+    if (!res.avatar_url || res.channel?.id !== activeChannelId.value || res.channel.avatar_url !== res.avatar_url) {
+      throw new Error('Invalid channel avatar receipt')
     }
+    applyChannelDtoUpdate(res.channel)
     return res.avatar_url
   }
 
   async function updateActiveChannelIconUrl(avatarUrl: string): Promise<string> {
+    const assertCurrent = conversationRequestGuard()
     const res = await patchChannelProfile({ avatar_url: avatarUrl })
-    if (res.channel) {
-      applyChannelDtoUpdate(res.channel)
+    assertCurrent()
+    if (res.channel?.id !== activeChannelId.value || (res.channel.avatar_url ?? '') !== avatarUrl.trim()) {
+      throw new Error('Invalid channel avatar receipt')
     }
-    return res.channel?.avatar_url ?? avatarUrl
+    applyChannelDtoUpdate(res.channel)
+    return res.channel.avatar_url ?? ''
   }
 
   async function uploadGroupAvatar(convId: string, file: Blob, mimeType?: string): Promise<string> {
+    const assertCurrent = conversationWriteGuard(convId)
     const res = await uploadConversationAvatar(convId, file, mimeType)
+    assertCurrent()
     const updated = res.conversation
-    if (updated?.id) {
-      const idx = conversations.value.findIndex((c) => c.id === updated.id)
-      if (idx >= 0) {
-        conversations.value[idx] = { ...conversations.value[idx], ...updated }
-      }
-    } else {
-      const idx = conversations.value.findIndex((c) => c.id === convId)
-      if (idx >= 0) {
-        conversations.value[idx] = { ...conversations.value[idx], avatar_url: res.avatar_url }
-      }
-    }
+    const current = conversations.value.find((c) => c.id === convId)
+    if (!res.avatar_url || !updated || updated.id !== convId || updated.channel_id !== activeChannelId.value ||
+        (updated.kind !== 'group' && updated.kind !== 'announcement') || updated.avatar_url !== res.avatar_url ||
+        (current && updated.updated_at < current.updated_at)) throw new Error('Invalid avatar receipt')
+    applyConversationSignal(updated)
     return res.avatar_url
   }
 
@@ -3671,6 +4086,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     mentionCandidates,
     updateDispatches,
     chatAgents,
+    agentSenderKind,
     refreshWorkerAgents,
     principalName,
     principalAvatar,
@@ -3688,6 +4104,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     createRealConversation,
     updateConversationSettings,
     addMembersToConversation,
+    applyConversationSignal,
     removeMemberFromConversation,
     openMemberDm,
     openDirectory,
@@ -3699,6 +4116,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     markVisibleRead,
     renameConversation,
     leaveConversation,
+    dissolveConversation,
+    selfMembership,
+    canCreateConversation,
+    canManageGroup,
+    conversationDraftKey,
+    findAvailableConversation,
     openAgentDm,
     openChatView,
     openWorkCenter,

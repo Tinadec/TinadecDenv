@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,6 +10,7 @@ import { session } from './client'
 import {
   clearAllLocalCacheForTest,
   getScopedConversations,
+  listScopedOutboxRecords,
   getScopedMessages,
   mergeScopedMessages,
   putScopedConversations,
@@ -17,11 +19,15 @@ import {
 } from './localCacheDb'
 import {
   classifyJumpResult,
+  configureOutboxCallbacks,
   enqueueScopedOutboxMessage,
   outboxPending,
   refreshOutbox,
   replayScopedOutbox,
   stopOutboxAndPurgeScope,
+  markOutboxAcked,
+  stopOutboxReplay,
+  type OutboxSendExecutor,
 } from './outbox'
 import {
   cancelCompanionDispatch,
@@ -74,6 +80,9 @@ describe('Phase 2 v2 Elevation — Positive & Negative Security/Isolation Suite 
   })
 
   afterEach(async () => {
+    stopOutboxReplay()
+    configureOutboxCallbacks({})
+    vi.useRealTimers()
     globalThis.fetch = originalFetch
     await clearAllLocalCacheForTest()
     resetUpdateReminders()
@@ -130,6 +139,46 @@ describe('Phase 2 v2 Elevation — Positive & Negative Security/Isolation Suite 
     expect((await refreshOutbox(scopeB)).map((e) => e.client_msg_id)).toEqual(['cli_b_out'])
   })
 
+  it('never reactivates the prior view when enqueue or ACK storage finishes across account changes', async () => {
+    const peer = { ...queueScope, userId: 'usr_b' }
+    const old = enqueue('late')
+    stopOutboxReplay()
+    await enqueue('peer', 'cnv_1', peer)
+    const row = await old
+    expect(outboxPending.value.map((item) => item.body)).toEqual(['peer'])
+    await refreshOutbox(queueScope)
+    const ack = markOutboxAcked('same', 'cnv_1', queueScope, row!.queueId)
+    stopOutboxReplay()
+    await refreshOutbox(peer)
+    expect(await ack).toBe(true)
+    expect(outboxPending.value.map((item) => item.user_id)).toEqual(['usr_b'])
+    expect(await listScopedOutboxRecords(queueScope)).toEqual([])
+  })
+
+  it('rejects foreign-channel ACKs and cancels the retry timer when switching accounts', async () => {
+    vi.useFakeTimers()
+    const run = pauseSend()
+    await enqueue('original')
+    run.response.resolve(success('cnv_1', 'other'))
+    expect((await replayScopedOutbox(queueScope)).retried).toBe(1)
+    expect(run.onAcked).not.toHaveBeenCalled()
+    expect(await listScopedOutboxRecords(queueScope)).toMatchObject([{ status: 'retry_wait', attempts: 1 }])
+    await refreshOutbox({ ...queueScope, userId: 'usr_b' })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(run.executor).toHaveBeenCalledTimes(1)
+    expect(outboxPending.value).toEqual([])
+  })
+
+  it('accepts a channel-less global DM, but not an agent echo with the same sender ID', async () => {
+    const run = pauseSend()
+    await enqueue('global', 'dmc_global')
+    await enqueue('user message')
+    run.executor.mockResolvedValueOnce(success('dmc_global', ''))
+    run.response.resolve({ ok: true, message: { ...success().message, sender_kind: 'agent' } })
+    expect(await replayScopedOutbox(queueScope)).toEqual({ acked: 1, retried: 1, permanentFailed: 0 })
+    expect(outboxPending.value.map((item) => item.body)).toEqual(['user message'])
+  })
+
   it('Pillar 1.2: provable merge deduplicates id & client_msg_id, atomically replaces pending, orders out-of-order seq, and runs Outbox state machine', async () => {
     const localPending = makeMsg({ id: 'local_cli_99', client_msg_id: 'cli_99', seq: 5, body_text: 'Hello' })
     const serverAck = makeMsg({ id: 'msg_99', client_msg_id: 'cli_99', seq: 4, body_text: 'Hello' })
@@ -170,6 +219,84 @@ describe('Phase 2 v2 Elevation — Positive & Negative Security/Isolation Suite 
     expect(res.retried).toBe(1)
     expect(outboxPending.value.find((e) => e.client_msg_id === 'cli_conflict')?.status).toBe('permanent_failed')
     expect(outboxPending.value.find((e) => e.client_msg_id === 'cli_transient')?.status).toBe('retry_wait')
+  })
+
+  const queueScope: CacheScope = { serverOrigin: 'https://srv.example', userId: 'usr_a', channelId: 'chn_1' }
+  const enqueue = (body: string, conversationId = 'cnv_1', scope = queueScope) => enqueueScopedOutboxMessage({
+    scope, conversationId, clientMsgId: 'same', localMessageId: 'local_same', body, previewText: body, payloadJson: {},
+  })
+  const success = (conversation_id = 'cnv_1', channel_id = 'chn_1') => ({
+    ok: true as const, message: makeMsg({ id: 'accepted', seq: 8, client_msg_id: 'same', conversation_id, channel_id }),
+  })
+  function pauseSend() {
+    const sent = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<Awaited<ReturnType<OutboxSendExecutor>>>()
+    const onAcked = vi.fn()
+    const onFailed = vi.fn()
+    const hidden = new Set<string>()
+    const executor = vi.fn<OutboxSendExecutor>(async (rec) => {
+      if (rec.conversationId !== 'cnv_1') return success(rec.conversationId)
+      sent.resolve()
+      return response.promise
+    })
+    configureOutboxCallbacks({ executor, onAcked, onFailed, canReplay: (r) => !hidden.has(r.conversationId) })
+    return { sent: sent.promise, response, onAcked, onFailed, hidden, executor }
+  }
+
+  it('pauses an archived send without spending a retry and keeps sibling delivery active', async () => {
+    const run = pauseSend()
+    await enqueue('archived')
+    await enqueue('sibling', 'cnv_2')
+    const replay = replayScopedOutbox(queueScope)
+    await run.sent
+    run.hidden.add('cnv_1')
+    run.response.resolve({ ok: false, status: 403, message: 'archived' })
+    expect(await replay).toEqual({ acked: 1, retried: 0, permanentFailed: 0 })
+    expect(run.onFailed).not.toHaveBeenCalled()
+    expect(outboxPending.value).toMatchObject([{ body: 'archived', attempts: 0, status: 'pending' }])
+    await replayScopedOutbox(queueScope)
+    expect(run.executor).toHaveBeenCalledTimes(2)
+    run.hidden.clear()
+    run.executor.mockResolvedValueOnce(success())
+    expect((await replayScopedOutbox(queueScope)).acked).toBe(1)
+    expect(await listScopedOutboxRecords(queueScope)).toEqual([])
+  })
+
+  it.each(['archive', 'switch'])('persists a successful ACK after %s without delivering to a hidden UI', async (reason) => {
+    const run = pauseSend()
+    await enqueue('original')
+    const replay = replayScopedOutbox(queueScope)
+    await run.sent
+    if (reason === 'archive') run.hidden.add('cnv_1')
+    else {
+      stopOutboxReplay()
+      await enqueue('other account', 'cnv_1', { ...queueScope, userId: 'usr_b' })
+    }
+    run.response.resolve(success())
+    await replay
+    expect(run.onAcked).not.toHaveBeenCalled()
+    expect(await listScopedOutboxRecords(queueScope)).toEqual([])
+    if (reason === 'switch') expect(outboxPending.value.map((e) => e.body)).toEqual(['other account'])
+    run.hidden.clear()
+    await refreshOutbox(queueScope)
+    await replayScopedOutbox(queueScope)
+    expect(run.executor).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['success', 'failure'])('does not let a late %s settle a same-key replacement, even in the same millisecond', async (outcome) => {
+    vi.useFakeTimers()
+    const run = pauseSend()
+    const original = await enqueue('original')
+    const replay = replayScopedOutbox(queueScope)
+    await run.sent
+    await markOutboxAcked('same', 'cnv_1', queueScope, original!.queueId)
+    await enqueue('new')
+    run.response.resolve(outcome === 'success' ? success() : { ok: false, status: 409, message: 'late' })
+    expect(await replay).toEqual({ acked: 0, permanentFailed: 0, retried: 0 })
+    expect(await markOutboxAcked('same', 'cnv_1', queueScope, original!.queueId)).toBe(false)
+    expect(await listScopedOutboxRecords(queueScope)).toMatchObject([{ body: 'new', status: 'pending', attempts: 0 }])
+    expect(run.onAcked).not.toHaveBeenCalled()
+    expect(run.onFailed).not.toHaveBeenCalled()
   })
 
   it('Pillar 1.1: around_seq jump classifies all 4 states (loaded, out_of_window_loaded, recalled_or_deleted, server_gap)', () => {

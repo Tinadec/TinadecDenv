@@ -6,6 +6,7 @@ import {
   SETTINGS_SECTION_CATALOG,
   clearSettingsFeedback,
   filterSettingsSections,
+  canManageGuestVisibility,
   hasAdminPermission,
   parseSettingsSectionHash,
   settingsError,
@@ -73,34 +74,20 @@ describe('settings catalog & search filtering', () => {
   })
 })
 
-describe('admin console entry permission check', () => {
-  it('shows /admin entry when user owns at least one channel', () => {
-    expect(
-      hasAdminPermission({
-        userId: 'usr_self',
-        channels: [{ owner_user_id: 'usr_self' }, { owner_user_id: 'usr_other' }],
-      }),
-    ).toBe(true)
-  })
-
-  it('shows /admin entry when user holds an admin or owner role', () => {
-    expect(
-      hasAdminPermission({
-        userId: 'usr_member',
-        channels: [{ owner_user_id: 'usr_someone_else' }],
-        roleNames: ['member', 'Admin'],
-      }),
-    ).toBe(true)
-  })
-
-  it('hides /admin entry for non-owner regular members without admin roles', () => {
-    expect(
-      hasAdminPermission({
-        userId: 'usr_peer',
-        channels: [{ owner_user_id: 'usr_self' }],
-        roleNames: ['member', 'guest'],
-      }),
-    ).toBe(false)
+describe('settings permissions for the active channel', () => {
+  const tag = {
+    id: 'delegated', channel_id: 'channel',
+    permissions: { space_admin: ['manage_roles'], chat_access: [], work_scm: [], agent_device: [] },
+  }
+  it('distinguishes the console from delegated guest management', () => {
+    expect(hasAdminPermission('owner')).toBe(true)
+    expect(hasAdminPermission('admin')).toBe(true)
+    expect(hasAdminPermission('member')).toBe(false)
+    expect(canManageGuestVisibility('channel', 'member', [tag.id], [tag])).toBe(true)
+    expect(canManageGuestVisibility('channel', 'member', [], [tag])).toBe(false)
+    expect(canManageGuestVisibility('other', 'member', [tag.id], [tag])).toBe(false)
+    expect(canManageGuestVisibility('channel', 'guest', [tag.id], [tag])).toBe(false)
+    expect(canManageGuestVisibility('', 'owner', [], [])).toBe(false)
   })
 })
 

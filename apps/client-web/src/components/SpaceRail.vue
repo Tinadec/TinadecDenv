@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Check,
@@ -26,7 +26,8 @@ import {
   formatBadgeCount,
   spaceUnreadSummary,
 } from '../lib/chrome'
-import { activeChannelEntry } from '../lib/channelRegistry'
+import { activeChannelEntry, channelScope } from '../lib/channelRegistry'
+import { readonly as channelReadOnly } from '../lib/perm'
 import { adapterStatus, session } from '../lib/client'
 import { homeBadgeCount, inboxBadgeCount } from '../lib/home'
 import { formatRoleLabel } from '../lib/labels'
@@ -107,7 +108,7 @@ const channelSpaces = computed(() => workspace.spaces.filter((s) => s.kind !== '
 const channelMenuSpaceId = ref<string | null>(null)
 const channelMenuPos = ref<{ left: string; top: string }>({ left: '72px', top: '80px' })
 const channelMenuRef = ref<HTMLElement | null>(null)
-const channelAvatarInputRef = ref<HTMLInputElement | null>(null)
+const canChangeChannelIcon = computed(() => !channelReadOnly.value && ['admin', 'owner'].includes(currentBaseRole.value))
 const channelAvatarTargetId = ref<string | null>(null)
 const channelAvatarModalOpen = ref(false)
 const channelAvatarBusy = ref(false)
@@ -148,64 +149,40 @@ function closeChannelMenu(): void {
   channelMenuSpaceId.value = null
 }
 
-function triggerChannelAvatarUpload(spaceId: string): void {
+async function triggerChannelAvatarUpload(spaceId: string): Promise<void> {
   closeChannelMenu()
+  if (channelAvatarBusy.value || !await workspace.enterWorkspace(spaceId) || !canChangeChannelIcon.value) return
   channelAvatarTargetId.value = spaceId
   channelAvatarError.value = ''
   channelAvatarModalOpen.value = true
 }
 
+let avatarSession = 0
 function closeChannelAvatarModal(): void {
+  avatarSession++
   channelAvatarModalOpen.value = false
   channelAvatarTargetId.value = null
+  channelAvatarBusy.value = false
   channelAvatarError.value = ''
 }
 
-async function handleChannelAvatarUrlSave(url: string): Promise<void> {
+watch([() => channelScope(activeChannelEntry.value), () => workspace.activeSpaceId,
+  () => workspace.selfUserId, canChangeChannelIcon], closeChannelAvatarModal, { flush: 'sync' })
+
+async function saveChannelAvatar(value: File | string): Promise<void> {
   const target = channelAvatarTargetId.value
-  if (!target || channelAvatarBusy.value) return
+  if (!target || target !== workspace.activeSpaceId || !canChangeChannelIcon.value || channelAvatarBusy.value) return
+  const sessionId = avatarSession
   channelAvatarBusy.value = true
   channelAvatarError.value = ''
   try {
-    if (!await workspace.enterWorkspace(target)) return
-    await workspace.updateActiveChannelIconUrl(url)
-    closeChannelAvatarModal()
-  } catch (err: unknown) {
-    channelAvatarError.value = err instanceof Error ? err.message : String(err)
+    if (typeof value === 'string') await workspace.updateActiveChannelIconUrl(value)
+    else await workspace.uploadActiveChannelIcon(value, value.type)
+    if (sessionId === avatarSession) closeChannelAvatarModal()
+  } catch (err) {
+    if (sessionId === avatarSession) channelAvatarError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    channelAvatarBusy.value = false
-  }
-}
-
-async function handleChannelAvatarFileUpload(file: File): Promise<void> {
-  const target = channelAvatarTargetId.value
-  if (!target || channelAvatarBusy.value) return
-  channelAvatarBusy.value = true
-  channelAvatarError.value = ''
-  try {
-    if (!await workspace.enterWorkspace(target)) return
-    await workspace.uploadActiveChannelIcon(file, file.type)
-    closeChannelAvatarModal()
-  } catch (err: unknown) {
-    channelAvatarError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    channelAvatarBusy.value = false
-  }
-}
-
-async function handleRailChannelAvatarSelected(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement | null
-  const file = input?.files?.[0]
-  if (input) input.value = ''
-  if (!file) return
-  try {
-    const target = channelAvatarTargetId.value
-    if (!target || !await workspace.enterWorkspace(target)) return
-    await workspace.uploadActiveChannelIcon(file, file.type)
-  } catch {
-    // Error handled in workspace store.
-  } finally {
-    channelAvatarTargetId.value = null
+    if (sessionId === avatarSession) channelAvatarBusy.value = false
   }
 }
 
@@ -581,14 +558,6 @@ onBeforeUnmount(() => {
       </Transition>
     </Teleport>
 
-    <input
-      ref="channelAvatarInputRef"
-      type="file"
-      accept="image/png,image/jpeg,image/webp,image/gif"
-      style="display: none"
-      data-testid="rail-channel-avatar-input"
-      @change="handleRailChannelAvatarSelected"
-    />
 
     <!-- Discord/Feishu Right-Click Channel Context Menu -->
     <Teleport to="body">
@@ -603,6 +572,7 @@ onBeforeUnmount(() => {
       >
         <div class="rail-ctx-header">{{ channelMenuSpace.name }}</div>
         <button
+          v-if="workspace.activeSpaceId !== channelMenuSpace.id || canChangeChannelIcon"
           type="button"
           role="menuitem"
           class="user-menu-row"
@@ -657,7 +627,7 @@ onBeforeUnmount(() => {
         v-if="channelAvatarModalOpen && channelAvatarTargetSpace"
         style="position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.45);padding:16px;"
         data-testid="rail-channel-avatar-modal"
-        @click.self="closeChannelAvatarModal"
+        @click.self="!channelAvatarBusy && closeChannelAvatarModal()"
       >
         <div
           style="width:100%;max-width:460px;background:var(--bg-primary);color:var(--text-primary);border:1px solid var(--border-default, var(--border-card));border-radius:12px;padding:18px 20px;box-shadow:0 24px 60px rgba(0,0,0,0.35);display:flex;flex-direction:column;gap:14px;"
@@ -667,7 +637,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               style="border:0;background:transparent;color:var(--text-muted);cursor:pointer;font-size:13px;"
-              @click="closeChannelAvatarModal"
+              :disabled="channelAvatarBusy" @click="closeChannelAvatarModal"
             >
               {{ copy('关闭', 'Close') }}
             </button>
@@ -681,8 +651,8 @@ onBeforeUnmount(() => {
             :size="44"
             :busy="channelAvatarBusy"
             :error="channelAvatarError"
-            @save-url="handleChannelAvatarUrlSave"
-            @upload-file="handleChannelAvatarFileUpload"
+            @save-url="saveChannelAvatar"
+            @upload-file="saveChannelAvatar"
           />
         </div>
       </div>

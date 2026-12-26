@@ -2,7 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AdapterEventHandler, AdapterStatus } from '@denv/ui-core/adapter'
 import * as realApi from '../lib/realApi'
-import { clearAllLocalCacheForTest } from '../lib/localCacheDb'
+import { clearAllLocalCacheForTest, getActiveCacheScope, getScopedConversations } from '../lib/localCacheDb'
+import { clearAllMemoryChatDrafts, loadChatDraft, saveChatDraft } from '@denv/chat-kit/drafts'
 import { enqueueScopedOutboxMessage, refreshOutbox, replayScopedOutbox, stopOutboxReplay } from '../lib/outbox'
 
 const realtime = vi.hoisted(() => ({
@@ -14,6 +15,8 @@ import { createPinia, setActivePinia } from 'pinia'
 
 const memoryStorage = new Map<string, string>()
 const storageMock = {
+  get length() { return memoryStorage.size },
+  key: (index: number) => [...memoryStorage.keys()][index] ?? null,
   getItem: (key: string) => memoryStorage.get(key) ?? null,
   setItem: (key: string, value: string) => {
     memoryStorage.set(key, String(value))
@@ -174,6 +177,7 @@ function hydrateTestFixtures(store: ReturnType<typeof useWorkspaceStore>) {
 describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', () => {
   beforeEach(() => {
     memoryStorage.clear()
+    clearAllMemoryChatDrafts()
     realtime.token = null
     workItems.value = []
     usePrefs().resetPrefs()
@@ -407,6 +411,168 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(await refreshOutbox()).toEqual([])
   })
 
+  it.each(['deleted', 'left'])('never restores an in-flight replay after the group was %s', async (reason) => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const conv = store.activeConversation!
+    store.activeConvId = store.conversations[1]!.id
+    realtime.token = 'session'
+    const posted = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof realApi.postConversationMessage>>>()
+    vi.spyOn(realApi, 'postConversationMessage').mockImplementationOnce(() => {
+      posted.resolve()
+      return response.promise
+    })
+    await enqueueScopedOutboxMessage({
+      conversationId: conv.id, clientMsgId: 'pending', localMessageId: 'local_pending',
+      body: 'queued', previewText: 'queued', payloadJson: {},
+    })
+    const replay = replayScopedOutbox()
+    await posted.promise
+    if (reason === 'deleted') wire('conversation.deleted', { channel_id: conv.channel_id, conversation_id: conv.id })
+    else {
+      vi.spyOn(realApi, 'removeConversationMember').mockResolvedValueOnce({
+        removed: true, conversation_id: conv.id, member_id: store.selfUserId, member_kind: 'user',
+      })
+      expect(await store.leaveConversation(conv.id)).toBe(true)
+    }
+    response.reject(new Error('offline'))
+    expect((await replay).retried).toBe(0)
+    expect(await refreshOutbox()).toEqual([])
+    expect(store.conversations.some((c) => c.id === conv.id)).toBe(false)
+  })
+
+  it.each(['removed', 'snapshot', 'failed', 'rejoined', 'switched'])('owns a delayed leave receipt after %s', async (order) => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const group = { ...store.activeConversation!, visibility: 'private' as const }
+    const id = group.id
+    const key = store.conversationDraftKey(id)
+    const topic = store.conversationDraftKey(id, 'root')
+    const other = store.conversations[1]!
+    const sibling = store.conversationDraftKey(other.id)
+    store.activeConvId = ''
+    saveChatDraft(key, 'before leaving')
+    saveChatDraft(topic, 'reply')
+    saveChatDraft(sibling, 'other')
+    await enqueueScopedOutboxMessage({
+      conversationId: id, clientMsgId: 'old', localMessageId: 'local_old',
+      body: 'before', previewText: 'before', payloadJson: {},
+    })
+    const receipt = Promise.withResolvers<Awaited<ReturnType<typeof realApi.removeConversationMember>>>()
+    vi.spyOn(realApi, 'removeConversationMember').mockReturnValueOnce(receipt.promise)
+    const list = vi.spyOn(realApi, 'listConversations').mockResolvedValue({ items: [other] })
+    const leave = store.leaveConversation(id)
+    if (order === 'snapshot') wire('ctrl.hello_ok', {})
+    else wire('conversation.membership_removed', { channel_id: group.channel_id, conversation_id: id, user_id: store.selfUserId })
+    await vi.waitFor(() => expect(store.conversations.map((c) => c.id)).toEqual([other.id]))
+    expect(loadChatDraft(key)).toBe('before leaving')
+    expect((await refreshOutbox()).map((r) => r.body)).toEqual(['before'])
+    if (order === 'rejoined' || order === 'switched') {
+      if (order === 'switched') {
+        store.resetWorkspace()
+        hydrateTestFixtures(store)
+      } else {
+        list.mockResolvedValue({ items: [group, other] })
+        await store.findAvailableConversation(id, new AbortController().signal)
+      }
+      saveChatDraft(key, 'new membership')
+      await enqueueScopedOutboxMessage({
+        conversationId: id, clientMsgId: 'new', localMessageId: 'local_new',
+        body: 'new', previewText: 'new', payloadJson: {},
+      })
+    }
+    receipt.resolve({ removed: true, conversation_id: id, member_kind: 'user',
+      member_id: order === 'failed' ? 'different-user' : store.selfUserId })
+    const confirmed = order === 'removed' || order === 'snapshot'
+    expect(await leave).toBe(confirmed)
+    expect(loadChatDraft(sibling)).toBe('other')
+    if (confirmed) {
+      expect(loadChatDraft(key)).toBe('')
+      expect(loadChatDraft(topic)).toBe('')
+      expect(await refreshOutbox()).toEqual([])
+    } else if (order === 'failed') {
+      expect(loadChatDraft(topic)).toBe('reply')
+      expect((await refreshOutbox()).map((r) => r.body)).toEqual(['before'])
+    } else {
+      expect(store.conversations.some((c) => c.id === id)).toBe(true)
+      expect(loadChatDraft(key)).toBe('new membership')
+      expect((await refreshOutbox()).map((r) => r.body)).toContain('new')
+    }
+  })
+
+  it('accepts only our matching hidden thread receipt without restoring its timeline', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const conv = { ...store.activeConversation! }
+    const msg = { ...store.messages[0]!, id: 'receipt', thread_root_id: 'root',
+      sender_kind: 'user' as const, sender_id: store.selfUserId, client_msg_id: 'hidden', seq: 3 }
+    const key = store.conversationDraftKey(conv.id, 'root')
+    store.activeConvId = ''
+    saveChatDraft(key, 'unsent reply')
+    await enqueueScopedOutboxMessage({
+      conversationId: conv.id, clientMsgId: msg.client_msg_id, localMessageId: 'local_hidden',
+      threadRootId: 'root', body: 'sent', previewText: 'sent', payloadJson: {},
+    })
+    wire('conversation.updated', { conversation: { ...conv, archived: true } })
+    for (const wrong of [{ sender_id: 'peer' }, { sender_kind: 'agent' }, { channel_id: 'foreign' },
+      { thread_root_id: 'elsewhere' }, { client_msg_id: 'other' }]) {
+      wire('im.event', { message: { ...msg, ...wrong } })
+    }
+    expect((await refreshOutbox()).map((r) => r.local_id)).toEqual(['local_hidden'])
+    wire('im.event', { message: msg })
+    await vi.waitFor(async () => expect(await refreshOutbox()).toEqual([]))
+    expect(store.conversations.some((c) => c.id === conv.id)).toBe(false)
+    expect(store.messages.some((m) => m.conversation_id === conv.id)).toBe(false)
+    expect(loadChatDraft(key)).toBe('unsent reply')
+  })
+
+  it('keeps our personal state through profile and member signals until our own read arrives', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const current = store.activeConversation!
+    const mine = { pinned: true, muted: false, notification_pref: 'mentions' as const, read_seq: 2, mention_unread: 2 }
+    Object.assign(current, mine, { last_seq: 6 })
+    const event = { conversation_id: current.id, channel_id: current.channel_id }
+    wire('conversation.updated', { ...current, title: 'Edited', pinned: false, muted: true,
+      notification_pref: 'muted', read_seq: 6, mention_unread: 0, updated_at: current.updated_at + 1 })
+    const detail = { ...current, ...mine, title: 'Edited', members: [] }
+    vi.spyOn(realApi, 'getConversationDetail').mockResolvedValueOnce(detail)
+    wire('conversation.members_changed', event)
+    await vi.waitFor(() => expect(store.activeConversation?.members).toEqual([]))
+    wire('im.read_ack', { ...event, user_id: store.selfUserId, channel_id: 'other', read_seq: 6 })
+    wire('read_ack.sync', { ...event, user_id: 'other', last_read_seq: 6 })
+    wire('read_ack.sync', { ...event, channel_id: 'other', last_read_seq: 6 })
+    expect(store.activeConversation).toMatchObject({ ...mine, title: 'Edited' })
+    expect((await getScopedConversations(getActiveCacheScope())).find((c) => c.id === current.id)).toMatchObject(mine)
+    wire('read_ack.sync', { ...event, user_id: store.selfUserId, last_read_seq: 6 })
+    expect(store.activeConversation).toMatchObject({ ...mine, read_seq: 6, mention_unread: 0 })
+  })
+
+  it('settles an original HTTP success during archive without a duplicate replay or a resurrected row', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const conv = { ...store.activeConversation! }
+    const reply = Promise.withResolvers<Awaited<ReturnType<typeof realApi.postConversationMessage>>>()
+    const post = vi.spyOn(realApi, 'postConversationMessage').mockReturnValueOnce(reply.promise)
+    const local = store.sendMessage('archiving')!
+    await replayScopedOutbox()
+    expect(post).toHaveBeenCalledTimes(1)
+    store.activeConvId = store.conversations[1]!.id
+    wire('conversation.updated', { conversation: { ...conv, archived: true } })
+    reply.resolve({ ...local, id: 'persisted', seq: 4, payload_json: {} })
+    await vi.waitFor(async () => expect(await refreshOutbox()).toEqual([]))
+    expect(store.messages.some((item) => item.conversation_id === conv.id)).toBe(false)
+    vi.spyOn(realApi, 'listConversations').mockResolvedValueOnce({ items: [conv] })
+    await store.findAvailableConversation(conv.id, new AbortController().signal)
+    await replayScopedOutbox()
+    expect(post).toHaveBeenCalledTimes(1)
+  })
+
   it('reconciles a restored send only with its author even if a replay fails after the wire ACK', async () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
@@ -490,7 +656,7 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     const conversation = { ...store.conversations[0]!, title: 'Recovered title', last_seq: 3 }
     store.messageDeliveryById = {
       local_recovered: {
-        messageId: 'local_recovered', clientMsgId: recovered.client_msg_id,
+        messageId: 'local_recovered', queueId: 'recovered', clientMsgId: recovered.client_msg_id,
         conversationId: recovered.conversation_id, body: recovered.body_text,
         previewText: recovered.body_text, payloadJson: {}, status: 'pending',
       },
@@ -511,6 +677,24 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     })
     expect(listing).toHaveBeenCalled()
     expect(messages).toHaveBeenCalledWith(recovered.conversation_id, expect.objectContaining({ after_seq: 2 }))
+  })
+
+  it('coalesces invites that arrive while an older disconnected list still shows the group locally', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    store.activeConvId = ''
+    const group = { ...store.conversations[0]!, title: 'Rejoined' }
+    const other = store.conversations[1]!
+    const page = Promise.withResolvers<{ items: realApi.ConversationDetailDto[] }>()
+    const list = vi.spyOn(realApi, 'listConversations').mockReturnValueOnce(page.promise).mockResolvedValue({ items: [group, other] })
+    wire('ctrl.hello_ok', {})
+    for (let i = 0; i < 3; i++) {
+      wire('conversation.members_changed', { conversation_id: group.id, channel_id: group.channel_id })
+    }
+    page.resolve({ items: [other] })
+    await vi.waitFor(() => expect(store.conversations.find((c) => c.id === group.id)?.title).toBe('Rejoined'))
+    expect(list).toHaveBeenCalledTimes(2)
   })
 
   it('keeps thread, wire and local reply precedence, chronology and participant order in topic summaries', async () => {
@@ -538,6 +722,352 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(workItems.value).toEqual([])
   })
 
+  it('creates a private group with humans, workers and Office companions in one request', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    vi.spyOn(realApi, 'listWorkerAgents').mockResolvedValueOnce({ items: [{
+      id: 'agt_worker', channel_id: 'chn_test', owner_user_id: 'usr_test_self', worker_device_id: 'dev_worker',
+      core_agent_slug: 'worker', handle: 'worker', display_name: 'Worker', avatar_pet_key: 'default', bio_card: {},
+      default_reply_mode: 'mention_only', approval_target: 'owner', state: 'active', created_at: 1, updated_at: 1,
+    }] })
+    await store.refreshWorkerAgents()
+    realtime.token = null
+    const created: realApi.ConversationDetailDto = {
+      ...store.conversations[0]!, id: 'cnv_private', visibility: 'private',
+      members: [
+        { member_kind: 'user', member_id: 'usr_test_self', display_name: 'You', role: 'owner' },
+        { member_kind: 'user', member_id: 'usr_peer', display_name: 'Lin' },
+        { member_kind: 'agent', member_id: 'agt_worker', display_name: 'Worker' },
+        { member_kind: 'companion', member_id: 'cmp_coder', display_name: 'Office Coder' },
+      ],
+    }
+    const post = vi.spyOn(realApi, 'createConversation').mockResolvedValueOnce(created)
+    const add = vi.spyOn(realApi, 'addConversationMembers')
+    await store.createRealConversation({
+      title: created.title, kind: 'group', visibility: 'private', userIds: ['usr_peer'],
+      agents: [{ kind: 'agent', id: 'agt_worker' }, { kind: 'companion', id: 'cmp_coder' }],
+    })
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({
+      visibility: 'private', member_user_ids: ['usr_peer'], member_refs: [{ kind: 'agent', id: 'agt_worker' }],
+      companion_ids: ['cmp_coder'], companion_policy: 'allowlist', allowed_companion_ids: ['agt_worker', 'cmp_coder'],
+    }))
+    expect(add).not.toHaveBeenCalled()
+    expect(store.activeConvId).toBe(created.id)
+    expect(store.conversationMembersByConvId[created.id]).toEqual(created.members)
+  })
+
+  it('does not report success on a rejected, public or incomplete private creation', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const created = { ...store.conversations[0]!, id: 'cnv_incomplete' }
+    const error = new realApi.ApiRequestError('not in channel', 403)
+    vi.spyOn(realApi, 'createConversation')
+      .mockRejectedValueOnce(error)
+      .mockResolvedValueOnce({ ...created, members: [{ member_kind: 'user', member_id: 'usr_peer', display_name: 'Lin' }] })
+      .mockResolvedValueOnce({ ...created, visibility: 'private', members: [{ member_kind: 'agent', member_id: 'usr_peer', display_name: 'Not Lin' }] })
+    const create = () => store.createRealConversation({ title: 'Private', kind: 'group', visibility: 'private', userIds: ['usr_peer'] })
+    await expect(create()).rejects.toBe(error)
+    await expect(create()).rejects.toThrow()
+    await expect(create()).rejects.toThrow()
+    expect(store.activeConvId).toBe('cnv_group_1')
+    expect(store.conversations.some((c) => c.id === created.id)).toBe(false)
+    expect(store.conversationMembersByConvId[created.id]).toBeUndefined()
+  })
+
+  it('ignores old admissions even after returning to the same channel and never falls back into a new DM scope', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const created = { ...store.conversations[0]!, id: 'cnv_old' }
+    const group = Promise.withResolvers<realApi.ConversationDetailDto>()
+    const dm = Promise.withResolvers<realApi.ConversationDetailDto>()
+    const batch = Promise.withResolvers<Awaited<ReturnType<typeof realApi.addConversationMembers>>>()
+    vi.spyOn(realApi, 'createConversation').mockReturnValueOnce(group.promise).mockReturnValueOnce(dm.promise)
+    vi.spyOn(realApi, 'addConversationMembers').mockReturnValueOnce(batch.promise)
+    const fallback = vi.spyOn(realApi, 'createDirectDm')
+    realtime.token = 'session'
+    const pending = [
+      store.createRealConversation({ title: 'Public', kind: 'group', visibility: 'members' }),
+      store.openMemberDm('usr_new', 'New'),
+      store.addMembersToConversation('cnv_group_1', ['usr_new'], []),
+    ]
+    store.resetWorkspace()
+    hydrateTestFixtures(store)
+    const aborted = pending.map((p) => expect(p).rejects.toMatchObject({ name: 'AbortError' }))
+    group.resolve(created)
+    dm.reject(new realApi.ApiRequestError('unsupported', 404))
+    batch.resolve({ conversation_id: 'cnv_group_1', added: 1, members: [{ member_id: 'usr_new', display_name: 'New' }] })
+    await Promise.all(aborted)
+    expect(fallback).not.toHaveBeenCalled()
+    expect(store.conversations.some((c) => c.id === created.id)).toBe(false)
+    expect(store.conversationMembersByConvId.cnv_group_1).toBeUndefined()
+    expect(store.activeConvId).toBe('cnv_group_1')
+    expect(store.workspaceError).toBeNull()
+  })
+
+  function wire(op: string, data: unknown): void {
+    for (const handler of realtime.events) handler({ type: 'channel.wire_event', payload: { op, data } })
+  }
+
+  it('serializes preference writes and rolls back to the last receipt, not the stale optimistic value', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const conv = store.activeConversation!
+    realtime.token = 'session'
+    const ack = Promise.withResolvers<Awaited<ReturnType<typeof realApi.putConversationNotificationPref>>>()
+    const put = vi.spyOn(realApi, 'putConversationNotificationPref').mockReturnValueOnce(ack.promise)
+      .mockResolvedValueOnce({ conversation_id: 'wrong', preference: 'muted', muted: true })
+    const pending = store.setConversationNotificationPref(conv.id, 'mentions')
+    const latest = store.setConversationNotificationPref(conv.id, 'muted')
+    expect(put).toHaveBeenCalledTimes(1)
+    expect(conv.muted).toBe(true)
+    wire('conversation.updated', { conversation: { ...conv, title: 'New name', updated_at: conv.updated_at + 1, pinned: true, read_seq: 90 } })
+    const cached = await getScopedConversations(getActiveCacheScope())
+    expect(cached.find((c) => c.id === conv.id)).toMatchObject({ title: 'New name', muted: false, pinned: false, read_seq: 2 })
+    ack.resolve({ conversation_id: conv.id, preference: 'mentions', muted: false })
+    expect(await pending).toBe(true)
+    expect(await latest).toBe(false)
+    expect(put).toHaveBeenLastCalledWith(conv.id, 'muted')
+    expect(store.activeConversation).toMatchObject({ title: 'New name', muted: false, notification_pref: 'mentions' })
+  })
+
+  it('uses only our channel and account for preference sync, even during a failed local write', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const conv = store.activeConversation!
+    const event = { channel_id: conv.channel_id, conversation_id: conv.id, user_id: store.selfUserId }
+    realtime.token = 'session'
+    const pin = Promise.withResolvers<Awaited<ReturnType<typeof realApi.putConversationPinned>>>()
+    vi.spyOn(realApi, 'putConversationPinned').mockReturnValueOnce(pin.promise)
+    const pending = store.togglePinConversation(conv.id)
+    wire('conversation.preference', { ...event, pinned: true })
+    wire('conversation.preference', { ...event, pinned: false, channel_id: 'elsewhere' })
+    wire('conversation.preference', { ...event, pinned: false, user_id: 'other' })
+    pin.reject(new Error('offline'))
+    expect(await pending).toBe(false)
+    expect(conv.pinned).toBe(true)
+    conv.mention_unread = 2
+    wire('conversation.preference', { ...event, preference: 'muted' })
+    expect(conv).toMatchObject({ notification_pref: 'muted', muted: true, mention_unread: 0 })
+    const old = Promise.withResolvers<Awaited<ReturnType<typeof realApi.putConversationPinned>>>()
+    vi.mocked(realApi.putConversationPinned).mockReturnValueOnce(old.promise)
+    const write = store.togglePinConversation(conv.id)
+    store.resetWorkspace()
+    hydrateTestFixtures(store)
+    old.reject(new Error('old response'))
+    expect(await write).toBe(false)
+    expect(store.activeConversation?.pinned).toBe(false)
+  })
+
+  it('cannot resurrect a dissolved conversation with delayed lists, search jumps, messages or creation receipts', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const conv = { ...store.activeConversation! }
+    const peer = store.messages[0]!
+    const other = store.conversations[1]!
+    const key = store.conversationDraftKey(conv.id)
+    const topicKey = store.conversationDraftKey(conv.id, peer.id)
+    const otherKey = store.conversationDraftKey(other.id)
+    saveChatDraft(key, 'group')
+    saveChatDraft(topicKey, 'reply')
+    saveChatDraft(otherKey, 'untouched')
+    store.activeConvId = other.id
+    realtime.token = 'session'
+    const leave = vi.spyOn(realApi, 'removeConversationMember')
+    const listing = Promise.withResolvers<{ items: realApi.ConversationDetailDto[] }>()
+    vi.spyOn(realApi, 'listConversations').mockReturnValueOnce(listing.promise)
+    const lookup = store.findAvailableConversation(conv.id, new AbortController().signal)
+    const page = Promise.withResolvers<realApi.ConversationMessagesPageDto>()
+    vi.spyOn(realApi, 'listConversationMessages').mockReturnValueOnce(page.promise)
+    const messages = store.loadMessagesForConversation(conv.id)
+    const created = Promise.withResolvers<realApi.ConversationDetailDto>()
+    vi.spyOn(realApi, 'createConversation').mockReturnValueOnce(created.promise)
+    const create = store.createRealConversation({ title: conv.title, kind: 'group', visibility: conv.visibility })
+    const event = { channel_id: conv.channel_id, conversation_id: conv.id }
+    wire('conversation.deleted', { ...event, channel_id: 'other' })
+    expect(loadChatDraft(key)).toBe('group')
+    wire('conversation.deleted', event)
+    wire('conversation.created', { conversation: conv })
+    wire('im.event', { message: peer })
+    page.resolve({ items: [peer] })
+    listing.resolve({ items: [conv, other] })
+    created.resolve(conv)
+    await expect(create).rejects.toThrow()
+    await Promise.all([messages, lookup])
+    expect(await store.jumpToMessageWithAroundSeq(conv.id, peer.id)).toEqual({ state: 'cancelled' })
+    expect(store.activeConvId).toBe(other.id)
+    expect(store.conversations.map((c) => c.id)).toEqual([other.id])
+    expect(store.messages.some((m) => m.conversation_id === conv.id)).toBe(false)
+    expect(leave).not.toHaveBeenCalled()
+    expect(loadChatDraft(key)).toBe('')
+    expect(loadChatDraft(topicKey)).toBe('')
+    expect(loadChatDraft(otherKey)).toBe('untouched')
+  })
+
+  it('keeps unsent drafts on archive, rejects stale leave receipts and restores a verified rejoin', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const conv = { ...store.activeConversation!, visibility: 'private' as const }
+    const key = store.conversationDraftKey(conv.id)
+    store.activeConvId = store.conversations[1]!.id
+    saveChatDraft(key, 'keep me')
+    realtime.token = 'session'
+    vi.spyOn(realApi, 'patchConversation').mockRejectedValueOnce(new Error('forbidden'))
+    expect(await store.renameConversation(conv.id, 'Not saved')).toBe(false)
+    expect(store.conversations[0]!.title).toBe(conv.title)
+    const remove = vi.spyOn(realApi, 'removeConversationMember')
+      .mockResolvedValueOnce({ removed: true, member_kind: 'user', conversation_id: conv.id, member_id: 'someone-else' })
+      .mockResolvedValueOnce({ removed: true, member_kind: 'user', conversation_id: conv.id, member_id: store.selfUserId })
+    expect(await store.leaveConversation(conv.id)).toBe(false)
+    expect(store.conversations[0]!.id).toBe(conv.id)
+    wire('conversation.updated', { conversation: { ...conv, archived: true } })
+    expect(loadChatDraft(key)).toBe('keep me')
+    vi.spyOn(realApi, 'listConversations').mockResolvedValue({ items: [conv] })
+    const lookup = () => store.findAvailableConversation(conv.id, new AbortController().signal)
+    await lookup()
+    const delayed = Promise.withResolvers<{ items: realApi.ConversationDetailDto[] }>()
+    vi.mocked(realApi.listConversations).mockReturnValueOnce(delayed.promise)
+    const stale = lookup()
+    expect(await store.leaveConversation(conv.id)).toBe(true)
+    delayed.resolve({ items: [conv] })
+    await stale
+    expect(store.conversations.some((c) => c.id === conv.id)).toBe(false)
+    expect(loadChatDraft(key)).toBe('')
+    await lookup()
+    expect(store.conversations.find((c) => c.id === conv.id)?.title).toBe(conv.title)
+    expect(remove).toHaveBeenCalledTimes(2)
+  })
+
+  it('resolves the exact DM recipient rather than treating a shared policy ID as a member', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const worker = { member_id: 'both', member_kind: 'agent' as const, display_name: 'Worker' }
+    const office = { ...worker, member_kind: 'companion' as const, display_name: 'Office' }
+    const base = { ...store.conversations[1]!, kind: 'agent_dm' as const, allowed_companion_ids: ['both'] }
+    const a = { ...base, id: 'cnv_worker', members: [worker] }
+    const b = { ...base, id: 'cnv_office' }
+    store.conversations.push(a, b)
+    store.conversationMembersByConvId[store.activeConvId] = [worker, office]
+    expect(store.agentSenderKind('both')).toBeUndefined()
+    realtime.token = 'session'
+    const create = vi.spyOn(realApi, 'createConversation')
+    const detail = vi.spyOn(realApi, 'getConversationDetail').mockImplementation(async (id) =>
+      id === b.id ? { ...b, members: [office] } : a)
+    vi.spyOn(realApi, 'listConversationMessages').mockResolvedValue({ items: [] })
+    await expect(store.openAgentDm({ id: 'both', kind: 'companion' })).resolves.toMatchObject({ id: b.id })
+    expect(detail).toHaveBeenCalledWith(b.id)
+    expect(store.activeConvId).toBe(b.id)
+    expect(store.agentSenderKind('both')).toBe('companion')
+    await expect(store.openAgentDm({ id: 'both', kind: 'agent' })).resolves.toMatchObject({ id: a.id })
+    expect(store.activeConvId).toBe(a.id)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('invites only missing identities once, removes only the confirmed kind and ignores a stale roster', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const conv = store.activeConversation!
+    const worker = { member_id: 'both', member_kind: 'agent' as const, display_name: 'Worker' }
+    const office = { ...worker, member_kind: 'companion' as const, display_name: 'Office' }
+    const person = { ...worker, member_kind: 'user' as const, display_name: 'Member' }
+    store.conversationMembersByConvId[conv.id] = [person, worker]
+    const add = vi.spyOn(realApi, 'addConversationMembers').mockResolvedValue({
+      conversation_id: conv.id, added: 1, members: [person, worker, office],
+    })
+    const invite = () => store.addMembersToConversation(conv.id, ['both'], [
+      { id: 'both', kind: 'agent' }, { id: 'both', kind: 'companion' }, { id: 'both', kind: 'companion' },
+    ])
+    await invite()
+    await invite()
+    expect(add).toHaveBeenCalledTimes(1)
+    expect(add).toHaveBeenCalledWith(conv.id, { user_ids: undefined, members: [{ id: 'both', kind: 'companion' }], emit_notice: true })
+    const ack = { removed: true as const, conversation_id: conv.id, member_id: 'both', member_kind: 'agent' as const }
+    const remove = vi.spyOn(realApi, 'removeConversationMember')
+      .mockResolvedValueOnce({ ...ack, member_kind: 'companion' }).mockResolvedValueOnce(ack)
+    await expect(store.removeMemberFromConversation(conv.id, 'both', 'agent')).rejects.toThrow(/receipt/)
+    expect(store.activeConversationMembers).toEqual([person, worker, office])
+    await store.removeMemberFromConversation(conv.id, 'both', 'agent')
+    expect(remove).toHaveBeenCalledWith(conv.id, 'both', { kind: 'agent' })
+    wire('conversation.updated', { ...conv, title: 'New title', members: [person, worker, office] })
+    expect(store.activeConversationMembers).toEqual([person, office])
+    expect(store.activeConversation?.members).toEqual([person, office])
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof realApi.removeConversationMember>>>()
+    remove.mockReturnValueOnce(pending.promise)
+    const removing = store.removeMemberFromConversation(conv.id, 'both', 'companion')
+    realtime.token = 'session'
+    const current = [{ ...office, display_name: 'Returned' }, person]
+    vi.spyOn(realApi, 'getConversationDetail').mockResolvedValueOnce({ ...conv, members: current })
+    wire('conversation.members_changed', { channel_id: conv.channel_id, conversation_id: conv.id })
+    await vi.waitFor(() => expect(store.activeConversationMembers).toEqual(current))
+    pending.resolve({ ...ack, member_kind: 'companion' })
+    await removing
+    expect(store.activeConversationMembers).toEqual(current)
+  })
+
+  it('keeps the avatar on a partial event, clears an omitted full avatar and rejects old or foreign uploads', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    const conv = store.activeConversation!
+    conv.avatar_url = 'old'
+    wire('conversation.updated', { id: conv.id, topic: 'partial' })
+    expect(store.activeConversation?.avatar_url).toBe('old')
+    const full = { ...conv, topic: 'new', description: '', updated_at: conv.updated_at + 2 }
+    delete full.avatar_url
+    wire('conversation.updated', full)
+    expect(store.activeConversation?.avatar_url).toBe('')
+    const file = new Blob(['test'])
+    const upload = vi.spyOn(realApi, 'uploadConversationAvatar')
+    for (const wrong of [{ ...conv, avatar_url: 'new' }, { ...full, channel_id: 'other', avatar_url: 'new' }]) {
+      upload.mockResolvedValueOnce({
+        avatar_id: 'avatar', avatar_url: 'new', content_type: 'image/png', size_bytes: 4, width: 1, height: 1, conversation: wrong,
+      })
+      await expect(store.uploadGroupAvatar(conv.id, file)).rejects.toThrow(/receipt/)
+    }
+    expect(store.activeConversation?.avatar_url).toBe('')
+    realtime.token = 'session'
+    store.activeConversation!.avatar_url = 'temporary'
+    vi.spyOn(realApi, 'getConversationDetail').mockResolvedValueOnce(full)
+    await store.loadConversationDetails(conv.id)
+    expect(store.activeConversation?.avatar_url).toBe('')
+  })
+
+  it('does not accept a same-ID agent instead of a user or write channel preferences to global DMs', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const conv = store.activeConversation!
+    const post = vi.spyOn(realApi, 'addConversationMembers').mockResolvedValueOnce({
+      conversation_id: conv.id, added: 1, members: [{ member_kind: 'agent', member_id: 'usr_peer', display_name: 'Other' }],
+    })
+    await expect(store.addMembersToConversation(conv.id, ['usr_peer', 'usr_peer'], [])).rejects.toThrow(/confirm/)
+    expect(post).toHaveBeenCalledWith(conv.id, expect.objectContaining({ user_ids: ['usr_peer'] }))
+    expect(store.conversationMembersByConvId[conv.id]).toBeUndefined()
+    const pin = vi.spyOn(realApi, 'putConversationPinned')
+    const pref = vi.spyOn(realApi, 'putConversationNotificationPref')
+    for (const id of ['dm_legacy', 'dmc_global']) {
+      store.conversations.push({ ...store.conversations[1]!, id })
+      expect(await store.togglePinConversation(id)).toBe(false)
+      expect(await store.toggleMuteConversation(id)).toBe(false)
+    }
+    expect(pin).not.toHaveBeenCalled()
+    expect(pref).not.toHaveBeenCalled()
+  })
+
+  it('opens a channel member DM without a second membership write', async () => {
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const created: realApi.ConversationDetailDto = {
+      ...store.conversations[1]!, id: 'cnv_new_dm', members: [{ member_kind: 'user', member_id: 'usr_new', display_name: 'New' }],
+    }
+    vi.spyOn(realApi, 'createConversation').mockResolvedValueOnce(created)
+    vi.spyOn(realApi, 'getConversationDetail').mockResolvedValueOnce(created)
+    vi.spyOn(realApi, 'listConversationMessages').mockResolvedValueOnce({ items: [] })
+    const add = vi.spyOn(realApi, 'addConversationMembers')
+    await expect(store.openMemberDm('usr_new', 'New')).resolves.toMatchObject({ id: created.id })
+    expect(add).not.toHaveBeenCalled()
+    expect(store.activeConvId).toBe(created.id)
+  })
   it('defaults both group and DM conversations to Plan A compact with per-kind overrides', () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
@@ -638,7 +1168,7 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     expect(store.getSavedChatScrollTop('cnv_group_1')).toBeNull()
   })
 
-  it('supports ConvList actions: pin, mute, mark read, rename, openAgentDm, and leave', () => {
+  it('supports ConvList actions: pin, mute, mark read, rename, openAgentDm, and leave', async () => {
     const store = useWorkspaceStore()
     hydrateTestFixtures(store)
     const conv = store.conversations.find((c) => c.id === 'cnv_group_1')!
@@ -646,25 +1176,25 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
     conv.read_seq = 4
     conv.mention_unread = 2
 
-    expect(store.togglePinConversation('cnv_group_1')).toBe(true)
+    expect(await store.togglePinConversation('cnv_group_1')).toBe(true)
     expect(conv.pinned).toBe(true)
-    expect(store.toggleMuteConversation('cnv_group_1')).toBe(true)
+    expect(await store.toggleMuteConversation('cnv_group_1')).toBe(true)
     expect(conv.muted).toBe(true)
 
     store.markConversationRead('cnv_group_1')
     expect(conv.read_seq).toBe(10)
     expect(conv.mention_unread).toBe(0)
 
-    expect(store.renameConversation('cnv_group_1', '产品核心群')).toBe(true)
+    expect(await store.renameConversation('cnv_group_1', '产品核心群')).toBe(true)
     expect(conv.title).toBe('产品核心群')
-    expect(store.renameConversation('cnv_group_1', '   ')).toBe(false)
+    expect(await store.renameConversation('cnv_group_1', '   ')).toBe(false)
 
-    const dm = store.openAgentDm('cmp_coder')
+    const dm = await store.openAgentDm({ id: 'cmp_coder', kind: 'companion' })
     expect(dm).not.toBeNull()
     expect(dm!.kind).toBe('agent_dm')
     expect(store.activeConvId).toBe(dm!.id)
 
-    expect(store.leaveConversation(dm!.id)).toBe(true)
+    expect(await store.leaveConversation(dm!.id)).toBe(true)
     expect(store.conversations.some((c) => c.id === dm!.id)).toBe(false)
     expect(store.activeConvId).not.toBe(dm!.id)
   })

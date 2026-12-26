@@ -27,13 +27,15 @@ import {
   type LocalOfficeDiscoverDto,
   type PairingCodeDto,
 } from '../lib/officeBridge'
-import { createInvite } from '../lib/realApi'
+import { conversationVisibilityOptions } from '../lib/chrome'
+import { conversationMemberKey, createInvite } from '../lib/realApi'
+import { readonly as channelReadOnly } from '../lib/perm'
 import { useWorkspaceStore } from '../stores/workspace'
 
 export interface ShuttleCandidate {
   key: string
   id: string
-  kind: 'user' | 'companion'
+  kind: 'user' | 'agent' | 'companion'
   name: string
   subtitle: string
   avatar: string | null
@@ -45,7 +47,7 @@ const props = defineProps<{
   open: boolean
   mode: 'create-group' | 'add-members'
   conversationId?: string
-  initialSelected?: Array<{ id: string; kind: 'user' | 'companion' }>
+  initialSelected?: Array<{ id: string; kind: 'user' | 'agent' | 'companion' }>
 }>()
 
 const emit = defineEmits<{
@@ -61,6 +63,8 @@ const copy = (zh: string, en: string) => (isZh.value ? zh : en)
 
 const groupTitle = ref('')
 const groupTopic = ref('')
+const groupVisibility = ref<'private' | 'members'>('private')
+const visibilityOptions = computed(() => conversationVisibilityOptions(copy))
 const searchQuery = ref('')
 const selectedKeys = ref<string[]>([])
 const submitting = ref(false)
@@ -90,23 +94,27 @@ const creatingCompanion = ref(false)
 
 const activeSpaceId = computed(() => workspace.activeBackendSpaceId)
 
-const existingMemberIds = computed(() => {
-  if (props.mode !== 'add-members' || !props.conversationId) return new Set<string>()
-  const list = workspace.conversationMembersByConvId[props.conversationId] ?? []
-  const set = new Set<string>()
-  for (const m of list) {
-    if (m.member_id) set.add(m.member_id)
-    if (m.id) set.add(m.id)
-    if (m.user_id) set.add(m.user_id)
-    if (m.companion_id) set.add(m.companion_id)
-  }
-  return set
-})
+const busy = computed(() => submitting.value || creatingCompanion.value)
+let generation = 0
+
+function requestClose(): void {
+  if (!busy.value) emit('close')
+}
+
+defineExpose({ requestClose })
+const target = computed(() => props.mode === 'add-members'
+  ? workspace.conversations.find((c) => c.id === props.conversationId) : undefined)
+const roster = computed(() => target.value && (workspace.conversationMembersByConvId[target.value.id] ?? target.value.members))
+const existingMembers = computed(() => new Set(roster.value?.map(conversationMemberKey)))
+const canSubmit = computed(() => !channelReadOnly.value && (props.mode === 'create-group'
+  ? workspace.canCreateConversation
+  : !!target.value && !!roster.value && workspace.canManageGroup(target.value)))
 
 const humanCandidates = computed<ShuttleCandidate[]>(() => {
   const list: ShuttleCandidate[] = []
   for (const m of workspace.directoryMembers) {
-    if (m.user_id === workspace.selfUserId) continue
+    if (!m.user_id || m.user_id === workspace.selfUserId || m.channel_id !== workspace.activeChannelId ||
+        m.status !== 'active' || m.base_role === 'guest') continue
     list.push({
       key: `user:${m.user_id}`,
       id: m.user_id,
@@ -115,7 +123,7 @@ const humanCandidates = computed<ShuttleCandidate[]>(() => {
       subtitle: `@${m.handle}`,
       avatar: m.avatar_url || null,
       online: Boolean(m.online),
-      disabled: existingMemberIds.value.has(m.user_id),
+      disabled: existingMembers.value.has(`user:${m.user_id}`),
     })
   }
   return list
@@ -124,16 +132,16 @@ const humanCandidates = computed<ShuttleCandidate[]>(() => {
 const companionCandidates = computed<ShuttleCandidate[]>(() => {
   const list: ShuttleCandidate[] = []
   for (const c of workspace.chatAgents) {
-    if (!c.sync_enabled) continue
+    if (!c.sync_enabled || ('space_id' in c && c.space_id && c.space_id !== activeSpaceId.value)) continue
+    const kind = 'member_kind' in c ? c.member_kind : 'companion'
+    const key = `${kind}:${c.companion_id}`
     list.push({
-      key: `companion:${c.companion_id}`,
-      id: c.companion_id,
-      kind: 'companion',
+      key, id: c.companion_id, kind,
       name: c.name,
       subtitle: `${c.node_name || 'TinadecOffice'}${c.role_summary ? `${copy('，', ', ')}${c.role_summary}` : ''}`,
       avatar: c.avatar || null,
       online: Boolean(c.online && !c.paused),
-      disabled: existingMemberIds.value.has(c.companion_id),
+      disabled: existingMembers.value.has(key),
     })
   }
   return list
@@ -173,12 +181,16 @@ const nodeSelectOptions = computed(() =>
   })),
 )
 
-const selectedItems = computed<ShuttleCandidate[]>(() => {
-  const map = new Map(allCandidates.value.map((c) => [c.key, c]))
-  return selectedKeys.value
-    .map((k) => map.get(k))
-    .filter((c): c is ShuttleCandidate => Boolean(c))
-})
+const byKey = computed(() => new Map(allCandidates.value.map((c) => [c.key, c])))
+const selectedItems = computed(() => selectedKeys.value.flatMap((key) => {
+  const item = byKey.value.get(key)
+  return item && !item.disabled ? [item] : []
+}))
+const invalidSelection = computed(() => selectedItems.value.length !== selectedKeys.value.length)
+
+function dropInvalidSelection(): void {
+  selectedKeys.value = selectedItems.value.map((item) => item.key)
+}
 
 function isSelected(key: string): boolean {
   return selectedKeys.value.includes(key)
@@ -197,8 +209,27 @@ function removeSelected(key: string): void {
   selectedKeys.value = selectedKeys.value.filter((k) => k !== key)
 }
 
+async function copyValue(text: string, copied: typeof inlineInviteCopied): Promise<void> {
+  if (!text) return
+  const current = generation
+  errorText.value = ''
+  copied.value = false
+  try {
+    await navigator.clipboard.writeText(text)
+    if (current !== generation) return
+    copied.value = true
+    setTimeout(() => {
+      if (current === generation) copied.value = false
+    }, 1800)
+  } catch {
+    if (current === generation) errorText.value = copy('复制失败，请手动复制', 'Copy failed. Copy the text manually.')
+  }
+}
+
 async function handleQuickInviteCopy(): Promise<void> {
   if (inlineInviteLoading.value) return
+  if (inlineInviteUrl.value) return copyValue(inlineInviteUrl.value, inlineInviteCopied)
+  const current = generation
   inlineInviteLoading.value = true
   errorText.value = ''
   try {
@@ -207,50 +238,33 @@ async function handleQuickInviteCopy(): Promise<void> {
       expires_in_hours: 168,
       default_role: 'member',
     })
+    if (current !== generation) return
     const code = created.code || created.token
-    const url = `${resolveShareOrigin(getActiveBaseUrl())}/#/invite/${encodeURIComponent(code)}`
+    if (!code) throw new Error(copy('未获得邀请码', 'Missing invitation code'))
     inlineInviteCode.value = code
-    inlineInviteUrl.value = url
-    try {
-      await navigator.clipboard.writeText(url)
-      inlineInviteCopied.value = true
-      setTimeout(() => {
-        inlineInviteCopied.value = false
-      }, 2000)
-    } catch {
-      // Clipboard optional in non-secure test contexts
-    }
+    inlineInviteUrl.value = `${resolveShareOrigin(getActiveBaseUrl())}/#/invite/${encodeURIComponent(code)}`
+    await copyValue(inlineInviteUrl.value, inlineInviteCopied)
   } catch (err: unknown) {
-    errorText.value = err instanceof Error ? err.message : String(err)
+    if (current === generation) errorText.value = err instanceof Error ? err.message : String(err)
   } finally {
-    inlineInviteLoading.value = false
-  }
-}
-
-async function copyInlineInviteLink(): Promise<void> {
-  if (!inlineInviteUrl.value) return
-  try {
-    await navigator.clipboard.writeText(inlineInviteUrl.value)
-    inlineInviteCopied.value = true
-    setTimeout(() => {
-      inlineInviteCopied.value = false
-    }, 1800)
-  } catch {
-    // Ignore clipboard error
+    if (current === generation) inlineInviteLoading.value = false
   }
 }
 
 async function probeLocalOffice(): Promise<void> {
+  const current = generation
   probingOffice.value = true
   try {
-    localOfficeInfo.value = await discoverLocalOfficeGateway(LOCAL_OFFICE_GATEWAY_URL)
+    const info = await discoverLocalOfficeGateway(LOCAL_OFFICE_GATEWAY_URL)
+    if (current === generation) localOfficeInfo.value = info
   } finally {
-    probingOffice.value = false
+    if (current === generation) probingOffice.value = false
   }
 }
 
 async function handleInlineOneClickBind(): Promise<void> {
   if (bindingOffice.value) return
+  const current = generation
   bindingOffice.value = true
   errorText.value = ''
   officeInlineMsg.value = ''
@@ -258,7 +272,9 @@ async function handleInlineOneClickBind(): Promise<void> {
     const gateway = localOfficeInfo.value?.gateway_url || LOCAL_OFFICE_GATEWAY_URL
     const nodeName = localOfficeInfo.value?.host_label || 'Local TinadecOffice'
     await oneClickBindLocalOffice(activeSpaceId.value, gateway, nodeName)
+    if (current !== generation) return
     await loadOfficeBridgeState(activeSpaceId.value)
+    if (current !== generation) return
     officeInlineMsg.value = copy(
       '已连接本机 TinadecOffice，可用 AI 伙伴已就地刷新！',
       'Connected local TinadecOffice — synced companions refreshed in place.',
@@ -267,41 +283,32 @@ async function handleInlineOneClickBind(): Promise<void> {
       newCompNodeId.value = onlineOfficeNodes.value[0].node_id
     }
   } catch (err: unknown) {
-    errorText.value = err instanceof Error ? err.message : String(err)
+    if (current === generation) errorText.value = err instanceof Error ? err.message : String(err)
   } finally {
-    bindingOffice.value = false
+    if (current === generation) bindingOffice.value = false
   }
 }
 
 async function handleInlinePairingCode(): Promise<void> {
   if (pairingBusy.value) return
+  const current = generation
   pairingBusy.value = true
   errorText.value = ''
   try {
-    pairingResult.value = await generateOfficePairingCode(activeSpaceId.value, 'TinadecOffice')
+    const result = await generateOfficePairingCode(activeSpaceId.value, 'TinadecOffice')
+    if (current === generation) pairingResult.value = result
   } catch (err: unknown) {
-    errorText.value = err instanceof Error ? err.message : String(err)
+    if (current === generation) errorText.value = err instanceof Error ? err.message : String(err)
   } finally {
-    pairingBusy.value = false
-  }
-}
-
-async function copyPairingCode(): Promise<void> {
-  if (!pairingResult.value?.code) return
-  try {
-    await navigator.clipboard.writeText(pairingResult.value.code)
-    pairingCopied.value = true
-    setTimeout(() => {
-      pairingCopied.value = false
-    }, 1800)
-  } catch {
-    // Ignore clipboard error
+    if (current === generation) pairingBusy.value = false
   }
 }
 
 async function refreshOfficeInPlace(): Promise<void> {
   officeInlineMsg.value = ''
+  const current = generation
   await loadOfficeBridgeState(activeSpaceId.value)
+  if (current !== generation) return
   if (onlineOfficeNodes.value[0] && !newCompNodeId.value) {
     newCompNodeId.value = onlineOfficeNodes.value[0].node_id
   }
@@ -315,7 +322,7 @@ function toggleInlineCreateCompanion(): void {
 }
 
 async function handleInlineCreateCompanionAndPull(): Promise<void> {
-  if (creatingCompanion.value) return
+  if (busy.value || !canSubmit.value) return
   const nodeId = newCompNodeId.value || onlineOfficeNodes.value[0]?.node_id
   const name = newCompName.value.trim()
   if (!nodeId) {
@@ -327,6 +334,7 @@ async function handleInlineCreateCompanionAndPull(): Promise<void> {
     return
   }
 
+  const current = generation
   creatingCompanion.value = true
   errorText.value = ''
   officeInlineMsg.value = ''
@@ -335,118 +343,123 @@ async function handleInlineCreateCompanionAndPull(): Promise<void> {
       name,
       role_summary: newCompRole.value.trim() || undefined,
     })
+    if (current !== generation) return
     await loadOfficeBridgeState(activeSpaceId.value)
+    if (current !== generation) return
     newCompName.value = ''
     newCompRole.value = ''
     showCreateCompanionForm.value = false
 
-    if (created?.companion_id) {
-      if (props.mode === 'add-members' && props.conversationId) {
-        await workspace.addMembersToConversation(
-          props.conversationId,
-          [],
-          [created.companion_id],
-          true,
-        )
-        officeInlineMsg.value = copy(
-          `已委托 Office 创建「${created.name}」并直接拉入本群！`,
-          `Created "${created.name}" via Office and added to this group!`,
-        )
-        emit('completed', props.conversationId)
-      } else {
-        const key = `companion:${created.companion_id}`
-        if (!selectedKeys.value.includes(key)) {
-          selectedKeys.value = [...selectedKeys.value, key]
-        }
-        officeInlineMsg.value = copy(
-          `已创建「${created.name}」并自动选中`,
-          `Created "${created.name}" and selected it`,
-        )
+    if (!created?.companion_id) throw new Error(copy('未获得伙伴标识', 'Office did not confirm the companion'))
+    if (props.mode === 'add-members' && props.conversationId) {
+      await workspace.addMembersToConversation(
+        props.conversationId,
+        [],
+        [{ kind: 'companion', id: created.companion_id }],
+        true,
+      )
+      if (current !== generation) return
+      officeInlineMsg.value = copy(
+        `已委托 Office 创建「${created.name}」并直接拉入本群！`,
+        `Created "${created.name}" via Office and added to this group!`,
+      )
+      emit('completed', props.conversationId)
+    } else {
+      const key = `companion:${created.companion_id}`
+      if (!selectedKeys.value.includes(key)) {
+        selectedKeys.value = [...selectedKeys.value, key]
       }
+      officeInlineMsg.value = copy(
+        `已创建「${created.name}」并自动选中`,
+        `Created "${created.name}" and selected it`,
+      )
     }
   } catch (err: unknown) {
-    errorText.value = err instanceof Error ? err.message : String(err)
+    if (current === generation) errorText.value = err instanceof Error ? err.message : String(err)
   } finally {
-    creatingCompanion.value = false
+    if (current === generation) creatingCompanion.value = false
   }
+}
+
+function copyInlineInviteLink(): Promise<void> {
+  return copyValue(inlineInviteUrl.value, inlineInviteCopied)
+}
+
+function copyPairingCode(): Promise<void> {
+  return copyValue(pairingResult.value?.code ?? '', pairingCopied)
 }
 
 async function handleConfirm(): Promise<void> {
-  if (submitting.value) return
+  if (busy.value || invalidSelection.value || !canSubmit.value) return
+  const title = groupTitle.value.trim()
+  if (props.mode === 'create-group' && !title) {
+    errorText.value = copy('请输入群聊名称', 'Please enter a group name')
+    return
+  }
+  if (props.mode === 'add-members' && (!props.conversationId || !selectedItems.value.length)) return
+  const userIds: string[] = []
+  const agents: { kind: 'agent' | 'companion'; id: string }[] = []
+  for (const { kind, id } of selectedItems.value) {
+    if (kind === 'user') userIds.push(id)
+    else agents.push({ kind, id })
+  }
+  const current = generation
   errorText.value = ''
-
-  const userIds = selectedItems.value.filter((i) => i.kind === 'user').map((i) => i.id)
-  const companionIds = selectedItems.value.filter((i) => i.kind === 'companion').map((i) => i.id)
-
-  if (props.mode === 'create-group') {
-    const title = groupTitle.value.trim()
-    if (!title) {
-      errorText.value = copy('请输入群聊名称', 'Please enter a group name')
-      return
-    }
-    submitting.value = true
-    try {
-      const created = await workspace.createRealConversation({
-        title,
-        kind: 'group',
-        visibility: 'members',
-        topic: groupTopic.value.trim() || undefined,
-        userIds,
-        companionIds,
-      })
-      emit('completed', created.id)
-      emit('close')
-    } catch (err: unknown) {
-      errorText.value = err instanceof Error ? err.message : String(err)
-    } finally {
-      submitting.value = false
-    }
-    return
-  }
-
-  // add-members mode -> pass emitNotice: true so real stream system notice appears immediately
-  if (!props.conversationId) return
-  if (userIds.length === 0 && companionIds.length === 0) {
-    errorText.value = copy('请至少选择一名成员或 AI 伙伴', 'Select at least one member or AI companion')
-    return
-  }
   submitting.value = true
   try {
-    await workspace.addMembersToConversation(props.conversationId, userIds, companionIds, true)
-    emit('completed', props.conversationId)
+    let id = props.conversationId
+    if (props.mode === 'create-group') {
+      const created = await workspace.createRealConversation({
+        title, kind: 'group', visibility: groupVisibility.value,
+        topic: groupTopic.value.trim() || undefined, userIds, agents,
+      })
+      id = created.id
+    } else if (id) {
+      await workspace.addMembersToConversation(id, userIds, agents, true)
+    }
+    if (current !== generation || !id) return
+    emit('completed', id)
     emit('close')
   } catch (err: unknown) {
-    errorText.value = err instanceof Error ? err.message : String(err)
+    if (current === generation) errorText.value = err instanceof Error ? err.message : String(err)
   } finally {
-    submitting.value = false
+    if (current === generation) submitting.value = false
   }
 }
 
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) {
-      groupTitle.value = ''
-      groupTopic.value = ''
-      searchQuery.value = ''
-      errorText.value = ''
-      officeInlineMsg.value = ''
-      inlineInviteUrl.value = ''
-      inlineInviteCode.value = ''
-      pairingResult.value = null
-      showCreateCompanionForm.value = false
-      selectedKeys.value = (props.initialSelected ?? []).map((s) => `${s.kind}:${s.id}`)
-      void workspace.refreshDirectory()
-      void loadOfficeBridgeState(activeSpaceId.value).then(() => {
-        if (onlineOfficeNodes.value[0]) {
-          newCompNodeId.value = onlineOfficeNodes.value[0].node_id
-        } else {
-          void probeLocalOffice()
-        }
-      })
-    }
-  },
-)
+watch([() => workspace.activeSpaceId, () => workspace.activeChannelId, activeSpaceId, () => workspace.selfUserId], () => {
+  generation++
+  if (props.open) emit('close')
+}, { flush: 'sync' })
+
+watch([() => props.open, () => props.mode, () => props.conversationId], ([isOpen], _, onCleanup) => {
+  const current = ++generation
+  onCleanup(() => { generation++ })
+  inlineInviteUrl.value = ''
+  inlineInviteCode.value = ''
+  pairingResult.value = null
+  if (!isOpen) return
+  groupTitle.value = ''
+  groupTopic.value = ''
+  groupVisibility.value = 'private'
+  searchQuery.value = ''
+  errorText.value = ''
+  officeInlineMsg.value = ''
+  localOfficeInfo.value = null
+  showCreateCompanionForm.value = false
+  newCompName.value = ''
+  newCompRole.value = ''
+  newCompNodeId.value = ''
+  for (const flag of [submitting, creatingCompanion, inlineInviteLoading, inlineInviteCopied, probingOffice, bindingOffice, pairingBusy, pairingCopied]) flag.value = false
+  selectedKeys.value = [...new Set((props.initialSelected ?? []).map((s) => `${s.kind}:${s.id}`))]
+  void workspace.refreshDirectory()
+  if (props.mode === 'add-members' && props.conversationId) void workspace.loadConversationDetails(props.conversationId)
+  void loadOfficeBridgeState(activeSpaceId.value).then(() => {
+    if (current !== generation) return
+    if (onlineOfficeNodes.value[0]) newCompNodeId.value = onlineOfficeNodes.value[0].node_id
+    else void probeLocalOffice()
+  })
+}, { immediate: true })
 </script>
 
 <template>
@@ -456,7 +469,7 @@ watch(
         v-if="open"
         class="shuttle-backdrop"
         data-testid="shuttle-picker-backdrop"
-        @click.self="emit('close')"
+        @click.self="requestClose"
       >
         <div
           class="shuttle-modal-card"
@@ -478,12 +491,14 @@ watch(
     type="button"
     class="shuttle-close-btn"
     :aria-label="copy('关闭', 'Close')"
-    @click="emit('close')"
+    :disabled="busy"
+    @click="requestClose"
   >
     <X :size="15" aria-hidden="true" />
   </button>
 </header>
 
+          <div class="shuttle-content" :inert="busy" :aria-busy="busy">
 <!-- Group name & topic (create-group mode) -->
 <div v-if="mode === 'create-group'" class="shuttle-group-meta">
   <UiInput
@@ -500,8 +515,23 @@ watch(
     :aria-label="copy('群主题', 'Group topic')"
     :placeholder="copy('群主题（可选）', 'Topic (optional)')"
   />
+  <UiSelectField
+    v-model="groupVisibility"
+    data-testid="shuttle-group-visibility"
+    :aria-label="copy('可见范围', 'Visibility')"
+    :options="visibilityOptions"
+  />
 </div>
 
+          <p v-if="mode === 'add-members' && !roster" class="shuttle-error" role="status">
+            {{ copy('尚未获取群成员名单。', 'Member list unavailable.') }}
+            <button v-if="conversationId" type="button" class="shuttle-mini-btn" @click="workspace.loadConversationDetails(conversationId)">{{ copy('刷新', 'Refresh') }}</button>
+          </p>
+          <p v-else-if="!canSubmit" class="shuttle-error" role="alert">{{ copy('当前无管理权限。', 'You can no longer manage this group.') }}</p>
+          <p v-if="invalidSelection" class="shuttle-error" role="alert">
+            {{ copy('选中的部分成员已加入或不再可选。', 'Some selections already joined or are no longer available.') }}
+            <button type="button" class="shuttle-mini-btn" @click="dropInvalidSelection">{{ copy('移除失效项', 'Remove unavailable') }}</button>
+          </p>
           <p v-if="errorText" class="shuttle-error" role="alert">{{ errorText }}</p>
           <p v-if="officeInlineMsg" class="shuttle-ok" role="status" data-testid="shuttle-inline-status">
             {{ officeInlineMsg }}
@@ -520,8 +550,8 @@ watch(
                 :id="item.id"
                 :name="item.name"
                 :avatar="item.avatar"
-                :kind="item.kind === 'companion' ? 'agent' : 'user'"
-                :rounded="item.kind === 'companion' ? 'rounded' : 'circle'"
+                :kind="item.kind !== 'user' ? 'agent' : 'user'"
+                :rounded="item.kind !== 'user' ? 'rounded' : 'circle'"
                 :size="16"
               />
               <span class="shuttle-chip-name">{{ item.name }}</span>
@@ -569,8 +599,8 @@ watch(
                   :id="item.id"
                   :name="item.name"
                   :avatar="item.avatar"
-                  :kind="item.kind === 'companion' ? 'agent' : 'user'"
-                  :rounded="item.kind === 'companion' ? 'rounded' : 'circle'"
+                  :kind="item.kind !== 'user' ? 'agent' : 'user'"
+                  :rounded="item.kind !== 'user' ? 'rounded' : 'circle'"
                   :size="28"
                 />
                 <span
@@ -708,7 +738,7 @@ watch(
                     variant="default"
                     size="xs"
                     data-testid="shuttle-inline-comp-submit"
-                    :disabled="creatingCompanion || !newCompName.trim()"
+                    :disabled="!canSubmit || creatingCompanion || !newCompName.trim()"
                   >
                     <Sparkles :size="12" aria-hidden="true" />
                     <span>
@@ -739,10 +769,10 @@ watch(
           <div class="shuttle-invite-strip">
             <div class="shuttle-invite-copy">
               <span class="shuttle-invite-title">
-                {{ mode === 'create-group' ? copy('还没进频道的人', 'People not in the channel yet') : copy('还没进群的人', 'People not in the group yet') }}
+                {{ copy('邀请加入频道', 'Invite to the channel') }}
               </span>
               <span class="shuttle-invite-sub">
-                {{ copy('复制链接发给同事，接受后自动加入', 'Copy the link; anyone who accepts joins automatically') }}
+                {{ copy('加入频道后仍需单独邀请进私密群', 'Private groups require a separate invitation.') }}
               </span>
             </div>
             <div class="shuttle-invite-actions">
@@ -781,16 +811,17 @@ watch(
             </div>
           </div>
 
+          </div>
           <footer class="shuttle-footer">
             <span v-if="selectedItems.length > 0" class="shuttle-footer-stat" data-testid="shuttle-selected-count">
               {{
                 copy(
-                  `已选 ${selectedItems.length} 人${selectedItems.some((i) => i.kind === 'companion') ? `，含 ${selectedItems.filter((i) => i.kind === 'companion').length} 位 AI 伙伴` : ''}`,
-                  `${selectedItems.length} selected${selectedItems.some((i) => i.kind === 'companion') ? `, including ${selectedItems.filter((i) => i.kind === 'companion').length} AI companions` : ''}`,
+                  `已选 ${selectedItems.length} 人${selectedItems.some((i) => i.kind !== 'user') ? `，含 ${selectedItems.filter((i) => i.kind !== 'user').length} 位 AI 伙伴` : ''}`,
+                  `${selectedItems.length} selected${selectedItems.some((i) => i.kind !== 'user') ? `, including ${selectedItems.filter((i) => i.kind !== 'user').length} AI companions` : ''}`,
                 )
               }}
             </span>
-            <UiButton type="button" variant="ghost" size="sm" @click="emit('close')">
+            <UiButton type="button" variant="ghost" size="sm" :disabled="busy" @click="requestClose">
               {{ copy('取消', 'Cancel') }}
             </UiButton>
             <UiButton
@@ -799,7 +830,7 @@ watch(
               size="sm"
               class="shuttle-confirm-btn"
               data-testid="shuttle-confirm-btn"
-              :disabled="submitting || (mode === 'create-group' ? !groupTitle.trim() : selectedItems.length === 0)"
+              :disabled="busy || !canSubmit || invalidSelection || (mode === 'create-group' ? !groupTitle.trim() : selectedItems.length === 0)"
               @click="handleConfirm"
             >
               <span>
@@ -834,7 +865,8 @@ watch(
 
 .shuttle-modal-card {
   width: min(560px, 100%);
-  max-height: 88vh;
+  box-sizing: border-box;
+  max-height: calc(100dvh - 32px);
   padding: 18px 20px;
   border-radius: 14px;
   border: 1px solid var(--material-floating-border, var(--border-default));
@@ -846,6 +878,21 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.shuttle-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.shuttle-content > :not(.shuttle-stream),
+.shuttle-head,
+.shuttle-footer {
+  flex-shrink: 0;
 }
 
 .shuttle-head {
@@ -961,7 +1008,7 @@ watch(
 /* With content the stream stretches to fill the modal; when it only holds
    an inline CTA it hugs that card instead of padding dead whitespace. */
 .shuttle-stream:has(.shuttle-row) {
-  min-height: 180px;
+  min-height: clamp(96px, 26dvh, 180px);
 }
 
 .shuttle-search-box {
@@ -1342,6 +1389,13 @@ watch(
 }
 
 @media (max-width: 600px) {
+  .shuttle-modal-card {
+    padding: 12px;
+    gap: 8px;
+  }
+  .shuttle-content {
+    gap: 8px;
+  }
   .shuttle-invite-strip {
     flex-direction: column;
     align-items: stretch;

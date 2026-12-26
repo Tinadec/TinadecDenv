@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
@@ -30,7 +30,7 @@ import { formatWorkPriorityLabel, formatWorkStatusLabel } from '../lib/labels'
 import { syncedCompanions } from '../lib/officeBridge'
 import { readonly } from '../lib/perm'
 import { usePrefs } from '../lib/prefs'
-import type { CompanionPolicy } from '../lib/realApi'
+import type { CompanionPolicy, ConversationDetailDto } from '../lib/realApi'
 import {
   activeRtcCall,
   joinRtcCall,
@@ -73,80 +73,248 @@ const activeTopics = computed<ChatTopicSummary[]>(() =>
   Object.values(workspace.topicSummariesByMsgId),
 )
 
-const isGroupConversation = computed(() => {
-  const k = workspace.activeConversation?.kind
-  return k === 'group' || k === 'announcement'
-})
+const canManageGroup = computed(() => !readonly.value && !!workspace.activeConversation && workspace.canManageGroup(workspace.activeConversation))
+
+interface GroupSettingsSnapshot {
+  title: string
+  topic: string
+  description: string
+  companionPolicy: CompanionPolicy
+  allowedCompanions: string[]
+}
+
+type GroupSettingsPatch = {
+  title?: string
+  topic?: string
+  description?: string
+  companion_policy?: CompanionPolicy
+  allowed_companion_ids?: string[]
+}
 
 // Group settings form state
 const groupTitleDraft = ref('')
 const groupTopicDraft = ref('')
+const groupDescriptionDraft = ref('')
 const groupCompanionPolicy = ref<CompanionPolicy>('all')
 const groupAllowedCompanions = ref<string[]>([])
+const groupBaseline = ref<GroupSettingsSnapshot>({
+  title: '',
+  topic: '',
+  description: '',
+  companionPolicy: 'all',
+  allowedCompanions: [],
+})
 const savingGroupSettings = ref(false)
 const uploadingGroupAvatar = ref(false)
-const groupAvatarInputRef = ref<HTMLInputElement | null>(null)
 const groupSettingsSavedMsg = ref('')
-
-function triggerGroupAvatarPicker(): void {
-  if (uploadingGroupAvatar.value) return
-  groupAvatarInputRef.value?.click()
-}
 
 const groupAvatarError = ref('')
 
-async function handleGroupAvatarUrlSave(url: string): Promise<void> {
-  const conv = workspace.activeConversation
-  if (!conv) return
+const groupSettingsError = ref('')
+let groupGeneration = 0
+let groupFormConvId = ''
+let groupNoticeTimer: ReturnType<typeof setTimeout> | undefined
+
+function showGroupNotice(message: string): void {
+  clearTimeout(groupNoticeTimer)
+  groupSettingsSavedMsg.value = message
+  groupNoticeTimer = setTimeout(() => { groupSettingsSavedMsg.value = '' }, 2000)
+}
+
+onBeforeUnmount(() => {
+  groupGeneration++
+  clearTimeout(groupNoticeTimer)
+})
+
+function normalizeCompanionIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const id of ids) {
+    const trimmed = id.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+function sameCompanionSet(left: readonly string[], right: readonly string[]): boolean {
+  const a = normalizeCompanionIds(left)
+  const b = normalizeCompanionIds(right)
+  if (a.length !== b.length) return false
+  const rightSet = new Set(b)
+  return a.every((id) => rightSet.has(id))
+}
+
+function emptyGroupSnapshot(): GroupSettingsSnapshot {
+  return {
+    title: '',
+    topic: '',
+    description: '',
+    companionPolicy: 'all',
+    allowedCompanions: [],
+  }
+}
+
+function groupSnapshotFromConversation(conv: ConversationDetailDto): GroupSettingsSnapshot {
+  return {
+    title: conv.title ?? '',
+    topic: conv.topic ?? '',
+    description: conv.description ?? '',
+    companionPolicy: conv.companion_policy ?? 'all',
+    allowedCompanions: normalizeCompanionIds(conv.allowed_companion_ids ?? []),
+  }
+}
+
+function applyGroupSnapshot(snapshot: GroupSettingsSnapshot): void {
+  groupTitleDraft.value = snapshot.title
+  groupTopicDraft.value = snapshot.topic
+  groupDescriptionDraft.value = snapshot.description
+  groupCompanionPolicy.value = snapshot.companionPolicy
+  groupAllowedCompanions.value = [...snapshot.allowedCompanions]
+}
+
+function resetGroupForm(conv: ConversationDetailDto | null | undefined): void {
+  const snapshot = conv ? groupSnapshotFromConversation(conv) : emptyGroupSnapshot()
+  groupFormConvId = conv?.id ?? ''
+  groupBaseline.value = { ...snapshot, allowedCompanions: [...snapshot.allowedCompanions] }
+  applyGroupSnapshot(snapshot)
+}
+
+// A conversation refresh (avatar, membership, metadata) must update untouched
+// fields without discarding local uncommitted edits.
+function reconcileGroupConversation(conv: ConversationDetailDto): void {
+  const base = groupBaseline.value
+  const incoming = groupSnapshotFromConversation(conv)
+  const next: GroupSettingsSnapshot = { ...base, allowedCompanions: [...base.allowedCompanions] }
+
+  if (groupTitleDraft.value.trim() === base.title) {
+    next.title = incoming.title
+    groupTitleDraft.value = incoming.title
+  }
+  if (groupTopicDraft.value.trim() === base.topic) {
+    next.topic = incoming.topic
+    groupTopicDraft.value = incoming.topic
+  }
+  if (groupDescriptionDraft.value.trim() === base.description) {
+    next.description = incoming.description
+    groupDescriptionDraft.value = incoming.description
+  }
+
+  const policyDirty = groupCompanionPolicy.value !== base.companionPolicy
+  const allowedDirty = groupCompanionPolicy.value === 'allowlist' &&
+    !sameCompanionSet(groupAllowedCompanions.value, base.allowedCompanions)
+  if (!policyDirty && !allowedDirty) {
+    next.companionPolicy = incoming.companionPolicy
+    groupCompanionPolicy.value = incoming.companionPolicy
+  }
+  if (!allowedDirty) {
+    next.allowedCompanions = [...incoming.allowedCompanions]
+    groupAllowedCompanions.value = [...incoming.allowedCompanions]
+  }
+  groupBaseline.value = next
+}
+
+function buildGroupSettingsPatch(): GroupSettingsPatch | null {
+  const base = groupBaseline.value
+  const patch: GroupSettingsPatch = {}
+
+  const title = groupTitleDraft.value.trim()
+  if (title !== base.title) {
+    if (!title) return null
+    patch.title = title
+  }
+  const topic = groupTopicDraft.value.trim()
+  if (topic !== base.topic) patch.topic = topic
+  const description = groupDescriptionDraft.value.trim()
+  if (description !== base.description) patch.description = description
+
+  const policyChanged = groupCompanionPolicy.value !== base.companionPolicy
+  if (policyChanged) patch.companion_policy = groupCompanionPolicy.value
+  if (groupCompanionPolicy.value === 'allowlist') {
+    const allowed = normalizeCompanionIds(groupAllowedCompanions.value)
+    if (policyChanged || !sameCompanionSet(allowed, base.allowedCompanions)) {
+      patch.allowed_companion_ids = allowed
+    }
+  } else if (policyChanged) {
+    patch.allowed_companion_ids = []
+  }
+  return patch
+}
+
+// Clear only the fields this save submitted; other unsaved drafts stay intact.
+function commitSavedGroupSettings(patch: GroupSettingsPatch, updated: ConversationDetailDto): void {
+  const server = groupSnapshotFromConversation(updated)
+  const base = groupBaseline.value
+  const next: GroupSettingsSnapshot = { ...base, allowedCompanions: [...base.allowedCompanions] }
+
+  if (patch.title !== undefined) {
+    next.title = server.title
+    if (groupTitleDraft.value.trim() === patch.title) groupTitleDraft.value = server.title
+  }
+  if (patch.topic !== undefined) {
+    next.topic = server.topic
+    if (groupTopicDraft.value.trim() === patch.topic) groupTopicDraft.value = server.topic
+  }
+  if (patch.description !== undefined) {
+    next.description = server.description
+    if (groupDescriptionDraft.value.trim() === patch.description) groupDescriptionDraft.value = server.description
+  }
+  if (patch.companion_policy !== undefined) {
+    next.companionPolicy = server.companionPolicy
+    if (groupCompanionPolicy.value === patch.companion_policy) groupCompanionPolicy.value = server.companionPolicy
+  }
+  if (patch.allowed_companion_ids !== undefined) {
+    next.allowedCompanions = [...server.allowedCompanions]
+    if (sameCompanionSet(groupAllowedCompanions.value, patch.allowed_companion_ids)) {
+      groupAllowedCompanions.value = [...server.allowedCompanions]
+    }
+  }
+  groupBaseline.value = next
+}
+
+async function saveGroupAvatar(save: (id: string) => Promise<unknown>): Promise<void> {
+  const id = workspace.activeConvId
+  if (!id || !canManageGroup.value || uploadingGroupAvatar.value || savingGroupSettings.value) return
+  const generation = groupGeneration
   uploadingGroupAvatar.value = true
   groupAvatarError.value = ''
   groupSettingsSavedMsg.value = ''
   try {
-    await workspace.updateConversationSettings(conv.id, { avatar_url: url })
-    groupSettingsSavedMsg.value = isZh.value ? '群头像已更新' : 'Group avatar updated'
-    setTimeout(() => {
-      groupSettingsSavedMsg.value = ''
-    }, 2000)
+    await save(id)
+    if (generation === groupGeneration) showGroupNotice(isZh.value ? '群头像已更新' : 'Group avatar updated')
   } catch (err: unknown) {
-    groupAvatarError.value = err instanceof Error ? err.message : String(err)
+    if (generation === groupGeneration) groupAvatarError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    uploadingGroupAvatar.value = false
+    if (generation === groupGeneration) uploadingGroupAvatar.value = false
   }
 }
 
-async function handleGroupAvatarFile(file: File): Promise<void> {
-  const conv = workspace.activeConversation
-  if (!conv) return
-  uploadingGroupAvatar.value = true
-  groupAvatarError.value = ''
-  groupSettingsSavedMsg.value = ''
-  try {
-    await workspace.uploadGroupAvatar(conv.id, file, file.type)
-    groupSettingsSavedMsg.value = isZh.value ? '群头像已同步' : 'Group avatar synced'
-    setTimeout(() => {
-      groupSettingsSavedMsg.value = ''
-    }, 2000)
-  } catch (err: unknown) {
-    groupAvatarError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    uploadingGroupAvatar.value = false
-  }
+function handleGroupAvatarUrlSave(url: string): Promise<void> {
+  return saveGroupAvatar((id) => workspace.updateConversationSettings(id, { avatar_url: url }))
 }
 
-async function handleGroupAvatarSelected(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement | null
-  const file = input?.files?.[0]
-  if (input) input.value = ''
-  if (!file) return
-  await handleGroupAvatarFile(file)
+function handleGroupAvatarFile(file: File): Promise<void> {
+  return saveGroupAvatar((id) => workspace.uploadGroupAvatar(id, file, file.type))
 }
+
+const removingMember = ref('')
+const memberError = ref('')
 const groupSettingsOpen = ref(false)
-watch(
-  () => workspace.activeConvId,
-  () => {
-    groupSettingsOpen.value = false
-  },
-)
+watch([() => workspace.activeConvId, () => workspace.activeSpaceId, () => workspace.activeChannelId,
+  () => workspace.activeBackendSpaceId, () => workspace.selfUserId, canManageGroup], () => {
+  groupGeneration++
+  clearTimeout(groupNoticeTimer)
+  removingMember.value = ''
+  memberError.value = ''
+  groupSettingsOpen.value = false
+  savingGroupSettings.value = false
+  uploadingGroupAvatar.value = false
+  groupAvatarError.value = ''
+  groupSettingsError.value = ''
+  groupSettingsSavedMsg.value = ''
+  resetGroupForm(workspace.activeConversation)
+}, { flush: 'sync' })
 
 const companionPolicyOptions = computed(() => [
   { value: 'all', label: isZh.value ? '允许所有同步 AI 伙伴' : 'Allow all synced companions' },
@@ -157,12 +325,15 @@ const companionPolicyOptions = computed(() => [
 watch(
   () => workspace.activeConversation,
   (conv) => {
-    groupSettingsSavedMsg.value = ''
-    if (!conv) return
-    groupTitleDraft.value = conv.title ?? ''
-    groupTopicDraft.value = conv.topic ?? ''
-    groupCompanionPolicy.value = conv.companion_policy ?? 'all'
-    groupAllowedCompanions.value = [...(conv.allowed_companion_ids ?? [])]
+    if (!conv) {
+      resetGroupForm(null)
+      return
+    }
+    if (conv.id !== groupFormConvId) {
+      resetGroupForm(conv)
+      return
+    }
+    reconcileGroupConversation(conv)
   },
   { immediate: true },
 )
@@ -177,50 +348,98 @@ function toggleAllowedCompanion(companionId: string): void {
 
 async function saveGroupSettings(): Promise<void> {
   const conv = workspace.activeConversation
-  if (!conv || savingGroupSettings.value) return
+  if (!conv || !canManageGroup.value || savingGroupSettings.value || uploadingGroupAvatar.value) return
+  const generation = groupGeneration
+  const patch = buildGroupSettingsPatch()
+  groupSettingsError.value = ''
+  if (!patch) {
+    groupSettingsError.value = isZh.value ? '群名称不能为空' : 'Group name is required'
+    return
+  }
+  if (!Object.keys(patch).length) return
   savingGroupSettings.value = true
   groupSettingsSavedMsg.value = ''
   try {
-    await workspace.updateConversationSettings(conv.id, {
-      title: groupTitleDraft.value.trim() || conv.title,
-      topic: groupTopicDraft.value.trim(),
-      companion_policy: groupCompanionPolicy.value,
-      allowed_companion_ids:
-        groupCompanionPolicy.value === 'allowlist' ? groupAllowedCompanions.value : [],
-    })
-    groupSettingsSavedMsg.value = isZh.value ? '群设置已保存' : 'Group settings saved'
-    setTimeout(() => {
-      groupSettingsSavedMsg.value = ''
-    }, 2000)
+    const updated = await workspace.updateConversationSettings(conv.id, patch)
+    if (generation !== groupGeneration) return
+    if (!updated || updated.id !== conv.id) throw new Error(isZh.value ? '群设置未获确认' : 'Group settings not confirmed')
+    commitSavedGroupSettings(patch, updated)
+    showGroupNotice(isZh.value ? '群设置已保存' : 'Group settings saved')
+  } catch (err: unknown) {
+    if (generation === groupGeneration) groupSettingsError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    savingGroupSettings.value = false
+    if (generation === groupGeneration) savingGroupSettings.value = false
+  }
+}
+
+type GroupMember = {
+  key: string
+  id: string
+  name: string
+  avatar: string | null
+  kind: 'user' | 'agent'
+  memberKind?: 'user' | 'agent' | 'companion'
+  role?: string
+  online?: boolean
+}
+
+function removable(member: GroupMember): boolean {
+  return canManageGroup.value && !!member.memberKind && member.role !== 'owner' && member.role !== 'guest' &&
+    !(member.memberKind === 'user' && member.id === workspace.selfUserId)
+}
+
+async function removeMember(member: GroupMember): Promise<void> {
+  const conv = workspace.activeConversation
+  if (!conv || !member.memberKind || !removable(member) || removingMember.value) return
+  const scope = groupGeneration
+  const label = member.memberKind === 'companion' ? (isZh.value ? '伙伴' : 'Companion') :
+    member.memberKind === 'agent' ? 'Worker' : (isZh.value ? '成员' : 'Member')
+  const note = conv.visibility === 'members' && member.memberKind === 'user'
+    ? (isZh.value ? ' 频道正式成员仍可以阅读该群。' : ' Channel members may still read this group.') : ''
+  if (!window.confirm((isZh.value
+    ? `从「${conv.title}」移除${label}「${member.name}」？`
+    : `Remove ${label} “${member.name}” from “${conv.title}”?`) + note)) return
+  memberError.value = ''
+  removingMember.value = member.key
+  try {
+    await workspace.removeMemberFromConversation(conv.id, member.id, member.memberKind)
+  } catch (err) {
+    if (scope === groupGeneration) memberError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (scope === groupGeneration) removingMember.value = ''
   }
 }
 
 const conversationMembers = computed(() => {
   const seen = new Set<string>()
-  const list: Array<{ id: string; name: string; avatar: string | null; kind: 'user' | 'agent'; online?: boolean }> = []
+  const list: GroupMember[] = []
 
   for (const m of workspace.activeConversationMembers) {
     const mid = m.member_id || m.user_id || m.companion_id || m.id
-    if (!mid || seen.has(mid)) continue
-    seen.add(mid)
-    const mKind = m.member_kind || m.kind
+    const mKind = m.member_kind ?? m.kind ?? (m.user_id ? 'user' : m.companion_id ? 'companion' : undefined)
+    const key = `${mKind ?? 'user'}:${mid}`
+    if (!mid || seen.has(key)) continue
+    seen.add(key)
     list.push({
-      id: mid,
+      key, id: mid,
       name: m.display_name || workspace.principalName(mid),
       avatar: m.avatar_url || workspace.principalAvatar(mid),
       kind: mKind === 'agent' || mKind === 'companion' ? 'agent' : 'user',
+      memberKind: mKind,
+      role: m.role,
       online: m.online,
     })
   }
 
+  // Only infer from senders if there is no authoritative member list yet.
+  if (workspace.conversationMembersByConvId[workspace.activeConvId] || workspace.activeConversation?.members) return list
   for (const msg of workspace.activeMessages) {
-    if (seen.has(msg.sender_id)) continue
-    seen.add(msg.sender_id)
+    const key = `${msg.sender_kind}:${msg.sender_id}`
+    if (msg.sender_kind === 'system' || seen.has(key)) continue
+    seen.add(key)
     const profile = workspace.resolveAuthorProfile(msg)
     list.push({
-      id: profile.id,
+      key, id: profile.id,
       name: profile.name,
       avatar: profile.avatar ?? null,
       kind: profile.kind === 'agent' || profile.kind === 'bot' ? 'agent' : 'user',
@@ -230,15 +449,20 @@ const conversationMembers = computed(() => {
 })
 
 function openMemberCard(
-  member: { id: string; name: string; avatar: string | null; kind: 'user' | 'agent'; online?: boolean },
+  member: GroupMember,
   event: MouseEvent,
 ): void {
   if (member.kind === 'agent') {
-    const synced = syncedCompanions.value.find((c) => c.companion_id === member.id)
+    const kind = member.memberKind ?? workspace.agentSenderKind(member.id)
+    if (!kind) {
+      memberError.value = isZh.value ? '请在通讯录选择目标以确认身份。' : 'Choose this member in the directory to confirm their identity.'
+      return
+    }
+    const synced = kind === 'companion' ? syncedCompanions.value.find((c) => c.companion_id === member.id) : undefined
     openBusinessCard(
       {
         id: member.id,
-        kind: 'companion',
+        kind,
         name: synced?.name || member.name,
         avatar: synced?.avatar || member.avatar,
         roleSummary: synced?.role_summary,
@@ -394,6 +618,7 @@ onMounted(() => {
         >
           <DenvTopicPanel
             :topic-id="workspace.threadRootId"
+            :draft-key="workspace.conversationDraftKey(workspace.activeConvId, workspace.threadRootId)"
             :title="workspace.activeTopicTitle"
             :root-message="workspace.activeTopicRootMessage"
             :replies="workspace.activeTopicReplies"
@@ -544,21 +769,23 @@ onMounted(() => {
                   <div class="inspector-work-head">
                     <h3 class="inspector-subhead">{{ isZh ? '成员' : 'Members' }}</h3>
                     <UiButton
-                      v-if="isGroupConversation"
+                      v-if="canManageGroup"
                       variant="ghost"
                       size="xs"
                       class="inspector-inline-btn"
                       data-testid="inspector-add-members-btn"
+                      :disabled="!!removingMember"
                       @click="emit('open-add-members')"
                     >
                       <UserPlus :size="12" aria-hidden="true" />
                       <span>{{ isZh ? '拉人' : 'Add' }}</span>
                     </UiButton>
                   </div>
+                  <p v-if="memberError" role="alert" class="inspector-member-error">{{ memberError }}</p>
                   <ul v-if="conversationMembers.length > 0" class="inspector-member-list">
                     <li
                       v-for="member in conversationMembers"
-                      :key="member.id"
+                      :key="member.key"
                       class="inspector-member-row is-clickable"
                       :data-testid="`inspector-member-${member.id}`"
                       @click="openMemberCard(member, $event)"
@@ -572,6 +799,18 @@ onMounted(() => {
                         :size="24"
                       />
                       <span class="inspector-member-name">{{ member.name }}</span>
+                      <span v-if="member.memberKind && member.memberKind !== 'user'" class="inspector-member-tag">
+                        {{ member.memberKind === 'agent' ? 'Worker' : (isZh ? '伙伴' : 'Companion') }}
+                      </span>
+                      <span v-else-if="member.role === 'owner'" class="inspector-member-tag">{{ isZh ? '群主' : 'Owner' }}</span>
+                      <span v-else-if="member.role === 'guest'" class="inspector-member-tag" :title="isZh ? '在访客可见范围中管理' : 'Managed in guest visibility settings'">{{ isZh ? '访客' : 'Guest' }}</span>
+                      <UiButton
+                        v-if="removable(member)" variant="ghost" size="xs"
+                        :data-testid="`inspector-remove-${member.key}`"
+                        :aria-label="(isZh ? '移除 ' : 'Remove ') + member.name"
+                        :disabled="!!removingMember"
+                        @click.stop="removeMember(member)"
+                      >{{ isZh ? '移除' : 'Remove' }}</UiButton>
                     </li>
                   </ul>
                   <p v-else class="inspector-empty">
@@ -617,7 +856,7 @@ onMounted(() => {
                 <!-- Group Settings (Name, Topic, Allowed AI Companions):
                      folded by default — an always-open form made the info
                      tab heavier than the conversation itself. -->
-                <div v-if="isGroupConversation && workspace.activeConversation" class="inspector-group" data-testid="inspector-group-settings">
+                <div v-if="canManageGroup && workspace.activeConversation" class="inspector-group" data-testid="inspector-group-settings">
                   <button
                     type="button"
                     class="inspector-disclosure"
@@ -629,7 +868,7 @@ onMounted(() => {
                     <span class="inspector-disclosure-label">{{ isZh ? '群设置' : 'Group settings' }}</span>
                     <ChevronRight class="inspector-disclosure-chevron" :class="{ 'is-open': groupSettingsOpen }" :size="13" aria-hidden="true" />
                   </button>
-                  <div v-if="groupSettingsOpen" class="group-settings-card">
+                  <div :hidden="!groupSettingsOpen" data-testid="inspector-group-form" class="group-settings-card" :inert="savingGroupSettings">
                     <div class="group-field">
                       <label class="group-field-label">{{ isZh ? '群头像' : 'Group icon' }}</label>
                       <AvatarUrlEditor
@@ -663,6 +902,15 @@ onMounted(() => {
                       />
                     </div>
                     <div class="group-field">
+                      <label class="group-field-label" for="insp-group-description">{{ isZh ? '群描述' : 'Group description' }}</label>
+                      <UiInput
+                        id="insp-group-description"
+                        v-model="groupDescriptionDraft"
+                        data-testid="inspector-group-description-input"
+                        :placeholder="isZh ? '填写群描述…' : 'Describe this group…'"
+                      />
+                    </div>
+                    <div class="group-field">
                       <label class="group-field-label">{{ isZh ? '允许的 AI 伙伴' : 'Allowed AI companions' }}</label>
                       <UiSelectField
                         v-model="groupCompanionPolicy"
@@ -676,7 +924,7 @@ onMounted(() => {
                     >
                       <button
                         v-for="comp in workspace.chatAgents"
-                        :key="comp.companion_id"
+                        :key="`${'member_kind' in comp ? comp.member_kind : 'companion'}:${comp.companion_id}`"
                         type="button"
                         class="group-companion-chip"
                         :class="{ 'is-selected': groupAllowedCompanions.includes(comp.companion_id) }"
@@ -687,6 +935,7 @@ onMounted(() => {
                         <Check v-if="groupAllowedCompanions.includes(comp.companion_id)" :size="11" aria-hidden="true" />
                       </button>
                     </div>
+                    <p v-if="groupSettingsError" role="alert">{{ groupSettingsError }}</p>
                     <div class="group-settings-actions">
                       <span v-if="groupSettingsSavedMsg" class="group-saved-msg">{{ groupSettingsSavedMsg }}</span>
                       <UiButton
@@ -694,7 +943,7 @@ onMounted(() => {
                         size="xs"
                         class="inspector-inline-btn"
                         data-testid="inspector-save-group-btn"
-                        :disabled="savingGroupSettings"
+                        :disabled="savingGroupSettings || uploadingGroupAvatar || !groupTitleDraft.trim()"
                         @click="saveGroupSettings"
                       >
                         <span>{{ savingGroupSettings ? (isZh ? '保存中…' : 'Saving…') : (isZh ? '保存' : 'Save') }}</span>
@@ -1237,7 +1486,10 @@ onMounted(() => {
   gap: 10px;
 }
 
-.sr-only-file-input {
+.inspector-member-error {
+  color: var(--text-danger, var(--text-primary));
+}
+.group-settings-card[hidden] {
   display: none;
 }
 </style>

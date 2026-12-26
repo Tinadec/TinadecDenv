@@ -21,6 +21,7 @@ import type {
   FriendRequestAction,
   FriendRequestDto,
   FriendsListResponse,
+  GuestVisibilityDto,
   MessageDto,
   MessagesPageResponse,
   PatchRoleRequest,
@@ -249,6 +250,59 @@ export interface PatchConversationRequest {
   archived?: boolean
 }
 
+export function confirmGuestVisibility(userId: string, saved: GuestVisibilityDto, expected?: GuestVisibilityDto): GuestVisibilityDto {
+  if (saved?.user_id !== userId) throw new Error('访客身份不匹配，请刷新后重试。')
+  for (const field of ['conversation_ids', 'work_item_ids', 'milestone_ids'] as const) {
+    const ids = saved[field]
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== 'string' || !id.trim())) {
+      throw new Error('未收到完整的访客授权列表。')
+    }
+    if (!expected) continue
+    const wanted = new Set(expected[field])
+    if (ids.length !== wanted.size || ids.some((id) => !wanted.delete(id))) {
+      throw new Error('访客授权变更未获确认，请刷新后核对。')
+    }
+  }
+  return saved
+}
+
+export interface ConversationRemovalReceipt {
+  removed: boolean
+  conversation_id: string
+  member_id: string
+  member_kind: ConversationMemberDetailDto['member_kind']
+}
+
+// An absent topic/description is not confirmation of an explicit clear. Empty
+// avatars, by contrast, are omitted by the generated conversation DTO.
+export function confirmConversationPatch<T extends PatchConversationRequest & {
+  id: string
+  channel_id: string
+  kind: string
+}>(id: string, patch: PatchConversationRequest, updated: T): T {
+  if (!id || updated?.id !== id || !updated.channel_id ||
+      (updated.kind !== 'group' && updated.kind !== 'announcement') ||
+      (patch.title !== undefined && updated.title !== patch.title.trim()) ||
+      (patch.topic !== undefined && updated.topic !== patch.topic.trim()) ||
+      (patch.description !== undefined && updated.description !== patch.description.trim()) ||
+      (patch.avatar_url !== undefined && (updated.avatar_url ?? '') !== patch.avatar_url.trim()) ||
+      (patch.visibility !== undefined && updated.visibility !== patch.visibility) ||
+      (patch.space_id !== undefined && updated.space_id !== patch.space_id.trim()) ||
+      (patch.companion_policy !== undefined && updated.companion_policy !== patch.companion_policy) ||
+      (patch.archived !== undefined && updated.archived !== patch.archived)) {
+    throw new Error('Invalid conversation update receipt')
+  }
+  if (patch.allowed_companion_ids !== undefined) {
+    const expected = new Set(patch.allowed_companion_ids.map((value) => value.trim()).filter(Boolean))
+    const ids = updated.allowed_companion_ids
+    if (!Array.isArray(ids) || ids.length !== expected.size || ids.some((value) => !expected.delete(value))) {
+      throw new Error('Invalid conversation companion policy receipt')
+    }
+  }
+  if (patch.avatar_url === '' && updated.avatar_url === undefined) updated.avatar_url = ''
+  return updated
+}
+
 export interface BatchAddConversationMembersRequest {
   user_ids?: string[]
   companion_ids?: string[]
@@ -320,6 +374,7 @@ export interface AdminConversationDto {
   space_id: string
   kind: string
   title: string
+  avatar_url?: string
   topic: string
   description: string
   visibility: string
@@ -574,8 +629,9 @@ export class SocialAdminClient {
     return this.request('GET', `/api/v1/conversations/${encodeURIComponent(convId)}`)
   }
 
-  patchConversation(convId: string, req: PatchConversationRequest): Promise<ConversationDetailDto> {
-    return this.request('PATCH', `/api/v1/conversations/${encodeURIComponent(convId)}`, { body: req })
+  async patchConversation(convId: string, req: PatchConversationRequest): Promise<ConversationDetailDto> {
+    const updated = await this.request<ConversationDetailDto>('PATCH', `/api/v1/conversations/${encodeURIComponent(convId)}`, { body: req })
+    return confirmConversationPatch(convId, req, updated)
   }
 
   listConversationMembers(convId: string): Promise<{ items: ConversationMemberDetailDto[] }> {
@@ -589,16 +645,20 @@ export class SocialAdminClient {
     return this.request('POST', `/api/v1/conversations/${encodeURIComponent(convId)}/members`, { body: req })
   }
 
-  removeConversationMember(
+  async removeConversationMember(
     convId: string,
     memberId: string,
-    kind?: 'user' | 'agent' | 'companion',
-  ): Promise<{ removed: boolean; conversation_id: string; member_id: string }> {
-    return this.request(
+    kind: ConversationMemberDetailDto['member_kind'],
+  ): Promise<ConversationRemovalReceipt> {
+    const ack = await this.request<ConversationRemovalReceipt>(
       'DELETE',
       `/api/v1/conversations/${encodeURIComponent(convId)}/members/${encodeURIComponent(memberId)}`,
       { query: { kind } },
     )
+    if (!ack?.removed || ack.conversation_id !== convId || ack.member_id !== memberId || ack.member_kind !== kind) {
+      throw new Error('Invalid membership removal receipt')
+    }
+    return ack
   }
 
   listConversationMessages(

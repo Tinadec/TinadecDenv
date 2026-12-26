@@ -43,18 +43,23 @@ const fileInputRef = ref<HTMLInputElement | null>(null)
 
 const uploadEnabled = computed(() => setupStatus.value?.avatar_upload_enabled !== false)
 const previewSrc = computed(() => {
-  const candidate = urlDraft.value.trim() || props.avatarUrl || ''
+  const candidate = urlDraft.value.trim()
   return candidate ? resolveMediaAssetUrl(candidate) : null
 })
 
 watch(
-  () => props.avatarUrl,
-  (next) => {
-    urlDraft.value = next ?? ''
+  [() => props.id, () => props.kind, () => props.avatarUrl],
+  ([id, kind, url], [oldId, oldKind, oldUrl]) => {
+    const draft = urlDraft.value.trim()
+    if (id !== oldId || kind !== oldKind || draft === (oldUrl ?? '') || draft === (url ?? '')) {
+      urlDraft.value = url ?? ''
+      localError.value = ''
+    }
   },
 )
 
 function handleSave(): void {
+  if (props.busy) return
   const trimmed = urlDraft.value.trim()
   localError.value = ''
   if (trimmed !== '' && !/^https?:\/\/\S+$/i.test(trimmed) && !/^vector:/i.test(trimmed) && !trimmed.startsWith('/api/v1/media/avatars/')) {
@@ -67,6 +72,7 @@ function handleSave(): void {
 }
 
 function handleClear(): void {
+  if (props.busy) return
   urlDraft.value = ''
   localError.value = ''
   emit('save-url', '')
@@ -81,7 +87,7 @@ function onFileChange(event: Event): void {
   const input = event.target as HTMLInputElement | null
   const file = input?.files?.[0]
   if (input) input.value = ''
-  if (!file) return
+  if (!file || props.busy || !uploadEnabled.value) return
   emit('upload-file', file)
 }
 </script>

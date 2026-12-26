@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import type { ChannelDto } from '@denv/ui-core/generated/contracts.gen'
+import type { RoleTagDto } from '@denv/ui-core/generated/contracts.gen'
 
 export type SettingsSectionKey =
   | 'account'
@@ -159,21 +159,20 @@ export function filterSettingsSections(
   })
 }
 
-/**
- * Determine whether the current user has channel/deployment admin privileges
- * so the `/admin` Self-Host Ops Console entry is shown only to administrators.
- */
-export function hasAdminPermission(options: {
-  userId: string | null
-  channels: readonly Pick<ChannelDto, 'owner_user_id'>[]
-  roleNames?: readonly string[]
-}): boolean {
-  const effectiveUserId = options.userId ?? 'usr_self'
-  if (options.channels.some((channel) => channel.owner_user_id === effectiveUserId)) {
-    return true
-  }
-  const normalizedRoles = (options.roleNames ?? []).map((name) => name.trim().toLowerCase())
-  return normalizedRoles.some(
-    (name) => name === 'owner' || name === 'admin' || name === 'channel_admin' || name === 'superadmin',
+export function hasAdminPermission(baseRole: string): boolean {
+  return baseRole === 'owner' || baseRole === 'admin'
+}
+
+export function canManageGuestVisibility(
+  channelId: string,
+  baseRole: string,
+  assignedIds: readonly string[],
+  roles: readonly Pick<RoleTagDto, 'channel_id' | 'id' | 'permissions'>[],
+): boolean {
+  if (!channelId) return false
+  if (hasAdminPermission(baseRole)) return true
+  return baseRole === 'member' && roles.some((role) =>
+    role.channel_id === channelId && assignedIds.includes(role.id) &&
+    role.permissions.space_admin.some((p) => p === '*' || p === 'manage_roles' || p === 'space_admin'),
   )
 }

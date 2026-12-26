@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AlertTriangle,
   Check,
@@ -32,8 +32,15 @@ import {
   type AdminOidcProviderItem,
   type AdminScmConnectionItem,
 } from '@/lib/api'
+import {
+  adminSessionScopeKey,
+  buildConnectorDisablePayload,
+  initialConnectorConversationId,
+  isActiveGrantTarget,
+  isInvalidConnectorTarget,
+} from '@/lib/adminConversationScope'
 import { buildOidcProviderSavePayload } from '@/lib/integrationsHelpers'
-import { settlePanelLoads } from '@/lib/panelLoad'
+import { createKeyedRequestGate, createLatestRequestGate, createPanelDataGate, settlePanelLoads } from '@/lib/panelLoad'
 import { useAdminSessionStore } from '@/stores/adminSession'
 
 const store = useAdminSessionStore()
@@ -53,6 +60,10 @@ const summary = ref<AdminIntegrationsSummary>({
   scm: { enabled: false, connections: [] },
 })
 const conversations = ref<AdminConversationItem[]>([])
+const dataGate = createPanelDataGate()
+const connectorWriteGate = createKeyedRequestGate()
+const oidcWriteGate = createLatestRequestGate()
+const scmWriteGate = createLatestRequestGate()
 
 // OIDC provider modal state
 const oidcModalOpen = ref(false)
@@ -76,6 +87,7 @@ const oidcProviderEnabled = ref(true)
 // Connector binding modal state
 const connectorModalKind = ref<string | null>(null)
 const connectorModalLabel = ref('')
+const connectorModalSession = ref(0)
 const editingBindingId = ref<string | null>(null)
 const connConversationId = ref('')
 const connExternalChannelId = ref('')
@@ -121,8 +133,8 @@ const oidcTokenFormatOptions = [
 ] as const
 
 const conversationOptions = computed(() => [
-  { value: '', label: '请选择要桥接的频道 / 群组' },
-  ...conversations.value.map((c) => ({
+  { value: '', label: '请选择要桥接的群聊或公告' },
+  ...conversations.value.filter((item) => isActiveGrantTarget(item)).map((c) => ({
     value: c.id,
     label: `${c.title} (${c.kind})`,
   })),
@@ -136,9 +148,17 @@ const configuredConnectorCount = computed(
   () => summary.value.connectors.filter((g) => g.configured || g.bindings_count > 0).length,
 )
 
+function currentScope(): string {
+  return adminSessionScopeKey(store.session)
+}
+
 function setStatus(ok: string | null, err: string | null): void {
   feedbackOk.value = ok
   feedbackError.value = err
+}
+
+function stillCurrent(scopeAtStart: string, latest: boolean): boolean {
+  return latest && currentScope() === scopeAtStart
 }
 
 function conversationTitleOf(convId: string): string {
@@ -164,6 +184,9 @@ function connectorPlatformHint(kind: string): string {
 }
 
 async function loadAll(): Promise<void> {
+  if (loading.value || savingConnector.value || savingScm.value || savingOidc.value) return
+  const snapshot = dataGate.beginLoad()
+  const scope = currentScope()
   loading.value = true
   feedbackError.value = null
   try {
@@ -172,6 +195,7 @@ async function loadAll(): Promise<void> {
         label: '企业集成总览',
         run: () => store.api.getIntegrationsSummary(),
         onSuccess: (res) => {
+          if (!dataGate.canApplyLoad(snapshot) || currentScope() !== scope) return
           summary.value = {
             oidc: res.oidc ?? { enabled: false, providers: [] },
             connectors: res.connectors ?? [],
@@ -183,15 +207,19 @@ async function loadAll(): Promise<void> {
         label: '会话列表',
         run: () => store.api.listAdminConversations(),
         onSuccess: (res) => {
+          if (!dataGate.canApplyLoad(snapshot) || currentScope() !== scope) return
           conversations.value = res.items ?? []
         },
       },
     ])
+    if (!dataGate.canApplyLoad(snapshot) || currentScope() !== scope) return
     if (!outcome.allSucceeded) {
       feedbackError.value = outcome.errorMessage
     }
   } finally {
-    loading.value = false
+    if (dataGate.isCurrentLoad(snapshot) && currentScope() === scope) {
+      loading.value = false
+    }
   }
 }
 
@@ -236,7 +264,11 @@ function openEditOidcModal(idx: number, provider: AdminOidcProviderItem): void {
   oidcModalOpen.value = true
 }
 
-async function saveOidcState(nextEnabled: boolean, nextProviders: AdminOidcProviderItem[]): Promise<void> {
+async function saveOidcState(nextEnabled: boolean, nextProviders: AdminOidcProviderItem[]): Promise<boolean> {
+  if (savingOidc.value) return false
+  const token = oidcWriteGate.begin()
+  const scope = currentScope()
+  dataGate.invalidate()
   savingOidc.value = true
   setStatus(null, null)
   try {
@@ -244,23 +276,31 @@ async function saveOidcState(nextEnabled: boolean, nextProviders: AdminOidcProvi
       enabled: nextEnabled,
       providers: nextProviders,
     })
+    if (!stillCurrent(scope, oidcWriteGate.isLatest(token))) return false
     summary.value = {
       ...summary.value,
       oidc: saved,
     }
     setStatus('OIDC / SSO 单点登录配置已保存并热加载生效。', null)
+    return true
   } catch (err) {
+    if (!stillCurrent(scope, oidcWriteGate.isLatest(token))) return false
     setStatus(null, formatApiError(err))
+    return false
   } finally {
-    savingOidc.value = false
+    if (stillCurrent(scope, oidcWriteGate.isLatest(token))) {
+      savingOidc.value = false
+    }
   }
 }
 
 async function handleToggleOidcMaster(nextVal: boolean): Promise<void> {
+  if (savingOidc.value) return
   await saveOidcState(nextVal, summary.value.oidc.providers)
 }
 
 async function handleSubmitOidcModal(): Promise<void> {
+  if (savingOidc.value) return
   if (!oidcName.value.trim() || !oidcIssuer.value.trim() || !oidcClientId.value.trim()) {
     setStatus(null, '请填写提供方标识 (name)、Issuer URL 与 Client ID。')
     return
@@ -292,8 +332,9 @@ async function handleSubmitOidcModal(): Promise<void> {
     editingOidcIndex.value,
   )
 
-  await saveOidcState(payload.enabled, payload.providers)
-  if (!feedbackError.value) {
+  const saved = await saveOidcState(payload.enabled, payload.providers)
+  if (saved) {
+    oidcClientSecret.value = ''
     oidcModalOpen.value = false
   }
 }
@@ -303,12 +344,21 @@ async function handleDeleteOidcProvider(idx: number): Promise<void> {
   await saveOidcState(summary.value.oidc.enabled, nextList)
 }
 
+function applyConnectorGroup(group: AdminConnectorGroupItem): void {
+  const index = summary.value.connectors.findIndex((item) => item.kind === group.kind)
+  if (index === -1) summary.value.connectors.push(group)
+  else summary.value.connectors[index] = group
+}
+
 // --- Connector Actions ---
 function openConnectorModal(group: AdminConnectorGroupItem, binding?: AdminConnectorBindingItem): void {
+  if (savingConnector.value) return
+  setStatus(null, null)
+  connectorModalSession.value += 1
   connectorModalKind.value = group.kind
   connectorModalLabel.value = group.label || group.kind
   editingBindingId.value = binding?.id ?? null
-  connConversationId.value = binding?.conversation_id ?? conversations.value[0]?.id ?? ''
+  connConversationId.value = initialConnectorConversationId(binding)
   connExternalChannelId.value = binding?.external_channel_id ?? ''
   connSyncMode.value = binding?.sync_mode || 'bidirectional'
   connEnabled.value = binding ? binding.enabled : true
@@ -321,9 +371,10 @@ function openConnectorModal(group: AdminConnectorGroupItem, binding?: AdminConne
 }
 
 async function handleSubmitConnectorModal(): Promise<void> {
-  if (!connectorModalKind.value) return
-  if (!connConversationId.value.trim() || !connExternalChannelId.value.trim()) {
-    setStatus(null, '请选择目标 Denv 会话并填写外部渠道/群 ID。')
+  if (savingConnector.value || !connectorModalKind.value) return
+  const selected = conversations.value.find((item) => item.id === connConversationId.value.trim())
+  if (!connExternalChannelId.value.trim() || !isActiveGrantTarget(selected)) {
+    setStatus(null, '请明确选择一个未归档的群聊或公告，并填写外部渠道/群 ID。不能默认第一项，也不能绑定私聊或已归档会话。')
     return
   }
 
@@ -334,29 +385,42 @@ async function handleSubmitConnectorModal(): Promise<void> {
   if (connCredWebhookUrl.value.trim()) credentials.webhook_url = connCredWebhookUrl.value.trim()
   if (connCredSigningSecret.value.trim()) credentials.signing_secret = connCredSigningSecret.value.trim()
 
+  const kind = connectorModalKind.value
+  const submittedBindingId = editingBindingId.value
+  const modalSession = connectorModalSession.value
+  const bindingKey = submittedBindingId ?? `create:${kind}`
+  const token = connectorWriteGate.begin(bindingKey)
+  const scope = currentScope()
+  dataGate.invalidate()
   savingConnector.value = true
   setStatus(null, null)
   try {
-    const updatedGroup = await store.api.putIntegrationsConnector(connectorModalKind.value, {
-      id: editingBindingId.value ?? undefined,
+    const response = await store.api.putIntegrationsConnector(kind, {
+      id: submittedBindingId ?? undefined,
       conversation_id: connConversationId.value.trim(),
       external_channel_id: connExternalChannelId.value.trim(),
       sync_mode: connSyncMode.value,
       enabled: connEnabled.value,
       credentials: Object.keys(credentials).length > 0 ? credentials : undefined,
     })
-    summary.value = {
-      ...summary.value,
-      connectors: summary.value.connectors.map((g) =>
-        g.kind === updatedGroup.kind ? updatedGroup : g,
-      ),
+    if (!stillCurrent(scope, connectorWriteGate.isLatest(bindingKey, token))) return
+    applyConnectorGroup(response)
+    if (connectorModalSession.value === modalSession) {
+      connCredAppId.value = ''
+      connCredAppSecret.value = ''
+      connCredBotToken.value = ''
+      connCredWebhookUrl.value = ''
+      connCredSigningSecret.value = ''
+      connectorModalKind.value = null
     }
-    connectorModalKind.value = null
-    setStatus(`已保存 ${updatedGroup.label || updatedGroup.kind} 渠道绑定配置。`, null)
+    setStatus(`已保存 ${response.label || kind} 渠道绑定配置。`, null)
   } catch (err) {
+    if (!stillCurrent(scope, connectorWriteGate.isLatest(bindingKey, token))) return
     setStatus(null, formatApiError(err))
   } finally {
-    savingConnector.value = false
+    if (stillCurrent(scope, connectorWriteGate.isLatest(bindingKey, token))) {
+      savingConnector.value = false
+    }
   }
 }
 
@@ -364,32 +428,65 @@ async function handleDeleteConnectorBinding(
   group: AdminConnectorGroupItem,
   binding: AdminConnectorBindingItem,
 ): Promise<void> {
+  if (savingConnector.value) return
+  const token = connectorWriteGate.begin(binding.id)
+  const scope = currentScope()
+  dataGate.invalidate()
   savingConnector.value = true
   setStatus(null, null)
   try {
-    const updatedGroup = await store.api.putIntegrationsConnector(group.kind, {
+    const response = await store.api.putIntegrationsConnector(group.kind, {
       id: binding.id,
       conversation_id: binding.conversation_id,
       external_channel_id: binding.external_channel_id,
+      sync_mode: binding.sync_mode,
       enabled: false,
       delete: true,
     })
-    summary.value = {
-      ...summary.value,
-      connectors: summary.value.connectors.map((g) =>
-        g.kind === updatedGroup.kind ? updatedGroup : g,
-      ),
-    }
+    if (!stillCurrent(scope, connectorWriteGate.isLatest(binding.id, token))) return
+    applyConnectorGroup(response)
     setStatus(`已移除 ${group.label || group.kind} 绑定记录。`, null)
   } catch (err) {
+    if (!stillCurrent(scope, connectorWriteGate.isLatest(binding.id, token))) return
     setStatus(null, formatApiError(err))
   } finally {
-    savingConnector.value = false
+    if (stillCurrent(scope, connectorWriteGate.isLatest(binding.id, token))) {
+      savingConnector.value = false
+    }
+  }
+}
+
+async function handleDisableConnectorBinding(
+  group: AdminConnectorGroupItem,
+  binding: AdminConnectorBindingItem,
+): Promise<void> {
+  if (savingConnector.value || !binding.enabled) return
+  const token = connectorWriteGate.begin(binding.id)
+  const scope = currentScope()
+  dataGate.invalidate()
+  savingConnector.value = true
+  setStatus(null, null)
+  try {
+    const response = await store.api.putIntegrationsConnector(
+      group.kind,
+      buildConnectorDisablePayload(binding),
+    )
+    if (!stillCurrent(scope, connectorWriteGate.isLatest(binding.id, token))) return
+    applyConnectorGroup(response)
+    setStatus(`已按原绑定停用 ${group.label || group.kind}，未改动其他字段。`, null)
+  } catch (err) {
+    if (!stillCurrent(scope, connectorWriteGate.isLatest(binding.id, token))) return
+    setStatus(null, formatApiError(err))
+  } finally {
+    if (stillCurrent(scope, connectorWriteGate.isLatest(binding.id, token))) {
+      savingConnector.value = false
+    }
   }
 }
 
 // --- SCM Actions ---
 function openCreateScmModal(): void {
+  if (savingScm.value) return
   editingScmId.value = null
   scmProvider.value = 'github'
   scmBaseUrl.value = ''
@@ -406,6 +503,7 @@ function openCreateScmModal(): void {
 }
 
 function openEditScmModal(conn: AdminScmConnectionItem): void {
+  if (savingScm.value) return
   editingScmId.value = conn.id
   scmProvider.value = conn.provider || 'github'
   scmBaseUrl.value = conn.base_url ?? ''
@@ -422,10 +520,15 @@ function openEditScmModal(conn: AdminScmConnectionItem): void {
 }
 
 async function handleSubmitScmModal(): Promise<void> {
+  if (savingScm.value) return
   if (!scmRepoFullName.value.trim()) {
     setStatus(null, '请填写代码仓库全名（例如 org/repo）。')
     return
   }
+  const token = scmWriteGate.begin()
+  const scope = currentScope()
+  const repoName = scmRepoFullName.value.trim()
+  dataGate.invalidate()
   savingScm.value = true
   setStatus(null, null)
   try {
@@ -433,26 +536,36 @@ async function handleSubmitScmModal(): Promise<void> {
       id: editingScmId.value ?? undefined,
       provider: scmProvider.value,
       base_url: scmBaseUrl.value.trim() || undefined,
-      repo_full_name: scmRepoFullName.value.trim(),
+      repo_full_name: repoName,
       access_token: scmAccessToken.value.trim() || undefined,
       webhook_secret: scmWebhookSecret.value.trim() || undefined,
       sync_issues: scmSyncIssues.value,
       sync_prs: scmSyncPrs.value,
     })
+    if (!stillCurrent(scope, scmWriteGate.isLatest(token))) return
     summary.value = {
       ...summary.value,
       scm: updatedScm,
     }
+    scmAccessToken.value = ''
+    scmWebhookSecret.value = ''
     scmModalOpen.value = false
-    setStatus(`已保存代码仓集成「${scmRepoFullName.value.trim()}」。`, null)
+    setStatus(`已保存代码仓集成「${repoName}」。`, null)
   } catch (err) {
+    if (!stillCurrent(scope, scmWriteGate.isLatest(token))) return
     setStatus(null, formatApiError(err))
   } finally {
-    savingScm.value = false
+    if (stillCurrent(scope, scmWriteGate.isLatest(token))) {
+      savingScm.value = false
+    }
   }
 }
 
 async function handleDeleteScm(conn: AdminScmConnectionItem): Promise<void> {
+  if (savingScm.value) return
+  const token = scmWriteGate.begin()
+  const scope = currentScope()
+  dataGate.invalidate()
   savingScm.value = true
   setStatus(null, null)
   try {
@@ -464,17 +577,94 @@ async function handleDeleteScm(conn: AdminScmConnectionItem): Promise<void> {
       sync_prs: conn.sync_prs,
       delete: true,
     })
+    if (!stillCurrent(scope, scmWriteGate.isLatest(token))) return
     summary.value = {
       ...summary.value,
       scm: updatedScm,
     }
     setStatus(`已删除代码仓连接「${conn.repo_full_name}」。`, null)
   } catch (err) {
+    if (!stillCurrent(scope, scmWriteGate.isLatest(token))) return
     setStatus(null, formatApiError(err))
   } finally {
-    savingScm.value = false
+    if (stillCurrent(scope, scmWriteGate.isLatest(token))) {
+      savingScm.value = false
+    }
   }
 }
+
+function resetPanelData(): void {
+  dataGate.invalidate()
+  connectorWriteGate.invalidateAll()
+  oidcWriteGate.begin()
+  scmWriteGate.begin()
+  loading.value = false
+  savingOidc.value = false
+  savingConnector.value = false
+  savingScm.value = false
+  feedbackError.value = null
+  feedbackOk.value = null
+  summary.value = {
+    oidc: { enabled: false, providers: [] },
+    connectors: [],
+    scm: { enabled: false, connections: [] },
+  }
+  conversations.value = []
+  oidcModalOpen.value = false
+  editingOidcIndex.value = null
+  oidcName.value = ''
+  oidcDisplayName.value = ''
+  oidcIssuer.value = ''
+  oidcClientId.value = ''
+  oidcClientSecret.value = ''
+  oidcHasSecret.value = false
+  oidcSecretMasked.value = ''
+  oidcDiscoveryUrl.value = ''
+  oidcAuthorizeUrl.value = ''
+  oidcTokenUrl.value = ''
+  oidcJwksUrl.value = ''
+  oidcRedirectUri.value = ''
+  oidcScopes.value = 'openid, profile, email'
+  oidcTokenFormat.value = 'jwt'
+  oidcProviderEnabled.value = true
+  connectorModalSession.value += 1
+  connectorModalKind.value = null
+  connectorModalLabel.value = ''
+  editingBindingId.value = null
+  connConversationId.value = ''
+  connExternalChannelId.value = ''
+  connSyncMode.value = 'bidirectional'
+  connEnabled.value = true
+  connHasCredentials.value = false
+  connCredAppId.value = ''
+  connCredAppSecret.value = ''
+  connCredBotToken.value = ''
+  connCredWebhookUrl.value = ''
+  connCredSigningSecret.value = ''
+  scmModalOpen.value = false
+  editingScmId.value = null
+  scmProvider.value = 'github'
+  scmBaseUrl.value = ''
+  scmRepoFullName.value = ''
+  scmAccessToken.value = ''
+  scmHasAccessToken.value = false
+  scmAccessTokenMasked.value = ''
+  scmWebhookSecret.value = ''
+  scmHasWebhookSecret.value = false
+  scmWebhookSecretMasked.value = ''
+  scmSyncIssues.value = true
+  scmSyncPrs.value = true
+}
+
+watch(
+  () => adminSessionScopeKey(store.session),
+  (next, prev) => {
+    if (next === prev) return
+    resetPanelData()
+    if (next) void loadAll()
+  },
+  { flush: 'sync' },
+)
 
 function handleKeydown(e: KeyboardEvent): void {
   if (e.key !== 'Escape') return
@@ -781,6 +971,7 @@ onBeforeUnmount(() => {
                 <UiButton
                   variant="outline"
                   size="sm"
+                  :disabled="savingConnector"
                   :data-testid="`connector-add-${group.kind}`"
                   @click="openConnectorModal(group)"
                 >
@@ -805,7 +996,13 @@ onBeforeUnmount(() => {
                     <tbody>
                       <tr v-for="b in group.bindings" :key="b.id">
                         <td class="font-medium text-[var(--text-primary)]">
-                          {{ conversationTitleOf(b.conversation_id) }}
+                          <div>{{ conversationTitleOf(b.conversation_id) }}</div>
+                          <div
+                            v-if="isInvalidConnectorTarget(conversations, b.conversation_id)"
+                            class="text-[11px] text-[var(--text-secondary)]"
+                          >
+                            目标已失效。可按原绑定停用或删除，不会改其他字段。
+                          </div>
                         </td>
                         <td class="mono-code text-xs text-[var(--text-secondary)]">
                           {{ b.external_channel_id }}
@@ -829,8 +1026,20 @@ onBeforeUnmount(() => {
                         <td>
                           <div class="flex items-center justify-end gap-1.5">
                             <UiButton
+                              v-if="isInvalidConnectorTarget(conversations, b.conversation_id) && b.enabled"
                               variant="outline"
                               size="xs"
+                              :disabled="savingConnector"
+                              :data-testid="`connector-disable-${b.id}`"
+                              @click="handleDisableConnectorBinding(group, b)"
+                            >
+                              <span>停用</span>
+                            </UiButton>
+                            <UiButton
+                              v-if="!isInvalidConnectorTarget(conversations, b.conversation_id)"
+                              variant="outline"
+                              size="xs"
+                              :disabled="savingConnector"
                               @click="openConnectorModal(group, b)"
                             >
                               <Pencil :size="12" />
@@ -874,7 +1083,7 @@ onBeforeUnmount(() => {
               绑定企业代码仓以同步 Issue、Pull Request 与 Webhook 动态至 Denv 工作项中心。
             </p>
           </div>
-          <UiButton size="sm" data-testid="scm-add-btn" @click="openCreateScmModal">
+          <UiButton size="sm" data-testid="scm-add-btn" :disabled="savingScm" @click="openCreateScmModal">
             <Plus :size="13" />
             <span>添加代码仓</span>
           </UiButton>
@@ -940,7 +1149,7 @@ onBeforeUnmount(() => {
                   </td>
                   <td>
                     <div class="flex items-center justify-end gap-1.5">
-                      <UiButton variant="outline" size="xs" @click="openEditScmModal(conn)">
+                      <UiButton variant="outline" size="xs" :disabled="savingScm" @click="openEditScmModal(conn)">
                         <Pencil :size="12" />
                         <span>编辑</span>
                       </UiButton>
@@ -995,6 +1204,7 @@ onBeforeUnmount(() => {
               </UiButton>
             </div>
             <form @submit.prevent="handleSubmitOidcModal">
+              <UiAlert v-if="feedbackError" variant="destructive" role="alert">{{ feedbackError }}</UiAlert>
               <div class="settings-group-body">
                 <div class="field-grid-2">
                   <div class="field-stack">
@@ -1097,7 +1307,7 @@ onBeforeUnmount(() => {
                   <MessageSquare :size="15" />
                   <span>配置 {{ connectorModalLabel }} 频道绑定</span>
                 </h3>
-                <p class="settings-group-desc">凭据字段留空将自动保留服务端已保存密文。</p>
+                <p class="settings-group-desc">凭据字段留空将自动保留服务端已保存密文。新建绑定必须明确选择未归档的群聊或公告。</p>
               </div>
               <UiButton
                 variant="ghost"
@@ -1110,6 +1320,7 @@ onBeforeUnmount(() => {
               </UiButton>
             </div>
             <form @submit.prevent="handleSubmitConnectorModal">
+              <UiAlert v-if="feedbackError" variant="destructive" role="alert">{{ feedbackError }}</UiAlert>
               <div class="settings-group-body">
                 <div class="field-grid-2">
                   <div class="field-stack">
@@ -1247,6 +1458,7 @@ onBeforeUnmount(() => {
               </UiButton>
             </div>
             <form @submit.prevent="handleSubmitScmModal">
+              <UiAlert v-if="feedbackError" variant="destructive" role="alert">{{ feedbackError }}</UiAlert>
               <div class="settings-group-body">
                 <div class="field-grid-2">
                   <div class="field-stack">

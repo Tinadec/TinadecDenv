@@ -2,7 +2,7 @@ import { ref } from 'vue'
 
 export interface BusinessCardTarget {
   id: string
-  kind: 'user' | 'companion'
+  kind: 'user' | 'agent' | 'companion'
   name: string
   handle?: string
   avatar?: string | null

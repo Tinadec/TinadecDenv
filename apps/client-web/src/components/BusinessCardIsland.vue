@@ -20,8 +20,8 @@ import { formatRoleLabel } from '../lib/labels'
 import { useWorkspaceStore } from '../stores/workspace'
 
 const emit = defineEmits<{
-  (event: 'add-to-group', payload: { id: string; kind: 'user' | 'companion' }): void
-  (event: 'view-profile', payload: { id: string; kind: 'user' | 'companion' }): void
+  (event: 'add-to-group', payload: { id: string; kind: 'user' | 'agent' | 'companion'; channelEntryId?: string }): void
+  (event: 'view-profile', payload: { id: string; kind: 'user' | 'agent' | 'companion' }): void
 }>()
 
 const { locale } = useI18n()
@@ -40,15 +40,16 @@ const cardStyle = computed(() => ({
   top: `${businessCardAnchor.value.y}px`,
 }))
 
-const isSelf = computed(() => Boolean(target.value && target.value.id === workspace.selfUserId))
+const isSelf = computed(() => Boolean(target.value?.kind === 'user' && target.value.id === workspace.selfUserId))
 const userRoleBadge = computed(() => {
-  if (!target.value || target.value.kind === 'companion') return ''
+  if (!target.value || target.value.kind !== 'user') return ''
   return formatRoleLabel(target.value.role, isZh.value, { hideMemberDefault: true })
 })
 
 watch(
-  () => businessCardTarget.value?.id,
+  businessCardTarget,
   () => {
+    actionBusy.value = false
     profileExpanded.value = false
     actionError.value = ''
   },
@@ -60,23 +61,23 @@ async function handleStartDm(): Promise<void> {
   actionBusy.value = true
   actionError.value = ''
   try {
-    if (t.kind === 'companion') {
-      workspace.openAgentDm(t.id, t.channelEntryId)
+    if (t.kind !== 'user') {
+      await workspace.openAgentDm({ id: t.id, kind: t.kind }, t.channelEntryId)
     } else {
       await workspace.openMemberDm(t.id, t.name, t.channelEntryId)
     }
-    closeBusinessCard()
+    if (target.value === t) closeBusinessCard()
   } catch (err: unknown) {
-    actionError.value = err instanceof Error ? err.message : String(err)
+    if (target.value === t) actionError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    actionBusy.value = false
+    if (target.value === t) actionBusy.value = false
   }
 }
 
 function handleAddToGroup(): void {
   const t = target.value
-  if (!t) return
-  emit('add-to-group', { id: t.id, kind: t.kind })
+  if (!t || actionBusy.value) return
+  emit('add-to-group', { id: t.id, kind: t.kind, channelEntryId: t.channelEntryId })
   closeBusinessCard()
 }
 
@@ -91,7 +92,7 @@ async function handleToggleStar(): Promise<void> {
   const t = target.value
   if (!t || t.kind !== 'user') return
   const updated = await workspace.toggleMemberStar(t.id)
-  if (updated && businessCardTarget.value && businessCardTarget.value.id === t.id) {
+  if (updated && businessCardTarget.value === t) {
     businessCardTarget.value = {
       ...businessCardTarget.value,
       starred: updated.starred,
@@ -146,8 +147,8 @@ onBeforeUnmount(() => {
               :id="target.id"
               :name="target.name"
               :avatar="target.avatar ?? null"
-              :kind="target.kind === 'companion' ? 'agent' : 'user'"
-              :rounded="target.kind === 'companion' ? 'rounded' : 'circle'"
+              :kind="target.kind !== 'user' ? 'agent' : 'user'"
+              :rounded="target.kind !== 'user' ? 'rounded' : 'circle'"
               :size="46"
             />
             <span
@@ -160,7 +161,7 @@ onBeforeUnmount(() => {
             <div class="biz-card-name-row">
               <strong class="biz-card-name" data-testid="business-card-name">{{ target.name }}</strong>
               <Bot
-                v-if="target.kind === 'companion'"
+                v-if="target.kind !== 'user'"
                 :size="13"
                 :stroke-width="1.8"
                 class="biz-card-bot-icon"
@@ -187,7 +188,7 @@ onBeforeUnmount(() => {
           {{ target.roleSummary || target.bio }}
         </p>
 
-        <div v-if="target.kind === 'companion' && target.nodeName" class="biz-card-node-tag">
+        <div v-if="target.kind !== 'user' && target.nodeName" class="biz-card-node-tag">
           <Server :size="12" aria-hidden="true" />
           <span>{{ target.nodeName }}{{ target.hostLabel ? (isZh ? `（${target.hostLabel}）` : ` (${target.hostLabel})`) : '' }}</span>
         </div>
@@ -228,6 +229,7 @@ onBeforeUnmount(() => {
           </UiButton>
           <UiButton
             v-if="!isSelf"
+            :disabled="actionBusy"
             variant="outline"
             size="xs"
             class="biz-action-btn"

@@ -27,8 +27,6 @@ import NotificationsSection from './settings/NotificationsSection.vue'
 import PrivacyPermissionsSection from './settings/PrivacyPermissionsSection.vue'
 import AboutSection from './settings/AboutSection.vue'
 import { resolveActiveAdminUrl } from '../lib/channelRegistry'
-import { session } from '../lib/client'
-import { loadRoles, roles } from '../lib/perm'
 import { currentBaseRole, currentIsOpsAdmin, setupStatus } from '../lib/sessionBoot'
 import {
   clearSettingsFeedback,
@@ -41,13 +39,11 @@ import {
   type SettingsGroupKey,
   type SettingsSectionKey,
 } from '../lib/settings'
-import { useWorkspaceStore } from '../stores/workspace'
 import './settings/settings.css'
 
 const { t, locale } = useI18n()
 const emit = defineEmits<{ (event: 'close'): void }>()
 
-const workspace = useWorkspaceStore()
 const isOfficialHubHost = computed(
   () =>
     setupStatus.value?.host_mode === 'official_cloud' ||
@@ -57,11 +53,7 @@ const isAdmin = computed(() => {
   if (isOfficialHubHost.value) {
     return currentIsOpsAdmin.value
   }
-  return hasAdminPermission({
-    userId: session.userId,
-    channels: workspace.channels,
-    roleNames: [currentBaseRole.value, ...roles.value.map((role) => role.name)],
-  })
+  return hasAdminPermission(currentBaseRole.value)
 })
 
 const adminConsoleHref = computed(() =>
@@ -170,7 +162,6 @@ onMounted(() => {
   syncSectionFromHash()
   window.addEventListener('hashchange', syncSectionFromHash)
   window.addEventListener('keydown', onGlobalKeydown)
-  void loadRoles()
 })
 
 onBeforeUnmount(() => {

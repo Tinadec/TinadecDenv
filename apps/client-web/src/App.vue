@@ -168,9 +168,10 @@ const joinChannelModalOpen = ref(false)
 const joinChannelInitialInput = ref('')
 const newCompanionModalOpen = ref(false)
 const shuttleOpen = ref(false)
+const shuttlePicker = ref<InstanceType<typeof ShuttleMemberPickerModal> | null>(null)
 const shuttleMode = ref<'create-group' | 'add-members'>('create-group')
 const shuttleConvId = ref<string | undefined>(undefined)
-const shuttleInitial = ref<Array<{ id: string; kind: 'user' | 'companion' }>>([])
+const shuttleInitial = ref<Array<{ id: string; kind: 'user' | 'agent' | 'companion' }>>([])
 
 function closeAllModals(): void {
   closeBusinessCard()
@@ -199,7 +200,7 @@ function openNewCompanionModal(): void {
   newCompanionModalOpen.value = true
 }
 
-function openCreateGroupShuttle(initial: Array<{ id: string; kind: 'user' | 'companion' }> = []): void {
+function openCreateGroupShuttle(initial: Array<{ id: string; kind: 'user' | 'agent' | 'companion' }> = []): void {
   closeAllModals()
   shuttleMode.value = 'create-group'
   shuttleConvId.value = undefined
@@ -209,7 +210,8 @@ function openCreateGroupShuttle(initial: Array<{ id: string; kind: 'user' | 'com
 
 function openAddMembersShuttle(convId?: string): void {
   const target = convId || workspace.activeConvId
-  if (!target) return
+  const conv = workspace.conversations.find((item) => item.id === target)
+  if (!target || !conv || !workspace.canManageGroup(conv)) return
   closeAllModals()
   shuttleMode.value = 'add-members'
   shuttleConvId.value = target
@@ -217,9 +219,13 @@ function openAddMembersShuttle(convId?: string): void {
   shuttleOpen.value = true
 }
 
-function handleAddToGroupFromCard(payload: { id: string; kind: 'user' | 'companion' }): void {
+async function handleAddToGroupFromCard({ id, kind, channelEntryId }: {
+  id: string; kind: 'user' | 'agent' | 'companion'; channelEntryId?: string
+}): Promise<void> {
+  if (channelEntryId && channelEntryId !== workspace.activeSpaceId && !await workspace.enterWorkspace(channelEntryId)) return
+  const payload = { id, kind }
   const active = workspace.activeConversation
-  if (active && (active.kind === 'group' || active.kind === 'announcement')) {
+  if (active && workspace.canManageGroup(active)) {
     closeAllModals()
     shuttleMode.value = 'add-members'
     shuttleConvId.value = active.id
@@ -281,7 +287,41 @@ const onSettings = ref(isSettingsHash(window.location.hash))
 const activeOfficialWorkspaceId = ref(parseWorkspaceHash(window.location.hash))
 const lastOfficialWorkspaceIdBeforeSettings = ref(activeOfficialWorkspaceId.value)
 
+const conversationLinkError = ref(false)
+let linkAttempt = 0
+
+async function openConversationHash(): Promise<void> {
+  const hash = window.location.hash
+  const attempt = ++linkAttempt
+  conversationLinkError.value = false
+  if (!hash.startsWith('#/space/') || appGateState.value !== 'ready') return
+  const current = () => attempt === linkAttempt && window.location.hash === hash && appGateState.value === 'ready'
+  try {
+    const parts = hash.split('/')
+    if (parts.length !== 5 || parts[3] !== 'conv') throw new Error('Invalid link')
+    const channel = decodeURIComponent(parts[2]!)
+    const id = decodeURIComponent(parts[4]!)
+    if (!channel || !id) throw new Error('Invalid conversation')
+    const entries = joinedChannels.value.filter((entry) => entry.channelId === channel)
+    if (entries.length === 1) {
+      if (!await workspace.enterWorkspace(entries[0]!.id)) throw new Error('Could not open channel')
+    } else if (entries.length || workspace.activeChannelId !== channel) {
+      throw new Error('Unknown or ambiguous channel')
+    }
+    if (!current()) return
+    const target = workspace.conversations.find((c) => c.id === id && c.channel_id === channel && !c.archived)
+    if (!target || workspace.activeChannelId !== channel) throw new Error('Conversation unavailable')
+    if (!entries.length) workspace.selectSpace(target.space_id || channel)
+    workspace.selectConversation(id)
+    shell.setChannelStageMode('chat')
+    if (shell.isMobileViewport.value) shell.enterMobileChat()
+  } catch {
+    if (current()) conversationLinkError.value = true
+  }
+}
+
 function syncFromHash(): void {
+  void openConversationHash()
   const nextOnSettings = isSettingsHash(window.location.hash)
   const nextWorkspaceId = parseWorkspaceHash(window.location.hash)
   if (nextOnSettings && activeOfficialWorkspaceId.value) {
@@ -509,7 +549,7 @@ useShortcuts({
       return true
     }
     if (shuttleOpen.value) {
-      shuttleOpen.value = false
+      shuttlePicker.value?.requestClose()
       return true
     }
     if (shell.quickSwitcherOpen.value) {
@@ -573,6 +613,7 @@ watch(
   (state) => {
     if (state === 'ready') {
       void ensureWebPushSubscribed()
+      void openConversationHash()
     }
   },
   { immediate: true },
@@ -696,6 +737,9 @@ onBeforeUnmount(() => {
       v-bind="panelAttrs"
     >
       <TopBar :show-inspector="showInspector" />
+      <button v-if="conversationLinkError" class="conversation-link-error" type="button" @click="conversationLinkError = false">
+        {{ isZh ? '无法打开会话，请检查频道和访问权限。点击关闭' : 'Cannot open conversation. Check the channel and access. Dismiss' }}
+      </button>
       <div class="shell-grid">
         <SpaceRail
           v-bind="panelAttrs"
@@ -743,6 +787,7 @@ onBeforeUnmount(() => {
         @close="joinChannelModalOpen = false"
       />
       <ShuttleMemberPickerModal
+        ref="shuttlePicker"
         :open="shuttleOpen"
         :mode="shuttleMode"
         :conversation-id="shuttleConvId"
@@ -803,6 +848,18 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.conversation-link-error {
+  position: fixed;
+  inset: 16px 16px auto auto;
+  max-width: calc(100vw - 32px);
+  z-index: 90;
+  color: var(--text-error);
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 12px;
+}
+
 .incoming-call-banner {
   position: fixed;
   top: 16px;

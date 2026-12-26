@@ -36,6 +36,13 @@ export interface BuiltChannelBundle {
   defaultConversation: ConversationDto
 }
 
+export function conversationVisibilityOptions(copy: (zh: string, en: string) => string) {
+  return [
+    { value: 'private', label: copy('私密：群成员和频道管理员可见', 'Private: group members and channel admins') },
+    { value: 'members', label: copy('公开：频道所有成员可见', 'Public: all channel members') },
+  ]
+}
+
 export interface NewConversationInput {
   channelId: string
   title: string

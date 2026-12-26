@@ -40,7 +40,7 @@ import { inGrace, readonly } from '../lib/perm'
 import { usePrefs } from '../lib/prefs'
 import {
   downloadAuthenticatedAttachment,
-  listConversations,
+  isGlobalDmConversationId,
   requestJson,
   resolveAuthenticatedAttachmentUrl,
   searchChannelApi,
@@ -258,7 +258,7 @@ watch(
 )
 
 const activeDraftKey = computed(() =>
-  workspace.activeConvId ? `conv:${getActiveBaseUrl()}:${workspace.selfUserId}:${workspace.activeChannelId}:${workspace.activeConvId}` : null,
+  workspace.activeConvId ? workspace.conversationDraftKey(workspace.activeConvId) : null,
 )
 
 const conversationAvatarKind = computed<'user' | 'agent' | 'channel'>(() => {
@@ -357,6 +357,12 @@ const activeSearchQuery = computed(() =>
   shell.inChatSearchOpen.value ? shell.inChatSearchQuery.value.trim() : '',
 )
 
+watch(() => workspace.conversations.map((c) => c.id), (ids) => {
+  if (!serverSearchResults.value.length) return
+  const visible = new Set(ids)
+  serverSearchResults.value = serverSearchResults.value.filter((item) => visible.has(item.conversationId))
+})
+
 function runServerSearch(): void {
   if (serverSearchTimer) {
     clearTimeout(serverSearchTimer)
@@ -387,7 +393,7 @@ function runServerSearch(): void {
       )
       if (controller.signal.aborted) return
       const convTitleById = new Map(workspace.conversations.map((c) => [c.id, c.title]))
-      const highlights = res.highlights ?? []
+      const highlights = res.highlights?.filter((h) => convTitleById.has(h.conversation_id)) ?? []
       if (highlights.length > 0) {
         serverSearchResults.value = highlights.map((h) => ({
           messageId: h.message_id,
@@ -401,7 +407,7 @@ function runServerSearch(): void {
           createdAt: h.created_at,
         }))
       } else {
-        const msgs = res.messages ?? []
+        const msgs = res.messages?.filter((m) => convTitleById.has(m.conversation_id)) ?? []
         serverSearchResults.value = msgs.map((m) => ({
           messageId: m.id,
           conversationId: m.conversation_id,
@@ -519,10 +525,8 @@ async function openActivity(row: HomeActivity): Promise<void> {
   // The inbox can include a newly joined conversation missing from the hydrated sidebar.
   if (!item?.work_item_id && conversationId && !workspace.conversations.some((conv) => conv.id === conversationId)) {
     try {
-      const page = await listConversations({ signal: AbortSignal.timeout(12_000) })
+      await workspace.findAvailableConversation(conversationId, AbortSignal.timeout(12_000))
       if (!current() || workspace.mainView !== view) return
-      const target = page.items?.find((conv) => conv.id === conversationId && conv.channel_id === entry.channelId && !conv.archived)
-      if (target && !workspace.conversations.some((conv) => conv.id === conversationId)) workspace.conversations.push(target)
     } catch (err) {
       if (!current() || workspace.mainView !== view) return
       returnHome()
@@ -612,13 +616,17 @@ const activeNotifPref = computed<ConversationNotificationPref>(() => {
   return conv.muted ? 'muted' : 'all'
 })
 
-function cycleNotifPref(): void {
+const notificationError = ref(false)
+let notificationAttempt = 0
+async function cycleNotifPref(): Promise<void> {
   const conv = workspace.activeConversation
-  if (!conv) return
+  if (!conv || isGlobalDmConversationId(conv.id)) return
+  const attempt = ++notificationAttempt
+  notificationError.value = false
   const order: ConversationNotificationPref[] = ['all', 'mentions', 'muted']
-  const idx = order.indexOf(activeNotifPref.value)
-  const next = order[(idx + 1) % order.length]!
-  void workspace.setConversationNotificationPref(conv.id, next)
+  const next = order[(order.indexOf(activeNotifPref.value) + 1) % order.length]!
+  const saved = await workspace.setConversationNotificationPref(conv.id, next)
+  if (notificationAttempt === attempt) notificationError.value = !saved
 }
 
 const notifPrefLabel = computed(() => {
@@ -784,11 +792,14 @@ watch(searchScope, () => {
 watch(
   () => workspace.activeConvId,
   (convId) => {
+    notificationAttempt++
+    notificationError.value = false
     searchMatchIndex.value = 0
     manualHighlightId.value = null
     if (shell.inChatSearchOpen.value) {
       shell.closeInChatSearch()
     }
+    runServerSearch()
     if (convId && session.accessToken) {
       void fetchActiveCallRoom(convId)
     }
@@ -1009,14 +1020,20 @@ function handleEditLastTopicReply(): void {
 }
 
 function openSenderCard(senderId: string, senderKind: string | undefined, anchorEl: HTMLElement | null): void {
-  const synced = syncedCompanions.value.find((c) => c.companion_id === senderId)
-  if (synced || senderKind === 'agent' || senderKind === 'bot') {
+  if (senderKind === 'agent' || senderKind === 'bot') {
+    const kind = workspace.agentSenderKind(senderId)
+    if (!kind) {
+      composerError.value = isZh.value ? '无法确认发送者身份，请在通讯录选择目标。' : 'Choose the sender in the directory to confirm their identity.'
+      return
+    }
+    const synced = kind === 'companion' ? syncedCompanions.value.find((c) => c.companion_id === senderId) : undefined
+    const worker = kind === 'agent' ? workspace.chatAgents.find((c) => 'member_kind' in c && c.companion_id === senderId) : undefined
     openBusinessCard(
       {
         id: senderId,
-        kind: 'companion',
-        name: synced?.name || workspace.principalName(senderId),
-        avatar: synced?.avatar || workspace.principalAvatar(senderId),
+        kind,
+        name: synced?.name || worker?.name || senderId,
+        avatar: synced?.avatar || worker?.avatar || null,
         roleSummary: synced?.role_summary,
         online: synced ? Boolean(synced.online && !synced.paused) : true,
         capabilities: synced?.capabilities,
@@ -1097,13 +1114,13 @@ function handleSlashCommand(event: ChatSlashCommandEvent): void {
   }
 
   if (name === 'agent') {
-    const firstAgent = workspace.mentionCandidates.find(
-      (c) =>
-        c.kind === 'agent' &&
-        (!args || c.name.toLowerCase().includes(args.toLowerCase()) || c.id.toLowerCase().includes(args.toLowerCase())),
-    )
+    const firstAgent = workspace.chatAgents.find((c) => c.sync_enabled &&
+      (!args || c.name.toLowerCase().includes(args.toLowerCase()) || c.companion_id.toLowerCase().includes(args.toLowerCase())))
     if (args && firstAgent) {
-      workspace.openAgentDm(firstAgent.id)
+      const kind = 'member_kind' in firstAgent ? firstAgent.member_kind : 'companion'
+      void workspace.openAgentDm({ kind, id: firstAgent.companion_id }).catch((err: unknown) => {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) composerError.value = err instanceof Error ? err.message : String(err)
+      })
     } else if (firstAgent) {
       draft.value = `@${firstAgent.name} `
       composerRef.value?.focus()
@@ -1200,6 +1217,7 @@ function handleFocusTopicTitle(title: string): void {
       >
         <DenvTopicPanel
           :topic-id="workspace.threadRootId"
+          :draft-key="workspace.conversationDraftKey(workspace.activeConvId, workspace.threadRootId)"
           :title="workspace.activeTopicTitle"
           :root-message="workspace.activeTopicRootMessage"
           :replies="workspace.activeTopicReplies"
@@ -1496,6 +1514,7 @@ function handleFocusTopicTitle(title: string): void {
                   type="button"
                   role="menuitem"
                   class="stream-more-item"
+                  v-if="!isGlobalDmConversationId(workspace.activeConvId)"
                   data-testid="chat-notif-pref-btn"
                   @click="cycleNotifPref"
                 >
@@ -1504,6 +1523,7 @@ function handleFocusTopicTitle(title: string): void {
                   <span>{{ isZh ? '通知' : 'Alerts' }}</span>
                   <span class="stream-more-meta">{{ notifPrefLabel }}</span>
                 </button>
+                <span v-if="notificationError" role="alert" class="stream-more-meta">{{ isZh ? '通知设置未保存' : 'Notification setting not saved' }}</span>
                 <button type="button" role="menuitem" class="stream-more-item stream-more-item--narrow" @click="runMore(workspace.toggleChatStyle)">
                   <MessageSquare v-if="workspace.chatStyle === 'bubble'" :size="14" aria-hidden="true" />
                   <PanelLeft v-else :size="14" aria-hidden="true" />
@@ -1514,7 +1534,7 @@ function handleFocusTopicTitle(title: string): void {
           </div>
 
           <button
-            v-if="workspace.activeConversation && (workspace.activeConversation.kind === 'group' || workspace.activeConversation.kind === 'announcement')"
+            v-if="workspace.activeConversation && workspace.canManageGroup(workspace.activeConversation) && !readonly"
             type="button"
             class="stream-add-btn ui-pressable"
             data-testid="chat-add-members-btn"

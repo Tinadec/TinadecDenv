@@ -77,6 +77,69 @@ export function createLatestRequestGate(): LatestRequestGate {
   }
 }
 
+export interface KeyedRequestGate {
+  begin: (key: string) => number
+  isLatest: (key: string, token: number) => boolean
+  invalidateAll: () => void
+}
+
+/** Per-entity write gate. invalidateAll drops every in-flight key, including after a switch back. */
+export function createKeyedRequestGate(): KeyedRequestGate {
+  let epoch = 0
+  let seq = 0
+  const latest = new Map<string, { epoch: number; token: number }>()
+  return {
+    begin(key: string): number {
+      const token = ++seq
+      latest.set(key, { epoch, token })
+      return token
+    },
+    isLatest(key: string, token: number): boolean {
+      const row = latest.get(key)
+      return row?.epoch === epoch && row.token === token
+    },
+    invalidateAll(): void {
+      epoch += 1
+    },
+  }
+}
+
+export interface PanelLoadSnapshot {
+  token: number
+  generation: number
+}
+
+export interface PanelDataGate {
+  beginLoad: () => PanelLoadSnapshot
+  canApplyLoad: (snapshot: PanelLoadSnapshot) => boolean
+  isCurrentLoad: (snapshot: PanelLoadSnapshot) => boolean
+  invalidate: () => void
+}
+
+/**
+ * List loads may apply only when they are still the newest load and no later
+ * mutation or scope reset has invalidated them. invalidate does not retire the
+ * load token, so the in-flight load can still clear its spinner.
+ */
+export function createPanelDataGate(): PanelDataGate {
+  const loads = createLatestRequestGate()
+  let generation = 0
+  return {
+    beginLoad(): PanelLoadSnapshot {
+      return { token: loads.begin(), generation }
+    },
+    canApplyLoad(snapshot: PanelLoadSnapshot): boolean {
+      return loads.isLatest(snapshot.token) && snapshot.generation === generation
+    },
+    isCurrentLoad(snapshot: PanelLoadSnapshot): boolean {
+      return loads.isLatest(snapshot.token)
+    },
+    invalidate(): void {
+      generation += 1
+    },
+  }
+}
+
 /**
  * Helper to determine whether an empty-state placeholder may be shown.
  * Empty states MUST ONLY appear after a genuine successful empty response,

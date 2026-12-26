@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
@@ -18,16 +18,15 @@ import {
 import { DenvAvatar } from '@denv/chat-kit'
 import { UiButton } from '@denv/tinadec-ui/ui'
 import { openBusinessCard } from '../lib/businessCard'
-import { activeChannelEntry, resolveActiveAdminUrl } from '../lib/channelRegistry'
+import { activeChannelEntry, channelScope, resolveActiveAdminUrl } from '../lib/channelRegistry'
 import { session } from '../lib/client'
 import {
   loadOfficeBridgeState,
   officeBridgeLoading,
 } from '../lib/officeBridge'
-import { roles } from '../lib/perm'
+import { readonly as channelReadOnly } from '../lib/perm'
 import { resolveMediaAssetUrl, type DirectoryMemberDto } from '../lib/realApi'
 import { currentBaseRole } from '../lib/sessionBoot'
-import { hasAdminPermission } from '../lib/settings'
 import { useWorkspaceStore } from '../stores/workspace'
 import ChannelManageModal from './ChannelManageModal.vue'
 
@@ -49,13 +48,7 @@ const actionError = ref('')
 
 const selfUserId = computed(() => workspace.selfUserId || session.userId || '')
 
-const isAdmin = computed(() =>
-  hasAdminPermission({
-    userId: selfUserId.value || null,
-    channels: workspace.channels,
-    roleNames: [currentBaseRole.value, ...roles.value.map((r) => r.name)],
-  }),
-)
+const isAdmin = computed(() => !channelReadOnly.value && ['owner', 'admin'].includes(currentBaseRole.value))
 
 const adminMembersHref = computed(() => resolveActiveAdminUrl('members'))
 
@@ -83,24 +76,34 @@ const channelIconInputRef = ref<HTMLInputElement | null>(null)
 const uploadingChannelIcon = ref(false)
 const channelManageOpen = ref(false)
 
+let iconGeneration = 0
+let pickerGeneration = -1
+watch([() => channelScope(activeChannelEntry.value), activeChannelId, selfUserId, isAdmin], () => {
+  iconGeneration++
+  uploadingChannelIcon.value = false
+  actionError.value = ''
+}, { flush: 'sync' })
+
 function triggerChannelIconPicker(): void {
   if (!isAdmin.value || uploadingChannelIcon.value) return
+  pickerGeneration = iconGeneration
   channelIconInputRef.value?.click()
 }
 
 async function handleChannelIconSelected(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement | null
-  const file = input?.files?.[0]
-  if (input) input.value = ''
-  if (!file) return
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || !isAdmin.value || pickerGeneration !== iconGeneration || uploadingChannelIcon.value) return
+  const generation = iconGeneration
   uploadingChannelIcon.value = true
   actionError.value = ''
   try {
     await workspace.uploadActiveChannelIcon(file, file.type)
-  } catch (err: unknown) {
-    actionError.value = err instanceof Error ? err.message : copy('上传频道图标失败', 'Failed to upload channel icon')
+  } catch (err) {
+    if (generation === iconGeneration) actionError.value = err instanceof Error ? err.message : copy('上传频道图标失败', 'Failed to upload channel icon')
   } finally {
-    uploadingChannelIcon.value = false
+    if (generation === iconGeneration) uploadingChannelIcon.value = false
   }
 }
 
@@ -185,7 +188,7 @@ const memberRows = computed<MemberRow[]>(() => {
   return [
     ...sortHumans(self).map((m): MemberRow => ({ kind: 'human', key: `user:${m.user_id}`, member: m })),
     ...sortHumans(others).map((m): MemberRow => ({ kind: 'human', key: `user:${m.user_id}`, member: m })),
-    ...sortComps(companions).map((c): MemberRow => ({ kind: 'companion', key: `companion:${c.companion_id}`, comp: c })),
+    ...sortComps(companions).map((c): MemberRow => ({ kind: 'companion', key: `${'member_kind' in c ? c.member_kind : 'companion'}:${c.companion_id}`, comp: c })),
   ]
 })
 
@@ -238,7 +241,7 @@ function openCompanionCard(comp: ChatAgent, event: MouseEvent): void {
   openBusinessCard(
     {
       id: comp.companion_id,
-      kind: 'companion',
+      kind: 'member_kind' in comp ? comp.member_kind : 'companion',
       name: comp.name,
       avatar: comp.avatar || null,
       roleSummary: comp.role_summary,
@@ -279,8 +282,15 @@ async function handleOpenDm(member: DirectoryMemberDto): Promise<void> {
   }
 }
 
-function handleOpenCompanionChat(comp: ChatAgent): void {
-  void workspace.openAgentDm(comp.companion_id, activeChannelEntry.value?.id)
+async function handleOpenCompanionChat(comp: ChatAgent): Promise<void> {
+  actionError.value = ''
+  const generation = iconGeneration
+  try {
+    const kind = 'member_kind' in comp ? comp.member_kind : 'companion'
+    await workspace.openAgentDm({ kind, id: comp.companion_id }, activeChannelEntry.value?.id)
+  } catch (err) {
+    if (generation === iconGeneration) actionError.value = err instanceof Error ? err.message : String(err)
+  }
 }
 
 onMounted(() => {
