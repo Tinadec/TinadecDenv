@@ -103,6 +103,9 @@ func (m *AppModel) loadSearchPage(ctx context.Context, async bool, pages []strin
 				if page.NextCursor != nil && *page.NextCursor != cursor {
 					s.next = *page.NextCursor
 				}
+				page.Messages = slices.DeleteFunc(page.Messages, func(msg protocol.MessageDto) bool {
+					return m.conversation(msg.ConversationID) == nil
+				})
 				s.setResults(page)
 			}
 			s.updates = nil

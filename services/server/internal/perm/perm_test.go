@@ -170,6 +170,54 @@ func TestRolesValidationAndAssignment(t *testing.T) {
 	}
 }
 
+func TestZeroVisibilityGuestRetainOrRevoke(t *testing.T) {
+	ctx, st, svc, eval, channel := setupPermTestEnv(t)
+	set := func(ids ...string) error {
+		t.Helper()
+		_, err := svc.PutGuestVisibility(ctx, channel, "usr_owner", "usr_guest", protocol.GuestVisibilityDto{ConversationIds: ids})
+		return err
+	}
+	change := func(sql string) {
+		t.Helper()
+		if _, err := st.DB().ExecContext(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := set("cnv_general"); err != nil {
+		t.Fatal(err)
+	}
+	change(`UPDATE conversations SET archived = 1 WHERE id = 'cnv_general'`)
+	if err := set("cnv_general"); err != nil {
+		t.Fatalf("existing archived grant lost: %v", err)
+	}
+	if err := set("cnv_missing"); !errors.Is(err, perm.ErrValidation) {
+		t.Fatalf("missing target: %v", err)
+	}
+	current, err := svc.GetGuestVisibility(ctx, channel, "usr_owner", "usr_guest")
+	if err != nil || !slices.Equal(current.ConversationIds, []string{"cnv_general"}) {
+		t.Fatalf("rejected replacement discarded old grant: %+v %v", current, err)
+	}
+	change(`UPDATE conversations SET kind = 'member_dm', archived = 0 WHERE id = 'cnv_general'`)
+	scope, err := eval.GuestRestrictions(ctx, channel, "usr_guest")
+	if err != nil || !scope.RestrictConv || len(scope.AllowedConvIDs) != 0 {
+		t.Fatalf("legacy direct grant entered search scope: %+v %v", scope, err)
+	}
+	current, err = svc.GetGuestVisibility(ctx, channel, "usr_owner", "usr_guest")
+	if err != nil || !slices.Contains(current.ConversationIds, "cnv_general") {
+		t.Fatalf("operator cannot remove legacy grant: %+v %v", current, err)
+	}
+	if err := set("cnv_general"); !errors.Is(err, perm.ErrValidation) {
+		t.Fatalf("reissued direct grant: %v", err)
+	}
+	change(`UPDATE conversations SET kind = 'group', archived = 1 WHERE id = 'cnv_general'`)
+	if err := set(); err != nil {
+		t.Fatal(err)
+	}
+	if err := set("cnv_general"); !errors.Is(err, perm.ErrValidation) {
+		t.Fatalf("restored revoked archived grant: %v", err)
+	}
+}
+
 func TestZeroVisibilityGuestWhitelistAndFilters(t *testing.T) {
 	ctx, st, svc, eval, chnID := setupPermTestEnv(t)
 

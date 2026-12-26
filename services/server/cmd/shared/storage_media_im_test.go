@@ -581,6 +581,40 @@ func TestAttachmentMediaTokenPinSearchAndAdminStorageIntegrations(t *testing.T) 
 		strings.Contains(string(rawSum), "ghp_secret_token_999") {
 		t.Fatalf("summary failed or leaked secrets: %d %s", sumResp.StatusCode, string(rawSum))
 	}
+
+	var created struct {
+		Connection struct {
+			ID string `json:"id"`
+		} `json:"connection"`
+	}
+	if err := json.Unmarshal(rawSCM, &created); err != nil || created.Connection.ID == "" {
+		t.Fatalf("missing SCM connection receipt: %v", err)
+	}
+	edit := map[string]any{"id": created.Connection.ID, "provider": "github", "repo_full_name": "tinadec/renamed", "sync_issues": false, "sync_prs": true}
+	put := func(want int) []byte {
+		t.Helper()
+		code, response, _ := doJSONReq(t, http.MethodPut, scmReq.URL.String(), token, nil, edit)
+		if code != want {
+			t.Fatalf("SCM status %d, want %d", code, want)
+		}
+		return response
+	}
+	var updated struct {
+		Connection struct {
+			Repo     string `json:"repo_full_name"`
+			HasToken bool   `json:"has_access_token"`
+			HasHook  bool   `json:"has_webhook_secret"`
+			Issues   bool   `json:"sync_issues"`
+		} `json:"connection"`
+	}
+	if err := json.Unmarshal(put(http.StatusOK), &updated); err != nil || updated.Connection.Repo != "tinadec/renamed" || updated.Connection.Issues || !updated.Connection.HasToken || !updated.Connection.HasHook {
+		t.Fatalf("SCM edit lost the binding or unchanged credentials: %+v %v", updated, err)
+	}
+	edit["delete"] = true
+	put(http.StatusOK)
+	delete(edit, "delete")
+	edit["access_token"] = t.Name()
+	put(http.StatusNotFound)
 }
 
 func TestGatewayTypingUpdateThrottledAndP2PSignalRelay(t *testing.T) {

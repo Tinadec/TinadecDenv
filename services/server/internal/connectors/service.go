@@ -482,12 +482,7 @@ func (s *Service) UpsertConnector(ctx context.Context, channelID, actorID string
 	if convID == "" {
 		return protocol.ConnectorBindingDto{}, newError(ErrValidation.HTTPStatus, ErrValidation.Code, "conversation_id is required", nil)
 	}
-	if _, err := s.store.GetConversation(ctx, cid, convID, uid); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.ConnectorBindingDto{}, ErrConversationNotFound
-		}
-		return protocol.ConnectorBindingDto{}, err
-	}
+
 	extChanID := strings.TrimSpace(req.ExternalChannelID)
 	if extChanID == "" {
 		return protocol.ConnectorBindingDto{}, newError(ErrValidation.HTTPStatus, ErrValidation.Code, "external_channel_id is required", nil)

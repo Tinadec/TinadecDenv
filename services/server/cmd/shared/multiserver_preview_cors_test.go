@@ -279,6 +279,7 @@ func TestMultiServerCORSPreviewEnrichedInviteAndCompanionNotice(t *testing.T) {
 		t.Fatalf("expected default General conversation, got %s", string(bodyConvs))
 	}
 	convID := convList.Items[0].ID
+	SeedConversationCompanions(t, st.DB(), chID, "cmp_qa_bot")
 
 	respAdd, bodyAdd := doReq(http.MethodPost, "/api/v1/conversations/"+convID+"/members", tok, nil, map[string]any{
 		"companion_ids": []string{"cmp_qa_bot"},
@@ -288,9 +289,9 @@ func TestMultiServerCORSPreviewEnrichedInviteAndCompanionNotice(t *testing.T) {
 		t.Fatalf("add companion failed (%d): %s", respAdd.StatusCode, string(bodyAdd))
 	}
 	var addResp struct {
-		Added         int                          `json:"added"`
+		Added         int                           `json:"added"`
 		Members       []ConversationMemberDetailDTO `json:"members"`
-		NoticeMessage *protocol.MessageDto         `json:"notice_message"`
+		NoticeMessage *protocol.MessageDto          `json:"notice_message"`
 	}
 	if err := json.Unmarshal(bodyAdd, &addResp); err != nil {
 		t.Fatalf("unmarshal add companion response: %v", err)

@@ -16,8 +16,10 @@ func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
 	// 1. Slack-style Ctrl+K Quick Switcher Floating Island Dialog
 	ui.Dialog(m.QuickSwitcherOpen, func(panel ui.Element) {
 		panel.Style(
-			style.Width(536),
-			style.MaxWidth(560),
+			style.Width(style.Fill),
+			style.MinWidth(0),
+			style.MaxWidth(536),
+			style.MaxHeight(style.Fill),
 			style.Padding(tinadecui.Space(4)),
 			style.Gap(tinadecui.Space(3)),
 			style.Radius(tinadecui.RadiusIsland),
@@ -87,7 +89,9 @@ func (m *AppModel) renderOverlaysPlanA(c *ui.Context, t tinadecui.Tokens) {
 					}
 
 					for _, mem := range m.Members {
-						mem := mem
+						if m.SelfUser != nil && mem.UserID == m.SelfUser.ID {
+							continue
+						}
 						name := mem.DisplayName
 						if name == "" {
 							name = mem.Handle

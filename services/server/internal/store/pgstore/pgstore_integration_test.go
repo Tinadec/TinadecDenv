@@ -611,3 +611,478 @@ func TestPGStoreLiveIntegration(t *testing.T) {
 		t.Fatalf("expected exactly 1 PG BaseRoleOwner, got %d", pgOwnerCount)
 	}
 }
+
+type pgConversationFixture struct {
+	st  *pgstore.PGStore
+	now int64
+}
+
+func (f pgConversationFixture) newUser(tt *testing.T, label string, state protocol.UserState) store.UserRecord {
+	tt.Helper()
+	id := protocol.NewID(protocol.IdPrefixUser)
+	u, err := f.st.CreateUser(tt.Context(), store.UserRecord{
+		ID:          id,
+		Handle:      label + "_" + strings.ReplaceAll(strings.TrimPrefix(id, protocol.IdPrefixUser), "-", ""),
+		Email:       id + "@pg-admission.test",
+		DisplayName: label,
+		State:       state,
+		CreatedAt:   f.now,
+		UpdatedAt:   f.now,
+	})
+	if err != nil {
+		tt.Fatalf("CreateUser %s failed: %v", label, err)
+	}
+	return u
+}
+
+func (f pgConversationFixture) newChannel(tt *testing.T, owner store.UserRecord, name string) store.ChannelRecord {
+	tt.Helper()
+	ch, err := f.st.CreateChannelSingleton(tt.Context(), store.CreateSingletonChannelParams{
+		Channel: store.ChannelRecord{
+			ID:          protocol.NewID(protocol.IdPrefixChannel),
+			Name:        name,
+			OwnerUserID: owner.ID,
+			CreatedAt:   f.now,
+			UpdatedAt:   f.now,
+		},
+		OwnerMember: store.ChannelMemberRecord{
+			UserID:      owner.ID,
+			Handle:      owner.Handle,
+			DisplayName: owner.DisplayName,
+			BaseRole:    protocol.BaseRoleOwner,
+		},
+	})
+	if err != nil {
+		tt.Fatalf("CreateChannelSingleton %s failed: %v", name, err)
+	}
+	return ch
+}
+
+func (f pgConversationFixture) joinChannel(tt *testing.T, channelID string, u store.UserRecord, role protocol.BaseRole) {
+	tt.Helper()
+	if _, _, err := f.st.JoinChannelWithQuotaCheck(tt.Context(), channelID, "", store.ChannelMemberRecord{
+		UserID:      u.ID,
+		Handle:      u.Handle,
+		DisplayName: u.DisplayName,
+		BaseRole:    role,
+	}, 50, f.now); err != nil {
+		tt.Fatalf("JoinChannelWithQuotaCheck %s failed: %v", u.Handle, err)
+	}
+}
+
+func TestPGConversationState(t *testing.T) {
+	ctx := t.Context()
+	st := openTestPGStore(t)
+	const now int64 = 1795762800000
+	f := pgConversationFixture{st: st, now: now}
+	owner := f.newUser(t, "state_owner", protocol.UserStateActive)
+	channel := f.newChannel(t, owner, "Conversation state")
+	peer := f.newUser(t, "state_peer", protocol.UserStateActive)
+	f.joinChannel(t, channel.ID, peer, protocol.BaseRoleMember)
+	const user = protocol.PrincipalKindUser
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		res, err := st.Pool().Exec(ctx, q, args...)
+		check(err)
+		if res.RowsAffected() != 1 {
+			t.Fatalf("expected one fixture row, got %d", res.RowsAffected())
+		}
+	}
+	makeGroup := func(vis protocol.ConversationVisibility) string {
+		t.Helper()
+		id := protocol.NewID(protocol.IdPrefixConversation)
+		members := []store.ConversationMemberRecord{{MemberID: owner.ID, MemberKind: user, Role: "owner", JoinedAt: now}}
+		if vis == protocol.ConversationVisibilityPrivate {
+			members = append(members, store.ConversationMemberRecord{MemberID: peer.ID, MemberKind: user, Role: "member", JoinedAt: now})
+		}
+		_, err := st.CreateConversation(ctx, store.ConversationRecord{
+			ID: id, ChannelID: channel.ID, Kind: protocol.ConversationKindGroup, Title: "State",
+			Visibility: vis, CreatedBy: owner.ID, CreatedAt: now, UpdatedAt: now,
+		}, members)
+		check(err)
+		exec(`UPDATE conversations SET last_seq = 6 WHERE id = $1`, id)
+		return id
+	}
+	writes := []struct {
+		name  string
+		apply func(string) error
+	}{
+		{"read", func(id string) error { return st.UpdateReadAck(ctx, id, user, peer.ID, 3) }},
+		{"pin", func(id string) error { return st.SetConversationPinned(ctx, id, user, peer.ID, true, now) }},
+		{"mute", func(id string) error { return st.SetConversationNotificationPref(ctx, id, user, peer.ID, "muted", now) }},
+	}
+	id := makeGroup(protocol.ConversationVisibilityPrivate)
+	exec(`UPDATE conversation_members SET mention_unread = 2 WHERE conversation_id = $1 AND member_id = $2`, id, peer.ID)
+	for _, w := range writes {
+		check(w.apply(id))
+	}
+	check(st.UpdateReadAck(ctx, id, user, peer.ID, 1))
+	var read int64
+	var pinned, muted, mentions int
+	var pref string
+	check(st.Pool().QueryRow(ctx, `SELECT read_seq, pinned, muted, mention_unread, notification_pref FROM conversation_members
+		WHERE conversation_id = $1 AND member_kind = 'user' AND member_id = $2`, id, peer.ID).Scan(&read, &pinned, &muted, &mentions, &pref))
+	if read != 3 || pinned != 1 || muted != 1 || mentions != 0 || pref != "muted" {
+		t.Fatalf("peer: read=%d pinned=%d muted=%d mentions=%d pref=%q", read, pinned, muted, mentions, pref)
+	}
+	other, err := st.GetConversation(ctx, channel.ID, id, owner.ID)
+	if err != nil || other.ReadSeq != 0 || other.Pinned || other.Muted {
+		t.Fatalf("owner inherited peer state: %+v %v", other, err)
+	}
+	exec(`DELETE FROM conversation_members WHERE conversation_id = $1 AND member_kind = 'user' AND member_id = $2`, id, peer.ID)
+	for _, w := range writes {
+		t.Run(w.name+" after removal", func(t *testing.T) {
+			if err := w.apply(id); !errors.Is(err, store.ErrConversationMemberDenied) {
+				t.Fatalf("late write: %v", err)
+			}
+			if ok, err := st.IsConversationMember(ctx, id, user, peer.ID); err != nil || ok {
+				t.Fatalf("membership restored: %t %v", ok, err)
+			}
+		})
+		t.Run(w.name+" first public write", func(t *testing.T) {
+			pub := makeGroup(protocol.ConversationVisibilityMembers)
+			if ok, err := st.IsConversationMember(ctx, pub, user, peer.ID); err != nil || ok {
+				t.Fatalf("expected unseeded public reader: %t %v", ok, err)
+			}
+			if err := w.apply(pub); err != nil {
+				t.Fatal(err)
+			}
+			c, err := st.GetConversation(ctx, channel.ID, pub, peer.ID)
+			var wantRead int64
+			if w.name == "read" {
+				wantRead = 3
+			}
+			if err != nil || c.ReadSeq != wantRead || c.Pinned != (w.name == "pin") || c.Muted != (w.name == "mute") {
+				t.Fatalf("first %s write: %+v %v", w.name, c, err)
+			}
+		})
+	}
+	guest := f.newUser(t, "state_guest", protocol.UserStateActive)
+	f.joinChannel(t, channel.ID, guest, protocol.BaseRoleGuest)
+	set := func(ids ...string) error {
+		return st.ReplaceGuestVisibility(ctx, channel.ID, guest.ID, ids, nil, nil, owner.ID, now)
+	}
+	check(set(id))
+	exec(`UPDATE conversations SET archived = 1 WHERE id = $1`, id)
+	check(set(id))
+	if err := set("missing"); !errors.Is(err, store.ErrConversationMemberDenied) {
+		t.Fatalf("unknown target: %v", err)
+	}
+	old, err := st.GetGuestVisibility(ctx, channel.ID, guest.ID)
+	if err != nil || !slices.Equal(old.ConversationIDs, []string{id}) {
+		t.Fatalf("lost retained grant: %+v %v", old, err)
+	}
+	check(set())
+	if err := set(id); !errors.Is(err, store.ErrConversationMemberDenied) {
+		t.Fatalf("reissued archived grant: %v", err)
+	}
+	if err := st.SetConversationPinned(ctx, id, user, guest.ID, true, now); !errors.Is(err, store.ErrConversationMemberDenied) {
+		t.Fatalf("write after guest revocation: %v", err)
+	}
+}
+
+func TestPGConversationAdmission(t *testing.T) {
+	ctx := context.Background()
+	st := openTestPGStore(t)
+	now := int64(1795762800000)
+	f := pgConversationFixture{st: st, now: now}
+	convRows := func(tt *testing.T, convID string) (int, int) {
+		tt.Helper()
+		var convs, members int
+		if err := st.Pool().QueryRow(ctx, `SELECT
+			(SELECT COUNT(*) FROM conversations WHERE id = $1),
+			(SELECT COUNT(*) FROM conversation_members WHERE conversation_id = $1)`, convID).Scan(&convs, &members); err != nil {
+			tt.Fatalf("count conversation rows failed: %v", err)
+		}
+		return convs, members
+	}
+	memberRole := func(tt *testing.T, convID, memberKind, memberID string) (int, string) {
+		tt.Helper()
+		var count int
+		var role string
+		if err := st.Pool().QueryRow(ctx, `SELECT COUNT(*), COALESCE(MAX(role), '')
+			FROM conversation_members WHERE conversation_id = $1 AND member_kind = $2 AND member_id = $3`,
+			convID, memberKind, memberID).Scan(&count, &role); err != nil {
+			tt.Fatalf("read conversation member failed: %v", err)
+		}
+		return count, role
+	}
+	insertGrant := func(tt *testing.T, channelID, subjectID, resourceID, createdBy string) {
+		tt.Helper()
+		if _, err := st.Pool().Exec(ctx, `INSERT INTO permission_grants (
+			id, channel_id, subject_kind, subject_id, resource_kind, resource_id,
+			actions_json, constraints_json, created_by, created_at
+		) VALUES ($1, $2, 'user', $3, $4, $5, '["view","chat"]', '{}', $6, $7)`,
+			protocol.NewID(protocol.IdPrefixPermissionGrant), channelID, subjectID,
+			string(protocol.PermissionResourceKindConversation), resourceID, createdBy, now); err != nil {
+			tt.Fatalf("insert permission_grant failed: %v", err)
+		}
+	}
+	newConv := func(channelID, ownerID string, vis protocol.ConversationVisibility, seed bool) store.ConversationRecord {
+		return store.ConversationRecord{
+			SeedChannelMembers: seed,
+			ID:                 protocol.NewID(protocol.IdPrefixConversation),
+			ChannelID:          channelID,
+			Kind:               protocol.ConversationKindGroup,
+			Title:              "Admission Test",
+			Visibility:         vis,
+			CreatedBy:          ownerID,
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}
+	}
+	userMember := func(userID, role string) store.ConversationMemberRecord {
+		return store.ConversationMemberRecord{
+			MemberKind: protocol.PrincipalKindUser,
+			MemberID:   userID,
+			Role:       role,
+			JoinedAt:   now,
+		}
+	}
+
+	t.Run("atomic rollback", func(t *testing.T) {
+		owner := f.newUser(t, "admission_rollback_owner", protocol.UserStateActive)
+		ch := f.newChannel(t, owner, "Admission Rollback")
+		allowed := f.newUser(t, "admission_rollback_allowed", protocol.UserStateActive)
+		f.joinChannel(t, ch.ID, allowed, protocol.BaseRoleMember)
+		outside := f.newUser(t, "admission_rollback_outside", protocol.UserStateActive)
+
+		conv := newConv(ch.ID, owner.ID, protocol.ConversationVisibilityPrivate, false)
+		if _, err := st.CreateConversation(ctx, conv, []store.ConversationMemberRecord{
+			userMember(owner.ID, "owner"),
+			userMember(allowed.ID, "member"),
+			userMember(outside.ID, "member"),
+		}); !errors.Is(err, store.ErrConversationMemberDenied) {
+			t.Fatalf("expected ErrConversationMemberDenied, got %v", err)
+		}
+		if convs, members := convRows(t, conv.ID); convs != 0 || members != 0 {
+			t.Fatalf("expected rolled back conversation and members, got convs=%d members=%d", convs, members)
+		}
+	})
+
+	t.Run("cross channel member", func(t *testing.T) {
+		ownerA := f.newUser(t, "admission_ch_a_owner", protocol.UserStateActive)
+		chA := f.newChannel(t, ownerA, "Admission Channel A")
+		ownerB := f.newUser(t, "admission_ch_b_owner", protocol.UserStateActive)
+		chB := f.newChannel(t, ownerB, "Admission Channel B")
+		cross := f.newUser(t, "admission_ch_a_member", protocol.UserStateActive)
+		f.joinChannel(t, chA.ID, cross, protocol.BaseRoleMember)
+
+		convB := newConv(chB.ID, ownerB.ID, protocol.ConversationVisibilityPrivate, false)
+		if _, err := st.CreateConversation(ctx, convB, []store.ConversationMemberRecord{
+			userMember(ownerB.ID, "owner"),
+			userMember(cross.ID, "member"),
+		}); !errors.Is(err, store.ErrConversationMemberDenied) {
+			t.Fatalf("expected cross-channel member denied, got %v", err)
+		}
+		if convs, members := convRows(t, convB.ID); convs != 0 || members != 0 {
+			t.Fatalf("cross-channel rejection persisted rows: convs=%d members=%d", convs, members)
+		}
+
+		convA := newConv(chA.ID, ownerA.ID, protocol.ConversationVisibilityPrivate, false)
+		if _, err := st.CreateConversation(ctx, convA, []store.ConversationMemberRecord{
+			userMember(ownerA.ID, "owner"),
+			userMember(cross.ID, "member"),
+		}); err != nil {
+			t.Fatalf("same-channel member should be admitted: %v", err)
+		}
+		if convs, members := convRows(t, convA.ID); convs != 1 || members != 2 {
+			t.Fatalf("same-channel conversation rows: convs=%d members=%d", convs, members)
+		}
+	})
+
+	t.Run("cross space", func(t *testing.T) {
+		ownerA := f.newUser(t, "admission_space_a_owner", protocol.UserStateActive)
+		chA := f.newChannel(t, ownerA, "Admission Space A")
+		ownerB := f.newUser(t, "admission_space_b_owner", protocol.UserStateActive)
+		chB := f.newChannel(t, ownerB, "Admission Space B")
+
+		foreignSpace := protocol.NewID("spc_")
+		if _, err := st.Pool().Exec(ctx, `INSERT INTO spaces (id, channel_id, name, owner_user_id, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6)`,
+			foreignSpace, chB.ID, "Foreign Space", ownerB.ID, now, now); err != nil {
+			t.Fatalf("seed foreign space failed: %v", err)
+		}
+		bad := newConv(chA.ID, ownerA.ID, protocol.ConversationVisibilityPrivate, false)
+		bad.SpaceID = foreignSpace
+		if _, err := st.CreateConversation(ctx, bad, []store.ConversationMemberRecord{
+			userMember(ownerA.ID, "owner"),
+		}); !errors.Is(err, store.ErrConversationMemberDenied) {
+			t.Fatalf("expected cross-channel space denied, got %v", err)
+		}
+		if convs, members := convRows(t, bad.ID); convs != 0 || members != 0 {
+			t.Fatalf("cross-space rejection persisted rows: convs=%d members=%d", convs, members)
+		}
+
+		ownSpace := protocol.NewID("spc_")
+		if _, err := st.Pool().Exec(ctx, `INSERT INTO spaces (id, channel_id, name, owner_user_id, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6)`,
+			ownSpace, chA.ID, "Own Space", ownerA.ID, now, now); err != nil {
+			t.Fatalf("seed own space failed: %v", err)
+		}
+		ok := newConv(chA.ID, ownerA.ID, protocol.ConversationVisibilityPrivate, false)
+		ok.SpaceID = ownSpace
+		if _, err := st.CreateConversation(ctx, ok, []store.ConversationMemberRecord{
+			userMember(ownerA.ID, "owner"),
+		}); err != nil {
+			t.Fatalf("same-channel space should be admitted: %v", err)
+		}
+		var gotSpace string
+		if err := st.Pool().QueryRow(ctx, `SELECT space_id FROM conversations WHERE id = $1`, ok.ID).Scan(&gotSpace); err != nil || gotSpace != ownSpace {
+			t.Fatalf("persisted space_id=%q want %q err=%v", gotSpace, ownSpace, err)
+		}
+	})
+
+	t.Run("unauthorized guest", func(t *testing.T) {
+		owner := f.newUser(t, "admission_guest_owner", protocol.UserStateActive)
+		ch := f.newChannel(t, owner, "Admission Guest")
+		guest := f.newUser(t, "admission_guest", protocol.UserStateActive)
+		f.joinChannel(t, ch.ID, guest, protocol.BaseRoleGuest)
+
+		conv := newConv(ch.ID, owner.ID, protocol.ConversationVisibilityPrivate, false)
+		members := []store.ConversationMemberRecord{
+			userMember(owner.ID, "owner"),
+			userMember(guest.ID, "guest"),
+		}
+		if _, err := st.CreateConversation(ctx, conv, members); !errors.Is(err, store.ErrConversationMemberDenied) {
+			t.Fatalf("expected unauthorized guest denied, got %v", err)
+		}
+		if convs, gotMembers := convRows(t, conv.ID); convs != 0 || gotMembers != 0 {
+			t.Fatalf("unauthorized guest persisted rows: convs=%d members=%d", convs, gotMembers)
+		}
+
+		insertGrant(t, ch.ID, guest.ID, protocol.NewID(protocol.IdPrefixConversation), owner.ID)
+		if _, err := st.CreateConversation(ctx, conv, members); !errors.Is(err, store.ErrConversationMemberDenied) {
+			t.Fatalf("grant for another conversation must not admit guest, got %v", err)
+		}
+
+		insertGrant(t, ch.ID, guest.ID, conv.ID, owner.ID)
+		if _, err := st.CreateConversation(ctx, conv, members); err != nil {
+			t.Fatalf("granted guest should be admitted: %v", err)
+		}
+		if convs, gotMembers := convRows(t, conv.ID); convs != 1 || gotMembers != 2 {
+			t.Fatalf("granted guest conversation rows: convs=%d members=%d", convs, gotMembers)
+		}
+		if count, role := memberRole(t, conv.ID, string(protocol.PrincipalKindUser), guest.ID); count != 1 || role != "guest" {
+			t.Fatalf("guest membership count=%d role=%q", count, role)
+		}
+	})
+
+	t.Run("suspended user", func(t *testing.T) {
+		owner := f.newUser(t, "admission_suspended_owner", protocol.UserStateActive)
+		ch := f.newChannel(t, owner, "Admission Suspended")
+		suspended := f.newUser(t, "admission_suspended", protocol.UserStateSuspended)
+		f.joinChannel(t, ch.ID, suspended, protocol.BaseRoleMember)
+
+		conv := newConv(ch.ID, owner.ID, protocol.ConversationVisibilityPrivate, false)
+		if _, err := st.CreateConversation(ctx, conv, []store.ConversationMemberRecord{
+			userMember(owner.ID, "owner"),
+			userMember(suspended.ID, "member"),
+		}); !errors.Is(err, store.ErrConversationMemberDenied) {
+			t.Fatalf("expected suspended user denied, got %v", err)
+		}
+		if convs, gotMembers := convRows(t, conv.ID); convs != 0 || gotMembers != 0 {
+			t.Fatalf("suspended user persisted rows: convs=%d members=%d", convs, gotMembers)
+		}
+	})
+
+	t.Run("duplicate identities", func(t *testing.T) {
+		owner := f.newUser(t, "admission_dup_owner", protocol.UserStateActive)
+		ch := f.newChannel(t, owner, "Admission Duplicate")
+		member := f.newUser(t, "admission_dup_member", protocol.UserStateActive)
+		f.joinChannel(t, ch.ID, member, protocol.BaseRoleMember)
+
+		agentID := protocol.NewID(protocol.IdPrefixAgentProfile)
+		if _, err := st.CreateAgentProfile(ctx, store.AgentProfileRecord{
+			ID:             agentID,
+			ChannelID:      ch.ID,
+			OwnerUserID:    owner.ID,
+			WorkerDeviceID: "dev_pg_admission",
+			CoreAgentSlug:  "worker",
+			Handle:         "admission_agent_" + strings.ReplaceAll(strings.TrimPrefix(agentID, protocol.IdPrefixAgentProfile), "-", ""),
+			DisplayName:    "Admission Agent",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}); err != nil {
+			t.Fatalf("CreateAgentProfile failed: %v", err)
+		}
+
+		conv := newConv(ch.ID, owner.ID, protocol.ConversationVisibilityPrivate, false)
+		dto, err := st.CreateConversation(ctx, conv, []store.ConversationMemberRecord{
+			userMember(owner.ID, "owner"),
+			userMember(member.ID, "member"),
+			userMember(member.ID, "member"),
+			userMember(owner.ID, "member"),
+			{MemberKind: protocol.PrincipalKindAgent, MemberID: agentID, Role: "agent", JoinedAt: now},
+			{MemberKind: protocol.PrincipalKindAgent, MemberID: agentID, Role: "agent", JoinedAt: now},
+		})
+		if err != nil {
+			t.Fatalf("duplicate identities should dedupe cleanly: %v", err)
+		}
+		if dto.ID != conv.ID || dto.ChannelID != ch.ID {
+			t.Fatalf("unexpected conversation dto: %+v", dto)
+		}
+		if convs, gotMembers := convRows(t, conv.ID); convs != 1 || gotMembers != 3 {
+			t.Fatalf("duplicate identities rows: convs=%d members=%d", convs, gotMembers)
+		}
+		if count, role := memberRole(t, conv.ID, string(protocol.PrincipalKindUser), owner.ID); count != 1 || role != "owner" {
+			t.Fatalf("owner membership count=%d role=%q", count, role)
+		}
+		if count, role := memberRole(t, conv.ID, string(protocol.PrincipalKindUser), member.ID); count != 1 || role != "member" {
+			t.Fatalf("member membership count=%d role=%q", count, role)
+		}
+		if count, role := memberRole(t, conv.ID, string(protocol.PrincipalKindAgent), agentID); count != 1 || role != "agent" {
+			t.Fatalf("agent membership count=%d role=%q", count, role)
+		}
+	})
+
+	t.Run("public seed keeps single owner", func(t *testing.T) {
+		owner := f.newUser(t, "admission_seed_owner", protocol.UserStateActive)
+		ch := f.newChannel(t, owner, "Admission Seed")
+		admin := f.newUser(t, "admission_seed_admin", protocol.UserStateActive)
+		f.joinChannel(t, ch.ID, admin, protocol.BaseRoleAdmin)
+		member := f.newUser(t, "admission_seed_member", protocol.UserStateActive)
+		f.joinChannel(t, ch.ID, member, protocol.BaseRoleMember)
+		guest := f.newUser(t, "admission_seed_guest", protocol.UserStateActive)
+		f.joinChannel(t, ch.ID, guest, protocol.BaseRoleGuest)
+		suspended := f.newUser(t, "admission_seed_suspended", protocol.UserStateSuspended)
+		f.joinChannel(t, ch.ID, suspended, protocol.BaseRoleMember)
+
+		conv := newConv(ch.ID, owner.ID, protocol.ConversationVisibilityMembers, true)
+		insertGrant(t, ch.ID, guest.ID, conv.ID, owner.ID)
+		if _, err := st.CreateConversation(ctx, conv, []store.ConversationMemberRecord{
+			userMember(owner.ID, "owner"),
+			userMember(member.ID, "member"),
+		}); err != nil {
+			t.Fatalf("public conversation create failed: %v", err)
+		}
+		if convs, gotMembers := convRows(t, conv.ID); convs != 1 || gotMembers != 3 {
+			t.Fatalf("public seed rows: convs=%d members=%d, want 3 active non-guests", convs, gotMembers)
+		}
+		if count, role := memberRole(t, conv.ID, string(protocol.PrincipalKindUser), owner.ID); count != 1 || role != "owner" {
+			t.Fatalf("seeded owner membership count=%d role=%q", count, role)
+		}
+		for _, want := range []struct {
+			id   string
+			role string
+		}{
+			{admin.ID, "member"},
+			{member.ID, "member"},
+		} {
+			if count, role := memberRole(t, conv.ID, string(protocol.PrincipalKindUser), want.id); count != 1 || role != want.role {
+				t.Fatalf("seed member %s count=%d role=%q want role %q", want.id, count, role, want.role)
+			}
+		}
+		for _, excluded := range []store.UserRecord{guest, suspended} {
+			if count, _ := memberRole(t, conv.ID, string(protocol.PrincipalKindUser), excluded.ID); count != 0 {
+				t.Fatalf("excluded channel member %s was seeded", excluded.ID)
+			}
+		}
+	})
+}

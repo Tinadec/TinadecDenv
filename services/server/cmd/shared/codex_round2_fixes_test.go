@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -19,6 +20,21 @@ import (
 	"tinadec.dev/denv/server/internal/store"
 	"tinadec.dev/denv/server/internal/store/sqlitestore"
 )
+
+func SeedConversationCompanions(t *testing.T, db *sql.DB, spaceID string, ids ...string) {
+	t.Helper()
+	nodeID := "node_" + spaceID
+	if _, err := db.Exec(`INSERT INTO office_bridge_nodes
+		(node_id, node_name, token_hash, space_id, created_at, updated_at) VALUES (?, 'Office', '', ?, 1, 1)`, nodeID, spaceID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if _, err := db.Exec(`INSERT INTO office_bridge_companions
+			(companion_id, node_id, space_id, name, updated_at) VALUES (?, ?, ?, ?, 1)`, id, nodeID, spaceID, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestAddCompanionToConversation_StrictChannelAndSpaceOwnership(t *testing.T) {
 	ctx := context.Background()
@@ -80,6 +96,11 @@ func TestAddCompanionToConversation_StrictChannelAndSpaceOwnership(t *testing.T)
 		}
 	}
 
+	SeedConversationCompanions(t, db, spcB, "cmp_ok", "cmp_cross_space_2", "cmp_cross_channel", "cmp_wrong_ch")
+	SeedConversationCompanions(t, db, spcDef, "cmp_cross_space_1")
+	if err := srv.AddCompanionToConversation(ctx, chA, spcB, convB, "cmp_cross_space_1"); err == nil {
+		t.Fatal("expected companion from the default space to be rejected in Beta")
+	}
 	// Positive: matching (channelID, spaceID, convID) succeeds
 	if err := srv.AddCompanionToConversation(ctx, chA, spcB, convB, "cmp_ok"); err != nil {
 		t.Fatalf("expected matching AddCompanionToConversation to succeed, got %v", err)

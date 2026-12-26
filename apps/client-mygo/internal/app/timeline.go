@@ -65,8 +65,6 @@ func (m *AppModel) resetConversation() {
 	m.SendBusy = false
 	m.DragOverChat.Set(false)
 	m.ComposerInput.Set("")
-	m.GroupTitleInput.Set("")
-	m.GroupTopicInput.Set("")
 	m.HoveredMsgID.Set("")
 }
 
@@ -74,9 +72,6 @@ func (m *AppModel) loadConversation(id string) {
 	m.ActiveConvID = id
 	m.Messages = m.localStore.GetMessages(id)
 	m.ComposerInput.Set(m.localStore.Draft(id))
-	if c := m.conversation(id); c != nil {
-		m.GroupTitleInput.Set(c.Title)
-	}
 	m.scrollToEnd()
 }
 
@@ -134,6 +129,7 @@ func (m *AppModel) SelectConversation(id string) {
 
 func (m *AppModel) readable(id string) bool {
 	return m.ActiveConvID == id && m.ShellState.ActiveSection == "messages" && m.StageMode == "chat" && !m.SearchOpen &&
+		m.newGroup.Peek() == nil && m.conversationOptions.Peek() == "" && !m.QuickSwitcherOpen.Peek() && m.LightboxURL.Peek() == "" &&
 		(!m.MobileMode || (m.MobileInChat && m.ActiveThreadRoot == nil)) && !m.contextView.historical() &&
 		!m.contextView.paging && m.chatScroll.MaxY()-m.chatScroll.Y() < 48
 }
@@ -158,18 +154,28 @@ func (m *AppModel) advanceRead(id string, seq int64) {
 	m.SidebarRev.Set(m.SidebarRev.Peek() + 1)
 }
 
+type readRequest struct {
+	ticket          uint64
+	through, manual int64
+}
+
 // At most one read request per conversation. Coalesce messages received during
 // the request and only acknowledge what actually reached the foreground view.
 func (m *AppModel) queueRead(id string, seq int64) {
 	c := m.conversation(id)
-	if c == nil || seq <= c.ReadSeq || seq <= m.queuedReads[id] {
+	pending := m.queuedReads[id]
+	if c == nil || seq <= c.ReadSeq || seq <= pending.through {
 		return
 	}
-	pending := m.queuedReads[id] != 0
-	m.queuedReads[id] = seq
-	if pending {
+	pending.through = seq
+	if pending.ticket != 0 {
+		m.queuedReads[id] = pending
 		return
 	}
+	m.conversationRequest++
+	ticket := m.conversationRequest
+	pending.ticket = ticket
+	m.queuedReads[id] = pending
 	client, parent := m.activeClient, m.workspaceCtx
 	go func() {
 		ctx, cancel := context.WithTimeout(parent, 8*time.Second)
@@ -177,13 +183,30 @@ func (m *AppModel) queueRead(id string, seq int64) {
 		saved, err := client.MarkReadAck(ctx, id, seq)
 		m.onClient(client, func() {
 			next := m.queuedReads[id]
-			delete(m.queuedReads, id)
+			if next.ticket != ticket {
+				return
+			}
+			conv := m.conversation(id)
+			if conv == nil {
+				delete(m.queuedReads, id)
+				return
+			}
 			if err == nil {
 				m.advanceRead(id, saved)
 			}
-			if next > seq {
-				m.queueRead(id, next)
+			if next.manual > 0 && (conv.ReadSeq >= next.manual || next.through <= seq) {
+				if conv.ReadSeq < next.manual {
+					m.ShowToast("未能标为已读，请重试")
+				}
+				next.manual = 0
 			}
+			if next.through > seq && next.through > conv.ReadSeq {
+				m.queuedReads[id] = readRequest{manual: next.manual}
+				m.queueRead(id, next.through)
+			} else {
+				delete(m.queuedReads, id)
+			}
+			m.SidebarRev.Set(m.SidebarRev.Peek() + 1)
 		})
 	}()
 }

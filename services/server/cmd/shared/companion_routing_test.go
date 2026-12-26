@@ -202,13 +202,12 @@ func TestCompanionRoutingAcrossHTTPAndWebSocket(t *testing.T) {
 
 	dm, err := srv.IM().CreateConversation(ctx, channelID, userID, protocol.CreateConversationRequest{
 		Title: "Helper", Kind: protocol.ConversationKindAgentDM,
+		MemberRefs: []protocol.PrincipalRef{{Kind: "companion", ID: "cmp_test"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.AddCompanionToConversation(ctx, channelID, channelID, dm.ID, "cmp_test"); err != nil {
-		t.Fatal(err)
-	}
+
 	direct := protocol.ImSendPayload{ConversationID: dm.ID, ClientMsgID: "direct", Body: "hello"}
 	sendWS(5, direct)
 	checkDispatch(sendHTTP(direct, http.StatusOK), "dm", "")

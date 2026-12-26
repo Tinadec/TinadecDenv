@@ -330,6 +330,31 @@ func TestConnectorsUpsertListCryptoAndAuthGates(t *testing.T) {
 	if _, err := svc.decryptCredentials("chn_wrong", enc); err == nil {
 		t.Fatalf("expected AAD mismatch failure for wrong channel")
 	}
+	var id string
+	if err := env.store.DB().QueryRow(`SELECT id FROM connector_bindings WHERE conversation_id = ?`, env.convID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	for _, update := range []string{"archived = 1", "archived = 0, kind = 'agent_dm'"} {
+		if _, err := env.store.DB().Exec("UPDATE conversations SET "+update+" WHERE id = ?", env.convID); err != nil {
+			t.Fatal(err)
+		}
+		var req protocol.UpsertConnectorRequest
+		if err := json.Unmarshal(reqBytes, &req); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.UpsertConnector(env.ctx, env.channelID, env.ownerID, protocol.ConnectorPlatformTelegram, req); !errors.Is(err, ErrConversationNotFound) {
+			t.Fatalf("saved unavailable destination %s: %v", update, err)
+		}
+		if _, err := svc.getBindingByID(env.ctx, id); !errors.Is(err, ErrConnectorNotFound) {
+			t.Fatalf("inbound target still active: %v", err)
+		}
+		if rows, err := svc.listActiveBindingsForConversation(env.ctx, env.channelID, env.convID); err != nil || len(rows) != 0 {
+			t.Fatalf("outbound targets = %d, err = %v", len(rows), err)
+		}
+		if rows, err := svc.listAllEnabledBindings(env.ctx); err != nil || len(rows) != 0 {
+			t.Fatalf("startup targets = %d, err = %v", len(rows), err)
+		}
+	}
 }
 
 func TestConnectorsQQOfficialAndOneBotWS(t *testing.T) {

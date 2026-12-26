@@ -96,6 +96,7 @@ type DirectoryMember struct {
 	DisplayName string `json:"display_name"`
 	AvatarURL   string `json:"avatar_url,omitempty"`
 	StatusText  string `json:"status_text,omitempty"`
+	Status      string `json:"status,omitempty"`
 	BaseRole    string `json:"base_role"`
 	Online      bool   `json:"online,omitempty"`
 	Starred     bool   `json:"starred,omitempty"`
@@ -616,15 +617,25 @@ func (c *Client) ListSpaces(ctx context.Context) ([]SpaceSummary, error) {
 	return res.Items, nil
 }
 
-// ListConversations returns all conversations visible to the signed-in user.
+// ListConversations returns the signed-in user’s active, non-archived conversations.
 func (c *Client) ListConversations(ctx context.Context) ([]protocol.ConversationDto, error) {
 	var res struct {
-		Items []protocol.ConversationDto `json:"items"`
+		Items []struct {
+			protocol.ConversationDto
+			Archived bool `json:"archived"`
+		} `json:"items"`
 	}
-	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/conversations", true, nil, &res); err != nil {
+	scope := c.authSnapshot()
+	if err := c.doJSONWith(ctx, http.MethodGet, "/api/v1/conversations", &scope, nil, &res); err != nil {
 		return nil, err
 	}
-	return res.Items, nil
+	items := make([]protocol.ConversationDto, 0, len(res.Items))
+	for _, item := range res.Items {
+		if !item.Archived && item.ID != "" && (item.ChannelID == "" || scope.channelID == "" || item.ChannelID == scope.channelID) {
+			items = append(items, item.ConversationDto)
+		}
+	}
+	return items, nil
 }
 
 // WSTicketResponse mirrors POST /api/v1/ws/ticket.
@@ -901,6 +912,9 @@ type ConversationAvatarUploadResponse struct {
 // UploadConversationAvatar uploads a group chat icon via POST /api/v1/conversations/{id}/avatar.
 func (c *Client) UploadConversationAvatar(ctx context.Context, conversationID string, data []byte, mimeType string) (*ConversationAvatarUploadResponse, error) {
 	scope := c.authSnapshot()
+	if conversationID == "" || IsGlobalDMID(conversationID) {
+		return nil, errors.New("expected a channel group")
+	}
 	if c.baseURL == "" {
 		return nil, errors.New("server URL is not configured")
 	}
@@ -934,6 +948,15 @@ func (c *Client) UploadConversationAvatar(ctx context.Context, conversationID st
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
+	if !c.current(scope) {
+		return nil, context.Canceled
+	}
+	conv := out.Conversation
+	if out.AvatarURL == "" || conv == nil || conv.ID != conversationID || conv.ChannelID != scope.channelID ||
+		(conv.Kind != protocol.ConversationKindGroup && conv.Kind != protocol.ConversationKindAnnouncement) ||
+		conv.AvatarURL == nil || *conv.AvatarURL != out.AvatarURL {
+		return nil, errors.New("invalid conversation avatar receipt")
+	}
 	return &out, nil
 }
 
@@ -953,12 +976,34 @@ func (c *Client) DecideApproval(ctx context.Context, approvalID string, decision
 
 // PatchConversation updates a conversation's title, topic/announcement, avatar, or archived state.
 func (c *Client) PatchConversation(ctx context.Context, conversationID string, patch ConversationPatch) (*protocol.ConversationDto, error) {
+	if conversationID == "" || IsGlobalDMID(conversationID) {
+		return nil, errors.New("expected a channel group")
+	}
 	path := fmt.Sprintf("/api/v1/conversations/%s", url.PathEscape(conversationID))
-	var res protocol.ConversationDto
-	if err := c.doJSON(ctx, http.MethodPatch, path, true, patch, &res); err != nil {
+	var res struct {
+		protocol.ConversationDto
+		Topic       *string `json:"topic"`
+		Description *string `json:"description"`
+		Archived    *bool   `json:"archived"`
+	}
+	scope := c.authSnapshot()
+	if err := c.doJSONWith(ctx, http.MethodPatch, path, &scope, patch, &res); err != nil {
 		return nil, err
 	}
-	return &res, nil
+	var avatar string
+	if res.AvatarURL != nil {
+		avatar = *res.AvatarURL
+	}
+	if res.ID != conversationID || res.ChannelID != scope.channelID ||
+		(res.Kind != protocol.ConversationKindGroup && res.Kind != protocol.ConversationKindAnnouncement) ||
+		(patch.Title != nil && res.Title != strings.TrimSpace(*patch.Title)) ||
+		(patch.Topic != nil && (res.Topic == nil || *res.Topic != strings.TrimSpace(*patch.Topic))) ||
+		(patch.Description != nil && (res.Description == nil || *res.Description != strings.TrimSpace(*patch.Description))) ||
+		(patch.AvatarURL != nil && avatar != strings.TrimSpace(*patch.AvatarURL)) ||
+		(patch.Archived != nil && (res.Archived == nil || *patch.Archived != *res.Archived)) {
+		return nil, errors.New("invalid conversation update receipt")
+	}
+	return &res.ConversationDto, nil
 }
 
 // ListInbox fetches actionable mentions, replies, and approvals from GET /api/v1/inbox.
@@ -1012,24 +1057,64 @@ func (c *Client) markInbox(ctx context.Context, itemIDs []string, markAll bool, 
 	return res.UnreadCount, err
 }
 
-// CreateConversation creates a new channel group or room conversation.
-func (c *Client) CreateConversation(ctx context.Context, title string, kind protocol.ConversationKind, memberUserIDs []string) (*protocol.ConversationDto, error) {
-	if kind == "" {
-		kind = protocol.ConversationKindGroup
+// CreateConversation submits the audience and initial membership in one request.
+func (c *Client) CreateConversation(ctx context.Context, req protocol.CreateConversationRequest) (*protocol.ConversationDto, error) {
+	req.Title = strings.TrimSpace(req.Title)
+	if req.Title == "" || req.Visibility == nil || !req.Visibility.Valid() || !req.Kind.Valid() {
+		return nil, errors.New("conversation title, kind and visibility are required")
 	}
-	body := map[string]any{
-		"title":      strings.TrimSpace(title),
-		"kind":       kind,
-		"visibility": protocol.ConversationVisibilityMembers,
+	scope := c.authSnapshot()
+	var res struct {
+		protocol.ConversationDto
+		Members []ConversationMember `json:"members"`
 	}
-	if len(memberUserIDs) > 0 {
-		body["member_user_ids"] = memberUserIDs
-	}
-	var res protocol.ConversationDto
-	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/conversations", true, body, &res); err != nil {
+	if err := c.doJSONWith(ctx, http.MethodPost, "/api/v1/conversations", &scope, req, &res); err != nil {
 		return nil, err
 	}
-	return &res, nil
+	if res.ID == "" || IsGlobalDMID(res.ID) || res.Title != req.Title || res.Kind != req.Kind || res.Visibility != *req.Visibility || (scope.channelID != "" && res.ChannelID != scope.channelID) {
+		return nil, errors.New("invalid conversation creation receipt")
+	}
+	if !membersConfirmed(res.Members, req.MemberRefs) {
+		return nil, errors.New("server did not confirm all selected members")
+	}
+	return &res.ConversationDto, nil
+}
+
+// SetConversationPinned changes the caller's conversation ordering, not a message pin.
+func (c *Client) SetConversationPinned(ctx context.Context, id string, pinned bool) error {
+	if id == "" || IsGlobalDMID(id) {
+		return errors.New("pinning requires a channel conversation")
+	}
+	var saved struct {
+		ID     string `json:"conversation_id"`
+		Pinned *bool  `json:"pinned"`
+	}
+	if err := c.doJSON(ctx, http.MethodPut, "/api/v1/conversations/"+url.PathEscape(id)+"/pin", true, map[string]bool{"pinned": pinned}, &saved); err != nil {
+		return err
+	}
+	if saved.ID != id || saved.Pinned == nil || *saved.Pinned != pinned {
+		return errors.New("invalid conversation pin receipt")
+	}
+	return nil
+}
+
+// SetConversationNotificationPref changes the caller's inbox delivery for one conversation.
+func (c *Client) SetConversationNotificationPref(ctx context.Context, id, pref string) error {
+	if id == "" || IsGlobalDMID(id) || (pref != "all" && pref != "mentions" && pref != "muted") {
+		return errors.New("invalid channel notification preference")
+	}
+	var saved struct {
+		ID         string `json:"conversation_id"`
+		Preference string `json:"preference"`
+		Muted      *bool  `json:"muted"`
+	}
+	if err := c.doJSON(ctx, http.MethodPut, "/api/v1/conversations/"+url.PathEscape(id)+"/notification-pref", true, map[string]string{"preference": pref}, &saved); err != nil {
+		return err
+	}
+	if saved.ID != id || saved.Preference != pref || saved.Muted == nil || *saved.Muted != (pref == "muted") {
+		return errors.New("invalid conversation notification receipt")
+	}
+	return nil
 }
 
 // ListMessages fetches recent messages for a channel conversation (cnv_*) or global DM (dm_*).

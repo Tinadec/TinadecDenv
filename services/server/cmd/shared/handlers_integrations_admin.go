@@ -714,108 +714,94 @@ func (s *Server) upsertAdminConnector(
 	if convID == "" || extID == "" {
 		return nil, adminConnectorKindSummaryDTO{}, NewHTTPError(http.StatusBadRequest, "validation_error", "conversation_id and external_channel_id are required", nil, nil)
 	}
-	if _, err := s.store.GetConversation(ctx, channelID, convID, ""); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, adminConnectorKindSummaryDTO{}, NewHTTPError(http.StatusBadRequest, "validation_error", "conversation_id not found in channel", nil, err)
+	var connKey []byte
+	if id == "" || len(creds) > 0 {
+		var err error
+		connKey, err = s.resolveDomainAESKey(ctx, "DENV_CONNECTORS_MASTER_KEY", kvKeyConnectorsMasterKey, ":connectors:aes256gcm:v1")
+		if err != nil {
+			return nil, adminConnectorKindSummaryDTO{}, err
 		}
-		return nil, adminConnectorKindSummaryDTO{}, err
 	}
-
-	connKey, err := s.resolveDomainAESKey(ctx, "DENV_CONNECTORS_MASTER_KEY", kvKeyConnectorsMasterKey, ":connectors:aes256gcm:v1")
-	if err != nil {
-		return nil, adminConnectorKindSummaryDTO{}, err
-	}
-
-	mergedCreds := make(map[string]string)
-	isUpdate := false
-	if id != "" {
-		var existingEnc string
-		if db := s.sqlDB(); db != nil {
-			err := db.QueryRowContext(ctx, `SELECT credentials_enc FROM connector_bindings WHERE channel_id = ? AND id = ? AND platform = ?`, channelID, id, kind).Scan(&existingEnc)
-			if err == nil {
-				isUpdate = true
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return nil, adminConnectorKindSummaryDTO{}, err
+	pg := s.socialDB().IsPG()
+	err := s.withSocialTx(ctx, func(tx socialQuerier) error {
+		lookup := store.ActiveGroupLookup
+		if pg {
+			lookup += ` FOR SHARE OF c`
+		}
+		targetErr := store.CheckConversationTarget(tx.QueryRowContext(ctx, lookup, channelID, convID))
+		if errors.Is(targetErr, store.ErrConversationMemberDenied) {
+			// A stale destination can only be switched off in place, never rebound here.
+			if id != "" && !enabled && len(creds) == 0 {
+				var stopped string
+				err := tx.QueryRowContext(ctx, `UPDATE connector_bindings SET enabled = 0
+					WHERE channel_id = ? AND platform = ? AND id = ? AND conversation_id = ? AND external_channel_id = ?
+					RETURNING id`, channelID, kind, id, convID, extID).Scan(&stopped)
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
 			}
-		} else if pg, ok := s.store.(interface{ Pool() *pgxpool.Pool }); ok && pg.Pool() != nil {
-			err := pg.Pool().QueryRow(ctx, `SELECT credentials_enc FROM connector_bindings WHERE channel_id = $1 AND id = $2 AND platform = $3`, channelID, id, kind).Scan(&existingEnc)
-			if err == nil {
-				isUpdate = true
+			return NewHTTPError(http.StatusBadRequest, "validation_error", "connector requires an active group or announcement in this channel", nil, nil)
+		}
+		if targetErr != nil {
+			return targetErr
+		}
+		var encoded string
+		if id != "" {
+			q := `SELECT credentials_enc FROM connector_bindings WHERE channel_id = ? AND id = ? AND platform = ?`
+			if pg {
+				q += ` FOR UPDATE`
+			}
+			err := tx.QueryRowContext(ctx, q, channelID, id, kind).Scan(&encoded)
+			if errors.Is(err, sql.ErrNoRows) {
+				return NewHTTPError(http.StatusNotFound, "not_found", "connector binding no longer exists", nil, nil)
+			}
+			if err != nil {
+				return err
 			}
 		}
-		if isUpdate && existingEnc != "" {
-			if plain, dErr := decryptAESGCMString(connKey, "connectors:"+channelID, existingEnc); dErr == nil {
-				_ = json.Unmarshal([]byte(plain), &mergedCreds)
+		if connKey != nil {
+			merged := make(map[string]string)
+			if encoded != "" {
+				plain, err := decryptAESGCMString(connKey, "connectors:"+channelID, encoded)
+				if err != nil {
+					return err
+				}
+				if err := json.Unmarshal([]byte(plain), &merged); err != nil {
+					return err
+				}
+			}
+			for k, v := range creds {
+				if k = strings.TrimSpace(k); k != "" && strings.TrimSpace(v) != "" {
+					merged[k] = v
+				}
+			}
+			raw, err := json.Marshal(merged)
+			if err != nil {
+				return err
+			}
+			encoded, err = encryptAESGCMString(connKey, "connectors:"+channelID, string(raw))
+			if err != nil {
+				return err
 			}
 		}
-	}
-	for k, v := range creds {
-		k = strings.TrimSpace(k)
-		if k == "" {
-			continue
+		flag := 0
+		if enabled {
+			flag = 1
 		}
-		// Preserve existing stored secret if incoming field value is blank.
-		if strings.TrimSpace(v) == "" {
-			continue
-		}
-		mergedCreds[k] = v
-	}
-
-	credsRaw, _ := json.Marshal(mergedCreds)
-	credsEnc, err := encryptAESGCMString(connKey, "connectors:"+channelID, string(credsRaw))
-	if err != nil {
-		return nil, adminConnectorKindSummaryDTO{}, err
-	}
-
-	nowMs := s.clock()
-	enabledInt := 0
-	if enabled {
-		enabledInt = 1
-	}
-	if id == "" {
-		id = protocol.NewID(protocol.IdPrefixConnectorBinding)
-	}
-
-	if db := s.sqlDB(); db != nil {
-		if isUpdate {
-			_, err = db.ExecContext(ctx, `
-				UPDATE connector_bindings
+		if id != "" {
+			_, err := tx.ExecContext(ctx, `UPDATE connector_bindings
 				SET conversation_id = ?, external_channel_id = ?, credentials_enc = ?, sync_mode = ?, enabled = ?
-				WHERE channel_id = ? AND id = ? AND platform = ?`,
-				convID, extID, credsEnc, syncMode, enabledInt, channelID, id, kind,
-			)
-		} else {
-			_, err = db.ExecContext(ctx, `
-				INSERT INTO connector_bindings (
-					id, channel_id, platform, conversation_id, external_channel_id,
-					credentials_enc, sync_mode, enabled, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, channelID, kind, convID, extID, credsEnc, syncMode, enabledInt, nowMs,
-			)
+				WHERE channel_id = ? AND id = ? AND platform = ?`, convID, extID, encoded, syncMode, flag, channelID, id, kind)
+			return err
 		}
-		if err != nil {
-			return nil, adminConnectorKindSummaryDTO{}, err
-		}
-	} else if pg, ok := s.store.(interface{ Pool() *pgxpool.Pool }); ok && pg.Pool() != nil {
-		if isUpdate {
-			_, err = pg.Pool().Exec(ctx, `
-				UPDATE connector_bindings
-				SET conversation_id = $1, external_channel_id = $2, credentials_enc = $3, sync_mode = $4, enabled = $5
-				WHERE channel_id = $6 AND id = $7 AND platform = $8`,
-				convID, extID, credsEnc, syncMode, enabledInt, channelID, id, kind,
-			)
-		} else {
-			_, err = pg.Pool().Exec(ctx, `
-				INSERT INTO connector_bindings (
-					id, channel_id, platform, conversation_id, external_channel_id,
-					credentials_enc, sync_mode, enabled, created_at
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-				id, channelID, kind, convID, extID, credsEnc, syncMode, enabledInt, nowMs,
-			)
-		}
-		if err != nil {
-			return nil, adminConnectorKindSummaryDTO{}, err
-		}
+		id = protocol.NewID(protocol.IdPrefixConnectorBinding)
+		_, err := tx.ExecContext(ctx, `INSERT INTO connector_bindings (
+			id, channel_id, platform, conversation_id, external_channel_id, credentials_enc, sync_mode, enabled, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, channelID, kind, convID, extID, encoded, syncMode, flag, s.clock())
+		return err
+	})
+	if err != nil {
+		return nil, adminConnectorKindSummaryDTO{}, err
 	}
 
 	list, err := s.listAdminConnectorsSummary(ctx, channelID)
@@ -909,19 +895,17 @@ func (s *Server) upsertAdminSCM(
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	baseURL = strings.TrimSpace(baseURL)
 	repoFullName = strings.TrimSpace(repoFullName)
+	db := s.socialDB()
+	if db == nil {
+		return nil, adminSCMSummaryDTO{}, store.ErrUnsupportedMode
+	}
 
 	if del {
 		if id == "" {
 			return nil, adminSCMSummaryDTO{}, NewHTTPError(http.StatusBadRequest, "validation_error", "id is required to delete SCM connection", nil, nil)
 		}
-		if db := s.sqlDB(); db != nil {
-			if _, err := db.ExecContext(ctx, `DELETE FROM scm_connections WHERE channel_id = ? AND id = ?`, channelID, id); err != nil {
-				return nil, adminSCMSummaryDTO{}, err
-			}
-		} else if pg, ok := s.store.(interface{ Pool() *pgxpool.Pool }); ok && pg.Pool() != nil {
-			if _, err := pg.Pool().Exec(ctx, `DELETE FROM scm_connections WHERE channel_id = $1 AND id = $2`, channelID, id); err != nil {
-				return nil, adminSCMSummaryDTO{}, err
-			}
+		if _, err := db.ExecContext(ctx, `DELETE FROM scm_connections WHERE channel_id = ? AND id = ?`, channelID, id); err != nil {
+			return nil, adminSCMSummaryDTO{}, err
 		}
 		sum, err := s.listAdminSCMSummary(ctx, channelID)
 		return nil, sum, err
@@ -950,49 +934,20 @@ func (s *Server) upsertAdminSCM(
 		return nil, adminSCMSummaryDTO{}, mapBlobStoreHTTPError(err)
 	}
 
-	scmKey, err := s.resolveDomainAESKey(ctx, "DENV_SCM_MASTER_KEY", kvKeySCMMasterKey, ":scm:aes256gcm:v1")
-	if err != nil {
-		return nil, adminSCMSummaryDTO{}, err
-	}
-
-	isUpdate := false
-	var existingTokenEnc, existingWebhookSec string
-	if id != "" {
-		if db := s.sqlDB(); db != nil {
-			err := db.QueryRowContext(ctx, `SELECT access_token_enc, webhook_secret FROM scm_connections WHERE channel_id = ? AND id = ?`, channelID, id).Scan(&existingTokenEnc, &existingWebhookSec)
-			if err == nil {
-				isUpdate = true
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return nil, adminSCMSummaryDTO{}, err
-			}
-		} else if pg, ok := s.store.(interface{ Pool() *pgxpool.Pool }); ok && pg.Pool() != nil {
-			err := pg.Pool().QueryRow(ctx, `SELECT access_token_enc, webhook_secret FROM scm_connections WHERE channel_id = $1 AND id = $2`, channelID, id).Scan(&existingTokenEnc, &existingWebhookSec)
-			if err == nil {
-				isUpdate = true
-			}
-		}
-	}
-
-	tokenEnc := existingTokenEnc
-	if strings.TrimSpace(accessToken) != "" {
-		tokenEnc, err = encryptAESGCMString(scmKey, "scm:"+channelID, strings.TrimSpace(accessToken))
+	var tokenEnc string
+	if accessToken = strings.TrimSpace(accessToken); accessToken != "" {
+		key, err := s.resolveDomainAESKey(ctx, "DENV_SCM_MASTER_KEY", kvKeySCMMasterKey, ":scm:aes256gcm:v1")
 		if err != nil {
 			return nil, adminSCMSummaryDTO{}, err
 		}
-	} else if !isUpdate {
+		tokenEnc, err = encryptAESGCMString(key, "scm:"+channelID, accessToken)
+		if err != nil {
+			return nil, adminSCMSummaryDTO{}, err
+		}
+	} else if id == "" {
 		return nil, adminSCMSummaryDTO{}, NewHTTPError(http.StatusBadRequest, "validation_error", "access_token is required for new SCM connection", nil, nil)
 	}
-
-	whSec := existingWebhookSec
-	if strings.TrimSpace(webhookSecret) != "" {
-		whSec = strings.TrimSpace(webhookSecret)
-	} else if whSec == "" {
-		genSec, rErr := randomHexToken(20)
-		if rErr != nil {
-			return nil, adminSCMSummaryDTO{}, rErr
-		}
-		whSec = "whsec_" + genSec
-	}
+	whSec := strings.TrimSpace(webhookSecret)
 
 	si, sp := 0, 0
 	if syncIssues {
@@ -1002,46 +957,34 @@ func (s *Server) upsertAdminSCM(
 		sp = 1
 	}
 	if id == "" {
-		id = protocol.NewID(protocol.IdPrefixSCMConnection)
-	}
-	nowMs := s.clock()
-
-	if db := s.sqlDB(); db != nil {
-		if isUpdate {
-			_, err = db.ExecContext(ctx, `
-				UPDATE scm_connections
-				SET provider = ?, base_url = ?, repo_full_name = ?, access_token_enc = ?, webhook_secret = ?, sync_issues = ?, sync_prs = ?
-				WHERE channel_id = ? AND id = ?`,
-				provider, baseURL, repoFullName, tokenEnc, whSec, si, sp, channelID, id,
-			)
-		} else {
-			_, err = db.ExecContext(ctx, `
-				INSERT INTO scm_connections (
-					id, channel_id, provider, base_url, repo_full_name,
-					access_token_enc, webhook_secret, sync_issues, sync_prs, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, channelID, provider, baseURL, repoFullName, tokenEnc, whSec, si, sp, nowMs,
-			)
+		if whSec == "" {
+			secret, err := randomHexToken(20)
+			if err != nil {
+				return nil, adminSCMSummaryDTO{}, err
+			}
+			whSec = "whsec_" + secret
 		}
+		id = protocol.NewID(protocol.IdPrefixSCMConnection)
+		_, err := db.ExecContext(ctx, `INSERT INTO scm_connections (
+			id, channel_id, provider, base_url, repo_full_name,
+			access_token_enc, webhook_secret, sync_issues, sync_prs, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, channelID, provider, baseURL, repoFullName, tokenEnc, whSec, si, sp, s.clock())
 		if err != nil {
 			return nil, adminSCMSummaryDTO{}, err
 		}
-	} else if pg, ok := s.store.(interface{ Pool() *pgxpool.Pool }); ok && pg.Pool() != nil {
-		if isUpdate {
-			_, err = pg.Pool().Exec(ctx, `
-				UPDATE scm_connections
-				SET provider = $1, base_url = $2, repo_full_name = $3, access_token_enc = $4, webhook_secret = $5, sync_issues = $6, sync_prs = $7
-				WHERE channel_id = $8 AND id = $9`,
-				provider, baseURL, repoFullName, tokenEnc, whSec, si, sp, channelID, id,
-			)
-		} else {
-			_, err = pg.Pool().Exec(ctx, `
-				INSERT INTO scm_connections (
-					id, channel_id, provider, base_url, repo_full_name,
-					access_token_enc, webhook_secret, sync_issues, sync_prs, created_at
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-				id, channelID, provider, baseURL, repoFullName, tokenEnc, whSec, si, sp, nowMs,
-			)
+	} else {
+		// An edit must not recreate a deleted connection or overwrite a concurrent
+		// credential rotation when the form left the credential fields blank.
+		err := db.QueryRowContext(ctx, `UPDATE scm_connections
+			SET provider = ?, base_url = ?, repo_full_name = ?,
+				access_token_enc = COALESCE(NULLIF(?, ''), access_token_enc),
+				webhook_secret = COALESCE(NULLIF(?, ''), webhook_secret),
+				sync_issues = ?, sync_prs = ?
+			WHERE channel_id = ? AND id = ? RETURNING id`,
+			provider, baseURL, repoFullName, tokenEnc, whSec, si, sp, channelID, id).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, adminSCMSummaryDTO{}, NewHTTPError(http.StatusNotFound, "not_found", "SCM connection no longer exists", nil, nil)
 		}
 		if err != nil {
 			return nil, adminSCMSummaryDTO{}, err

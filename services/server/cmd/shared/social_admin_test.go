@@ -374,6 +374,7 @@ func TestSelfhostSocialDirectoryInvitesAdmissionsKickGroupsRBACAndPersistence(t 
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(body, &sp2)
+	shared.SeedConversationCompanions(t, st.DB(), sp2.ID, "cmp_nova", "cmp_atlas")
 
 	code, body, _ = doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/conversations", ownerTok, nil, map[string]any{
 		"kind":            "group",

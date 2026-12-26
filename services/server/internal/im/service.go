@@ -553,6 +553,9 @@ func (s *Service) CreateInvite(ctx context.Context, channelID, actorID string, r
 		CreatedAt:              nowMs,
 	}
 	saved, err := s.store.CreateInvite(ctx, rec)
+	if errors.Is(err, store.ErrConversationMemberDenied) {
+		return protocol.InviteResponse{}, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "invite requires active groups or announcements in this channel", nil)
+	}
 	if err != nil {
 		return protocol.InviteResponse{}, err
 	}
@@ -618,7 +621,7 @@ func (s *Service) JoinChannel(ctx context.Context, channelID string, principal a
 	}, maxMembers, nowMs)
 	if err != nil {
 		switch {
-		case errors.Is(err, store.ErrNotFound):
+		case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrConversationMemberDenied):
 			return protocol.JoinChannelResponse{}, ErrInvalidInvite
 		case errors.Is(err, store.ErrInviteExpired):
 			return protocol.JoinChannelResponse{}, ErrInviteExpired
@@ -660,6 +663,10 @@ func (s *Service) ListConversations(ctx context.Context, channelID, actorID stri
 }
 
 func (s *Service) CreateConversation(ctx context.Context, channelID, actorID string, req protocol.CreateConversationRequest) (protocol.ConversationDto, error) {
+	return s.CreateConversationWithMetadata(ctx, channelID, actorID, req, store.ConversationMetadata{})
+}
+
+func (s *Service) CreateConversationWithMetadata(ctx context.Context, channelID, actorID string, req protocol.CreateConversationRequest, meta store.ConversationMetadata) (protocol.ConversationDto, error) {
 	if err := s.allowWrite(ctx); err != nil {
 		return protocol.ConversationDto{}, err
 	}
@@ -681,7 +688,11 @@ func (s *Service) CreateConversation(ctx context.Context, channelID, actorID str
 	if title == "" {
 		return protocol.ConversationDto{}, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "conversation title is required", nil)
 	}
+	direct := req.Kind == protocol.ConversationKindMemberDM || req.Kind == protocol.ConversationKindAgentDM
 	vis := protocol.ConversationVisibilityMembers
+	if direct {
+		vis = protocol.ConversationVisibilityPrivate
+	}
 	if req.Visibility != nil {
 		if !req.Visibility.Valid() {
 			return protocol.ConversationDto{}, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid visibility", nil)
@@ -706,60 +717,59 @@ func (s *Service) CreateConversation(ctx context.Context, channelID, actorID str
 		avatarURL = strings.TrimSpace(*req.AvatarURL)
 	}
 
-	// Build members list (G2 adaptation: for visibility='members', seed all non-guest channel members
-	// so mention_unread / read_seq updates apply immediately for existing channel members).
-	seenMember := make(map[string]struct{})
-	var members []store.ConversationMemberRecord
-	addMember := func(kind protocol.PrincipalKind, id, role string) {
-		if id == "" {
-			return
+	// The actor always keeps ownership, even if selected through multiple aliases.
+	owner := protocol.PrincipalRef{Kind: protocol.PrincipalKindUser, ID: actorID}
+	seen := map[protocol.PrincipalRef]bool{owner: true}
+	members := make([]store.ConversationMemberRecord, 1, len(req.MemberRefs)+1)
+	members[0] = store.ConversationMemberRecord{
+		ConversationID: convID, MemberKind: owner.Kind, MemberID: actorID, Role: "owner", JoinedAt: nowMs,
+	}
+	for _, ref := range req.MemberRefs {
+		ref.ID = strings.TrimSpace(ref.ID)
+		if (!ref.Kind.Valid() && ref.Kind != store.ConversationCompanion) || ref.ID == "" {
+			return protocol.ConversationDto{}, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid member_ref", nil)
 		}
-		key := string(kind) + ":" + id
-		if _, ok := seenMember[key]; ok {
-			return
+		if seen[ref] {
+			continue
 		}
-		seenMember[key] = struct{}{}
+		seen[ref] = true
+		role := "member"
+		if ref.Kind == store.ConversationCompanion {
+			role = "companion"
+		}
 		members = append(members, store.ConversationMemberRecord{
-			ConversationID: convID,
-			MemberKind:     kind,
-			MemberID:       id,
-			Role:           role,
-			JoinedAt:       nowMs,
+			ConversationID: convID, MemberKind: ref.Kind, MemberID: ref.ID, Role: role, JoinedAt: nowMs,
 		})
 	}
 
-	addMember(protocol.PrincipalKindUser, actorID, "owner")
-	if vis == protocol.ConversationVisibilityMembers {
-		chMembers, err := s.store.ListChannelMembers(ctx, cid)
-		if err != nil {
-			return protocol.ConversationDto{}, err
+	if direct {
+		if vis != protocol.ConversationVisibilityPrivate || len(members) != 2 {
+			return protocol.ConversationDto{}, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "direct messages require one private recipient", nil)
 		}
-		for _, m := range chMembers {
-			if m.BaseRole == protocol.BaseRoleGuest {
-				continue
-			}
-			addMember(protocol.PrincipalKindUser, m.UserID, "member")
+		recipient := members[1].MemberKind
+		if (req.Kind == protocol.ConversationKindMemberDM && recipient != protocol.PrincipalKindUser) ||
+			(req.Kind == protocol.ConversationKindAgentDM && recipient != protocol.PrincipalKindAgent && recipient != store.ConversationCompanion) {
+			return protocol.ConversationDto{}, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "incorrect direct message recipient type", nil)
 		}
-	}
-	for _, ref := range req.MemberRefs {
-		if !ref.Kind.Valid() || strings.TrimSpace(ref.ID) == "" {
-			return protocol.ConversationDto{}, newIMError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid member_ref", nil)
-		}
-		addMember(ref.Kind, strings.TrimSpace(ref.ID), "member")
 	}
 
 	dto, err := s.store.CreateConversation(ctx, store.ConversationRecord{
-		ID:                 convID,
-		ChannelID:          cid,
-		Kind:               req.Kind,
-		Title:              title,
-		AvatarURL:          avatarURL,
-		Visibility:         vis,
-		AutonomousAgentIDs: autoAgentIDs,
-		CreatedBy:          actorID,
-		CreatedAt:          nowMs,
-		UpdatedAt:          nowMs,
+		ConversationMetadata: meta,
+		SeedChannelMembers:   vis == protocol.ConversationVisibilityMembers,
+		ID:                   convID,
+		ChannelID:            cid,
+		Kind:                 req.Kind,
+		Title:                title,
+		AvatarURL:            avatarURL,
+		Visibility:           vis,
+		AutonomousAgentIDs:   autoAgentIDs,
+		CreatedBy:            actorID,
+		CreatedAt:            nowMs,
+		UpdatedAt:            nowMs,
 	}, members)
+	if errors.Is(err, store.ErrConversationMemberDenied) {
+		return protocol.ConversationDto{}, ErrForbidden
+	}
 	if err != nil {
 		return protocol.ConversationDto{}, err
 	}
@@ -1580,6 +1590,9 @@ func (s *Service) UpdateReadAckWithSource(ctx context.Context, channelID, actorI
 	}
 	targetSeq := min(readSeq, conv.LastSeq)
 	if err := s.store.UpdateReadAck(ctx, convID, protocol.PrincipalKindUser, actorID, targetSeq); err != nil {
+		if errors.Is(err, store.ErrConversationMemberDenied) {
+			return 0, ErrForbidden
+		}
 		return 0, err
 	}
 	updatedConv, err := s.store.GetConversation(ctx, cid, convID, actorID)
@@ -1645,6 +1658,9 @@ func (s *Service) SetNotificationPref(ctx context.Context, channelID, actorID, c
 		return "", ErrForbidden
 	}
 	if err := s.store.SetConversationNotificationPref(ctx, convID, protocol.PrincipalKindUser, actorID, norm, s.clock()); err != nil {
+		if errors.Is(err, store.ErrConversationMemberDenied) {
+			return "", ErrForbidden
+		}
 		return "", err
 	}
 	return norm, nil
@@ -1671,6 +1687,9 @@ func (s *Service) SetConversationPinned(ctx context.Context, channelID, actorID,
 		return false, ErrForbidden
 	}
 	if err := s.store.SetConversationPinned(ctx, convID, protocol.PrincipalKindUser, actorID, pinned, s.clock()); err != nil {
+		if errors.Is(err, store.ErrConversationMemberDenied) {
+			return false, ErrForbidden
+		}
 		return false, err
 	}
 	return pinned, nil

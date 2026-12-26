@@ -86,76 +86,17 @@ func scanPGConversationDto(row pgx.Row) (protocol.ConversationDto, error) {
 }
 
 func (s *PGStore) CreateConversation(ctx context.Context, conv store.ConversationRecord, members []store.ConversationMemberRecord) (protocol.ConversationDto, error) {
-	if conv.Visibility == "" {
-		conv.Visibility = protocol.ConversationVisibilityMembers
-	}
-	if conv.UpdatedAt == 0 {
-		conv.UpdatedAt = conv.CreatedAt
-	}
-	autoJSON, err := store.MarshalJSONString(store.NormalizeStringsSet(conv.AutonomousAgentIDs), "[]")
-	if err != nil {
-		return protocol.ConversationDto{}, err
-	}
-
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return protocol.ConversationDto{}, mapPGErr(err)
 	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO conversations (
-			id, channel_id, kind, title, avatar_url, visibility,
-			autonomous_agent_ids_json, last_seq, last_message_at,
-			last_preview_text, created_by, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-		conv.ID, conv.ChannelID, string(conv.Kind), conv.Title, conv.AvatarURL,
-		string(conv.Visibility), autoJSON, conv.LastSeq, conv.LastMessageAt,
-		conv.LastPreviewText, conv.CreatedBy, conv.CreatedAt, conv.UpdatedAt,
-	); err != nil {
+	defer tx.Rollback()
+	dto, err := store.InsertConversation(ctx, tx, true, conv, members)
+	if err != nil {
 		return protocol.ConversationDto{}, mapPGErr(err)
 	}
-
-	for _, m := range members {
-		if m.Role == "" {
-			m.Role = "member"
-		}
-		var pinned, muted int
-		if m.Pinned {
-			pinned = 1
-		}
-		if m.Muted {
-			muted = 1
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO conversation_members (
-				conversation_id, member_kind, member_id, role,
-				read_seq, mention_unread, pinned, muted, joined_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-			ON CONFLICT (conversation_id, member_kind, member_id) DO NOTHING`,
-			conv.ID, string(m.MemberKind), m.MemberID, m.Role,
-			m.ReadSeq, m.MentionUnread, pinned, muted, m.JoinedAt,
-		); err != nil {
-			return protocol.ConversationDto{}, mapPGErr(err)
-		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx.Commit(); err != nil {
 		return protocol.ConversationDto{}, mapPGErr(err)
-	}
-
-	dto := protocol.ConversationDto{
-		ID:         conv.ID,
-		ChannelID:  conv.ChannelID,
-		Kind:       conv.Kind,
-		Title:      conv.Title,
-		Visibility: conv.Visibility,
-		LastSeq:    conv.LastSeq,
-		CreatedAt:  conv.CreatedAt,
-		UpdatedAt:  conv.UpdatedAt,
-	}
-	if conv.AvatarURL != "" {
-		dto.AvatarURL = &conv.AvatarURL
 	}
 	return dto, nil
 }
@@ -675,11 +616,11 @@ func (s *PGStore) ToggleMessageReaction(ctx context.Context, channelID, messageI
 }
 
 func (s *PGStore) UpdateReadAck(ctx context.Context, convID string, memberKind protocol.PrincipalKind, memberID string, readSeq int64) error {
-	_, err := s.pool.Exec(ctx, `
+	res, err := s.pool.Exec(ctx, `
 		INSERT INTO conversation_members (
 			conversation_id, member_kind, member_id, role,
 			read_seq, mention_unread, pinned, muted, notification_pref, joined_at
-		) VALUES ($1, $2, $3, 'member', $4, 0, 0, 0, 'all', 0)
+		) SELECT $1, $2, $3, 'member', $4, 0, 0, 0, 'all', 0 `+store.PostgresStateAudience+`
 		ON CONFLICT (conversation_id, member_kind, member_id) DO UPDATE SET
 			read_seq = GREATEST(conversation_members.read_seq, EXCLUDED.read_seq),
 			mention_unread = CASE
@@ -688,6 +629,9 @@ func (s *PGStore) UpdateReadAck(ctx context.Context, convID string, memberKind p
 			END`,
 		convID, string(memberKind), memberID, readSeq,
 	)
+	if err == nil && res.RowsAffected() == 0 {
+		return store.ErrConversationMemberDenied
+	}
 	return mapPGErr(err)
 }
 
@@ -696,17 +640,20 @@ func (s *PGStore) SetConversationNotificationPref(ctx context.Context, convID st
 	if pref == "muted" {
 		mutedInt = 1
 	}
-	_, err := s.pool.Exec(ctx, `
+	res, err := s.pool.Exec(ctx, `
 		INSERT INTO conversation_members (
 			conversation_id, member_kind, member_id, role,
 			read_seq, mention_unread, pinned, muted, notification_pref, joined_at
-		) VALUES ($1, $2, $3, 'member', 0, 0, 0, $4, $5, $6)
+		) SELECT $1, $2, $3, 'member', 0, 0, 0, $4, $5, $6 `+store.PostgresStateAudience+`
 		ON CONFLICT (conversation_id, member_kind, member_id) DO UPDATE SET
 			muted = EXCLUDED.muted,
 			notification_pref = EXCLUDED.notification_pref,
 			mention_unread = CASE WHEN EXCLUDED.notification_pref = 'muted' THEN 0 ELSE conversation_members.mention_unread END`,
 		convID, string(memberKind), memberID, mutedInt, pref, now,
 	)
+	if err == nil && res.RowsAffected() == 0 {
+		return store.ErrConversationMemberDenied
+	}
 	return mapPGErr(err)
 }
 
@@ -739,15 +686,18 @@ func (s *PGStore) SetConversationPinned(ctx context.Context, convID string, memb
 	if pinned {
 		pinnedInt = 1
 	}
-	_, err := s.pool.Exec(ctx, `
+	res, err := s.pool.Exec(ctx, `
 		INSERT INTO conversation_members (
 			conversation_id, member_kind, member_id,
 			read_seq, mention_unread, pinned, muted, notification_pref, joined_at
-		) VALUES ($1, $2, $3, 0, 0, $4, 0, 'all', $5)
+		) SELECT $1, $2, $3, 0, 0, $4, 0, 'all', $5 `+store.PostgresStateAudience+`
 		ON CONFLICT (conversation_id, member_kind, member_id) DO UPDATE SET
 			pinned = EXCLUDED.pinned`,
 		convID, string(memberKind), memberID, pinnedInt, now,
 	)
+	if err == nil && res.RowsAffected() == 0 {
+		return store.ErrConversationMemberDenied
+	}
 	return mapPGErr(err)
 }
 

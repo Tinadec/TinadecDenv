@@ -91,13 +91,15 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 			id := conv.ID
 			wasAway := false
 			ui.Effect(func() {
-				away := m.chatScroll.MaxY()-m.chatScroll.Y() >= 48
+				covered := m.newGroup.Get() != nil || m.conversationOptions.Get() != "" || m.QuickSwitcherOpen.Get() || m.LightboxURL.Get() != ""
+				away := covered || m.chatScroll.MaxY()-m.chatScroll.Y() >= 48
 				returned := wasAway && !away
 				wasAway = away
 				if returned && m.readable(id) {
-					// Do not acknowledge a newer sidebar snapshot we haven't loaded.
-					for i := len(m.Messages) - 1; i >= 0; i-- {
-						if msg := &m.Messages[i]; msg.Seq > 0 {
+					// The sidebar and the cached history can extend beyond the rendered page.
+					items := m.visibleMessages()
+					for i := len(items) - 1; i >= 0; i-- {
+						if msg := &items[i]; msg.Seq > 0 {
 							m.queueRead(id, msg.Seq)
 							break
 						}

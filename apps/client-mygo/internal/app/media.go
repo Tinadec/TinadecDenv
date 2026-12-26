@@ -130,69 +130,82 @@ func (m *AppModel) renderRealAvatar(c *ui.Context, t tinadecui.Tokens, rawURL, f
 	})
 }
 
-func (m *AppModel) PickAndUploadAttachmentAsync() {
-	m.pickUpload("选择图片或文件", false, false)
-}
-func (m *AppModel) PickAndUploadChannelAvatarAsync() { m.pickUpload("选择频道图标", true, true) }
-func (m *AppModel) PickAndUploadGroupAvatarAsync()   { m.pickUpload("选择群聊头像", true, false) }
-
-func (m *AppModel) pickUpload(title string, avatar, channel bool) {
+func (m *AppModel) pickUpload(title string, avatar bool, selected func([]string)) {
 	picker := m.pickFiles
 	if picker == nil {
 		m.ShowToast("当前环境不支持文件选择器")
 		return
 	}
-	client, id := m.activeClient, m.ActiveConvID
+	client := m.activeClient
 	go func() {
 		paths, err := picker(title, avatar)
 		m.onClient(client, func() {
 			if err != nil {
 				m.ShowToast(err.Error())
-				return
+			} else if len(paths) != 0 {
+				selected(paths)
 			}
-			if len(paths) == 0 || (!channel && m.ActiveConvID != id) {
-				return
-			}
-			if !avatar {
-				m.UploadFilesFromPathsAsync(paths)
-				return
-			}
-			path := paths[0]
-			_ = m.request(nil, true, "上传图标", func(ctx context.Context, client *sdk.Client) error {
-				raw, err := os.ReadFile(path)
-				if err != nil {
-					return err
-				}
-				if channel {
-					res, err := client.UploadChannelAvatar(ctx, raw, mimeFromFileExt(path))
-					if err != nil {
-						return err
-					}
-					m.onClient(client, func() {
-						if res.Channel != nil {
-							m.applyChannelUpdateLocked(*res.Channel)
-						}
-						m.ChannelAvatarInput.Set(res.AvatarURL)
-						m.saveStateLocked()
-						m.bumpLocked()
-					})
-				} else {
-					res, err := client.UploadConversationAvatar(ctx, id, raw, mimeFromFileExt(path))
-					if err != nil {
-						return err
-					}
-					m.onClient(client, func() {
-						if conv := m.conversation(id); conv != nil {
-							conv.AvatarURL = &res.AvatarURL
-						}
-						m.localStore.SaveConversations(m.Conversations)
-						m.bumpLocked()
-					})
-				}
-				return nil
-			})
 		})
 	}()
+}
+
+func (m *AppModel) PickAndUploadAttachmentAsync() {
+	id := m.ActiveConvID
+	m.pickUpload("选择图片或文件", false, func(paths []string) {
+		if id == m.ActiveConvID {
+			m.UploadFilesFromPathsAsync(paths)
+		}
+	})
+}
+
+func (m *AppModel) PickAndUploadChannelAvatarAsync() {
+	m.pickUpload("选择频道图标", true, func(paths []string) {
+		path := paths[0]
+		_ = m.request(nil, true, "上传图标", func(ctx context.Context, client *sdk.Client) error {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			res, err := client.UploadChannelAvatar(ctx, raw, mimeFromFileExt(path))
+			if err != nil {
+				return err
+			}
+			m.onClient(client, func() {
+				if res.Channel != nil {
+					m.applyChannelUpdateLocked(*res.Channel)
+				}
+				m.ChannelAvatarInput.Set(res.AvatarURL)
+				m.saveStateLocked()
+				m.bumpLocked()
+			})
+			return nil
+		})
+	})
+}
+
+func (m *AppModel) pickGroupAvatar(g *groupDraft) {
+	edit := g.editTitle
+	m.pickUpload("选择群聊头像", true, func(paths []string) {
+		if !m.editingGroup(g) || g.editTitle != edit {
+			return
+		}
+		path := paths[0]
+		g.busy.Set(true)
+		g.problem.Set("")
+		_ = m.request(nil, true, "", func(ctx context.Context, client *sdk.Client) error {
+			raw, err := os.ReadFile(path)
+			var updated *protocol.ConversationDto
+			if err == nil {
+				var res *sdk.ConversationAvatarUploadResponse
+				res, err = client.UploadConversationAvatar(ctx, g.id, raw, mimeFromFileExt(path))
+				if err == nil {
+					updated = res.Conversation
+				}
+			}
+			m.onGroupResult(client, g, func() { m.finishGroupUpdate(g, updated, err) })
+			return err
+		})
+	})
 }
 
 func (m *AppModel) UploadFilesFromPathsAsync(paths []string) {

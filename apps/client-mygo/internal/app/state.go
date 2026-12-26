@@ -59,7 +59,7 @@ type AppModel struct {
 	threadPage           replyPage
 	chatScroll           *ui.ScrollState
 	board                boardState
-	queuedReads          map[string]int64
+	queuedReads          map[string]readRequest
 	approvalBusy         map[string]bool
 	decisions            map[string]string
 	reacting             map[string]bool
@@ -76,6 +76,12 @@ type AppModel struct {
 	threadTarget         string
 	draftReply           *protocol.MessageDto
 	creatingConversation bool
+	newGroup             *ui.Signal[*groupDraft]
+	conversationOptions  *ui.Signal[string]
+	conversationRequest  uint64
+	preferenceBusy       map[string]preferenceRequest
+	listEdits            map[string]conversationChange
+	deletedConversations map[string]bool
 	officialURL          string
 	officialClient       *sdk.Client
 	activeClient         *sdk.Client
@@ -116,13 +122,11 @@ type AppModel struct {
 	DragOverChat        *ui.Signal[bool]
 
 	// Input field signals (bound directly to ui.TextInput).
-	ComposerInput      *ui.Signal[string]
-	QuickTaskInput     *ui.Signal[string]
-	SearchInput        *ui.Signal[string]
-	MsgSearchInput     *ui.Signal[string]
-	NewGroupTitleInput *ui.Signal[string]
-	GroupTitleInput    *ui.Signal[string]
-	GroupTopicInput    *ui.Signal[string]
+	ComposerInput  *ui.Signal[string]
+	QuickTaskInput *ui.Signal[string]
+	SearchInput    *ui.Signal[string]
+	MsgSearchInput *ui.Signal[string]
+
 	ThreadReplyInput   *ui.Signal[string]
 	ChannelNameInput   *ui.Signal[string]
 	ChannelAvatarInput *ui.Signal[string]
@@ -138,7 +142,6 @@ type AppModel struct {
 	StageMode      string // "chat" | "board"
 	BoardColMobile string // "running" | "review" | "queue" | "done"
 	SearchOpen     bool
-	NewGroupOpen   bool
 
 	// Official Auth & Channel state
 	Authenticated    bool
@@ -249,7 +252,7 @@ func NewAppModel(opts Options) *AppModel {
 		cacheDir:            cacheDir,
 		localStore:          core.NewLocalStore(cacheDir),
 		chatScroll:          ui.NewScrollState(),
-		queuedReads:         make(map[string]int64),
+		queuedReads:         make(map[string]readRequest),
 		approvalBusy:        make(map[string]bool),
 		decisions:           make(map[string]string),
 		reacting:            make(map[string]bool),
@@ -280,25 +283,26 @@ func NewAppModel(opts Options) *AppModel {
 		QuickTaskInput:      ui.NewSignal(""),
 		SearchInput:         ui.NewSignal(""),
 		MsgSearchInput:      ui.NewSignal(""),
-		NewGroupTitleInput:  ui.NewSignal(""),
-		GroupTitleInput:     ui.NewSignal(""),
-		GroupTopicInput:     ui.NewSignal(""),
-		ThreadReplyInput:    ui.NewSignal(""),
-		ChannelNameInput:    ui.NewSignal(""),
-		ChannelAvatarInput:  ui.NewSignal(""),
-		JoinSelfHostURL:     ui.NewSignal(""),
-		JoinSelfHostInvite:  ui.NewSignal(""),
-		TypingByConv:        make(map[string]map[string]time.Time),
-		ShellState:          tinadecui.NewShellState("messages"),
-		ThemeMode:           theme,
-		MobileMode:          isMobile,
-		mobilePreview:       isMobile,
-		MobileTab:           "messages",
-		StageMode:           "chat",
-		BoardColMobile:      "queue",
-		ActiveEntryID:       persisted.ActiveEntryID,
-		ActiveConvID:        persisted.LastConvID,
-		JoinedChannels:      persisted.Channels,
+		newGroup:            ui.NewSignal[*groupDraft](nil),
+		conversationOptions: ui.NewSignal(""),
+		preferenceBusy:      make(map[string]preferenceRequest),
+
+		ThreadReplyInput:   ui.NewSignal(""),
+		ChannelNameInput:   ui.NewSignal(""),
+		ChannelAvatarInput: ui.NewSignal(""),
+		JoinSelfHostURL:    ui.NewSignal(""),
+		JoinSelfHostInvite: ui.NewSignal(""),
+		TypingByConv:       make(map[string]map[string]time.Time),
+		ShellState:         tinadecui.NewShellState("messages"),
+		ThemeMode:          theme,
+		MobileMode:         isMobile,
+		mobilePreview:      isMobile,
+		MobileTab:          "messages",
+		StageMode:          "chat",
+		BoardColMobile:     "queue",
+		ActiveEntryID:      persisted.ActiveEntryID,
+		ActiveConvID:       persisted.LastConvID,
+		JoinedChannels:     persisted.Channels,
 	}
 
 	if persisted.UserID != "" {
@@ -366,6 +370,7 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			return
 		}
 		m.BaseRole, m.roleFromWire = string(hello.EffectiveRole), true
+		m.reconcileGroupRole()
 		m.bumpLocked()
 	case protocol.WireOpIMEvent, "message.updated":
 		var event protocol.ImEventPayload
@@ -384,6 +389,9 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			}
 		}
 		if msg.ChannelID != "" && msg.ChannelID != m.activeClient.ChannelID() {
+			return
+		}
+		if m.deletedConversations[msg.ConversationID] {
 			return
 		}
 		if m.conversation(msg.ConversationID) == nil {
@@ -420,43 +428,110 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			m.saveStateLocked()
 			m.bumpLocked()
 		})
-	case "conversation.updated", "conversation.created":
-		var wrapped struct {
-			Conversation *protocol.ConversationDto `json:"conversation"`
+	case "conversation.members_changed", "conversation.membership_removed":
+		var change struct {
+			ChannelID      string `json:"channel_id"`
+			ConversationID string `json:"conversation_id"`
+			UserID         string `json:"user_id"`
 		}
-		var conv protocol.ConversationDto
-		if json.Unmarshal(ev.Data, &wrapped) == nil && wrapped.Conversation != nil && wrapped.Conversation.ID != "" {
-			conv = *wrapped.Conversation
-		} else if json.Unmarshal(ev.Data, &conv) != nil || conv.ID == "" {
+		if json.Unmarshal(ev.Data, &change) != nil || change.ChannelID != m.activeClient.ChannelID() || change.ConversationID == "" || m.deletedConversations[change.ConversationID] {
 			return
 		}
-		m.post(func() {
-			found := false
-			for i := range m.Conversations {
-				if m.Conversations[i].ID == conv.ID {
-					m.Conversations[i].Title = conv.Title
-					if conv.LastSeq > m.Conversations[i].LastSeq {
-						m.Conversations[i].LastSeq = conv.LastSeq
-					}
-					if conv.LastPreviewText != nil {
-						m.Conversations[i].LastPreviewText = conv.LastPreviewText
-					}
-					found = true
-					break
-				}
+		id := change.ConversationID
+		if ev.Op == "conversation.membership_removed" {
+			if change.UserID != "" && (m.SelfUser == nil || change.UserID != m.SelfUser.ID) {
+				return
 			}
-			if !found {
-				m.Conversations = append([]protocol.ConversationDto{conv}, m.Conversations...)
+			if g := m.newGroup.Peek(); g != nil && g.id == id && g.mode.Peek() == "leave" && g.busy.Peek() {
+				m.removeConversation(id, false, true)
+				return
 			}
-			m.bumpLocked()
-		})
+			m.removeConversation(id, false, false)
+			m.RefreshWorkspaceAsync()
+		} else if m.conversation(id) == nil {
+			m.RefreshWorkspaceAsync()
+		} else if g := m.newGroup.Peek(); g != nil && g.id == id {
+			m.loadGroupMembers(g)
+		}
+	case "conversation.preference":
+		var pref struct {
+			ChannelID      string `json:"channel_id"`
+			ConversationID string `json:"conversation_id"`
+			UserID         string `json:"user_id"`
+			Pinned         *bool  `json:"pinned"`
+			Preference     string `json:"preference"`
+		}
+		if json.Unmarshal(ev.Data, &pref) != nil || m.SelfUser == nil || pref.UserID != m.SelfUser.ID || pref.ChannelID != m.activeClient.ChannelID() {
+			return
+		}
+		if pref.Pinned != nil {
+			m.applyPreference(pref.ConversationID, conversationPin, *pref.Pinned, "")
+		} else if pref.Preference == "muted" || pref.Preference == "mentions" || pref.Preference == "all" {
+			m.applyPreference(pref.ConversationID, conversationNotifications, false, pref.Preference)
+		}
+	case "conversation.deleted":
+		var event struct {
+			ChannelID      string `json:"channel_id"`
+			ConversationID string `json:"conversation_id"`
+		}
+		if json.Unmarshal(ev.Data, &event) != nil || event.ChannelID == "" || event.ChannelID != m.activeClient.ChannelID() {
+			return
+		}
+		m.removeConversation(event.ConversationID, true, true)
+	case "conversation.updated", "conversation.created":
+		var payload struct {
+			sdk.ConversationDetail
+			Conversation *sdk.ConversationDetail `json:"conversation"`
+		}
+		if json.Unmarshal(ev.Data, &payload) != nil {
+			return
+		}
+		detail := &payload.ConversationDetail
+		if payload.Conversation != nil {
+			detail = payload.Conversation
+		}
+		conv := detail.ConversationDto
+		if conv.ID == "" || sdk.IsGlobalDMID(conv.ID) || m.deletedConversations[conv.ID] || (conv.ChannelID != "" && conv.ChannelID != m.activeClient.ChannelID()) {
+			return
+		}
+		if current := m.conversation(conv.ID); current != nil && conv.UpdatedAt != 0 && conv.UpdatedAt < current.UpdatedAt {
+			return
+		}
+		if detail.Archived {
+			m.removeConversation(conv.ID, false, false)
+			return
+		}
+		if m.listEdits[conv.ID]&conversationHidden != 0 || (ev.Op == "conversation.updated" && m.conversation(conv.ID) == nil) {
+			// Only a fresh authorized list can restore a hidden conversation and our preferences.
+			m.RefreshWorkspaceAsync()
+			return
+		}
+		if g := m.newGroup.Peek(); g != nil && g.id == conv.ID {
+			g.setProfile(conv.Title, detail.Topic)
+		}
+		if current := m.conversation(conv.ID); current != nil {
+			current.Title, current.AvatarURL, current.Visibility = conv.Title, conv.AvatarURL, conv.Visibility
+			current.UpdatedAt = max(current.UpdatedAt, conv.UpdatedAt)
+			if conv.LastSeq >= current.LastSeq {
+				current.LastSeq, current.LastMessageAt, current.LastPreviewText = conv.LastSeq, conv.LastMessageAt, conv.LastPreviewText
+			}
+		} else {
+			// Legacy broadcasts carried the actor's cursor and preferences.
+			conv.ReadSeq, conv.MentionUnread, conv.Pinned, conv.Muted, conv.NotificationPref = 0, 0, false, false, nil
+			m.Conversations = append(m.Conversations, conv)
+			m.noteConversationChange(conv.ID, conversationCreated)
+		}
+		m.noteConversationChange(conv.ID, conversationMetadata)
+		m.sortConversations()
+		m.localStore.SaveConversations(m.Conversations)
+		m.bumpLocked()
 	case protocol.WireOpSignalTyping, protocol.WireOpTypingUpdate:
 		var tp struct {
 			ConversationID string `json:"conversation_id"`
 			UserID         string `json:"user_id"`
 			Typing         *bool  `json:"typing,omitempty"`
 		}
-		if json.Unmarshal(ev.Data, &tp) == nil && tp.ConversationID != "" && tp.UserID != "" {
+		if json.Unmarshal(ev.Data, &tp) == nil && m.conversation(tp.ConversationID) != nil && tp.UserID != "" {
 			if m.SelfUser != nil && tp.UserID == m.SelfUser.ID {
 				return
 			}

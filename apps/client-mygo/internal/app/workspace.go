@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -97,7 +98,14 @@ func (m *AppModel) resetWorkspace() {
 	m.inboxPaged, m.inboxChanged = false, false
 	clear(m.decisions)
 	clear(m.reacting)
-	m.NewGroupOpen = false
+	if g := m.newGroup.Peek(); g != nil {
+		g.busy.Set(false)
+	}
+	m.newGroup.Set(nil)
+	m.conversationOptions.Set("")
+	clear(m.preferenceBusy)
+	m.listEdits = nil
+	m.deletedConversations = nil
 	clear(m.TypingByConv)
 	clear(m.queuedReads)
 	clear(m.approvalBusy)
@@ -108,7 +116,7 @@ func (m *AppModel) resetWorkspace() {
 	m.MobileTab, m.MobileInChat, m.StageMode = "messages", false, "chat"
 	m.resetBoardLocked()
 	m.resetConversation()
-	for _, input := range []*ui.Signal[string]{m.SearchInput, m.MsgSearchInput, m.NewGroupTitleInput, m.ChannelNameInput, m.ChannelAvatarInput, m.QuickSwitcherQuery, m.ToastText} {
+	for _, input := range []*ui.Signal[string]{m.SearchInput, m.MsgSearchInput, m.ChannelNameInput, m.ChannelAvatarInput, m.QuickSwitcherQuery, m.ToastText} {
 		input.Set("")
 	}
 	m.mediaCache = nil
@@ -446,6 +454,7 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 			userID = m.SelfUser.ID
 		}
 		inboxRev, boardRev = m.inboxRev, m.boardRevision()
+		clear(m.listEdits)
 		filter = m.inboxFilter
 		m.bumpLocked()
 		ready = true
@@ -491,6 +500,7 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 					}
 				}
 			}
+			m.reconcileGroupRole()
 		}
 		if chanResp != nil && chanResp.Channel.ID == client.ChannelID() && client.ChannelID() != "" {
 			m.applyChannelUpdateLocked(chanResp.Channel)
@@ -530,20 +540,57 @@ func (m *AppModel) RefreshWorkspaceSync(ctx context.Context) {
 		if convErr != nil {
 			m.ErrorMessage = "更新会话失败: " + convErr.Error()
 		}
+		if len(m.deletedConversations) != 0 || len(m.listEdits) != 0 {
+			convs = slices.DeleteFunc(convs, func(c protocol.ConversationDto) bool {
+				return m.deletedConversations[c.ID] || m.listEdits[c.ID]&conversationHidden != 0
+			})
+		}
 		m.Conversations = append(convs, dms...)
 		for i := range m.Conversations {
 			c := &m.Conversations[i]
 			prior := old[c.ID]
+			changes := m.listEdits[c.ID]
+			if changes&conversationPin != 0 {
+				c.Pinned = prior.Pinned
+			}
+			if changes&conversationNotifications != 0 {
+				c.NotificationPref, c.Muted = prior.NotificationPref, prior.Muted
+				if c.Muted {
+					c.MentionUnread = 0
+				}
+			}
+			if changes&conversationMetadata != 0 || prior.UpdatedAt > c.UpdatedAt {
+				c.Title, c.AvatarURL, c.Visibility, c.UpdatedAt = prior.Title, prior.AvatarURL, prior.Visibility, prior.UpdatedAt
+			}
+			delete(m.listEdits, c.ID)
 			if prior.LastSeq > c.LastSeq {
 				c.LastSeq, c.LastPreviewText, c.LastMessageAt = prior.LastSeq, prior.LastPreviewText, prior.LastMessageAt
+				if !c.Muted {
+					c.MentionUnread = prior.MentionUnread
+				}
 			}
 			c.ReadSeq = max(prior.ReadSeq, c.ReadSeq)
 			m.includeConfirmedSends(c)
 		}
+		// A creation acknowledged after the list request may not be in its snapshot yet.
+		for id, changes := range m.listEdits {
+			if created, ok := old[id]; ok && changes&conversationCreated != 0 {
+				m.Conversations = append(m.Conversations, created)
+			}
+		}
+		clear(m.listEdits)
 		m.sortConversations()
+		if group := m.newGroup.Peek(); group != nil && group.id != "" && m.conversation(group.id) == nil {
+			group.busy.Set(false)
+			m.newGroup.Set(nil)
+		}
+		if id := m.conversationOptions.Peek(); id != "" && m.conversation(id) == nil {
+			m.conversationOptions.Set("")
+		}
 		if m.ActiveConversation() == nil {
 			m.saveDraft()
 			m.resetConversation()
+			m.MobileInChat = false
 			if len(m.Conversations) > 0 {
 				m.loadConversation(m.Conversations[0].ID)
 			}

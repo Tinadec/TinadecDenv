@@ -168,83 +168,71 @@ func (m *AppModel) ToggleReactionSync(ctx context.Context, id, emoji string) err
 }
 func (m *AppModel) ToggleReactionAsync(id, emoji string) { _ = m.react(nil, true, id, emoji) }
 
-func (m *AppModel) startConversation(title, peer string) {
-	if title == "" && peer == "" || m.creatingConversation {
+func (m *AppModel) startConversation(group *groupDraft, peer string) {
+	if m.creatingConversation || (group == nil && peer == "") || m.SelfUser == nil ||
+		(group != nil && (m.newGroup.Peek() != group || group.id != "")) {
 		return
 	}
-	self := ""
-	if m.SelfUser != nil {
-		self = m.SelfUser.ID
+	self := m.SelfUser.ID
+	var req protocol.CreateConversationRequest
+	if group != nil {
+		var err error
+		req, err = m.groupRequest(group)
+		if err != nil {
+			group.problem.Set(err.Error())
+			return
+		}
+		group.problem.Set("")
+		group.busy.Set(true)
 	}
 	m.creatingConversation = true
-	_ = m.request(nil, true, "打开会话", func(ctx context.Context, client *sdk.Client) error {
+	stage := m.computeStageKeyLocked()
+	_ = m.request(nil, true, "", func(ctx context.Context, client *sdk.Client) error {
 		var conv *protocol.ConversationDto
 		var err error
-		if peer != "" {
-			conv, err = client.CreateDirectDM(ctx, peer, self)
+		if group != nil {
+			conv, err = client.CreateConversation(ctx, req)
 		} else {
-			conv, err = client.CreateConversation(ctx, title, protocol.ConversationKindGroup, nil)
+			conv, err = client.CreateDirectDM(ctx, peer, self)
 		}
 		m.onClient(client, func() {
 			m.creatingConversation = false
+			if group != nil {
+				group.busy.Set(false)
+			}
 			if err != nil {
-				m.ShowToast("打开会话失败: " + err.Error())
+				if group != nil && m.newGroup.Peek() == group {
+					group.problem.Set("建群失败：" + err.Error())
+				} else {
+					m.ShowToast("打开会话失败：" + err.Error())
+				}
+				return
+			}
+			if m.deletedConversations[conv.ID] {
+				if group != nil && m.newGroup.Peek() == group {
+					group.problem.Set("该群聊已解散")
+				}
 				return
 			}
 			if m.conversation(conv.ID) == nil {
 				m.Conversations = append(m.Conversations, *conv)
 				m.sortConversations()
 			}
-			if peer == "" {
-				if strings.TrimSpace(m.NewGroupTitleInput.Peek()) == title {
-					m.NewGroupTitleInput.Set("")
-				}
-				m.NewGroupOpen = false
+			m.noteConversationChange(conv.ID, conversationCreated)
+			m.localStore.SaveConversations(m.Conversations)
+			if m.newGroup.Peek() != group || (group == nil && stage != m.computeStageKeyLocked()) {
+				m.bumpLocked()
+				return
 			}
+			m.newGroup.Set(nil)
+			m.SearchInput.Set("")
 			m.SelectConversation(conv.ID)
 		})
 		return err
 	})
 }
-func (m *AppModel) CreateGroupAsync() {
-	m.startConversation(strings.TrimSpace(m.NewGroupTitleInput.Peek()), "")
-}
-func (m *AppModel) StartDirectDMAsync(peer string) { m.startConversation("", peer) }
 
-func (m *AppModel) saveGroup(ctx context.Context, async bool) error {
-	id := m.ActiveConvID
-	if id == "" || sdk.IsGlobalDMID(id) {
-		return nil
-	}
-	title, topic := strings.TrimSpace(m.GroupTitleInput.Peek()), strings.TrimSpace(m.GroupTopicInput.Peek())
-	patch := sdk.ConversationPatch{}
-	if title != "" {
-		patch.Title = &title
-	}
-	if topic != "" {
-		patch.Topic = &topic
-	}
-	if patch.Title == nil && patch.Topic == nil {
-		return nil
-	}
-	return m.request(ctx, async, "保存群设置", func(ctx context.Context, client *sdk.Client) error {
-		updated, err := client.PatchConversation(ctx, id, patch)
-		if err == nil {
-			m.onClient(client, func() {
-				if c := m.conversation(id); c != nil {
-					c.Title = updated.Title
-					c.AvatarURL = updated.AvatarURL
-				}
-				m.localStore.SaveConversations(m.Conversations)
-				m.ShowToast("群设置已保存")
-				m.bumpLocked()
-			})
-		}
-		return err
-	})
-}
-func (m *AppModel) SaveGroupSettingsSync(ctx context.Context) error { return m.saveGroup(ctx, false) }
-func (m *AppModel) SaveGroupSettingsAsync()                         { _ = m.saveGroup(nil, true) }
+func (m *AppModel) StartDirectDMAsync(peer string) { m.startConversation(nil, peer) }
 
 func (m *AppModel) saveChannel(ctx context.Context, async bool) error {
 	name, avatar := strings.TrimSpace(m.ChannelNameInput.Peek()), strings.TrimSpace(m.ChannelAvatarInput.Peek())

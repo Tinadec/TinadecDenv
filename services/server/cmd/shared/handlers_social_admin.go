@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
-	"slices"
 	"sort"
 	"strings"
 
@@ -167,12 +166,20 @@ type ConversationDetailDTO struct {
 	Members             []ConversationMemberDetailDTO `json:"members"`
 }
 
+// A real-time update is shared, unlike the actor-specific HTTP response.
+func (d ConversationDetailDTO) shared() ConversationDetailDTO {
+	d.ReadSeq, d.MentionUnread = 0, 0
+	d.Pinned, d.Muted, d.NotificationPref = false, false, nil
+	return d
+}
+
 type AdminConversationDTO struct {
 	ID                  string   `json:"id"`
 	ChannelID           string   `json:"channel_id"`
 	SpaceID             string   `json:"space_id"`
 	Kind                string   `json:"kind"`
 	Title               string   `json:"title"`
+	AvatarURL           string   `json:"avatar_url,omitempty"`
 	Topic               string   `json:"topic"`
 	Description         string   `json:"description"`
 	Visibility          string   `json:"visibility"`
@@ -1217,99 +1224,117 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "conversation patch requires SQL store", GetRequestID(ctx), nil)
 			return
 		}
-		cur, err := s.getConversationDetail(ctx, cctx.ChannelID, convID, cctx.Principal.UserID)
-		if err != nil {
-			WriteProblemDetails(w, r, err)
-			return
+		// Apply only supplied fields: a concurrent icon or topic update must not be
+		// reverted by an unrelated rename based on an older detail response.
+		fields := make([]string, 0, 9)
+		args := make([]any, 0, 12)
+		set := func(column string, value any) {
+			fields = append(fields, column+" = ?")
+			args = append(args, value)
 		}
-		title := cur.Title
-		if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
-			title = strings.TrimSpace(*req.Title)
+		if req.Title != nil {
+			title := strings.TrimSpace(*req.Title)
+			if title == "" {
+				WriteProblemDetails(w, r, im.ErrValidation)
+				return
+			}
+			set("title", title)
 		}
-		topic := cur.Topic
 		if req.Topic != nil {
-			topic = strings.TrimSpace(*req.Topic)
+			set("topic", strings.TrimSpace(*req.Topic))
 		}
-		desc := cur.Description
 		if req.Description != nil {
-			desc = strings.TrimSpace(*req.Description)
-		}
-		avatar := ""
-		if cur.AvatarURL != nil {
-			avatar = *cur.AvatarURL
+			set("description", strings.TrimSpace(*req.Description))
 		}
 		if req.AvatarURL != nil {
-			trimmedAvatar := strings.TrimSpace(*req.AvatarURL)
-			if trimmedAvatar == "" {
-				avatar = ""
-			} else {
-				cleanAvatar, vErr := validateProfileAvatarURL(trimmedAvatar)
-				if vErr != nil {
-					WriteProblemDetails(w, r, vErr)
+			avatar := strings.TrimSpace(*req.AvatarURL)
+			if avatar != "" {
+				normalized, err := validateProfileAvatarURL(avatar)
+				if err != nil {
+					WriteProblemDetails(w, r, err)
 					return
 				}
-				avatar = cleanAvatar
+				avatar = normalized
 			}
+			set("avatar_url", avatar)
 		}
-		vis := cur.Visibility
-		if req.Visibility != nil && req.Visibility.Valid() {
-			vis = *req.Visibility
+		if req.Visibility != nil {
+			if !req.Visibility.Valid() {
+				WriteProblemDetails(w, r, im.ErrValidation)
+				return
+			}
+			set("visibility", string(*req.Visibility))
 		}
-		spaceID := cur.SpaceID
-		validateSpace := false
+		var spaceID string
 		if req.SpaceID != nil {
 			spaceID = strings.TrimSpace(*req.SpaceID)
 			if spaceID == "" {
-				WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "space_id cannot be empty", nil, nil))
+				WriteProblemDetails(w, r, im.ErrValidation)
 				return
 			}
 			if spaceID == cctx.ChannelID {
-				_, _ = s.ensureDefaultSpace(ctx, cctx.ChannelID)
+				if _, err := s.ensureDefaultSpace(ctx, cctx.ChannelID); err != nil {
+					WriteProblemDetails(w, r, err)
+					return
+				}
 			}
-			validateSpace = true
+			set("space_id", spaceID)
 		}
-		allowedCompanions := cur.AllowedCompanionIDs
 		if req.AllowedCompanionIDs != nil {
-			allowedCompanions = store.NormalizeStringsSet(*req.AllowedCompanionIDs)
-		}
-		companionPolicy := cur.CompanionPolicy
-		if req.CompanionPolicy != nil {
-			cp := strings.TrimSpace(*req.CompanionPolicy)
-			if cp != "all" && cp != "allowlist" && cp != "none" {
-				WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "companion_policy must be all, allowlist, or none", nil, nil))
+			raw, err := store.MarshalJSONString(store.NormalizeStringsSet(*req.AllowedCompanionIDs), "[]")
+			if err != nil {
+				WriteProblemDetails(w, r, err)
 				return
 			}
-			companionPolicy = cp
+			set("allowed_companion_ids_json", raw)
 		}
-		archived := cur.Archived
+		if req.CompanionPolicy != nil {
+			policy := strings.TrimSpace(*req.CompanionPolicy)
+			if policy != "all" && policy != "allowlist" && policy != "none" {
+				WriteProblemDetails(w, r, im.ErrValidation)
+				return
+			}
+			set("companion_policy", policy)
+		}
 		if req.Archived != nil {
-			archived = *req.Archived
+			archived := 0
+			if *req.Archived {
+				archived = 1
+			}
+			set("archived", archived)
 		}
-		archivedInt := 0
-		if archived {
-			archivedInt = 1
-		}
-		allowedJSON, err := store.MarshalJSONString(allowedCompanions, "[]")
-		if err != nil {
-			WriteProblemDetails(w, r, err)
+		if len(fields) == 0 {
+			WriteProblemDetails(w, r, im.ErrValidation)
 			return
 		}
-		nowMs := s.clock()
-		err = s.withSocialTx(ctx, func(tx socialQuerier) error {
-			if validateSpace {
+		err := s.withSocialTx(ctx, func(tx socialQuerier) error {
+			actualSpace, err := admissionSpace(ctx, tx, db.IsPG(), cctx, convID, false)
+			if err != nil {
+				return err
+			}
+			if spaceID != "" && actualSpace != spaceID {
 				if err := validateSpaceOwnershipConn(ctx, tx, cctx.ChannelID, spaceID); err != nil {
 					return err
 				}
+				var attached int
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM conversation_members WHERE conversation_id = ? AND member_kind = 'companion'`, convID).Scan(&attached); err != nil {
+					return err
+				}
+				if attached > 0 {
+					return im.ErrValidation
+				}
 			}
-			_, err := tx.ExecContext(ctx, `
-				UPDATE conversations
-				SET title = ?, topic = ?, description = ?, avatar_url = ?, visibility = ?,
-				    space_id = ?, allowed_companion_ids_json = ?, companion_policy = ?, archived = ?, updated_at = ?
-				WHERE id = ? AND channel_id = ?`,
-				title, topic, desc, avatar, string(vis),
-				spaceID, allowedJSON, companionPolicy, archivedInt, nowMs,
-				convID, cctx.ChannelID,
-			)
+			now := s.clock()
+			fields = append(fields, "updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END")
+			args = append(args, now, now, convID, cctx.ChannelID)
+			res, err := tx.ExecContext(ctx, "UPDATE conversations SET "+strings.Join(fields, ", ")+" WHERE id = ? AND channel_id = ?", args...)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err == nil && n == 0 {
+				return im.ErrConversationNotFound
+			}
 			return err
 		})
 		if err != nil {
@@ -1323,153 +1348,65 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		}
 		if s.hub != nil {
 			s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.updated", map[string]any{
-				"conversation": updated,
+				"conversation": updated.shared(),
 			})
 		}
 		WriteJSON(w, http.StatusOK, updated)
 	}))
 
 	mux.HandleFunc("GET /api/v1/conversations/{id}/members", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
-		ctx := r.Context()
-		convID := r.PathValue("id")
-		if _, err := s.store.GetConversation(ctx, cctx.ChannelID, convID, cctx.Principal.UserID); err != nil {
-			WriteProblemDetails(w, r, err)
-			return
-		}
-		members, err := s.listConversationMembers(ctx, cctx.ChannelID, convID)
+		detail, err := s.getConversationDetail(r.Context(), cctx.ChannelID, r.PathValue("id"), cctx.Principal.UserID)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		WriteJSON(w, http.StatusOK, map[string]any{"items": members})
+		WriteJSON(w, http.StatusOK, map[string]any{"items": detail.Members})
 	}))
 
 	mux.HandleFunc("POST /api/v1/conversations/{id}/members", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		ctx := r.Context()
 		convID := r.PathValue("id")
-		if _, err := s.store.GetConversation(ctx, cctx.ChannelID, convID, cctx.Principal.UserID); err != nil {
-			WriteProblemDetails(w, r, err)
-			return
-		}
-		if !s.canManageConversation(ctx, cctx, convID) {
-			WriteProblem(w, http.StatusForbidden, "forbidden", "only the group creator, group admin, or channel admin can add conversation members", GetRequestID(ctx), nil)
-			return
-		}
 		var req struct {
-			UserIDs      []string `json:"user_ids"`
-			CompanionIDs []string `json:"companion_ids"`
-			AgentIDs     []string `json:"agent_ids"`
-			Members      []struct {
-				Kind string `json:"kind"`
-				ID   string `json:"id"`
-				Role string `json:"role"`
-			} `json:"members"`
-			EmitNotice bool   `json:"emit_notice"`
-			NoticeText string `json:"notice_text"`
+			conversationMemberInput
+			MemberRefs []protocol.PrincipalRef `json:"member_refs"`
+			EmitNotice bool                    `json:"emit_notice"`
+			NoticeText string                  `json:"notice_text"`
 		}
 		if err := decodeJSONBody(r, &req, 1<<20); err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		db := s.sqlDB()
-		pool := s.pgPool()
-		if db == nil && pool == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "member batch add requires SQLite or PostgreSQL store", GetRequestID(ctx), nil)
-			return
-		}
-		nowMs := s.clock()
-		added := 0
-		addedCompanionIDs := []string{}
-		addedUserIDs := []string{}
-		insertOne := func(kind, id, role string) error {
-			id = strings.TrimSpace(id)
-			if id == "" {
-				return nil
-			}
-			kind = strings.TrimSpace(kind)
-			if kind == "" {
-				kind = "user"
-			}
-			if role == "" {
-				role = "member"
-			}
-			var inserted bool
-			if db != nil {
-				res, err := db.ExecContext(ctx, `
-					INSERT OR IGNORE INTO conversation_members (
-						conversation_id, member_kind, member_id, role,
-						read_seq, mention_unread, pinned, muted, joined_at
-					) VALUES (?, ?, ?, ?, 0, 0, 0, 0, ?)`,
-					convID, kind, id, role, nowMs,
-				)
-				if err != nil {
-					return err
-				}
-				if n, _ := res.RowsAffected(); n > 0 {
-					inserted = true
-				}
-			} else if pool != nil {
-				tag, err := pool.Exec(ctx, `
-					INSERT INTO conversation_members (
-						conversation_id, member_kind, member_id, role,
-						read_seq, mention_unread, pinned, muted, joined_at
-					) VALUES ($1, $2, $3, $4, 0, 0, 0, 0, $5)
-					ON CONFLICT (conversation_id, member_kind, member_id) DO NOTHING`,
-					convID, kind, id, role, nowMs,
-				)
-				if err != nil {
-					return err
-				}
-				if tag.RowsAffected() > 0 {
-					inserted = true
-				}
-			}
-			if inserted {
-				added++
-				if kind == "companion" && !slices.Contains(addedCompanionIDs, id) {
-					addedCompanionIDs = append(addedCompanionIDs, id)
-				} else if kind == "user" && !slices.Contains(addedUserIDs, id) {
-					addedUserIDs = append(addedUserIDs, id)
-				}
-			}
-			return nil
-		}
-		for _, uid := range req.UserIDs {
-			if err := insertOne("user", uid, "member"); err != nil {
-				WriteProblemDetails(w, r, err)
-				return
-			}
-		}
-		for _, cid := range req.CompanionIDs {
-			if err := insertOne("companion", cid, "companion"); err != nil {
-				WriteProblemDetails(w, r, err)
-				return
-			}
-		}
-		for _, aid := range req.AgentIDs {
-			if err := insertOne("agent", aid, "agent"); err != nil {
-				WriteProblemDetails(w, r, err)
-				return
-			}
-		}
-		for _, m := range req.Members {
-			if err := insertOne(m.Kind, m.ID, m.Role); err != nil {
-				WriteProblemDetails(w, r, err)
-				return
-			}
-		}
-		members, err := s.listConversationMembers(ctx, cctx.ChannelID, convID)
+		refs, err := req.references(req.MemberRefs)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-
+		inserted, members, err := s.admitConversationMembers(ctx, cctx, convID, refs)
+		if err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		added := len(inserted)
+		if added != 0 && s.hub != nil {
+			s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.members_changed", map[string]string{
+				"channel_id": cctx.ChannelID, "conversation_id": convID,
+			})
+		}
 		respBody := map[string]any{
 			"conversation_id": convID,
 			"added":           added,
 			"members":         members,
 		}
 		if (req.EmitNotice || strings.TrimSpace(req.NoticeText) != "") && added > 0 && s.imSvc != nil {
+			var addedCompanionIDs, addedUserIDs []string
+			for _, ref := range inserted {
+				switch ref.Kind {
+				case store.ConversationCompanion:
+					addedCompanionIDs = append(addedCompanionIDs, ref.ID)
+				case protocol.PrincipalKindUser:
+					addedUserIDs = append(addedUserIDs, ref.ID)
+				}
+			}
 			actorName := strings.TrimSpace(cctx.Principal.DisplayName)
 			if actorName == "" && cctx.Member != nil {
 				actorName = strings.TrimSpace(firstNonEmpty(cctx.Member.DisplayName, cctx.Member.Handle))
@@ -1555,39 +1492,89 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		ctx := r.Context()
 		convID := r.PathValue("id")
 		memberID := strings.TrimSpace(r.PathValue("memberId"))
-		if _, err := s.store.GetConversation(ctx, cctx.ChannelID, convID, cctx.Principal.UserID); err != nil {
-			WriteProblemDetails(w, r, err)
-			return
-		}
-		if memberID != cctx.Principal.UserID && !s.canManageConversation(ctx, cctx, convID) {
-			WriteProblem(w, http.StatusForbidden, "forbidden", "only the group creator, group admin, or channel admin can remove other members", GetRequestID(ctx), nil)
-			return
-		}
-		db := s.socialDB()
-		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "member removal requires SQL store", GetRequestID(ctx), nil)
-			return
-		}
 		kindFilter := strings.TrimSpace(r.URL.Query().Get("kind"))
-		var res sql.Result
-		var err error
-		if kindFilter != "" {
-			res, err = db.ExecContext(ctx, `DELETE FROM conversation_members WHERE conversation_id = ? AND member_kind = ? AND member_id = ?`, convID, kindFilter, memberID)
-		} else {
-			res, err = db.ExecContext(ctx, `DELETE FROM conversation_members WHERE conversation_id = ? AND member_id = ?`, convID, memberID)
+		self := memberID == cctx.Principal.UserID && (kindFilter == "" || kindFilter == "user")
+		if self {
+			kindFilter = "user"
 		}
+		if kindFilter != "" && kindFilter != "user" && kindFilter != "agent" && kindFilter != "companion" {
+			WriteProblemDetails(w, r, im.ErrValidation)
+			return
+		}
+		pg := s.socialDB().IsPG()
+		err := s.withSocialTx(ctx, func(tx socialQuerier) error {
+			if self {
+				query := `SELECT kind FROM conversations WHERE id = ? AND channel_id = ?`
+				if pg {
+					query += ` FOR UPDATE`
+				}
+				var kind string
+				if err := tx.QueryRowContext(ctx, query, convID, cctx.ChannelID).Scan(&kind); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return im.ErrConversationNotFound
+					}
+					return err
+				}
+				if kind != "group" && kind != "announcement" {
+					return im.ErrValidation
+				}
+			} else if _, err := admissionSpace(ctx, tx, pg, cctx, convID, false); err != nil {
+				return err
+			}
+			if kindFilter == "" {
+				// Older callers omit kind. Only an unambiguous identity can be removed.
+				var n int
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(member_kind), '') FROM conversation_members
+					WHERE conversation_id = ? AND member_id = ?`, convID, memberID).Scan(&n, &kindFilter); err != nil {
+					return err
+				}
+				if n > 1 {
+					return im.ErrValidation
+				}
+			}
+			res, err := tx.ExecContext(ctx, `DELETE FROM conversation_members
+				WHERE conversation_id = ? AND member_kind = ? AND member_id = ? AND role <> 'owner'`, convID, kindFilter, memberID)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				if self {
+					var role string
+					err := tx.QueryRowContext(ctx, `SELECT role FROM conversation_members WHERE conversation_id = ? AND member_kind = 'user' AND member_id = ?`, convID, memberID).Scan(&role)
+					if err == nil && role == "owner" {
+						return im.ErrForbidden
+					}
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+				}
+				return NewHTTPError(http.StatusNotFound, "not_found", "conversation member not found", nil, nil)
+			}
+			return nil
+		})
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			WriteProblem(w, http.StatusNotFound, "not_found", "conversation member not found", GetRequestID(ctx), nil)
-			return
+		if s.hub != nil {
+			change := map[string]string{"channel_id": cctx.ChannelID, "conversation_id": convID}
+			if kindFilter == "user" {
+				// A former private member is no longer in the authorized broadcast set.
+				s.hub.SendToUserInChannel(cctx.ChannelID, memberID, "", protocol.WireChannelSignal, "conversation.membership_removed", map[string]string{
+					"channel_id": cctx.ChannelID, "conversation_id": convID, "user_id": memberID,
+				})
+			}
+			s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.members_changed", change)
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"removed":         true,
 			"conversation_id": convID,
 			"member_id":       memberID,
+			"member_kind":     kindFilter,
 		})
 	}))
 
@@ -2315,14 +2302,30 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblem(w, http.StatusBadRequest, "validation_error", "direct message conversations cannot be dissolved", GetRequestID(ctx), nil)
 			return
 		}
-		if _, err := db.ExecContext(ctx, `DELETE FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID); err != nil {
+		var notifyDeleted func()
+		if s.hub != nil {
+			notifyDeleted = s.hub.PrepareConversationDeletion(cctx.ChannelID, convID)
+		}
+		err := s.withSocialTx(ctx, func(tx socialQuerier) error {
+			if _, err := admissionSpace(ctx, tx, db.IsPG(), cctx, convID, false); err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx, `DELETE FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err == nil && n == 0 {
+				return im.ErrConversationNotFound
+			}
+			return err
+		})
+		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if s.hub != nil {
-			s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.deleted", map[string]any{
-				"conversation_id": convID,
-			})
+		if notifyDeleted != nil {
+			notifyDeleted()
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "conversation_id": convID})
 	}))
@@ -2378,87 +2381,41 @@ func (s *Server) rollbackAdminCreatedUser(ctx context.Context, channelID, userID
 // ValidateConversationInSpace strictly verifies that conversationID exists and belongs to BOTH
 // channelID and spaceID (preventing cross-channel and same-channel cross-space mutations/dispatches).
 func (s *Server) ValidateConversationInSpace(ctx context.Context, channelID, spaceID, conversationID string) error {
+	db := s.socialDB()
+	if db == nil {
+		return store.ErrUnsupportedMode
+	}
+	_, _, err := conversationScope(ctx, db, channelID, spaceID, conversationID, false)
+	return err
+}
+
+func conversationScope(ctx context.Context, db socialQuerier, channelID, spaceID, conversationID string, lockPG bool) (string, string, error) {
 	channelID = strings.TrimSpace(channelID)
 	spaceID = strings.TrimSpace(spaceID)
 	conversationID = strings.TrimSpace(conversationID)
 	if conversationID == "" || (channelID == "" && spaceID == "") {
-		return NewHTTPError(http.StatusForbidden, "conversation_access_denied", "conversation ownership check requires channel/space and conversation_id", nil, nil)
+		return "", "", NewHTTPError(http.StatusForbidden, "conversation_access_denied", "channel or space and conversation_id are required", nil, nil)
 	}
-
-	if db := s.sqlDB(); db != nil {
-		if channelID == "" {
-			var resolvedCh string
-			err := db.QueryRowContext(ctx, `SELECT channel_id FROM spaces WHERE id = ?`, spaceID).Scan(&resolvedCh)
-			if err == nil && resolvedCh != "" {
-				channelID = resolvedCh
-			} else if errors.Is(err, sql.ErrNoRows) && strings.HasPrefix(spaceID, "chn_") {
-				channelID = spaceID
-			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			} else {
-				return NewHTTPError(http.StatusForbidden, "space_access_denied", "space_id does not exist", nil, nil)
-			}
-		}
-		if spaceID != "" && spaceID != channelID {
-			if err := validateSpaceOwnershipConn(ctx, db, channelID, spaceID); err != nil {
-				return err
-			}
-		}
-
-		var convChannelID, convSpaceID string
-		err := db.QueryRowContext(ctx, `SELECT channel_id, COALESCE(space_id, '') FROM conversations WHERE id = ?`, conversationID).Scan(&convChannelID, &convSpaceID)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return store.ErrNotFound
-			}
-			return err
-		}
-		if convChannelID != channelID {
-			return NewHTTPError(http.StatusForbidden, "conversation_access_denied", "conversation does not belong to channel", nil, nil)
-		}
-		if spaceID != "" {
-			effectiveConvSpaceID := strings.TrimSpace(convSpaceID)
-			if effectiveConvSpaceID == "" {
-				effectiveConvSpaceID = convChannelID
-			}
-			if effectiveConvSpaceID != spaceID {
-				return NewHTTPError(http.StatusForbidden, "conversation_access_denied", "conversation does not belong to space", nil, nil)
-			}
-		}
-		return nil
+	query := `SELECT channel_id, COALESCE(NULLIF(space_id, ''), channel_id) FROM conversations WHERE id = ?`
+	if lockPG {
+		query += ` FOR SHARE`
 	}
-
-	if pool := s.pgPool(); pool != nil {
-		if channelID == "" {
-			channelID = spaceID
+	var owner, actualSpace string
+	if err := db.QueryRowContext(ctx, query, conversationID).Scan(&owner, &actualSpace); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", "", store.ErrNotFound
 		}
-		if spaceID != "" && spaceID != channelID {
-			return NewHTTPError(http.StatusForbidden, "conversation_access_denied", "conversation does not belong to space", nil, nil)
+		return "", "", err
+	}
+	if (channelID != "" && owner != channelID) || (spaceID != "" && actualSpace != spaceID) {
+		return "", "", NewHTTPError(http.StatusForbidden, "conversation_access_denied", "conversation does not belong to channel or space", nil, nil)
+	}
+	if actualSpace != owner {
+		if err := validateSpaceOwnershipConn(ctx, db, owner, actualSpace); err != nil {
+			return "", "", err
 		}
-		var convChannelID string
-		err := pool.QueryRow(ctx, `SELECT channel_id FROM conversations WHERE id = $1`, conversationID).Scan(&convChannelID)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return store.ErrNotFound
-			}
-			return err
-		}
-		if convChannelID != channelID {
-			return NewHTTPError(http.StatusForbidden, "conversation_access_denied", "conversation does not belong to channel", nil, nil)
-		}
-		return nil
 	}
-
-	if channelID == "" {
-		channelID = spaceID
-	}
-	if spaceID != "" && spaceID != channelID {
-		return NewHTTPError(http.StatusForbidden, "conversation_access_denied", "conversation does not belong to space", nil, nil)
-	}
-	if _, err := s.store.GetConversation(ctx, channelID, conversationID, ""); err != nil {
-		return err
-	}
-	return nil
+	return owner, actualSpace, nil
 }
 
 // AddCompanionToConversation adds a synced Office companion into a conversation (used by Office Bridge hooks).
@@ -2468,31 +2425,25 @@ func (s *Server) AddCompanionToConversation(ctx context.Context, channelID, spac
 	if companionID == "" {
 		return NewHTTPError(http.StatusBadRequest, "validation_error", "companion_id is required", nil, nil)
 	}
-	if err := s.ValidateConversationInSpace(ctx, channelID, spaceID, conversationID); err != nil {
+	pg := s.socialDB().IsPG()
+	return s.withSocialTx(ctx, func(tx socialQuerier) error {
+		channel, space, err := conversationScope(ctx, tx, channelID, spaceID, conversationID, pg)
+		if err != nil {
+			return err
+		}
+		var kind string
+		if err := tx.QueryRowContext(ctx, `SELECT kind FROM conversations WHERE id = ? AND channel_id = ?`, strings.TrimSpace(conversationID), channel).Scan(&kind); err != nil {
+			return err
+		}
+		if kind != "group" && kind != "announcement" {
+			return im.ErrValidation
+		}
+		_, err = store.InsertConversationMember(ctx, tx, pg, channel, space, store.ConversationMemberRecord{
+			ConversationID: strings.TrimSpace(conversationID), MemberKind: store.ConversationCompanion,
+			MemberID: companionID, Role: "companion", JoinedAt: s.clock(),
+		})
 		return err
-	}
-	if db := s.sqlDB(); db != nil {
-		_, err := db.ExecContext(ctx, `
-			INSERT OR IGNORE INTO conversation_members (
-				conversation_id, member_kind, member_id, role,
-				read_seq, mention_unread, pinned, muted, joined_at
-			) VALUES (?, 'companion', ?, 'companion', 0, 0, 0, 0, ?)`,
-			conversationID, companionID, s.clock(),
-		)
-		return err
-	}
-	if pool := s.pgPool(); pool != nil {
-		_, err := pool.Exec(ctx, `
-			INSERT INTO conversation_members (
-				conversation_id, member_kind, member_id, role,
-				read_seq, mention_unread, pinned, muted, joined_at
-			) VALUES ($1, 'companion', $2, 'companion', 0, 0, 0, 0, $3)
-			ON CONFLICT (conversation_id, member_kind, member_id) DO NOTHING`,
-			conversationID, companionID, s.clock(),
-		)
-		return err
-	}
-	return nil
+	})
 }
 
 func (s *Server) ListOfficeTargets(ctx context.Context, spaceID string) ([]store.Dispatch, error) {
@@ -3194,7 +3145,7 @@ func (s *Server) enrichConversationItems(ctx context.Context, channelID string, 
 		archived            bool
 	}
 	metaByID := make(map[string]convMeta, len(items))
-	if db := s.sqlDB(); db != nil {
+	if db := s.socialDB(); db != nil {
 		rows, err := db.QueryContext(ctx, `
 			SELECT id, space_id, topic, description, allowed_companion_ids_json, companion_policy, archived
 			FROM conversations WHERE channel_id = ?`, channelID)
@@ -3225,20 +3176,6 @@ func (s *Server) enrichConversationItems(ctx context.Context, channelID string, 
 				}
 			}
 			rows.Close()
-		}
-	} else if pool := s.pgPool(); pool != nil {
-		rows, err := pool.Query(ctx, `SELECT id, COALESCE(NULLIF(space_id,''),channel_id), allowed_companion_ids_json, companion_policy
-			FROM conversations WHERE channel_id=$1`, channelID)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var id, allowed string
-				var meta convMeta
-				if rows.Scan(&id, &meta.spaceID, &allowed, &meta.companionPolicy) == nil {
-					_ = store.UnmarshalJSONString(allowed, &meta.allowedCompanionIDs)
-					metaByID[id] = meta
-				}
-			}
 		}
 	}
 
@@ -3273,103 +3210,67 @@ func (s *Server) getConversationDetail(ctx context.Context, channelID, convID, u
 	if err != nil {
 		return ConversationDetailDTO{}, err
 	}
-	detail := s.conversationMetadata(ctx, base)
-	if members, err := s.listConversationMembers(ctx, channelID, convID); err == nil {
-		detail.Members = members
+	canRead, err := s.imSvc.CanReadConversation(ctx, channelID, userID, base)
+	if err != nil {
+		return ConversationDetailDTO{}, err
 	}
+	if !canRead {
+		return ConversationDetailDTO{}, im.ErrForbidden
+	}
+	db := s.socialDB()
+	if db == nil {
+		return ConversationDetailDTO{}, store.ErrUnsupportedMode
+	}
+	detail := ConversationDetailDTO{ConversationDto: base}
+	var allowedJSON string
+	var archived int
+	err = db.QueryRowContext(ctx, `
+		SELECT COALESCE(NULLIF(space_id, ''), channel_id), topic, description,
+		       allowed_companion_ids_json, COALESCE(NULLIF(companion_policy, ''), 'all'), archived
+		FROM conversations WHERE id = ? AND channel_id = ?`, convID, channelID,
+	).Scan(&detail.SpaceID, &detail.Topic, &detail.Description, &allowedJSON, &detail.CompanionPolicy, &archived)
+	if err != nil {
+		return ConversationDetailDTO{}, err
+	}
+	detail.Archived = archived != 0
+	if err := store.UnmarshalJSONString(allowedJSON, &detail.AllowedCompanionIDs); err != nil {
+		return ConversationDetailDTO{}, err
+	}
+	if detail.AllowedCompanionIDs == nil {
+		detail.AllowedCompanionIDs = []string{}
+	}
+	detail.Members, err = conversationMemberRows(ctx, db, convID)
+	if err != nil {
+		return ConversationDetailDTO{}, err
+	}
+	s.enrichConversationMembers(ctx, channelID, detail.SpaceID, detail.Members)
 	return detail, nil
 }
 
-func (s *Server) conversationMetadata(ctx context.Context, base protocol.ConversationDto) ConversationDetailDTO {
-	detail := ConversationDetailDTO{
-		ConversationDto:     base,
-		SpaceID:             base.ChannelID,
-		AllowedCompanionIDs: []string{},
-		CompanionPolicy:     "all",
-		Members:             []ConversationMemberDetailDTO{},
-	}
-	if db := s.sqlDB(); db != nil {
-		var spID, topic, desc, allowedJSON, cp string
-		var archived int
-		err := db.QueryRowContext(ctx, `
-			SELECT space_id, topic, description, allowed_companion_ids_json, companion_policy, archived
-			FROM conversations WHERE id = ? AND channel_id = ?`, base.ID, base.ChannelID,
-		).Scan(&spID, &topic, &desc, &allowedJSON, &cp, &archived)
-		if err == nil {
-			if spID != "" {
-				detail.SpaceID = spID
-			}
-			detail.Topic = topic
-			detail.Description = desc
-			if cp != "" {
-				detail.CompanionPolicy = cp
-			}
-			detail.Archived = archived != 0
-			_ = store.UnmarshalJSONString(allowedJSON, &detail.AllowedCompanionIDs)
-			if detail.AllowedCompanionIDs == nil {
-				detail.AllowedCompanionIDs = []string{}
-			}
-		}
-	} else if policy, err := s.store.Dispatches().Policy(ctx, base); err == nil {
-		detail.SpaceID = policy.SpaceID
-		detail.CompanionPolicy = policy.Mode
-		detail.AllowedCompanionIDs = policy.Allowed
-	}
-	return detail
-}
-
-func (s *Server) conversationMemberRows(ctx context.Context, convID string) ([]ConversationMemberDetailDTO, error) {
-	out := []ConversationMemberDetailDTO{}
-	if db := s.sqlDB(); db != nil {
-		rows, err := db.QueryContext(ctx, `
-			SELECT conversation_id, member_kind, member_id, role, joined_at
-			FROM conversation_members WHERE conversation_id = ? ORDER BY joined_at ASC`, convID)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var m ConversationMemberDetailDTO
-			if err := rows.Scan(&m.ConversationID, &m.MemberKind, &m.MemberID, &m.Role, &m.JoinedAt); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, m)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-	} else if pool := s.pgPool(); pool != nil {
-		rows, err := pool.Query(ctx, `
-			SELECT conversation_id, member_kind, member_id, role, joined_at
-			FROM conversation_members WHERE conversation_id = $1 ORDER BY joined_at ASC`, convID)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var m ConversationMemberDetailDTO
-			if err := rows.Scan(&m.ConversationID, &m.MemberKind, &m.MemberID, &m.Role, &m.JoinedAt); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out = append(out, m)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
-	}
-	return out, nil
-}
-
-func (s *Server) listConversationMembers(ctx context.Context, channelID, convID string) ([]ConversationMemberDetailDTO, error) {
-	out, err := s.conversationMemberRows(ctx, convID)
+func conversationMemberRows(ctx context.Context, db socialQuerier, convID string) ([]ConversationMemberDetailDTO, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT m.conversation_id, m.member_kind, m.member_id, m.role, m.joined_at,
+		       COALESCE(u.handle, a.handle, ''), COALESCE(u.display_name, a.display_name, ''), COALESCE(u.avatar_url, '')
+		FROM conversation_members m JOIN conversations c ON c.id = m.conversation_id
+		LEFT JOIN channel_members u ON m.member_kind = 'user' AND u.channel_id = c.channel_id AND u.user_id = m.member_id
+		LEFT JOIN agent_profiles a ON m.member_kind = 'agent' AND a.channel_id = c.channel_id AND a.id = m.member_id
+		WHERE m.conversation_id = ? ORDER BY m.joined_at, m.member_kind, m.member_id`, convID)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
+	out := []ConversationMemberDetailDTO{}
+	for rows.Next() {
+		var m ConversationMemberDetailDTO
+		if err := rows.Scan(&m.ConversationID, &m.MemberKind, &m.MemberID, &m.Role, &m.JoinedAt, &m.Handle, &m.DisplayName, &m.AvatarURL); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
 
+func (s *Server) enrichConversationMembers(ctx context.Context, channelID, spaceID string, out []ConversationMemberDetailDTO) {
 	var companionsByID map[string]officebridge.SyncedCompanionDto
 	if ob := s.OfficeBridge(); ob != nil {
 		hasComp := false
@@ -3380,7 +3281,7 @@ func (s *Server) listConversationMembers(ctx context.Context, channelID, convID 
 			}
 		}
 		if hasComp {
-			if comps, err := ob.ListCompanionsForChannel(ctx, channelID, "", "", true, true); err == nil {
+			if comps, err := ob.ListCompanionsForChannel(ctx, channelID, spaceID, "", true, true); err == nil {
 				companionsByID = make(map[string]officebridge.SyncedCompanionDto, len(comps))
 				for _, c := range comps {
 					companionsByID[c.CompanionID] = c
@@ -3392,11 +3293,6 @@ func (s *Server) listConversationMembers(ctx context.Context, channelID, convID 
 	for i := range out {
 		switch out[i].MemberKind {
 		case "user":
-			if cm, err := s.store.GetChannelMember(ctx, channelID, out[i].MemberID); err == nil {
-				out[i].Handle = cm.Handle
-				out[i].DisplayName = cm.DisplayName
-				out[i].AvatarURL = cm.AvatarURL
-			}
 			out[i].Online = s.hub != nil && s.hub.IsUserOnline(channelID, out[i].MemberID)
 		case "companion":
 			if c, ok := companionsByID[out[i].MemberID]; ok {
@@ -3406,7 +3302,6 @@ func (s *Server) listConversationMembers(ctx context.Context, channelID, convID 
 			}
 		}
 	}
-	return out, nil
 }
 
 func (s *Server) listAdminConversations(ctx context.Context, channelID string) ([]AdminConversationDTO, error) {
@@ -3416,10 +3311,10 @@ func (s *Server) listAdminConversations(ctx context.Context, channelID string) (
 		return out, nil
 	}
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, channel_id, space_id, kind, title, topic, description, visibility,
+		SELECT id, channel_id, space_id, kind, title, COALESCE(avatar_url, ''), topic, description, visibility,
 		       allowed_companion_ids_json, companion_policy, archived,
 		       last_seq, last_message_at, created_by, created_at, updated_at
-		FROM conversations WHERE channel_id = ? ORDER BY last_message_at DESC, created_at ASC`, channelID)
+		FROM conversations c WHERE channel_id = ? AND `+store.GroupTarget+` ORDER BY last_message_at DESC, created_at ASC`, channelID)
 	if err != nil {
 		return nil, err
 	}
@@ -3429,7 +3324,7 @@ func (s *Server) listAdminConversations(ctx context.Context, channelID string) (
 		var archived int
 		var lastMsgAt int64
 		if err := rows.Scan(
-			&item.ID, &item.ChannelID, &item.SpaceID, &item.Kind, &item.Title, &item.Topic, &item.Description, &item.Visibility,
+			&item.ID, &item.ChannelID, &item.SpaceID, &item.Kind, &item.Title, &item.AvatarURL, &item.Topic, &item.Description, &item.Visibility,
 			&allowedJSON, &item.CompanionPolicy, &archived,
 			&item.LastSeq, &lastMsgAt, &item.CreatedBy, &item.CreatedAt, &item.UpdatedAt,
 		); err != nil {

@@ -364,6 +364,14 @@ func TestChannelAvatarUploadPermissionsRetrievalAndWSBroadcast(t *testing.T) {
 		t.Fatal("expected at least 1 default conversation")
 	}
 	convID := convsResp.Items[0].ID
+	for path, body := range map[string]map[string]any{
+		"pin": {"pinned": true}, "notification-pref": {"preference": "muted"},
+	} {
+		status, data := doAvatarJSONReq(t, http.MethodPut, ts.URL+"/api/v1/conversations/"+convID+"/"+path, ownerTok, body)
+		if status != http.StatusOK {
+			t.Fatalf("set owner %s: %d %s", path, status, data)
+		}
+	}
 	code, patchConvBody := doAvatarJSONReq(t, http.MethodPatch, ts.URL+"/api/v1/conversations/"+convID, ownerTok, map[string]any{
 		"title": "核心协作主群",
 		"topic": "全端实时同步公告",
@@ -372,6 +380,10 @@ func TestChannelAvatarUploadPermissionsRetrievalAndWSBroadcast(t *testing.T) {
 		t.Fatalf("PATCH /api/v1/conversations/%s failed: %d %s", convID, code, string(patchConvBody))
 	}
 
+	var ownerView protocol.ConversationDto
+	if err := json.Unmarshal(patchConvBody, &ownerView); err != nil || !ownerView.Pinned || !ownerView.Muted {
+		t.Fatalf("owner preferences missing from HTTP response: %s", patchConvBody)
+	}
 	gotConvUpdated := false
 	deadline2 := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline2) {
@@ -392,14 +404,17 @@ func TestChannelAvatarUploadPermissionsRetrievalAndWSBroadcast(t *testing.T) {
 		if env.Op == "conversation.updated" {
 			var payload struct {
 				Conversation struct {
-					ID    string `json:"id"`
-					Title string `json:"title"`
+					protocol.ConversationDto
 					Topic string `json:"topic"`
 				} `json:"conversation"`
 			}
 			if json.Unmarshal(env.Data, &payload) == nil &&
 				payload.Conversation.ID == convID &&
 				payload.Conversation.Title == "核心协作主群" {
+				c := payload.Conversation
+				if c.Pinned || c.Muted || c.NotificationPref != nil || c.ReadSeq != 0 || c.MentionUnread != 0 {
+					t.Fatalf("received owner's private state: %+v", c)
+				}
 				gotConvUpdated = true
 				break
 			}
@@ -423,10 +438,41 @@ func TestChannelAvatarUploadPermissionsRetrievalAndWSBroadcast(t *testing.T) {
 		t.Fatalf("expected 200 for conversation avatar upload, got %d: %s", respGrpAv.StatusCode, string(grpAvBody))
 	}
 	var grpAvResp struct {
-		AvatarURL string `json:"avatar_url"`
+		AvatarURL    string                   `json:"avatar_url"`
+		Conversation protocol.ConversationDto `json:"conversation"`
 	}
-	_ = json.Unmarshal(grpAvBody, &grpAvResp)
-	if !strings.HasPrefix(grpAvResp.AvatarURL, "/api/v1/media/avatars/") {
-		t.Fatalf("expected /api/v1/media/avatars/... for group avatar, got %q", grpAvResp.AvatarURL)
+	if err := json.Unmarshal(grpAvBody, &grpAvResp); err != nil || !strings.HasPrefix(grpAvResp.AvatarURL, "/api/v1/media/avatars/") ||
+		grpAvResp.Conversation.ID != convID || grpAvResp.Conversation.AvatarURL == nil || *grpAvResp.Conversation.AvatarURL != grpAvResp.AvatarURL || grpAvResp.Conversation.UpdatedAt <= ownerView.UpdatedAt {
+		t.Fatalf("avatar and conversation revision diverged: %+v, %v", grpAvResp, err)
+	}
+
+	upload := func(want int) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, reqGrpAv.URL.String(), bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = reqGrpAv.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("upload: got %d, want %d", resp.StatusCode, want)
+		}
+	}
+	upload(http.StatusOK)
+	avatars, err := st.ListMediaAvatarsByUser(ctx, "conv:"+convID)
+	if err != nil || len(avatars) != 1 || grpAvResp.AvatarURL == "/api/v1/media/avatars/"+avatars[0].ID {
+		t.Fatalf("expected only replacement avatar: %v, %v", avatars, err)
+	}
+	if code, _ := doAvatarJSONReq(t, http.MethodPatch, ts.URL+"/api/v1/conversations/"+convID, ownerTok, map[string]any{"archived": true}); code != http.StatusOK {
+		t.Fatalf("archive: %d", code)
+	}
+	upload(http.StatusForbidden)
+	remaining, err := st.ListMediaAvatarsByUser(ctx, "conv:"+convID)
+	if err != nil || len(remaining) != 1 || remaining[0].ID != avatars[0].ID {
+		t.Fatalf("denied avatar upload changed storage: %v, %v", remaining, err)
 	}
 }

@@ -203,6 +203,37 @@ func (s *LocalStore) SaveConversations(convs []protocol.ConversationDto) {
 	s.persistLocked()
 }
 
+// ForgetConversation removes only this conversation's local state. The active
+// thread may have been opened from search outside the cached message window.
+func (s *LocalStore) ForgetConversation(id, activeRoot string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snap.Conversations = slices.DeleteFunc(s.snap.Conversations, func(c protocol.ConversationDto) bool { return c.ID == id })
+	delete(s.snap.Drafts, id)
+	if activeRoot != "" {
+		delete(s.snap.Drafts, "thread:"+activeRoot)
+	}
+	if len(s.snap.Drafts) > 0 {
+		for _, msg := range s.snap.MessagesByConv[id] {
+			delete(s.snap.Drafts, "thread:"+msg.ID)
+			if msg.ThreadRootID != nil {
+				delete(s.snap.Drafts, "thread:"+*msg.ThreadRootID)
+			}
+		}
+	}
+	delete(s.snap.MessagesByConv, id)
+	s.snap.Outbox = slices.DeleteFunc(s.snap.Outbox, func(item OutboxItem) bool {
+		if item.ConvID != id {
+			return false
+		}
+		if item.ThreadRootID != "" {
+			delete(s.snap.Drafts, "thread:"+item.ThreadRootID)
+		}
+		return true
+	})
+	return s.persistLocked()
+}
+
 // SaveWorkspaceMeta updates cached members, agents, work items, and work threads.
 func (s *LocalStore) SaveWorkspaceMeta(
 	members []sdk.DirectoryMember,

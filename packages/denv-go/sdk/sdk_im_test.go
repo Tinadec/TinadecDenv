@@ -174,13 +174,16 @@ func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 			})
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/conversations/cnv_1":
 			_ = json.NewEncoder(w).Encode(protocol.ConversationDto{
-				ID:    "cnv_1",
-				Title: "Renamed Group",
-				Kind:  protocol.ConversationKindGroup,
+				ID:        "cnv_1",
+				ChannelID: "chn_1",
+				Title:     "Renamed Group",
+				Kind:      protocol.ConversationKindGroup,
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/conversations/cnv_1/avatar":
 			av := "/api/v1/media/avatars/conv123456789012"
-			_ = json.NewEncoder(w).Encode(ConversationAvatarUploadResponse{AvatarURL: av})
+			_ = json.NewEncoder(w).Encode(ConversationAvatarUploadResponse{AvatarURL: av, Conversation: &protocol.ConversationDto{
+				ID: "cnv_1", ChannelID: "chn_1", Kind: protocol.ConversationKindGroup, AvatarURL: &av,
+			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/exec/approvals/apr_1/decision":
 			_ = json.NewEncoder(w).Encode(map[string]any{"approval_id": "apr_1", "decision": "approved"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/inbox":

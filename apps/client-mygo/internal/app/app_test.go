@@ -144,9 +144,10 @@ func startMockOfficialAndSelfHost(t *testing.T) (officialSrv *httptest.Server, s
 			var req map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":    "cnv_eng",
-				"title": req["title"],
-				"kind":  "group",
+				"id":         "cnv_eng",
+				"channel_id": "chn_official_1",
+				"title":      req["title"],
+				"kind":       "group",
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/conversations/cnv_eng/threads/msg_1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -337,10 +338,17 @@ func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T
 	}
 	tt.Frame()
 	m.CloseThread()
-	m.GroupTitleInput.Set("官方云协作群 Pro")
-	if err := m.SaveGroupSettingsSync(context.Background()); err != nil || m.ActiveConversation().Title != "官方云协作群 Pro" {
-		t.Fatalf("SaveGroupSettingsSync failed: %v", err)
+	group := newGroupDraft()
+	group.id = m.ActiveConvID
+	group.setProfile(m.ActiveConversation().Title, "")
+	group.setMembers([]sdk.ConversationMember{{Kind: protocol.PrincipalKindUser, ID: m.SelfUser.ID, Role: "owner"}}, m.SelfUser.ID)
+	m.newGroup.Set(group)
+	group.editProfile()
+	group.editTitle.Set("官方云协作群 Pro")
+	if err := m.saveGroup(t.Context(), false, group); err != nil || m.ActiveConversation().Title != "官方云协作群 Pro" {
+		t.Fatalf("save group: %v; group: %+v", err, m.ActiveConversation())
 	}
+	m.newGroup.Set(nil)
 	m.ShellState.SelectSection("inbox")
 	if err := m.RefreshInboxSync(context.Background()); err != nil || m.InboxUnreadCount != 1 {
 		t.Fatalf("RefreshInboxSync failed: err=%v unread=%d", err, m.InboxUnreadCount)

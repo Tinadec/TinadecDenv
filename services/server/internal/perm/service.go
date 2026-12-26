@@ -391,6 +391,9 @@ func (s *Service) GetGuestVisibility(ctx context.Context, channelID, actorID, gu
 	if err != nil {
 		return protocol.GuestVisibilityDto{}, err
 	}
+	if actorID != guestUserID {
+		rec.ConversationIDs = append(rec.ConversationIDs, rec.UnavailableConversationIDs...)
+	}
 	return rec.ToDto(), nil
 }
 
@@ -416,8 +419,14 @@ func (s *Service) PutGuestVisibility(ctx context.Context, channelID, actorID, gu
 		return protocol.GuestVisibilityDto{}, newPermError(ErrConflict.HTTPStatus, ErrConflict.Code, "guest visibility can only be set for guest members", nil)
 	}
 
+	if req.UserID != nil && *req.UserID != guestUserID {
+		return protocol.GuestVisibilityDto{}, ErrValidation
+	}
 	nowMs := s.clock()
 	if err := s.perms.ReplaceGuestVisibility(ctx, channelID, guestUserID, req.ConversationIds, req.WorkItemIds, req.MilestoneIds, actorID, nowMs); err != nil {
+		if errors.Is(err, store.ErrConversationMemberDenied) {
+			return protocol.GuestVisibilityDto{}, newPermError(ErrValidation.HTTPStatus, ErrValidation.Code, "guest access requires an available group or announcement in this channel", nil)
+		}
 		return protocol.GuestVisibilityDto{}, err
 	}
 	rec, err := s.perms.GetGuestVisibility(ctx, channelID, guestUserID)

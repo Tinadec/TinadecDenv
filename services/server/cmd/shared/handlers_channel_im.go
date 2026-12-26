@@ -483,12 +483,10 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 	mux.HandleFunc("POST /api/v1/conversations", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		var body struct {
 			protocol.CreateConversationRequest
-			SpaceID             string   `json:"space_id,omitempty"`
-			Topic               string   `json:"topic,omitempty"`
-			Description         string   `json:"description,omitempty"`
-			UserIDs             []string `json:"user_ids,omitempty"`
-			MemberUserIDs       []string `json:"member_user_ids,omitempty"`
-			CompanionIDs        []string `json:"companion_ids,omitempty"`
+			SpaceID     string `json:"space_id,omitempty"`
+			Topic       string `json:"topic,omitempty"`
+			Description string `json:"description,omitempty"`
+			conversationMemberInput
 			AllowedCompanionIDs []string `json:"allowed_companion_ids,omitempty"`
 			CompanionPolicy     string   `json:"companion_policy,omitempty"`
 		}
@@ -500,89 +498,54 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 		if req.Kind == "" {
 			req.Kind = protocol.ConversationKindGroup
 		}
-		for _, uid := range append(append([]string(nil), body.UserIDs...), body.MemberUserIDs...) {
-			uid = strings.TrimSpace(uid)
-			if uid != "" {
-				req.MemberRefs = append(req.MemberRefs, protocol.PrincipalRef{
-					Kind: protocol.PrincipalKindUser,
-					ID:   uid,
-				})
-			}
-		}
-		if spaceID := strings.TrimSpace(body.SpaceID); spaceID != "" {
-			if err := s.validateSpaceOwnership(r.Context(), cctx.ChannelID, spaceID); err != nil {
-				WriteProblemDetails(w, r, err)
-				return
-			}
-		}
-		dto, err := s.imSvc.CreateConversation(r.Context(), cctx.ChannelID, cctx.Principal.UserID, req)
+		refs, err := body.references(req.MemberRefs)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if db := s.sqlDB(); db != nil || s.pgPool() != nil {
-			spaceID := strings.TrimSpace(body.SpaceID)
-			if spaceID == "" {
-				spaceID = cctx.ChannelID
-			}
-			cp := strings.TrimSpace(body.CompanionPolicy)
-			if cp == "" {
-				cp = "all"
-			}
-			allowed := store.NormalizeStringsSet(body.AllowedCompanionIDs)
-			if len(allowed) == 0 && len(body.CompanionIDs) > 0 {
-				allowed = store.NormalizeStringsSet(body.CompanionIDs)
-			}
-			allowedJSON, _ := store.MarshalJSONString(allowed, "[]")
-			if db != nil {
-				_, err = db.ExecContext(r.Context(), `
-				UPDATE conversations
-				SET space_id = ?, topic = ?, description = ?, allowed_companion_ids_json = ?, companion_policy = ?
-				WHERE id = ?`,
-					spaceID, strings.TrimSpace(body.Topic), strings.TrimSpace(body.Description), allowedJSON, cp, dto.ID,
-				)
-			} else {
-				_, err = s.pgPool().Exec(r.Context(), `UPDATE conversations SET space_id=$1, allowed_companion_ids_json=$2, companion_policy=$3 WHERE id=$4`, spaceID, allowedJSON, cp, dto.ID)
-			}
-			if err != nil {
-				WriteProblemDetails(w, r, err)
-				return
-			}
-			nowMs := s.clock()
-			for _, cid := range body.CompanionIDs {
-				cid = strings.TrimSpace(cid)
-				if cid != "" {
-					const addCompanion = `INSERT INTO conversation_members (
-							conversation_id, member_kind, member_id, role,
-							read_seq, mention_unread, pinned, muted, joined_at
-						) VALUES ($1, 'companion', $2, 'companion', 0, 0, 0, 0, $3) ON CONFLICT DO NOTHING`
-					if db != nil {
-						_, err = db.ExecContext(r.Context(), addCompanion, dto.ID, cid, nowMs)
-					} else {
-						_, err = s.pgPool().Exec(r.Context(), addCompanion, dto.ID, cid, nowMs)
-					}
-					if err != nil {
-						WriteProblemDetails(w, r, err)
-						return
-					}
-				}
-			}
-			if detail, dErr := s.getConversationDetail(r.Context(), cctx.ChannelID, dto.ID, cctx.Principal.UserID); dErr == nil {
-				if s.hub != nil {
-					s.hub.BroadcastConversationSignal(cctx.ChannelID, dto.ID, "conversation.created", map[string]any{
-						"conversation": detail,
-					})
-				}
-				WriteJSON(w, http.StatusCreated, detail)
-				return
-			}
+		req.MemberRefs = refs
+		spaceID := strings.TrimSpace(body.SpaceID)
+		if spaceID == "" {
+			spaceID = cctx.ChannelID
+		} else if err := s.validateSpaceOwnership(r.Context(), cctx.ChannelID, spaceID); err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		policy := strings.TrimSpace(body.CompanionPolicy)
+		switch policy {
+		case "":
+			policy = "all"
+		case "all", "allowlist", "none":
+		default:
+			WriteProblemDetails(w, r, im.ErrValidation)
+			return
+		}
+		allowed := body.AllowedCompanionIDs
+		if len(allowed) == 0 {
+			allowed = body.CompanionIDs
+		}
+		for i := range allowed {
+			allowed[i] = strings.TrimSpace(allowed[i])
+		}
+		dto, err := s.imSvc.CreateConversationWithMetadata(r.Context(), cctx.ChannelID, cctx.Principal.UserID, req, store.ConversationMetadata{
+			SpaceID: spaceID, Topic: strings.TrimSpace(body.Topic), Description: strings.TrimSpace(body.Description),
+			AllowedCompanionIDs: allowed, CompanionPolicy: policy,
+		})
+		if err != nil {
+			WriteProblemDetails(w, r, err)
+			return
+		}
+		detail, err := s.getConversationDetail(r.Context(), cctx.ChannelID, dto.ID, cctx.Principal.UserID)
+		if err != nil {
+			WriteProblemDetails(w, r, err)
+			return
 		}
 		if s.hub != nil {
 			s.hub.BroadcastConversationSignal(cctx.ChannelID, dto.ID, "conversation.created", map[string]any{
-				"conversation": dto,
+				"conversation": detail.shared(),
 			})
 		}
-		WriteJSON(w, http.StatusCreated, dto)
+		WriteJSON(w, http.StatusCreated, detail)
 	}))
 
 	mux.HandleFunc("GET /api/v1/conversations/{id}/messages", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
@@ -705,6 +668,11 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		if s.hub != nil {
+			s.hub.SendToUserInChannel(cctx.ChannelID, cctx.Principal.UserID, cctx.Principal.SessionID, protocol.WireChannelSignal, "conversation.preference", map[string]any{
+				"channel_id": cctx.ChannelID, "conversation_id": r.PathValue("id"), "user_id": cctx.Principal.UserID, "preference": saved,
+			})
+		}
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"conversation_id": r.PathValue("id"),
 			"preference":      saved,
@@ -714,16 +682,25 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 
 	mux.HandleFunc("PUT /api/v1/conversations/{id}/pin", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		var req struct {
-			Pinned bool `json:"pinned"`
+			Pinned *bool `json:"pinned"`
 		}
 		if err := decodeJSONBody(r, &req, 64<<10); err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		saved, err := s.imSvc.SetConversationPinned(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"), req.Pinned)
+		if req.Pinned == nil {
+			WriteProblem(w, http.StatusBadRequest, "validation_error", "pinned is required", GetRequestID(r.Context()), nil)
+			return
+		}
+		saved, err := s.imSvc.SetConversationPinned(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"), *req.Pinned)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
+		}
+		if s.hub != nil {
+			s.hub.SendToUserInChannel(cctx.ChannelID, cctx.Principal.UserID, cctx.Principal.SessionID, protocol.WireChannelSignal, "conversation.preference", map[string]any{
+				"channel_id": cctx.ChannelID, "conversation_id": r.PathValue("id"), "user_id": cctx.Principal.UserID, "pinned": saved,
+			})
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"conversation_id": r.PathValue("id"),

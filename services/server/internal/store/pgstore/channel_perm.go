@@ -205,7 +205,13 @@ func (s *PGStore) UpdateChannelLicenseState(ctx context.Context, channelID, quot
 }
 
 func (s *PGStore) CreateInvite(ctx context.Context, inv store.ChannelInviteRecord) (store.ChannelInviteRecord, error) {
-	visConvJSON, err := store.MarshalJSONString(store.NormalizeStringsSet(inv.VisibleConversationIDs), "[]")
+	inv.VisibleConversationIDs = store.NormalizeStringsSet(inv.VisibleConversationIDs)
+	for _, cid := range inv.VisibleConversationIDs {
+		if err := store.CheckConversationTarget(s.pool.QueryRow(ctx, store.ActiveGroupLookup, inv.ChannelID, cid)); err != nil {
+			return store.ChannelInviteRecord{}, err
+		}
+	}
+	visConvJSON, err := store.MarshalJSONString(inv.VisibleConversationIDs, "[]")
 	if err != nil {
 		return store.ChannelInviteRecord{}, err
 	}
@@ -368,15 +374,12 @@ func (s *PGStore) JoinChannelWithQuotaCheck(ctx context.Context, channelID, invi
 	if member.BaseRole == protocol.BaseRoleGuest {
 		if hasInvite {
 			for _, cid := range inv.VisibleConversationIDs {
+				if err := store.CheckConversationTarget(tx.QueryRow(ctx, store.ActiveGroupLookup+` FOR SHARE OF c`, channelID, cid)); err != nil {
+					return store.ChannelMemberRecord{}, store.ChannelRecord{}, err
+				}
 				if err := insertWhitelistGrantPG(ctx, tx, channelID, member.UserID, protocol.PermissionResourceKindConversation, cid, inv.CreatedBy, now); err != nil {
 					return store.ChannelMemberRecord{}, store.ChannelRecord{}, err
 				}
-				_, _ = tx.Exec(ctx, `
-					INSERT INTO conversation_members (
-						conversation_id, member_kind, member_id, role,
-						read_seq, mention_unread, pinned, muted, joined_at
-					) VALUES ($1, 'user', $2, 'guest', 0, 0, 0, 0, $3)
-					ON CONFLICT (conversation_id, member_kind, member_id) DO NOTHING`, cid, member.UserID, now)
 			}
 			for _, wid := range inv.VisibleWorkItemIDs {
 				if err := insertWhitelistGrantPG(ctx, tx, channelID, member.UserID, protocol.PermissionResourceKindWorkItem, wid, inv.CreatedBy, now); err != nil {
@@ -395,7 +398,7 @@ func (s *PGStore) JoinChannelWithQuotaCheck(ctx context.Context, channelID, invi
 				read_seq, mention_unread, pinned, muted, joined_at
 			)
 			SELECT id, 'user', $1, $2, 0, 0, 0, 0, $3
-			FROM conversations WHERE channel_id = $4 AND visibility = 'members'
+			FROM conversations c WHERE channel_id = $4 AND visibility = 'members' AND `+store.ActiveGroupTarget+`
 			ON CONFLICT (conversation_id, member_kind, member_id) DO NOTHING`,
 			member.UserID, convRole, now, channelID,
 		); err != nil {
@@ -418,6 +421,9 @@ func insertWhitelistGrantPG(ctx context.Context, q pgQuerier, channelID, userID 
 		) VALUES ($1, $2, 'user', $3, $4, $5, '["view","chat"]', '{}', NULL, $6, $7)`,
 		protocol.NewID(protocol.IdPrefixPermissionGrant), channelID, userID, string(resKind), resID, createdBy, now,
 	)
+	if err == nil && resKind == protocol.PermissionResourceKindConversation {
+		_, err = q.Exec(ctx, store.InsertGuestMember, resID, userID, now)
+	}
 	return mapPGErr(err)
 }
 
@@ -633,6 +639,15 @@ func (s *PGStore) ReplaceGuestVisibility(ctx context.Context, channelID, userID 
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
+	if err := store.CheckConversationTarget(tx.QueryRow(ctx,
+		`SELECT 1 FROM channel_members WHERE channel_id = $1 AND user_id = $2 AND base_role = 'guest' FOR UPDATE`, channelID, userID)); err != nil {
+		return err
+	}
+	for _, cid := range convs {
+		if err := store.CheckConversationTarget(tx.QueryRow(ctx, store.GuestGroupLookup+` FOR SHARE OF c`, channelID, cid, userID)); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM permission_grants
 		WHERE channel_id = $1 AND subject_kind = 'user' AND subject_id = $2
@@ -646,12 +661,7 @@ func (s *PGStore) ReplaceGuestVisibility(ctx context.Context, channelID, userID 
 		if err := insertWhitelistGrantPG(ctx, tx, channelID, userID, protocol.PermissionResourceKindConversation, cid, createdBy, now); err != nil {
 			return err
 		}
-		_, _ = tx.Exec(ctx, `
-			INSERT INTO conversation_members (
-				conversation_id, member_kind, member_id, role,
-				read_seq, mention_unread, pinned, muted, joined_at
-			) VALUES ($1, 'user', $2, 'guest', 0, 0, 0, 0, $3)
-			ON CONFLICT (conversation_id, member_kind, member_id) DO NOTHING`, cid, userID, now)
+
 	}
 	for _, wid := range works {
 		if err := insertWhitelistGrantPG(ctx, tx, channelID, userID, protocol.PermissionResourceKindWorkItem, wid, createdBy, now); err != nil {
@@ -667,12 +677,7 @@ func (s *PGStore) ReplaceGuestVisibility(ctx context.Context, channelID, userID 
 }
 
 func (s *PGStore) GetGuestVisibility(ctx context.Context, channelID, userID string) (store.GuestVisibilityRecord, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT resource_kind, resource_id FROM permission_grants
-		WHERE channel_id = $1 AND subject_kind = 'user' AND subject_id = $2
-		  AND resource_kind IN ('conversation', 'work_item', 'milestone')`,
-		channelID, userID,
-	)
+	rows, err := s.pool.Query(ctx, store.GuestVisibilityQuery, channelID, userID)
 	if err != nil {
 		return store.GuestVisibilityRecord{}, mapPGErr(err)
 	}
@@ -686,8 +691,13 @@ func (s *PGStore) GetGuestVisibility(ctx context.Context, channelID, userID stri
 	}
 	for rows.Next() {
 		var kind, id string
-		if err := rows.Scan(&kind, &id); err != nil {
+		var available bool
+		if err := rows.Scan(&kind, &id, &available); err != nil {
 			return store.GuestVisibilityRecord{}, err
+		}
+		if !available {
+			rec.UnavailableConversationIDs = append(rec.UnavailableConversationIDs, id)
+			continue
 		}
 		switch protocol.PermissionResourceKind(kind) {
 		case protocol.PermissionResourceKindConversation:

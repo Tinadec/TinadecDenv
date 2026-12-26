@@ -936,39 +936,46 @@ func (h *Hub) BroadcastIMEvent(channelID, conversationID string, ev protocol.ImE
 	if err != nil {
 		return
 	}
+	for _, peer := range h.conversationReaders(channelID, conversationID) {
+		peer.enqueue(raw)
+	}
+}
+
+// Resolve the audience once per user, before a deletion can remove membership.
+// Never widen a missing or inaccessible conversation to a channel broadcast.
+func (h *Hub) conversationReaders(channelID, conversationID string) []*connState {
+	if channelID == "" || conversationID == "" {
+		return nil
+	}
+	peers := h.snapshotChannelConns(channelID)
+	if len(peers) == 0 {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-
 	conv, err := h.cfg.Store.GetConversation(ctx, channelID, conversationID, "")
 	if err != nil {
-		slog.Error("skip IM event broadcast because conversation lookup failed",
-			"channel_id", channelID,
-			"conversation_id", conversationID,
-			"error", err,
-		)
-		return
+		slog.Error("skip conversation broadcast because lookup failed", "channel_id", channelID, "conversation_id", conversationID, "error", err)
+		return nil
 	}
-
-	readableByUser := make(map[string]bool)
-	for _, c := range h.snapshotChannelConns(channelID) {
-		_, _, uid, _, _, _ := c.snapshotAuth()
-		readable, ok := readableByUser[uid]
-		if !ok {
-			readable, err = h.eval.CanReadConversation(ctx, channelID, uid, conv)
-			readableByUser[uid] = readable && err == nil
+	allowed := make(map[string]bool)
+	readers := peers[:0]
+	for _, peer := range peers {
+		_, _, uid, _, _, _ := peer.snapshotAuth()
+		readable, known := allowed[uid]
+		if !known {
+			ok, err := h.eval.CanReadConversation(ctx, channelID, uid, conv)
+			readable = ok && err == nil
+			allowed[uid] = readable
 			if err != nil {
-				slog.Error("skip IM event recipient because conversation authorization failed",
-					"channel_id", channelID,
-					"conversation_id", conversationID,
-					"user_id", uid,
-					"error", err,
-				)
+				slog.Error("skip conversation recipient because authorization failed", "conversation_id", conversationID, "user_id", uid, "error", err)
 			}
 		}
 		if readable {
-			c.enqueue(raw)
+			readers = append(readers, peer)
 		}
 	}
+	return readers
 }
 
 func (h *Hub) BroadcastReadAck(channelID, userID string, ack protocol.ImReadAckPayload) {
@@ -1240,21 +1247,33 @@ func (h *Hub) BroadcastConversationSignal(channelID, conversationID, op string, 
 	if err != nil {
 		return
 	}
-	ctx := context.Background()
-	var conv *protocol.ConversationDto
-	if conversationID != "" && channelID != "" {
-		if c, gErr := h.cfg.Store.GetConversation(ctx, channelID, conversationID, ""); gErr == nil {
-			conv = &c
-		}
+	var peers []*connState
+	if conversationID == "" && op == "channel.updated" {
+		peers = h.snapshotChannelConns(channelID)
+	} else {
+		peers = h.conversationReaders(channelID, conversationID)
 	}
-	for _, peer := range h.snapshotChannelConns(channelID) {
-		_, _, uid, _, _, _ := peer.snapshotAuth()
-		if conv != nil {
-			if ok, _ := h.eval.CanReadConversation(ctx, channelID, uid, *conv); !ok {
-				continue
-			}
-		}
+	for _, peer := range peers {
 		peer.enqueue(raw)
+	}
+}
+
+// PrepareConversationDeletion snapshots the authorized audience while the group
+// still exists. The caller notifies those connections only after a successful delete.
+func (h *Hub) PrepareConversationDeletion(channelID, conversationID string) func() {
+	peers := h.conversationReaders(channelID, conversationID)
+	return func() {
+		if len(peers) == 0 {
+			return
+		}
+		raw, err := protocol.EncodeJSONFrame(protocol.WireChannelSignal, protocol.WireFrameKindJSONEvent, 0, protocol.WireFlagNone,
+			"conversation.deleted", map[string]string{"channel_id": channelID, "conversation_id": conversationID}, true)
+		if err != nil {
+			return
+		}
+		for _, peer := range peers {
+			peer.enqueue(raw)
+		}
 	}
 }
 

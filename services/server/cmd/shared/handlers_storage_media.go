@@ -32,12 +32,12 @@ import (
 )
 
 const (
-	maxAvatarUploadBytes   = 2 << 20 // 2 MiB
-	maxAvatarDecodeDim     = 8192
-	maxAvatarDecodePixels  = 32_000_000
-	maxAvatarOutputDim     = 512
-	defaultMediaTokenTTL   = 15 * time.Minute
-	kvKeyMediaTokenSecret  = "media_token_secret_v1"
+	maxAvatarUploadBytes  = 2 << 20 // 2 MiB
+	maxAvatarDecodeDim    = 8192
+	maxAvatarDecodePixels = 32_000_000
+	maxAvatarOutputDim    = 512
+	defaultMediaTokenTTL  = 15 * time.Minute
+	kvKeyMediaTokenSecret = "media_token_secret_v1"
 )
 
 var mediaAvatarIDPattern = regexp.MustCompile(`^[a-fA-F0-9]{16,96}$`)
@@ -613,11 +613,12 @@ func (s *Server) handleUploadChannelAvatar(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleUploadConversationAvatar(w http.ResponseWriter, r *http.Request, cctx ChannelContext, convID string) {
 	ctx := r.Context()
-	if _, err := s.store.GetConversation(ctx, cctx.ChannelID, convID, cctx.Principal.UserID); err != nil {
+	conv, err := s.store.GetConversation(ctx, cctx.ChannelID, convID, cctx.Principal.UserID)
+	if err != nil {
 		WriteProblemDetails(w, r, err)
 		return
 	}
-	if !s.canManageConversation(ctx, cctx, convID) {
+	if (conv.Kind != protocol.ConversationKindGroup && conv.Kind != protocol.ConversationKindAnnouncement) || !s.canManageConversation(ctx, cctx, convID) {
 		WriteProblem(w, http.StatusForbidden, "forbidden", "only the group creator, group admin, or channel admin can update conversation avatar", GetRequestID(ctx), nil)
 		return
 	}
@@ -641,7 +642,6 @@ func (s *Server) handleUploadConversationAvatar(w http.ResponseWriter, r *http.R
 	}
 	storageKey := "avatars/" + avatarID + "." + ext
 	ownerKey := "conv:" + convID
-	prevAvatars, _ := s.store.ListMediaAvatarsByUser(ctx, ownerKey)
 
 	meta, err := s.blobStore.Put(ctx, storageKey, contentType, encodedBytes)
 	if err != nil {
@@ -675,9 +675,20 @@ func (s *Server) handleUploadConversationAvatar(w http.ResponseWriter, r *http.R
 		avatarURL = meta.ExternalURL
 	}
 
+	var previousURL string
 	if err := s.withSocialTx(ctx, func(tx socialQuerier) error {
-		_, uErr := tx.ExecContext(ctx, `UPDATE conversations SET avatar_url = ?, updated_at = ? WHERE id = ? AND channel_id = ?`, avatarURL, nowMs, convID, cctx.ChannelID)
-		return uErr
+		if _, err := admissionSpace(ctx, tx, s.socialDB().IsPG(), cctx, convID, true); err != nil {
+			return err
+		}
+		// Another upload may already have staged its blob. Only retire the icon
+		// that this transaction actually replaces.
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(avatar_url, '') FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID).Scan(&previousURL); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE conversations SET avatar_url = ?,
+			updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
+			WHERE id = ? AND channel_id = ?`, avatarURL, nowMs, nowMs, convID, cctx.ChannelID)
+		return err
 	}); err != nil {
 		_ = s.store.DeleteMediaAvatar(context.Background(), avatarID)
 		_ = s.blobStore.DeleteByBackend(context.Background(), meta.Backend, meta.Key)
@@ -685,18 +696,26 @@ func (s *Server) handleUploadConversationAvatar(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	for _, old := range prevAvatars {
-		if old.ID == avatarID {
-			continue
+	if previousURL != "" && previousURL != avatarURL {
+		previous, _ := s.store.ListMediaAvatarsByUser(ctx, ownerKey)
+		for _, old := range previous {
+			if old.ID == avatarID || (previousURL != "/api/v1/media/avatars/"+old.ID && previousURL != old.ExternalURL) {
+				continue
+			}
+			_ = s.blobStore.DeleteByBackend(ctx, blobstore.BackendKind(old.StorageBackend), old.StorageKey)
+			_ = s.store.DeleteMediaAvatar(ctx, old.ID)
+			break
 		}
-		_ = s.blobStore.DeleteByBackend(ctx, blobstore.BackendKind(old.StorageBackend), old.StorageKey)
-		_ = s.store.DeleteMediaAvatar(ctx, old.ID)
 	}
 
 	updated, updErr := s.getConversationDetail(ctx, cctx.ChannelID, convID, cctx.Principal.UserID)
-	if s.hub != nil && updErr == nil {
+	if updErr != nil {
+		WriteProblemDetails(w, r, updErr)
+		return
+	}
+	if s.hub != nil {
 		s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.updated", map[string]any{
-			"conversation": updated,
+			"conversation": updated.shared(),
 		})
 	}
 

@@ -128,9 +128,19 @@ func (e *Evaluator) CanReadConversation(ctx context.Context, channelID, userID s
 	return e.CanReadConversationForMember(ctx, channelID, member, conv)
 }
 
+func directConversation(kind protocol.ConversationKind) bool {
+	return kind == protocol.ConversationKindMemberDM || kind == protocol.ConversationKindAgentDM
+}
+
 func (e *Evaluator) CanReadConversationForMember(ctx context.Context, channelID string, member store.ChannelMemberRecord, conv protocol.ConversationDto) (bool, error) {
 	if conv.ChannelID != "" && conv.ChannelID != channelID {
 		return false, nil
+	}
+	if directConversation(conv.Kind) {
+		if member.BaseRole == protocol.BaseRoleGuest {
+			return false, nil
+		}
+		return e.im.IsConversationMember(ctx, conv.ID, protocol.PrincipalKindUser, member.UserID)
 	}
 	if member.BaseRole == protocol.BaseRoleGuest {
 		vis, err := e.perms.GetGuestVisibility(ctx, channelID, member.UserID)
@@ -319,12 +329,11 @@ func (e *Evaluator) FilterVisibleConversationsForMember(ctx context.Context, cha
 		for _, id := range visibility.ConversationIDs {
 			allowedConversations[id] = struct{}{}
 		}
-	case IsAdminRole(member.BaseRole):
-		// Channel admins can read every conversation; no per-conversation query is needed.
+
 	default:
 		hasPrivate := false
 		for _, conv := range convs {
-			if conv.Visibility != protocol.ConversationVisibilityMembers {
+			if directConversation(conv.Kind) || (!IsAdminRole(member.BaseRole) && conv.Visibility != protocol.ConversationVisibilityMembers) {
 				hasPrivate = true
 				break
 			}
@@ -340,6 +349,12 @@ func (e *Evaluator) FilterVisibleConversationsForMember(ctx context.Context, cha
 
 	for _, conv := range convs {
 		if conv.ChannelID != "" && conv.ChannelID != channelID {
+			continue
+		}
+		if directConversation(conv.Kind) {
+			if _, ok := allowedConversations[conv.ID]; ok && member.BaseRole != protocol.BaseRoleGuest {
+				out = append(out, conv)
+			}
 			continue
 		}
 		if member.BaseRole == protocol.BaseRoleGuest {

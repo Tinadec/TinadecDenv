@@ -889,6 +889,33 @@ func setupSelfHostIMFixture(t *testing.T) (*sqlitestore.SQLiteStore, *license.Ga
 	return st, gate, svc, bcast, hooks, trig, nowMs, actResp.Channel.ID
 }
 
+func TestChannelIM_InviteChecksGroupAtRedemption(t *testing.T) {
+	ctx := t.Context()
+	st, _, svc, _, _, _, _, channel := setupSelfHostIMFixture(t)
+	req := protocol.CreateInviteRequest{BaseRole: protocol.InviteRoleGuest, VisibleConversationIds: []string{"cnv_general"}}
+	invite, err := svc.CreateInvite(ctx, channel, "usr_owner", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE conversations SET archived = 1 WHERE id = 'cnv_general'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateInvite(ctx, channel, "usr_owner", req); !errors.Is(err, im.ErrValidation) {
+		t.Fatalf("invite for archived conversation: %v", err)
+	}
+	guest := auth.Principal{UserID: "usr_pending", Handle: "pending", DisplayName: "Pending"}
+	if _, err := svc.JoinChannel(ctx, channel, guest, protocol.JoinChannelRequest{InviteCode: invite.InviteCode}); !errors.Is(err, im.ErrInvalidInvite) {
+		t.Fatalf("redeemed stale invitation: %v", err)
+	}
+	if _, err := st.GetChannelMember(ctx, channel, guest.UserID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed invitation changed channel membership: %v", err)
+	}
+	var uses int
+	if err := st.DB().QueryRowContext(ctx, `SELECT uses_count FROM channel_invites WHERE id = ?`, invite.InviteID).Scan(&uses); err != nil || uses != 0 {
+		t.Fatalf("failed redemption consumed a use: %d (%v)", uses, err)
+	}
+}
+
 func TestChannelIM_InvitesConversationsMessagesSearchAttachments(t *testing.T) {
 	ctx := context.Background()
 	st, _, svc, bcast, hooks, _, nowMs, chID := setupSelfHostIMFixture(t)

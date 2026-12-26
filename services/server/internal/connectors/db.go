@@ -67,83 +67,59 @@ func boolToInt(v bool) int {
 	return 0
 }
 
+// Only active groups can carry traffic. Keep unavailable rows in the admin
+// inventory so that an operator can disable, delete or retarget an old binding.
+const liveBinding = `EXISTS (SELECT 1 FROM conversations c WHERE c.channel_id = connector_bindings.channel_id
+	AND c.id = connector_bindings.conversation_id AND ` + store.ActiveGroupTarget + `)`
+
 func (s *Service) upsertBinding(ctx context.Context, rec bindingRecord) (bindingRecord, error) {
-	enInt := boolToInt(rec.Enabled)
-	if db := s.sqlDB(); db != nil {
-		var existingID string
-		err := db.QueryRowContext(ctx, `
-			SELECT id FROM connector_bindings
-			WHERE channel_id = ? AND platform = ? AND conversation_id = ? AND external_channel_id = ?
-			LIMIT 1
-		`, rec.ChannelID, string(rec.Platform), rec.ConversationID, rec.ExternalChannelID).Scan(&existingID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return bindingRecord{}, err
+	db := s.sqlDB()
+	lookup := store.ActiveGroupLookup
+	if db == nil {
+		pg, ok := s.store.(interface{ SocialSQLDB() *sql.DB })
+		if !ok || pg.SocialSQLDB() == nil {
+			return bindingRecord{}, errors.New("connectors: SQL store unavailable")
 		}
-		if err == nil && existingID != "" {
-			rec.ID = existingID
-			_, uErr := db.ExecContext(ctx, `
-				UPDATE connector_bindings
-				SET credentials_enc = ?, sync_mode = ?, enabled = ?
-				WHERE id = ?
-			`, rec.CredentialsEnc, string(rec.SyncMode), enInt, rec.ID)
-			if uErr != nil {
-				return bindingRecord{}, uErr
-			}
-			return s.getBindingByID(ctx, rec.ID)
-		}
-		if rec.ID == "" {
-			rec.ID = protocol.NewID(protocol.IdPrefixConnectorBinding)
-		}
-		_, iErr := db.ExecContext(ctx, `
-			INSERT INTO connector_bindings (
-				id, channel_id, platform, conversation_id, external_channel_id,
-				credentials_enc, sync_mode, enabled, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, rec.ID, rec.ChannelID, string(rec.Platform), rec.ConversationID, rec.ExternalChannelID,
-			rec.CredentialsEnc, string(rec.SyncMode), enInt, rec.CreatedAt)
-		if iErr != nil {
-			return bindingRecord{}, iErr
-		}
-		return rec, nil
+		db = pg.SocialSQLDB()
+		lookup += ` FOR UPDATE OF c`
 	}
-	if pool := s.pgPool(); pool != nil {
-		var existingID string
-		err := pool.QueryRow(ctx, `
-			SELECT id FROM connector_bindings
-			WHERE channel_id = $1 AND platform = $2 AND conversation_id = $3 AND external_channel_id = $4
-			LIMIT 1
-		`, rec.ChannelID, string(rec.Platform), rec.ConversationID, rec.ExternalChannelID).Scan(&existingID)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return bindingRecord{}, err
-		}
-		if err == nil && existingID != "" {
-			rec.ID = existingID
-			_, uErr := pool.Exec(ctx, `
-				UPDATE connector_bindings
-				SET credentials_enc = $1, sync_mode = $2, enabled = $3
-				WHERE id = $4
-			`, rec.CredentialsEnc, string(rec.SyncMode), int32(enInt), rec.ID)
-			if uErr != nil {
-				return bindingRecord{}, uErr
-			}
-			return s.getBindingByID(ctx, rec.ID)
-		}
-		if rec.ID == "" {
-			rec.ID = protocol.NewID(protocol.IdPrefixConnectorBinding)
-		}
-		_, iErr := pool.Exec(ctx, `
-			INSERT INTO connector_bindings (
-				id, channel_id, platform, conversation_id, external_channel_id,
-				credentials_enc, sync_mode, enabled, created_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		`, rec.ID, rec.ChannelID, string(rec.Platform), rec.ConversationID, rec.ExternalChannelID,
-			rec.CredentialsEnc, string(rec.SyncMode), int32(enInt), rec.CreatedAt)
-		if iErr != nil {
-			return bindingRecord{}, iErr
-		}
-		return rec, nil
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return bindingRecord{}, err
 	}
-	return bindingRecord{}, errors.New("connectors: store exposes neither DB() nor Pool()")
+	defer tx.Rollback()
+	if err := store.CheckConversationTarget(tx.QueryRowContext(ctx, lookup, rec.ChannelID, rec.ConversationID)); err != nil {
+		if errors.Is(err, store.ErrConversationMemberDenied) {
+			return bindingRecord{}, ErrConversationNotFound
+		}
+		return bindingRecord{}, err
+	}
+	var existingID string
+	err = tx.QueryRowContext(ctx, `SELECT id, created_at FROM connector_bindings
+		WHERE channel_id = $1 AND platform = $2 AND conversation_id = $3 AND external_channel_id = $4
+		ORDER BY created_at, id LIMIT 1`, rec.ChannelID, string(rec.Platform), rec.ConversationID, rec.ExternalChannelID).Scan(&existingID, &rec.CreatedAt)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		_, err = tx.ExecContext(ctx, `INSERT INTO connector_bindings (
+			id, channel_id, platform, conversation_id, external_channel_id, credentials_enc, sync_mode, enabled, created_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, rec.ID, rec.ChannelID, string(rec.Platform), rec.ConversationID,
+			rec.ExternalChannelID, rec.CredentialsEnc, string(rec.SyncMode), boolToInt(rec.Enabled), rec.CreatedAt)
+	case err == nil:
+		rec.ID = existingID
+		err = tx.QueryRowContext(ctx, `UPDATE connector_bindings SET credentials_enc = $1, sync_mode = $2, enabled = $3
+			WHERE id = $4 AND channel_id = $5 AND conversation_id = $6 AND external_channel_id = $7 RETURNING id`,
+			rec.CredentialsEnc, string(rec.SyncMode), boolToInt(rec.Enabled), rec.ID, rec.ChannelID, rec.ConversationID, rec.ExternalChannelID).Scan(&rec.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return bindingRecord{}, ErrConnectorNotFound
+		}
+	}
+	if err != nil {
+		return bindingRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return bindingRecord{}, err
+	}
+	return rec, nil
 }
 
 func (s *Service) listBindingsByChannel(ctx context.Context, channelID string) ([]protocol.ConnectorBindingDto, error) {
@@ -152,7 +128,7 @@ func (s *Service) listBindingsByChannel(ctx context.Context, channelID string) (
 			SELECT id, channel_id, platform, conversation_id, external_channel_id,
 			       sync_mode, enabled, created_at
 			FROM connector_bindings
-			WHERE channel_id = ?
+			WHERE channel_id = ? AND `+liveBinding+`
 			ORDER BY created_at ASC
 		`, channelID)
 		if err != nil {
@@ -180,7 +156,7 @@ func (s *Service) listBindingsByChannel(ctx context.Context, channelID string) (
 			SELECT id, channel_id, platform, conversation_id, external_channel_id,
 			       sync_mode, enabled, created_at
 			FROM connector_bindings
-			WHERE channel_id = $1
+			WHERE channel_id = $1 AND `+liveBinding+`
 			ORDER BY created_at ASC
 		`, channelID)
 		if err != nil {
@@ -212,7 +188,7 @@ func (s *Service) listActiveBindingsForConversation(ctx context.Context, channel
 			SELECT id, channel_id, platform, conversation_id, external_channel_id,
 			       credentials_enc, sync_mode, enabled, created_at
 			FROM connector_bindings
-			WHERE channel_id = ? AND conversation_id = ? AND enabled = 1
+			WHERE channel_id = ? AND conversation_id = ? AND enabled = 1 AND `+liveBinding+`
 			ORDER BY created_at ASC
 		`, channelID, conversationID)
 		if err != nil {
@@ -240,7 +216,7 @@ func (s *Service) listActiveBindingsForConversation(ctx context.Context, channel
 			SELECT id, channel_id, platform, conversation_id, external_channel_id,
 			       credentials_enc, sync_mode, enabled, created_at
 			FROM connector_bindings
-			WHERE channel_id = $1 AND conversation_id = $2 AND enabled = 1
+			WHERE channel_id = $1 AND conversation_id = $2 AND enabled = 1 AND `+liveBinding+`
 			ORDER BY created_at ASC
 		`, channelID, conversationID)
 		if err != nil {
@@ -272,7 +248,7 @@ func (s *Service) listAllEnabledBindings(ctx context.Context) ([]bindingRecord, 
 			SELECT id, channel_id, platform, conversation_id, external_channel_id,
 			       credentials_enc, sync_mode, enabled, created_at
 			FROM connector_bindings
-			WHERE enabled = 1
+			WHERE enabled = 1 AND `+liveBinding+`
 			ORDER BY created_at ASC
 		`)
 		if err != nil {
@@ -300,7 +276,7 @@ func (s *Service) listAllEnabledBindings(ctx context.Context) ([]bindingRecord, 
 			SELECT id, channel_id, platform, conversation_id, external_channel_id,
 			       credentials_enc, sync_mode, enabled, created_at
 			FROM connector_bindings
-			WHERE enabled = 1
+			WHERE enabled = 1 AND `+liveBinding+`
 			ORDER BY created_at ASC
 		`)
 		if err != nil {
@@ -335,7 +311,7 @@ func (s *Service) getBindingByID(ctx context.Context, bindingID string) (binding
 			SELECT id, channel_id, platform, conversation_id, external_channel_id,
 			       credentials_enc, sync_mode, enabled, created_at
 			FROM connector_bindings
-			WHERE id = ?
+			WHERE id = ? AND `+liveBinding+`
 		`, bindingID).Scan(&b.ID, &b.ChannelID, &plat, &b.ConversationID, &b.ExternalChannelID,
 			&b.CredentialsEnc, &mode, &en, &b.CreatedAt)
 		if err != nil {
@@ -357,7 +333,7 @@ func (s *Service) getBindingByID(ctx context.Context, bindingID string) (binding
 			SELECT id, channel_id, platform, conversation_id, external_channel_id,
 			       credentials_enc, sync_mode, enabled, created_at
 			FROM connector_bindings
-			WHERE id = $1
+			WHERE id = $1 AND `+liveBinding+`
 		`, bindingID).Scan(&b.ID, &b.ChannelID, &plat, &b.ConversationID, &b.ExternalChannelID,
 			&b.CredentialsEnc, &mode, &en, &b.CreatedAt)
 		if err != nil {

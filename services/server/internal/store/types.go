@@ -294,6 +294,8 @@ type GuestVisibilityRecord struct {
 	ConversationIDs []string
 	WorkItemIDs     []string
 	MilestoneIDs    []string
+	// Kept for explicit cleanup by administrators, never for authorization.
+	UnavailableConversationIDs []string
 }
 
 func (g GuestVisibilityRecord) ToDto() protocol.GuestVisibilityDto {
@@ -419,6 +421,8 @@ func (g PermissionGrantRecord) ToDto() protocol.PermissionGrantDto {
 }
 
 type ConversationRecord struct {
+	ConversationMetadata
+	SeedChannelMembers bool
 	ID                 string
 	ChannelID          string
 	Kind               protocol.ConversationKind
