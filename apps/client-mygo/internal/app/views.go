@@ -1024,55 +1024,65 @@ func (m *AppModel) renderMainStage(c *ui.Context, t tinadecui.Tokens, isMobile b
 			}
 			return h
 		}, func(h heading) {
-			tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
-				Title:             h.title,
-				Subtitle:          h.subtitle,
-				ShowSidebarToggle: !isMobile,
-				SidebarCollapsed:  h.collapsed,
-				OnToggleSidebar: func() {
-					m.ShellState.ToggleSidebar()
+			actions := func() {
+				tinadecui.IconButton(c, tinadecui.IconSearch, "全文搜索消息", m.toggleSearch)
+				if id := m.ActiveConvID; id != "" {
+					tinadecui.IconButton(c, tinadecui.IconSliders, "当前会话选项", func() { m.conversationOptions.Set(id) })
+				}
+				showStage := func(idx int) {
+					if idx == 1 {
+						m.closeSearch()
+						m.StageMode = "board"
+						m.RefreshBoardAsync()
+					} else {
+						m.StageMode = "chat"
+					}
 					m.bumpLocked()
-				},
-				Leading: func() {
-					if isMobile {
-						tinadecui.IconButton(c, tinadecui.IconArrowLeft, "返回会话列表", func() {
-							m.MobileInChat = false
-							m.bumpLocked()
-						})
-					}
-				},
-				Trailing: func() {
-					tinadecui.IconButton(c, tinadecui.IconSearch, "全文搜索消息", m.toggleSearch)
-					if id := m.ActiveConvID; id != "" {
-						tinadecui.IconButton(c, tinadecui.IconSliders, "当前会话选项", func() { m.conversationOptions.Set(id) })
-					}
-					showStage := func(idx int) {
-						if idx == 1 {
-							m.closeSearch()
-							m.StageMode = "board"
-							m.RefreshBoardAsync()
-						} else {
-							m.StageMode = "chat"
-						}
-						m.bumpLocked()
-					}
-					active := 0
-					if m.StageMode == "board" {
-						active = 1
-					}
-					labels := []string{"对话", "看板"}
-					if isMobile {
-						tinadecui.ButtonWith(c, labels[1-active], tinadecui.ButtonOptions{
-							Variant: tinadecui.ButtonSecondary, Size: tinadecui.SizeSM, OnClick: func() { showStage(1 - active) },
-						})
-						return
-					}
-					tinadecui.SegmentedTabsControlled(c, active, labels, showStage)
-					tinadecui.IconButton(c, tinadecui.IconPanelRight, "切换右侧检查器", func() {
-						m.ShellState.ToggleInspector()
-						m.bumpLocked()
+				}
+				active := 0
+				if m.StageMode == "board" {
+					active = 1
+				}
+				labels := []string{"对话", "看板"}
+				if isMobile {
+					tinadecui.ButtonWith(c, labels[1-active], tinadecui.ButtonOptions{
+						Variant: tinadecui.ButtonSecondary, Size: tinadecui.SizeSM, OnClick: func() { showStage(1 - active) },
 					})
-				},
+					return
+				}
+				tinadecui.SegmentedTabsControlled(c, active, labels, showStage)
+				tinadecui.IconButton(c, tinadecui.IconPanelRight, "切换右侧检查器", func() {
+					m.ShellState.ToggleInspector()
+					m.bumpLocked()
+				})
+			}
+			if !isMobile {
+				tinadecui.HeaderBar(c, tinadecui.HeaderBarProps{
+					Title:             h.title,
+					Subtitle:          h.subtitle,
+					ShowSidebarToggle: true,
+					SidebarCollapsed:  h.collapsed,
+					OnToggleSidebar: func() {
+						m.ShellState.ToggleSidebar()
+						m.bumpLocked()
+					},
+					Trailing: actions,
+				})
+				return
+			}
+
+			// Reserve the controls' intrinsic width even with wide fallback fonts.
+			ui.Row().Style(style.Width(style.Fill), style.Shrink(0), style.Align(style.Center),
+				style.MinHeight(t.ScaledHeight(tinadecui.HeaderBarHeight+4)), style.Padding(6, 12), style.Gap(8)).Children(func() {
+				tinadecui.IconButton(c, tinadecui.IconArrowLeft, "返回会话列表", func() {
+					m.MobileInChat = false
+					m.bumpLocked()
+				})
+				ui.Column().Style(style.Basis(0), style.Grow(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+					ui.Text(h.title).Style(style.Width(style.Fill), style.FontSize(t.Type.Section), style.FontWeight(style.Semibold), style.TextColor(t.TextPrimary), style.MaxLines(1))
+					ui.Text(h.subtitle).Style(style.Width(style.Fill), style.FontSize(t.Type.Meta), style.TextColor(t.TextMuted), style.MaxLines(1))
+				})
+				ui.Row().Style(style.Shrink(0), style.Align(style.Center), style.Gap(8)).Children(actions)
 			})
 		})
 
