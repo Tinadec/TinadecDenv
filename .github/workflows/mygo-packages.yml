@@ -113,8 +113,21 @@ jobs:
           adb shell input keyevent 82
           app=$(jq -r .identifier mygo.json)
           adb install dist/android/*.apk
-          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$app" | grep 'Status: ok'
-          adb shell dumpsys activity activities | grep -E "(mResumedActivity|topResumedActivity).* $app/"
+          component="$app/dev.mygo.MyGoActivity"
+          adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$app" \
+            | tr -d '\r' | tee "$RUNNER_TEMP/launcher.txt"
+          grep -Fx "$component" "$RUNNER_TEMP/launcher.txt"
+          trap 'adb logcat -d -v brief -t 80 -s AndroidRuntime:E Go:E mygo:E DEBUG:E' ERR
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$component" \
+            | tee "$RUNNER_TEMP/launch.txt"
+          grep -Eq '^Status:[[:space:]]+ok[[:space:]]*$' "$RUNNER_TEMP/launch.txt"
+          adb shell dumpsys activity activities | grep -E '(mResumedActivity|topResumedActivity)' | grep -F "$component"
+          for attempt in {1..30}; do
+            if adb shell dumpsys window | grep 'mCurrentFocus=' | grep -F "$component"; then break; fi
+            adb shell pidof "$app"
+            sleep 1
+          done
+          adb shell dumpsys window | grep 'mCurrentFocus=' | grep -F "$component"
           adb exec-out screencap -p > dist/packages/android.png
           adb shell pidof "$app"
           adb uninstall "$app"
