@@ -159,7 +159,7 @@ func startEphemeralWSLPostgres(t *testing.T) string {
 				`PG_CTL="$(command -v pg_ctl 2>/dev/null || ls /usr/lib/postgresql/*/bin/pg_ctl 2>/dev/null | head -n1)"; `+
 					`PG_BIN="$(dirname "$PG_CTL")"; `+
 					`if [ "$(id -u)" -eq 0 ]; then runuser -u postgres -- "$PG_BIN/pg_ctl" -D "%s" -m immediate stop >/dev/null 2>&1 || true; rm -rf "%s"; `+
-					`else sudo -u postgres "$PG_BIN/pg_ctl" -D "%s" -m immediate stop >/dev/null 2>&1 || true; sudo rm -rf "%s"; fi`,
+					`else "$PG_BIN/pg_ctl" -D "%s" -m immediate stop >/dev/null 2>&1 || true; rm -rf "%s"; fi`,
 				dataDir, dataDir, dataDir, dataDir,
 			))
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -170,19 +170,24 @@ func startEphemeralWSLPostgres(t *testing.T) string {
 			`set -e; PG_CTL="$(command -v pg_ctl 2>/dev/null || ls /usr/lib/postgresql/*/bin/pg_ctl 2>/dev/null | head -n1)"; `+
 				`if [ -z "$PG_CTL" ]; then echo "pg_ctl not found"; exit 1; fi; `+
 				`PG_BIN="$(dirname "$PG_CTL")"; `+
-				`if [ "$(id -u)" -eq 0 ]; then SUDO=""; RUNPG="runuser -u postgres --"; else SUDO="sudo"; RUNPG="sudo -u postgres"; fi; `+
-				`$SUDO rm -rf "%s" && $SUDO mkdir -p "%s" && $SUDO chown -R postgres:postgres "%s" && `+
-				`$RUNPG "$PG_BIN/initdb" -D "%s" --username=postgres --auth=trust --encoding=UTF8 --locale=C.UTF-8 >/dev/null && `+
-				`printf "listen_addresses = '127.0.0.1'\nport = %d\nmax_connections = 50\n" | $RUNPG tee -a "%s/postgresql.conf" >/dev/null && `+
-				`printf "host all all 127.0.0.1/32 trust\nhost all all ::1/128 trust\n" | $RUNPG tee -a "%s/pg_hba.conf" >/dev/null && `+
-				`$RUNPG "$PG_BIN/pg_ctl" -D "%s" -l "%s/pg.log" -w start >/dev/null && `+
-				`$RUNPG "$PG_BIN/createdb" -h 127.0.0.1 -p %d -U postgres "%s"`,
-			dataDir, dataDir, dataDir,
-			dataDir,
-			port, dataDir,
-			dataDir,
+				`rm -rf "%s" && mkdir -p "%s"; `+
+				`if [ "$(id -u)" -eq 0 ]; then `+
+				`  chown -R postgres:postgres "%s"; `+
+				`  runuser -u postgres -- "$PG_BIN/initdb" -D "%s" --username=postgres --auth=trust --encoding=UTF8 --locale=C.UTF-8 >/dev/null; `+
+				`  printf "listen_addresses = '127.0.0.1'\nport = %d\nmax_connections = 50\nunix_socket_directories = '%s'\n" | runuser -u postgres -- tee -a "%s/postgresql.conf" >/dev/null; `+
+				`  printf "host all all 127.0.0.1/32 trust\nhost all all ::1/128 trust\n" | runuser -u postgres -- tee -a "%s/pg_hba.conf" >/dev/null; `+
+				`  runuser -u postgres -- "$PG_BIN/pg_ctl" -D "%s" -l "%s/pg.log" -w start >/dev/null; `+
+				`  runuser -u postgres -- "$PG_BIN/createdb" -h 127.0.0.1 -p %d -U postgres "%s"; `+
+				`else `+
+				`  "$PG_BIN/initdb" -D "%s" --username=postgres --auth=trust --encoding=UTF8 --locale=C.UTF-8 >/dev/null; `+
+				`  printf "listen_addresses = '127.0.0.1'\nport = %d\nmax_connections = 50\nunix_socket_directories = '%s'\n" >> "%s/postgresql.conf"; `+
+				`  printf "host all all 127.0.0.1/32 trust\nhost all all ::1/128 trust\n" >> "%s/pg_hba.conf"; `+
+				`  "$PG_BIN/pg_ctl" -D "%s" -l "%s/pg.log" -w start >/dev/null; `+
+				`  "$PG_BIN/createdb" -h 127.0.0.1 -p %d -U postgres "%s"; `+
+				`fi`,
 			dataDir, dataDir,
-			port, dbName,
+			dataDir, dataDir, port, dataDir, dataDir, dataDir, dataDir, dataDir, port, dbName,
+			dataDir, port, dataDir, dataDir, dataDir, dataDir, dataDir, port, dbName,
 		)
 		if out, err := exec.Command("sh", "-lc", linuxStart).CombinedOutput(); err != nil {
 			t.Fatalf("failed to start ephemeral Linux PostgreSQL: %v\noutput:\n%s", err, strings.TrimSpace(string(out)))
