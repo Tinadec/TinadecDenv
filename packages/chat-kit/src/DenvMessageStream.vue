@@ -69,6 +69,7 @@ const props = withDefaults(defineProps<{
   canPin?: boolean
   canReact?: boolean
   canCreateTask?: boolean
+  canRetry?: boolean
   firstUnreadMessageId?: string | null
   deliveryStatusByMsgId?: Record<string, { status: 'sending' | 'failed'; error?: string }>
   resolveAttachmentUrl?: (attachment: ChatMessageAttachment) => Promise<string> | string
@@ -102,6 +103,7 @@ const props = withDefaults(defineProps<{
   canPin: true,
   canReact: true,
   canCreateTask: true,
+  canRetry: true,
   firstUnreadMessageId: null,
   deliveryStatusByMsgId: () => ({}),
   resolveAttachmentUrl: undefined,
@@ -829,6 +831,7 @@ defineExpose({
             :can-pin="canPin"
             :can-react="canReact"
             :can-create-task="canCreateTask"
+            :can-retry="canRetry"
             :delivery-status="renderedRows[virtualRow.index]!.deliveryStatus"
             :delivery-error="renderedRows[virtualRow.index]!.deliveryError"
             :resolve-attachment-url="resolveAttachmentUrl"

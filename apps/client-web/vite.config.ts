@@ -1,6 +1,8 @@
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 import { defineConfig, type Connect, type Plugin } from 'vite'
+import { Agent as HttpAgent } from 'node:http'
+import { Agent as HttpsAgent } from 'node:https'
 import path from 'node:path'
 import { existsSync, readFileSync } from 'node:fs'
 
@@ -40,6 +42,19 @@ const pkg = JSON.parse(
   readFileSync(path.resolve(import.meta.dirname, './package.json'), 'utf8'),
 ) as { version: string }
 
+// Keep the upstream HTTP connection reusable so an early refusal can reach
+// the client even when the proxy is still streaming the request body.
+const apiAgent = selfhost.startsWith('https:')
+  ? new HttpsAgent({ keepAlive: true })
+  : new HttpAgent({ keepAlive: true })
+const proxy = {
+  '/admin': { target: adminTarget, changeOrigin: true, ws: true },
+  '/api': { target: selfhost, agent: apiAgent },
+  '/auth': { target: selfhost, agent: apiAgent },
+  '/ws': { target: selfhost, ws: true },
+  '/local': selfhost,
+}
+
 export default defineConfig({
   // The server also serves this entry at nested SPA routes. Resolve assets
   // from the same root as the service worker, manifest and _framework.
@@ -75,13 +90,7 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5174,
     strictPort: true,
-    proxy: {
-      '/admin': { target: adminTarget, changeOrigin: true, ws: true },
-      '/api': selfhost,
-      '/auth': selfhost,
-      '/ws': { target: selfhost, ws: true },
-      '/local': selfhost,
-    },
+    proxy,
   },
   // The e2e live path points DENV_PWA_URL at a served bundle; preview needs the
   // same proxying as dev or every REST call and the wire socket 404.
@@ -89,13 +98,7 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 4173,
     strictPort: true,
-    proxy: {
-      '/admin': { target: adminTarget, changeOrigin: true, ws: true },
-      '/api': selfhost,
-      '/auth': selfhost,
-      '/ws': { target: selfhost, ws: true },
-      '/local': selfhost,
-    },
+    proxy,
   },
   build: {
     outDir: '../../services/server/internal/webui/dist',

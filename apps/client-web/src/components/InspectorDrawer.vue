@@ -30,7 +30,7 @@ import { formatWorkPriorityLabel, formatWorkStatusLabel } from '../lib/labels'
 import { syncedCompanions } from '../lib/officeBridge'
 import { readonly } from '../lib/perm'
 import { usePrefs } from '../lib/prefs'
-import { downloadAuthenticatedAttachment, resolveAuthenticatedAttachmentUrl, type CompanionPolicy, type ConversationDetailDto } from '../lib/realApi'
+import { downloadAuthenticatedAttachment, isGlobalDmConversationId, resolveAuthenticatedAttachmentUrl, type CompanionPolicy, type ConversationDetailDto } from '../lib/realApi'
 import {
   activeRtcCall,
   joinRtcCall,
@@ -60,6 +60,7 @@ const emit = defineEmits<{
 
 const { t, locale } = useI18n()
 const workspace = useWorkspaceStore()
+const channelReadonly = computed(() => readonly.value && !isGlobalDmConversationId(workspace.activeConvId))
 const shell = useShellLayout()
 const { prefs } = usePrefs()
 const { userProfile } = useUserProfile()
@@ -506,7 +507,7 @@ function openTopicFromList(summary: ChatTopicSummary): void {
 
 function handleTopicReply(payload: DenvTopicReplySubmitPayload): void {
   const rootId = workspace.threadRootId
-  if (!rootId || readonly.value) return
+  if (!rootId || channelReadonly.value) return
   workspace.sendThreadReply(rootId, payload.body, {
     alsoSendToMain: payload.alsoSendToMain,
     mentionedIds: payload.mentionedIds,
@@ -634,7 +635,7 @@ onMounted(() => {
             :mention-candidates="workspace.mentionCandidates"
             :reactions-by-msg-id="workspace.reactionsByMsgId"
             :editing-message-id="workspace.editingMessageId"
-            :disabled="readonly"
+            :disabled="channelReadonly"
             :send-on-enter="prefs.sendOnEnter"
             :default-also-send-to-main="prefs.topicReplyAlsoBroadcast"
             :resolve-attachment-url="resolveAuthenticatedAttachmentUrl"
@@ -679,7 +680,7 @@ onMounted(() => {
                 variant="outline"
                 size="xs"
                 class="inspector-inline-btn"
-                :disabled="readonly"
+                :disabled="channelReadonly"
                 @click="workspace.retryFailedMessage(item.messageId)"
               >
                 <RotateCcw :size="11" aria-hidden="true" />

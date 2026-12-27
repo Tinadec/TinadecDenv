@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onScopeDispose, ref, toRef, watch } from 'vue'
+import { computed, nextTick, ref, toRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
@@ -19,8 +19,7 @@ import type { MessageDto, UserSummaryDto } from '@denv/ui-core/generated/contrac
 import { UiBadge, UiButton, UiInput, UiSelectField } from '@denv/tinadec-ui/ui'
 import { openBusinessCard } from '../lib/businessCard'
 import { joinedChannels } from '../lib/channelRegistry'
-import { officialAccount, session } from '../lib/client'
-import { onWireEvent } from '../lib/wireClient'
+import { officialAccount, watchOfficialMessages } from '../lib/client'
 import HomeActivity from './HomeActivity.vue'
 import {
   globalCompanions,
@@ -250,10 +249,14 @@ const dmLogs = ref<Record<string, MessageDto[]>>({})
 const dmLoading = ref(false)
 const dmLoadingOlder = ref(false)
 const dmHasMore = ref(false)
-const dmError = ref('')
+const dmError = ref(false)
+const dmSyncFailed = ref(false)
+const dmReadFailed = ref(false)
+const dmOlderFailed = ref(false)
 const sending = ref<Record<string, boolean>>({})
 const failed = ref<Record<string, { body: string; client_msg_id: string; quote?: ChatQuotedMessage | null }>>({})
 let dmRequest = 0
+const dmThrough = ref(0)
 const dmStreamRef = ref<InstanceType<typeof DenvMessageStream> | null>(null)
 const dmComposerRef = ref<InstanceType<typeof DenvComposer> | null>(null)
 
@@ -262,6 +265,7 @@ const incomingRequests = computed(() => friends.value?.incoming_requests ?? [])
 const dmUserId = computed(() => officialAccount.value?.user.id ?? '')
 watch([dmUserId, () => officialAccount.value?.baseUrl], () => {
   dmRequest++
+  dmThrough.value = 0
   activeDmId.value = null
   dmLogs.value = {}
   failed.value = {}
@@ -269,7 +273,8 @@ watch([dmUserId, () => officialAccount.value?.baseUrl], () => {
   dmDraft.value = ''
   dmQuotedMessage.value = null
   dmLoading.value = dmLoadingOlder.value = dmHasMore.value = false
-  dmError.value = ''
+  dmError.value = dmSyncFailed.value = dmReadFailed.value = dmOlderFailed.value = false
+  syncQueued = false
 }, { flush: 'sync' })
 const friendRows = computed(() => {
   const rows = (friends.value?.friends ?? []).map((friend) => ({ user: friend.user, dm_conversation_id: friend.dm_conversation_id }))
@@ -289,8 +294,8 @@ const unifiedDmMessages = computed(() => activeDmId.value ? dmLogs.value[activeD
 
 watch(() => {
   const last = unifiedDmMessages.value.at(-1)
-  if (!last || tab.value !== 'friends' || !dmUserId.value || dmLoading.value || dmError.value || shell.hasOpenOverlay.value ||
-      last.id.startsWith('local_') || dmStreamRef.value?.visibleTailId !== last.id) return
+  if (!last || tab.value !== 'friends' || !dmUserId.value || dmLoading.value || dmError.value || dmReadFailed.value || shell.hasOpenOverlay.value ||
+      last.seq > dmThrough.value || last.id.startsWith('local_') || dmStreamRef.value?.visibleTailId !== last.id) return
   return last
 }, async (last) => {
   if (!last) return
@@ -301,18 +306,88 @@ watch(() => {
   try {
     const ack = await postConversationReadAck(id, last.seq, hubTarget())
     if (generation === dmRequest && ack.conversation_id === id && me) me.read_seq = Math.max(me.read_seq, ack.read_seq)
-  } catch (err) {
-    if (generation === dmRequest) dmError.value = err instanceof Error ? err.message : String(err)
+  } catch {
+    if (generation === dmRequest && unifiedDmMessages.value.at(-1)?.id === last.id) dmReadFailed.value = true
   }
 }, { flush: 'post' })
 
-onScopeDispose(onWireEvent('im.event', (_op, data) => {
+// A live frame can arrive ahead of the missing page. Only the contiguous
+// part of the sorted, deduplicated log is eligible for read acknowledgements.
+function advanceDmThrough(): void {
+  const messages = unifiedDmMessages.value
+  let through = dmThrough.value
+  let i = messages.length
+  while (i > 0 && messages[i - 1]!.seq > through) i--
+  while (i < messages.length && messages[i]!.seq === through + 1) {
+    through++
+    i++
+  }
+  dmThrough.value = through
+}
+
+let dmSync: AbortController | undefined
+let syncQueued = false
+watch([activeDmId, tab, dmLoading], ([id, section, loading], [, previous], onCleanup) => {
+  if (!id || section !== 'friends' || loading) return
+  onCleanup(() => {
+    dmSync?.abort()
+    dmSync = undefined
+  })
+  if (previous !== section) void requestDmSync()
+}, { flush: 'sync' })
+
+async function requestDmSync(): Promise<void> {
   const id = activeDmId.value
-  const hub = officialAccount.value
-  if (!id || !hub || session.userId !== hub.user.id || session.baseUrl !== hub.baseUrl) return
-  const msg = (data as { message?: MessageDto } | null)?.message
-  if (msg?.id && !msg.channel_id && msg.conversation_id === id) mergeDmPage(id, [msg], dmLogs.value[id] ?? [])
-}))
+  if (!id || tab.value !== 'friends' || dmError.value) return
+  if (dmLoading.value || dmSync) {
+    syncQueued = true
+    return
+  }
+  dmSyncFailed.value = false
+  const controller = new AbortController()
+  dmSync = controller
+  try {
+    for (;;) {
+      // A page started after a reconnect also covers that reconnect.
+      syncQueued = false
+      const after = dmThrough.value
+      const page = await listConversationMessages(id, { after_seq: after, limit: 100 },
+        { ...hubTarget(), signal: controller.signal })
+      if (controller.signal.aborted) return
+      if (page.items.length) {
+        mergeDmPage(id, page.items, unifiedDmMessages.value)
+        advanceDmThrough()
+      }
+      const gap = (unifiedDmMessages.value.at(-1)?.seq ?? 0) > dmThrough.value
+      if (!page.has_more && !gap && !syncQueued) return
+      if (dmThrough.value === after && !syncQueued) {
+        dmSyncFailed.value = true
+        return
+      }
+    }
+  } catch {
+    if (!controller.signal.aborted) dmSyncFailed.value = true
+  } finally {
+    if (dmSync === controller) dmSync = undefined
+  }
+}
+
+function mergeLiveDm(msg: MessageDto): void {
+  const id = msg.conversation_id
+  mergeDmPage(id, [msg], dmLogs.value[id] ?? [])
+  if (id !== activeDmId.value || dmLoading.value || msg.seq <= dmThrough.value) return
+  if (msg.seq === dmThrough.value + 1) advanceDmThrough()
+  else if (!dmSync) void requestDmSync()
+  else syncQueued = true
+}
+
+watchOfficialMessages(
+  () => tab.value === 'friends' && Boolean(activeDmId.value),
+  (msg) => {
+    if (msg.conversation_id === activeDmId.value) mergeLiveDm(msg)
+  },
+  requestDmSync,
+)
 
 function mergeDmPage(id: string, page: MessageDto[], existing: MessageDto[]): void {
   dmLogs.value[id] = mergeScopedMessages(existing, page)
@@ -322,8 +397,10 @@ function mergeDmPage(id: string, page: MessageDto[], existing: MessageDto[]): vo
 
 async function openDm(friend: { user: UserSummaryDto; dm_conversation_id?: string }): Promise<void> {
   const generation = ++dmRequest
-  dmError.value = ''
   dmLoading.value = true
+  dmThrough.value = 0
+  dmError.value = dmSyncFailed.value = dmReadFailed.value = dmOlderFailed.value = false
+  syncQueued = false
   dmLoadingOlder.value = dmHasMore.value = false
   activeDmId.value = friend.dm_conversation_id ?? null
   dmQuotedMessage.value = null
@@ -343,11 +420,17 @@ async function openDm(friend: { user: UserSummaryDto; dm_conversation_id?: strin
     const latest = page.items.at(-1)?.seq ?? 0
     const newer = dmLogs.value[id]?.filter((m) => m.seq > latest) ?? []
     mergeDmPage(id, page.items, newer)
+    dmThrough.value = page.items.length ? page.items[0]!.seq - 1 : 0
+    advanceDmThrough()
+    if ((unifiedDmMessages.value.at(-1)?.seq ?? 0) > dmThrough.value) syncQueued = true
     dmHasMore.value = Boolean(page.has_more_before)
-  } catch (err) {
-    if (generation === dmRequest) dmError.value = err instanceof Error ? err.message : String(err)
+  } catch {
+    if (generation === dmRequest) dmError.value = true
   } finally {
-    if (generation === dmRequest) dmLoading.value = false
+    if (generation === dmRequest) {
+      dmLoading.value = false
+      if (syncQueued && !dmError.value) void requestDmSync()
+    }
   }
 }
 
@@ -357,14 +440,14 @@ async function loadOlderDms(): Promise<void> {
   if (!id || !before || dmLoadingOlder.value || !dmHasMore.value) return
   const generation = dmRequest
   dmLoadingOlder.value = true
-  dmError.value = ''
+  dmOlderFailed.value = false
   try {
     const page = await listConversationMessages(id, { before_seq: before, limit: 60 }, hubTarget())
     if (generation !== dmRequest) return
     mergeDmPage(id, page.items, unifiedDmMessages.value)
     dmHasMore.value = Boolean(page.has_more_before)
-  } catch (err) {
-    if (generation === dmRequest) dmError.value = err instanceof Error ? err.message : String(err)
+  } catch {
+    if (generation === dmRequest) dmOlderFailed.value = true
   } finally {
     if (generation === dmRequest) dmLoadingOlder.value = false
   }
@@ -392,7 +475,7 @@ async function sendDm(id: string, send: { body: string; client_msg_id: string; q
     }, hubTarget())
     if (owner !== sending.value) return
     if (!isMessageAck(saved, id, dmUserId.value, send.client_msg_id, '')) throw new Error('Message acknowledgement mismatch')
-    mergeDmPage(id, [saved], dmLogs.value[id] ?? [])
+    mergeLiveDm(saved)
     if (activeDmId.value === id) await nextTick(() => dmStreamRef.value?.scrollToBottom())
   } catch {
     if (owner === sending.value && !dmLogs.value[id]?.some((m) => isMessageAck(m, id, dmUserId.value, send.client_msg_id, ''))) {
@@ -726,7 +809,6 @@ watch(tab, (next) => {
       <!-- Tab 3: Friends & Direct Messages -->
       <div v-else-if="tab === 'friends'" key="friends" class="home-panel home-friends-layout">
         <div class="home-friends-sidebar">
-          <p v-if="dmError" class="gdir-error-banner" role="alert">{{ dmError }}</p>
           <p v-if="!officialAccount" class="home-empty">{{ copy('跨服私信使用官方账号，请先登录官方云。', 'Sign in to Tinadec Official to use cross-server DMs.') }}</p>
           <p v-else-if="hubLoading && !friendRows.length" role="status" class="home-empty">{{ copy('加载中…', 'Loading…') }}</p>
           <p
@@ -810,8 +892,8 @@ watch(tab, (next) => {
             <UiBadge variant="secondary">{{ copy('私聊', 'DM') }}</UiBadge>
           </header>
 
-          <p v-if="!unifiedDmMessages.length && (dmLoading || dmError)" class="home-empty" role="status">
-            {{ dmLoading ? copy('正在加载消息…', 'Loading messages…') : copy('消息加载失败，点选联系人重试', 'Could not load messages. Select the contact to retry.') }}
+          <p v-if="!unifiedDmMessages.length && dmLoading" class="home-empty" role="status">
+            {{ copy('正在加载消息…', 'Loading messages…') }}
           </p>
           <DenvMessageStream
             v-else :key="activeDmId" :conversation-id="activeDmId"
@@ -843,9 +925,21 @@ watch(tab, (next) => {
           </DenvMessageStream>
 
           <div class="dm-composer-wrap">
-            <div v-if="dmError && unifiedDmMessages.length" class="gdir-error-banner" role="alert">
+            <div v-if="dmError" class="gdir-error-banner" role="alert">
+              <span>{{ copy('消息加载失败', 'Could not load messages') }}</span>
+              <UiButton v-if="activeFriend" size="xs" @click="openDm(activeFriend)">{{ copy('重新加载', 'Reload') }}</UiButton>
+            </div>
+            <div v-if="dmSyncFailed" class="gdir-error-banner" role="alert">
               <span>{{ copy('私信同步失败', 'DM sync failed') }}</span>
-              <UiButton v-if="dmHasMore" size="xs" @click="loadOlderDms">{{ copy('加载更早消息', 'Load older messages') }}</UiButton>
+              <UiButton size="xs" @click="requestDmSync">{{ copy('重试同步', 'Retry sync') }}</UiButton>
+            </div>
+            <div v-if="dmReadFailed" class="gdir-error-banner" role="alert">
+              <span>{{ copy('已读状态更新失败', 'Could not update read status') }}</span>
+              <UiButton size="xs" @click="dmReadFailed = false">{{ copy('重试已读', 'Retry read receipt') }}</UiButton>
+            </div>
+            <div v-if="dmOlderFailed" class="gdir-error-banner" role="alert">
+              <span>{{ copy('历史消息加载失败', 'Could not load earlier messages') }}</span>
+              <UiButton size="xs" @click="loadOlderDms">{{ copy('重试加载', 'Retry history') }}</UiButton>
             </div>
             <div v-if="failed[activeDmId]" class="gdir-error-banner" role="alert">
               <span class="gdir-error-text">{{ copy('发送失败', 'Send failed') }}: {{ failed[activeDmId]?.body }}</span>

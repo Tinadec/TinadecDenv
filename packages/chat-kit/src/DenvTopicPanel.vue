@@ -160,11 +160,13 @@ function startEditTitle(): void {
 }
 
 function saveTitle(): void {
+  if (props.disabled) return
   emit('update-title', titleDraft.value.trim())
   editingTitle.value = false
 }
 
 function handleSubmit(payload: DenvComposerSubmitPayload): void {
+  if (props.disabled) return
   const body = payload.body.trim()
   const attachments = payload.attachments ?? []
   if (!body && attachments.length === 0) return
@@ -229,6 +231,7 @@ watch(
         <form v-if="editingTitle" class="topic-title-editor" @submit.prevent="saveTitle">
           <UiInput
             v-model="titleDraft"
+            :disabled="disabled"
             class="topic-title-input"
             :placeholder="isZh ? '输入话题标题…' : 'Topic title...'"
             data-testid="topic-title-input"
@@ -239,6 +242,7 @@ watch(
             class="topic-icon-btn"
             :title="isZh ? '保存' : 'Save'"
             data-testid="topic-save-title-btn"
+            :disabled="disabled"
           >
             <Check :size="13" aria-hidden="true" />
           </button>
@@ -259,6 +263,7 @@ watch(
           </h3>
           <span class="topic-header-count" data-testid="topic-panel-reply-count">{{ replyCountLabel }}</span>
           <button
+            v-if="!disabled"
             type="button"
             class="topic-icon-btn is-subtle"
             :title="isZh ? '编辑话题标题' : 'Edit topic title'"
@@ -332,6 +337,11 @@ watch(
       :resolve-author="resolveAuthor"
       :reactions-by-msg-id="reactionsByMsgId"
       :editing-message-id="editingMessageId"
+      :can-edit="!disabled"
+      :can-delete="!disabled"
+      :can-pin="!disabled"
+      :can-react="!disabled"
+      :can-retry="!disabled"
       :search-query="searchQuery"
       :highlight-message-id="highlightMessageId"
       :resolve-attachment-url="resolveAttachmentUrl"
@@ -363,6 +373,9 @@ watch(
               :self-sender-id="selfSenderId"
               :author="rootAuthor"
               :reactions="reactionsByMsgId[rootMessage.id] ?? []"
+              :can-edit="!disabled"
+              :can-delete="!disabled"
+              :can-react="!disabled"
               :resolve-attachment-url="resolveAttachmentUrl"
               :download-attachment="downloadAttachment"
               :active-call-room-id="activeCallRoomId"

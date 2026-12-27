@@ -91,7 +91,9 @@ let replayGeneration = 0
 let latestRefresh = 0
 let replayTimer: ReturnType<typeof setTimeout> | null = null
 let replayInFlight = false
-const activeSends = new Map<string, { queueId?: string; conversation: string; controller: AbortController }>()
+const activeSends = new Map<string, { record: ScopedOutboxRecord; controller: AbortController }>()
+const expiredSend = new DOMException('频道许可已过期，续期后请重试', 'AbortError')
+let isReadOnly: ((conversationId: string) => boolean) | undefined
 let onAckedCallback: ((record: ScopedOutboxRecord, persisted: MessageDto) => void) | null = null
 let onFailedCallback: ((record: ScopedOutboxRecord, error: string, permanent: boolean) => void) | null = null
 
@@ -136,6 +138,7 @@ export function computeOutboxBackoffMs(attempt: number): number {
 export function configureOutboxCallbacks(opts: {
   executor?: OutboxSendExecutor
   canReplay?: (record: ScopedOutboxRecord, automatic: boolean) => boolean
+  isReadOnly?: (conversationId: string) => boolean
   onAcked?: (record: ScopedOutboxRecord, persisted: MessageDto) => void
   onFailed?: (record: ScopedOutboxRecord, error: string, permanent: boolean) => void
 }): void {
@@ -143,6 +146,7 @@ export function configureOutboxCallbacks(opts: {
   if (activeExecutor && activeExecutor !== opts.executor) stopOutboxReplay()
   activeExecutor = opts.executor ?? null
   canReplay = opts.canReplay
+  isReadOnly = opts.isReadOnly
   onAckedCallback = opts.onAcked ?? null
   onFailedCallback = opts.onFailed ?? null
 }
@@ -244,7 +248,7 @@ export async function enqueueScopedOutboxMessage(params: {
     updatedAt: now,
   }
   const pending = activeSends.get(record.key)
-  if (pending && pending.queueId !== record.queueId) pending.controller.abort()
+  if (pending && pending.record.queueId !== record.queueId) pending.controller.abort()
   await putScopedOutboxRecord(record)
   if (ownsView(generation, scopePrefix)) await refreshOutbox(scope)
   return record
@@ -257,16 +261,23 @@ export async function markOutboxAcked(
   const generation = replayGeneration
   const key = outboxKey({ ...scope, conversationId }, clientMsgId)
   const pending = activeSends.get(key)
-  if (pending && pending.queueId === queueId) pending.controller.abort()
+  if (pending && pending.record.queueId === queueId) pending.controller.abort()
   const removed = await deleteScopedOutboxRecord(key, queueId)
   if (removed && generation === replayGeneration && activeScopeKey === buildScopePrefix(scope)) await refreshOutbox(scope)
   return removed
 }
 
+export function pauseReadOnlySends(scope: CacheScope): void {
+  const prefix = buildScopePrefix(scope)
+  for (const { record, controller } of activeSends.values()) {
+    if (record.scopePrefix === prefix && isReadOnly?.(record.conversationId)) controller.abort(expiredSend)
+  }
+}
+
 export function pauseConversationSends(scope: CacheScope, conversationId: string): void {
   const prefix = buildConvScopePrefix({ ...scope, conversationId })
   for (const send of activeSends.values()) {
-    if (send.conversation === prefix) send.controller.abort()
+    if (send.record.convScopePrefix === prefix) send.controller.abort()
   }
 }
 
@@ -316,23 +327,36 @@ async function sendRecord(
   if (previous && !previous.controller.signal.aborted) return
   const controller = new AbortController()
   const { signal } = controller
-  const current = () => !signal.aborted && ownsView(generation, record.scopePrefix) && (!allowed || allowed(record, automatic))
-  if (!current()) return
-  activeSends.set(record.key, { controller, queueId: record.queueId, conversation: record.convScopePrefix })
+  const restricted = exec === activeExecutor ? isReadOnly : undefined
+  const available = () => ownsView(generation, record.scopePrefix) && (!allowed || allowed(record, automatic))
+  const current = () => !signal.aborted && available() && !restricted?.(record.conversationId)
+  if (!available()) return
+  activeSends.set(record.key, { controller, record })
 
   async function send(): Promise<SendResult> {
     let sending: ScopedOutboxRecord = {
       ...record, status: 'sending', attempts: record.attempts + (automatic ? 1 : 0),
       updatedAt: Math.max(Date.now(), record.updatedAt + 1),
     }
-    if (!current() || !await putScopedOutboxRecord(sending, record)) return
-    // Return the retry budget on a scope or access change, retaining completed uploads.
+    // A policy pause requires an explicit retry, not a new retry budget or upload.
     async function pause(expected: ScopedOutboxRecord): Promise<undefined> {
-      await putScopedOutboxRecord({
+      const expired = signal.reason === expiredSend || (available() && restricted?.(record.conversationId))
+      if (!expired && expected === record) return
+      const paused: ScopedOutboxRecord = {
         ...record, payloadJson: sending.payloadJson, attachmentSources: sending.attachmentSources,
-      }, expected)
+      }
+      if (expired) {
+        paused.status = 'permanent_failed'
+        paused.lastError = expiredSend.message
+        paused.updatedAt = Math.max(Date.now(), expected.updatedAt + 1)
+      }
+      if (await putScopedOutboxRecord(paused, expected) && expired && available()) {
+        onFailedCallback?.(paused, expiredSend.message, true)
+      }
       return undefined
     }
+    if (!current()) return pause(record)
+    if (!await putScopedOutboxRecord(sending, record)) return
 
     let result: Awaited<ReturnType<OutboxSendExecutor>>
     try {
@@ -351,7 +375,7 @@ async function sendRecord(
           if (!current()) return pause(sending)
           const item = attachments[i] as ChatMessageAttachment
           const upload = await uploadFile(source, item, record, signal)
-          if (!current()) return pause(sending)
+          if (!current() && signal.reason !== expiredSend) return pause(sending)
           if (typeof upload?.id !== 'string' || !upload.id.trim() || upload.size_bytes !== source.size ||
               (upload.channel_id && upload.channel_id !== record.channelId) ||
               (upload.uploader_id && upload.uploader_id !== record.userId) ||
@@ -387,7 +411,7 @@ async function sendRecord(
 
     if (result.ok) {
       if (!await deleteScopedOutboxRecord(sending.key, sending.queueId)) return
-      if (current()) onAckedCallback?.(sending, result.message)
+      if (available() && (!signal.aborted || signal.reason === expiredSend)) onAckedCallback?.(sending, result.message)
       return 'acked'
     }
     if (!current()) return pause(sending)
@@ -456,7 +480,7 @@ export async function replayScopedOutbox(
     for (const rec of records) {
       if (!current()) break
       if (rec.scopePrefix !== scopePrefix || rec.status === 'acked' || rec.status === 'permanent_failed') continue
-      if (allowed && !allowed(rec, true)) continue
+      if ((allowed && !allowed(rec, true)) || (exec === activeExecutor && isReadOnly?.(rec.conversationId))) continue
       if (rec.status === 'retry_wait' && rec.nextRetryAt > now) {
         earliestNextRetry = Math.min(earliestNextRetry, rec.nextRetryAt)
         continue

@@ -87,6 +87,7 @@ const props = withDefaults(defineProps<{
   canPin?: boolean
   canReact?: boolean
   canCreateTask?: boolean
+  canRetry?: boolean
   deliveryStatus?: 'sending' | 'sent' | 'failed'
   deliveryError?: string
   searchQuery?: string
@@ -116,6 +117,7 @@ const props = withDefaults(defineProps<{
   canPin: true,
   canReact: true,
   canCreateTask: true,
+  canRetry: true,
   deliveryStatus: 'sent',
   deliveryError: '',
   searchQuery: '',
@@ -165,6 +167,13 @@ const CONTEXT_MENU_EMOJIS = ['👍', '❤️', '😂', '🎉', '🚀', '👀'] a
 const contextMenuOpen = ref(false)
 const contextMenuPos = ref<{ left: string; top: string }>({ left: '0px', top: '0px' })
 const contextMenuRef = ref<HTMLElement | null>(null)
+
+// A read-only channel blocks writes, so the failed-send recovery pair must not
+// offer a click that the store would only reject again.
+function retryFailed(): void {
+  if (!props.canRetry) return
+  emit('retry', props.message)
+}
 
 function openContextMenu(event: MouseEvent): void {
   if (!showQuickActions.value) return
@@ -342,6 +351,7 @@ function cancelEdit(): void {
 }
 
 function saveEdit(): void {
+  if (!props.canEdit) return
   const nextBody = editDraft.value.trim()
   if (!nextBody) return
   localEditing.value = false
@@ -415,7 +425,12 @@ function toggleReactionPicker(anchor: HTMLElement | null): void {
   reactionPickerOpen.value = true
 }
 
+watch(showReactAction, (allowed) => {
+  if (!allowed) reactionPickerOpen.value = false
+})
+
 function onSelectReaction(emoji: string): void {
+  if (!showReactAction.value) return
   reactionPickerOpen.value = false
   emit('react', { message: props.message, emoji })
 }
@@ -584,8 +599,9 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="msg-delivery-inline-btn"
+              :disabled="!canRetry"
               data-testid="msg-delivery-retry-btn"
-              @click.stop="emit('retry', message)"
+              @click.stop="retryFailed"
             >
               <RotateCcw :size="10" aria-hidden="true" />
               <span>{{ isZh ? '重试' : 'Retry' }}</span>
@@ -730,6 +746,7 @@ onBeforeUnmount(() => {
           <textarea
             ref="editTextareaRef"
             :value="editDraft"
+            :readonly="!canEdit"
             class="msg-edit-textarea"
             rows="2"
             data-testid="msg-edit-textarea"
@@ -753,7 +770,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="msg-edit-btn is-save"
-                :disabled="!editDraft.trim()"
+                :disabled="!editDraft.trim() || !canEdit"
                 data-testid="msg-edit-save"
                 @click.stop="saveEdit"
               >
@@ -851,6 +868,7 @@ onBeforeUnmount(() => {
             :key="reaction.emoji"
             type="button"
             class="msg-reaction-chip"
+            :disabled="!showReactAction"
             :class="{ 'is-active': reaction.reactedBySelf }"
             :aria-pressed="reaction.reactedBySelf"
             :data-emoji="reaction.emoji"

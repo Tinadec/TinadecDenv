@@ -39,7 +39,7 @@ import {
   refreshGlobalDirectory,
 } from './globalDirectory'
 import { createPwaWasmWorkerAdapter } from '@denv/ui-core/adapter'
-import { adapter, session, startAdapter, stopAdapter } from './client'
+import { adapter, session, startAdapter, stopAdapter, watchOfficialMessages } from './client'
 import { loadPolicy, loadRoles, policy, readonly as channelReadOnly, roles } from './perm'
 import { currentBaseRole, currentRoleTagIds } from './sessionBoot'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -803,6 +803,56 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
     expect(homeBadgeCount.value).toBe(0)
   })
 
+  it('keeps a write denial scoped through stale reads, activation changes and renewal', async () => {
+    const entry = upsertJoinedChannel({ name: 'Team', description: '', hostMode: 'official', baseUrl: '', channelId: 'team',
+      userId: 'usr_1', displayName: 'Lee', handle: 'lee', accessToken: 'read-token', refreshToken: 'rotate',
+      online: true, unreadCount: 0, lastError: null })
+    session.saveAuth(entry.accessToken, entry.refreshToken, entry.userId)
+    setActiveChannelEntry(entry.id)
+    const elsewhere = upsertJoinedChannel({ ...entry, id: 'elsewhere', channelId: 'other' })
+    const previous = Promise.withResolvers<Response>()
+    const staleRead = Promise.withResolvers<Response>()
+    const expired = () => jsonResponse({ code: 'readonly_expired' }, 403)
+    const response = (state: string) => jsonResponse({ channel: { id: 'team' }, policy: { channel_id: 'team', state } })
+    const requests = vi.fn<typeof fetch>()
+      .mockReturnValueOnce(previous.promise)
+      .mockResolvedValueOnce(jsonResponse({ code: 'forbidden' }, 403))
+      .mockResolvedValueOnce(expired())
+      .mockResolvedValueOnce(expired())
+      .mockReturnValueOnce(staleRead.promise)
+      .mockResolvedValueOnce(expired())
+      .mockResolvedValueOnce(response('unknown'))
+      .mockResolvedValueOnce(response('grace'))
+    globalThis.fetch = requests
+    const send = (id: string, channelId?: string) => postConversationMessage(id, { body_text: 'test' }, { channelId })
+    const old = send('cnv_team')
+    setActiveChannelEntry(elsewhere.id)
+    setActiveChannelEntry(entry.id)
+    previous.resolve(expired())
+    await expect(old).rejects.toMatchObject({ status: 403 })
+    await expect(send('cnv_team')).rejects.toMatchObject({ code: 'forbidden' })
+    await expect(send('cnv_team', 'other')).rejects.toMatchObject({ status: 403 })
+    await expect(send('dmc_peer')).rejects.toMatchObject({ status: 403 })
+    expect(channelReadOnly.value).toBe(false)
+    const stale = loadPolicy()
+    await expect(send('cnv_team')).rejects.toMatchObject({ code: 'readonly_expired' })
+    expect(channelReadOnly.value).toBe(true)
+    staleRead.resolve(response('active'))
+    await stale
+    expect(channelReadOnly.value).toBe(true)
+    setActiveChannelEntry(elsewhere.id)
+    expect(channelReadOnly.value).toBe(false)
+    setActiveChannelEntry(entry.id)
+    expect(channelReadOnly.value).toBe(true)
+    await loadPolicy()
+    expect(channelReadOnly.value).toBe(true)
+    await loadPolicy()
+    expect(channelReadOnly.value).toBe(false)
+    setActiveChannelEntry(elsewhere.id)
+    setActiveChannelEntry(entry.id)
+    expect(channelReadOnly.value).toBe(false)
+  })
+
   it('keeps policy and delegated roles scoped even across a return to the same channel', async () => {
     const entry = upsertJoinedChannel({ name: 'Team', description: '', hostMode: 'official', baseUrl: '', channelId: 'team',
       userId: 'me', displayName: 'Me', handle: 'me', accessToken: 'session', refreshToken: 'rotate',
@@ -1321,7 +1371,7 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
     })
   })
 
-  it('Codex R3 P1-1: switching servers terminates old WS worker and starts a fresh WS worker targeting Server B', async () => {
+  function installWorkers() {
     const createdWorkers: Array<{
       url: string
       terminated: boolean
@@ -1353,6 +1403,57 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
     ;(globalThis as { Worker?: unknown }).Worker = FakeWorker
 
     globalThis.fetch = vi.fn(async () => new Response('ok', { status: 200 })) as typeof fetch
+    return { createdWorkers, originalWorker }
+  }
+
+  it('delivers official DMs across workspace switches without accepting local or retired events', async () => {
+    const { createdWorkers, originalWorker } = installWorkers()
+    const inbox: string[] = []
+    session.saveAuth('hub-session', 'hub-refresh', 'river', 'https://hub.test')
+    session.rememberOfficial({ id: 'river', handle: 'river', display_name: 'River', email: '', email_verified: true,
+      avatar_url: '', status_text: '', state: 'active', created_at: 1, updated_at: 1 })
+    const connected = vi.fn()
+    const stop = watchOfficialMessages(() => true, msg => inbox.push(msg.id), connected)
+    const incoming = (id: string, channel = 'official_home', channelId = '') => new MessageEvent('message', {
+      data: { type: 'channel.wire_event', channel_id: channel, payload: { op: 'im.event', data: {
+        conversation_id: 'dmc_peer', message: { id, channel_id: channelId, conversation_id: 'dmc_peer' },
+      } } },
+    })
+    try {
+      await startAdapter({ baseUrl: 'https://hub.test', channelId: 'official_home' })
+      const primary = createdWorkers[0]!
+      primary.onmessage!(incoming('one'))
+      primary.onmessage!(incoming('other-channel', 'chn_other'))
+      primary.onmessage!(incoming('workspace', 'official_home', 'chn_a'))
+      expect(inbox).toEqual(['one'])
+
+      await stopAdapter()
+      session.saveAuth('local-session', 'local-refresh', 'local', 'https://team.test')
+      session.saveChannelTicket('chn_a', '', 0)
+      await startAdapter({ baseUrl: 'https://team.test', channelId: 'chn_a' })
+      await flushMicrotasks()
+      const official = createdWorkers.find(w => !w.terminated && (w.messages[0] as { channel_id: string }).channel_id === 'official_home')!
+      const local = createdWorkers.find(w => w !== official && !w.terminated)!
+      const delayed = official.onmessage!
+      local.onmessage!(incoming('local', 'chn_a'))
+      delayed(new MessageEvent('message', { data: { type: 'ws.hello_ok', channel_id: 'official_home' } }))
+      delayed(incoming('two'))
+      session.clear()
+      delayed(incoming('late'))
+      expect(inbox).toEqual(['one', 'two'])
+      expect(connected).toHaveBeenCalledTimes(1)
+      expect(official.terminated).toBe(true)
+      expect(local.terminated).toBe(false)
+    } finally {
+      stop()
+      await stopAdapter()
+      session.clear()
+      ;(globalThis as { Worker?: unknown }).Worker = originalWorker
+    }
+  })
+
+  it('Codex R3 P1-1: switching servers terminates old WS worker and starts a fresh WS worker targeting Server B', async () => {
+    const { createdWorkers, originalWorker } = installWorkers()
 
     try {
       const pwa = createPwaWasmWorkerAdapter({ getAccessToken: () => session.accessToken })

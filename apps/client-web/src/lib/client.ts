@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   createDesktopDaemonAdapter,
   createPwaWasmWorkerAdapter,
@@ -10,7 +10,8 @@ import {
   type RestCallOptions,
   type RestClient,
 } from '@denv/ui-core/adapter'
-import type { AuthResponse, UserDto } from '@denv/ui-core/generated/contracts.gen'
+import type { AuthResponse, ImEventPayload, MessageDto, UserDto } from '@denv/ui-core/generated/contracts.gen'
+import { recordError } from './probe'
 import { ApiRequestError, postAuthRefresh } from './realApi'
 import { activeChannelEntry, getActiveBaseUrl, joinedChannels, normalizeServerBaseUrl, syncChannelCredentials } from './channelRegistry'
 
@@ -69,6 +70,7 @@ export function deviceId(): string {
  */
 const accessTokenRef = ref<string | null>(read(ACCESS_TOKEN_KEY))
 const userIdRef = ref<string | null>(read(USER_ID_KEY))
+const channelIdRef = ref(read(CHANNEL_ID_KEY) || null)
 const refreshTokenRef = ref(read(REFRESH_TOKEN_KEY))
 const sessionBase = ref(read(SESSION_BASE_KEY) ?? getActiveBaseUrl())
 
@@ -114,7 +116,7 @@ export const session = {
     return userIdRef.value ?? read(USER_ID_KEY)
   },
   get channelId(): string | null {
-    return read(CHANNEL_ID_KEY) || null
+    return channelIdRef.value
   },
   get channelTicket(): string | null {
     const ticket = read(TICKET_KEY)
@@ -139,6 +141,7 @@ export const session = {
 
   saveChannelTicket(channelId: string, ticket: string, expiresAt: number): void {
     write(CHANNEL_ID_KEY, channelId)
+    channelIdRef.value = channelId || null
     write(TICKET_KEY, ticket)
     write(TICKET_EXPIRES_KEY, String(expiresAt))
   },
@@ -158,6 +161,7 @@ export const session = {
     accessTokenRef.value = null
     refreshTokenRef.value = null
     userIdRef.value = null
+    channelIdRef.value = null
     sessionBase.value = ''
     saveOfficialAccount(null)
   },
@@ -459,6 +463,52 @@ export function createAdapterForRuntime(b: DesktopBridge | null = desktopBridge(
 }
 
 export const adapter: IDenvClientAdapter = createAdapterForRuntime(bridge)
+
+// An official DM can stay open while the workspace adapter belongs to a different server.
+// Keep those events out of the workspace event bus and stop the extra worker with the view.
+export function watchOfficialMessages(
+  enabled: () => boolean,
+  onMessage: (message: MessageDto) => void,
+  onConnected: () => void,
+) {
+  let lastRefresh = 0
+  const sameAccount = computed(() => {
+    const hub = officialAccount.value
+    return !!hub && session.userId === hub.user.id && session.baseUrl === hub.baseUrl
+  })
+  return watch([enabled, officialAccount, sameAccount],
+    ([active, hub, shared], _, onCleanup) => {
+      if (!active || !hub) return
+      const source = shared ? adapter : createPwaWasmWorkerAdapter()
+      const offEvent = source.onEvent((event) => {
+        if (event.type !== 'channel.wire_event') return
+        const channel = event.channel_id ?? event.channelId
+        if (channel !== 'official_home' && (!shared || channel !== activeChannelId())) return
+        const envelope = event.payload as { op?: string; data?: ImEventPayload } | undefined
+        const msg = envelope?.data?.message
+        if (envelope?.op === 'im.event' && msg?.id && msg.channel_id === '' &&
+            msg.conversation_id === envelope.data?.conversation_id) onMessage(msg)
+      })
+      const offStatus = source.onStatus((status) => {
+        if (status === 'ws_connected') onConnected()
+        if (status === 'auth_error' && !shared && hub.refreshToken && Date.now() - lastRefresh > 10_000) {
+          lastRefresh = Date.now()
+          void renewSession({ baseUrl: hub.baseUrl, userId: hub.user.id, accessToken: hub.accessToken, refreshToken: hub.refreshToken }).catch(() => {
+            if (officialAccount.value === hub) recordError('dm_refresh_failed', 'Official account refresh failed')
+          })
+        }
+      })
+      onCleanup(() => {
+        offEvent()
+        offStatus()
+        if (!shared) void source.stop()
+      })
+      if (!shared) {
+        void source.start({ baseUrl: hub.baseUrl, wsUrl: wsUrlForBase(hub.baseUrl),
+          channelId: 'official_home', userId: hub.user.id, deviceId: deviceId(), token: hub.accessToken })
+      }
+    }, { immediate: true, flush: 'sync' })
+}
 
 /** Reactive mirror of adapter.status; the adapter exposes a plain getter. */
 export const adapterStatus = ref<AdapterStatus>(adapter.status)

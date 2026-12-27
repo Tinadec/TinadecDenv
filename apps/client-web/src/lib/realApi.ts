@@ -18,7 +18,7 @@ import type {
 } from '@denv/ui-core/generated/contracts.gen'
 import { confirmConversationPatch, confirmGuestVisibility, type ConversationRemovalReceipt, type PatchConversationRequest } from '@denv/ui-core/socialAdminClient'
 import { isSafeMediaUrl, triggerBlobDownload } from '@denv/chat-kit/media'
-import { activeChannelEntry, getActiveBaseUrl, normalizeServerBaseUrl, resolveShareOrigin } from './channelRegistry'
+import { activeChannelEntry, channelWriteScope, getActiveBaseUrl, normalizeServerBaseUrl, resolveShareOrigin, setChannelExpired } from './channelRegistry'
 import { deviceId, fetchWithSession, officialAccount, session } from './client'
 
 export type RegistrationPolicy = 'open' | 'invite_only' | 'approval_required'
@@ -46,19 +46,6 @@ export interface SetupStatusDto {
   github_auth_enabled?: boolean
   avatar_locked?: boolean
   avatar_upload_enabled?: boolean
-}
-
-export interface ChannelPreviewDto {
-  host_mode?: string
-  initialized: boolean
-  channel_id?: string
-  channel_name?: string
-  description?: string
-  member_count?: number
-  registration_policy?: RegistrationPolicy
-  require_approval?: boolean
-  space_id?: string
-  server_url?: string
 }
 
 export interface SetupInitRequest {
@@ -321,6 +308,12 @@ function resolveApiUrl(path: string, baseUrl?: string): string {
   return `${base.replace(/\/+$/, '')}${path}`
 }
 
+function writeScopeFor(baseUrl: string, channelId?: string) {
+  const scope = channelWriteScope.value
+  return scope.key && baseUrl === scope.baseUrl && (channelId === undefined || channelId === scope.channelId)
+    ? scope : null
+}
+
 export async function requestJson<T>(
   path: string,
   options: {
@@ -363,6 +356,8 @@ export async function requestJson<T>(
   }
 
   const url = resolveApiUrl(path, options.baseUrl)
+  const write = useAuth && method !== 'GET' && options.token === undefined
+    ? writeScopeFor(baseUrl, options.channelId) : null
   let response: Response
   try {
     response = await fetchWithSession(url, {
@@ -396,6 +391,7 @@ export async function requestJson<T>(
     const message =
       prob?.message || prob?.detail || prob?.error || prob?.title || `${method} ${path} failed (${response.status})`
     const code = prob?.code ?? `http_${response.status}`
+    if (write && !options.signal?.aborted && response.status === 403 && code === 'readonly_expired') setChannelExpired(write, true)
     throw new ApiRequestError(message, response.status, code, false)
   }
 
@@ -424,14 +420,6 @@ export function getSetupStatus(opts: { baseUrl?: string; signal?: AbortSignal } 
     auth: false,
     baseUrl: opts.baseUrl ?? '',
     signal: opts.signal,
-  })
-}
-
-export function getChannelPreview(baseUrl?: string, signal?: AbortSignal): Promise<ChannelPreviewDto> {
-  return requestJson<ChannelPreviewDto>('/api/v1/channel/preview', {
-    auth: false,
-    baseUrl: baseUrl ?? '',
-    signal,
   })
 }
 
@@ -1508,6 +1496,7 @@ async function requestMultipartJson<T>(
   const cid = opts.channelId ?? (active?.baseUrl === baseUrl && active.hostMode === 'official' ? active.channelId : '')
   if (cid) headers['X-Channel-Id'] = cid
   const url = resolveApiUrl(path, opts.baseUrl)
+  const write = opts.token === undefined ? writeScopeFor(baseUrl, opts.channelId) : null
   let response: Response
   try {
     response = await fetchWithSession(url, {
@@ -1537,6 +1526,7 @@ async function requestMultipartJson<T>(
     const prob = parsed as { message?: string; detail?: string; error?: string; code?: string; title?: string } | null
     const message =
       prob?.message || prob?.detail || prob?.error || prob?.title || `POST ${path} failed (${response.status})`
+    if (write && !opts.signal?.aborted && response.status === 403 && prob?.code === 'readonly_expired') setChannelExpired(write, true)
     throw new ApiRequestError(message, response.status, prob?.code ?? `http_${response.status}`, false)
   }
   if (!contentType.includes('json') || rawText.trim() === '' || jsonParseFailed || parsed === null) {

@@ -13,7 +13,7 @@ import type {
   RoleListResponse,
   RoleTagDto,
 } from '@denv/ui-core/generated/contracts.gen'
-import { activeChannelEntry, channelScope } from './channelRegistry'
+import { activeChannelEntry, bindChannelWrites, channelScope, channelWriteScope, setChannelExpired } from './channelRegistry'
 import { adapter, channelBearer, session } from './client'
 import { recordError } from './probe'
 
@@ -29,8 +29,8 @@ export const permError = ref<string | null>(null)
 const sourcePrompt = ref('')
 
 /** A readonly channel blocks writes, so the composer has to stop offering them. */
-export const readonly = computed(() => policy.value?.state === 'readonly_expired')
-export const inGrace = computed(() => policy.value?.state === 'grace')
+export const readonly = computed(() => channelWriteScope.value.expired || policy.value?.state === 'readonly_expired')
+export const inGrace = computed(() => !readonly.value && policy.value?.state === 'grace')
 
 function describe(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -38,31 +38,40 @@ function describe(err: unknown): string {
 
 let policyRequest = 0
 let roleRequest = 0
-watch([() => channelScope(activeChannelEntry.value), () => session.userId, () => session.baseUrl], () => {
+watch([() => channelScope(activeChannelEntry.value), () => session.userId, () => session.baseUrl,
+  () => activeChannelEntry.value?.channelId || session.channelId], () => {
   policyRequest++
   roleRequest++
   policy.value = null
   roles.value = []
-}, { flush: 'sync' })
+  const entry = activeChannelEntry.value
+  bindChannelWrites(entry?.baseUrl ?? session.baseUrl ?? '', entry?.channelId || session.channelId || '', session.userId ?? '')
+}, { flush: 'sync', immediate: true })
+
+// The gateway can fall back to an active policy. Only a fresh channel read may unlock.
+export function noteExpiredHello(channelId: string): void {
+  const scope = channelWriteScope.value
+  if (channelId && scope.channelId === channelId) setChannelExpired(scope, true)
+}
 
 // Hydration and reconnect can request the same channel in either order.
 export function beginPolicyLoad() {
   const request = ++policyRequest
+  const scope = channelWriteScope.value
   return (data: { channel: { id: string }; policy?: EffectivePolicy }) => {
-    const id = data.channel.id
-    const active = activeChannelEntry.value?.channelId
-    if (request === policyRequest && id && (!active || active === id) && data.policy?.channel_id === id) {
-      policy.value = data.policy
-    }
+    const id = data.channel?.id
+    const next = data.policy
+    if (request !== policyRequest || scope !== channelWriteScope.value || !id ||
+        (scope.channelId && scope.channelId !== id) || next?.channel_id !== id) return
+    if (next.state !== 'active' && next.state !== 'grace' && next.state !== 'readonly_expired') return
+    policy.value = next
+    setChannelExpired(scope, next.state === 'readonly_expired')
   }
 }
 
 export async function loadPolicy(): Promise<void> {
+  if (!channelBearer.value) return
   const apply = beginPolicyLoad()
-  if (!channelBearer.value) {
-    policy.value = null
-    return
-  }
   try {
     apply(await adapter.rest.call<ChannelGetResponse>('ChannelGet'))
   } catch (err: unknown) {

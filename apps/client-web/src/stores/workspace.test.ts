@@ -71,6 +71,8 @@ import { nextTick } from 'vue'
 import { usePrefs } from '../lib/prefs'
 import { workItems } from '../lib/work'
 import { useWorkspaceStore } from './workspace'
+import type { EffectivePolicy } from '@denv/ui-core/generated/contracts.gen'
+import { beginPolicyLoad, noteExpiredHello } from '../lib/perm'
 
 function hydrateTestFixtures(store: ReturnType<typeof useWorkspaceStore>) {
   store.spaces = [
@@ -370,6 +372,104 @@ describe('Workspace store zero-seed start, per-kind chatStyle & Feishu topics', 
       payload_json: payload.payload_json ?? {},
     }))
   }
+
+  function renewChannel() {
+    beginPolicyLoad()({ channel: { id: 'chn_test' }, policy: { channel_id: 'chn_test', state: 'active' } as EffectivePolicy })
+  }
+
+  it('restores a failed delivery without replay when the expired channel cannot reload', async ({ onTestFinished }) => {
+    onTestFinished(renewChannel)
+    let store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const file = pickedFile('offline.txt')
+    const upload = vi.spyOn(realApi, 'uploadConversationAttachment').mockResolvedValue(uploadedFile(file.name))
+    const post = receiveQueued(store).mockRejectedValueOnce(new Error('offline'))
+    const local = store.sendMessage('keep', { attachments: [file] })!
+    await vi.waitFor(() => expect(store.failedActiveMessages[0]?.messageId).toBe(local.id))
+    noteExpiredHello('chn_test')
+    store.$dispose()
+    setActivePinia(createPinia())
+    store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    vi.spyOn(realApi, 'getPrimaryChannel').mockRejectedValue(new Error('policy offline'))
+    vi.spyOn(realApi, 'listConversations').mockResolvedValue({ items: store.conversations })
+    vi.spyOn(realApi, 'listSpaces').mockResolvedValue({ items: [] })
+    vi.spyOn(realApi, 'getAuthMe').mockRejectedValue(new Error('offline'))
+    await store.hydrateWorkspace()
+    expect(store.failedActiveMessages.map(d => d.messageId)).toEqual([local.id])
+    expect(await store.retryFailedMessage(local.id)).toBe(false)
+    expect(post).toHaveBeenCalledTimes(1)
+    renewChannel()
+    expect(await store.retryFailedMessage(local.id)).toBe(true)
+    expect(post.mock.calls[1]?.[1]).toMatchObject({ client_msg_id: local.client_msg_id,
+      payload_json: { attachments: [{ id: 'server_offline.txt' }] } })
+    expect(upload).toHaveBeenCalledTimes(1)
+    expect(store.failedActiveMessages).toEqual([])
+  })
+
+  it('preserves an accepted upload on expiry and still delivers global direct messages', async ({ onTestFinished }) => {
+    onTestFinished(renewChannel)
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const queued = pickedFile('kept.txt')
+    const upload = vi.spyOn(realApi, 'uploadConversationAttachment').mockResolvedValue(uploadedFile(queued.name))
+    const calls = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ code: 'readonly_expired' }, { status: 403 }))
+    const local = store.sendMessage('channel', { attachments: [queued] })!
+    await vi.waitFor(() => expect(store.failedActiveMessages[0]?.messageId).toBe(local.id))
+    const [record] = await listScopedOutboxRecords(getActiveCacheScope())
+    expect(record).toMatchObject({ attempts: 0, attachmentSources: ['server_kept.txt'] })
+    expect(store.sendMessage('blocked')).toBeNull()
+    expect(store.sendThreadReply('msg_1', 'blocked')).toBeNull()
+    expect(store.toggleReaction('msg_1', 'yes')).toBe(false)
+    expect(await store.retryFailedMessage(local.id)).toBe(false)
+    await replayScopedOutbox()
+    expect(calls).toHaveBeenCalledTimes(1)
+    store.conversations.push({ ...store.conversations[1]!, id: 'dmc_peer', channel_id: '' })
+    const post = receiveQueued(store).mockImplementationOnce(async (id, payload) => ({
+      ...store.messages[0]!, id: 'direct', channel_id: '', conversation_id: id, seq: 3,
+      client_msg_id: payload.client_msg_id!, body_text: payload.body_text, sender_id: store.selfUserId, sender_kind: 'user',
+    }))
+    const dm = store.sendMessage('private', { conversationId: 'dmc_peer' })!
+    await vi.waitFor(() => expect(store.messages.some(m => m.id === 'direct' && m.client_msg_id === dm.client_msg_id)).toBe(true))
+    expect(post).toHaveBeenCalledTimes(1)
+    renewChannel()
+    expect(await store.retryFailedMessage(local.id)).toBe(true)
+    expect(upload).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[1]?.[1].client_msg_id).toBe(record!.clientMsgId)
+    expect(await listScopedOutboxRecords(getActiveCacheScope())).toEqual([])
+  })
+
+  it('interrupts a staged upload on a matching expiry without spending its replay or losing file bytes', async ({ onTestFinished }) => {
+    onTestFinished(renewChannel)
+    const store = useWorkspaceStore()
+    hydrateTestFixtures(store)
+    realtime.token = 'session'
+    const file = pickedFile('original.txt')
+    const started = Promise.withResolvers<AbortSignal>()
+    const post = receiveQueued(store)
+    vi.spyOn(realApi, 'uploadConversationAttachment').mockImplementationOnce((_file, _params, opts) => {
+      const signal = opts!.signal!
+      started.resolve(signal)
+      return new Promise<realApi.UploadedAttachmentDto>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    })
+    const local = store.sendMessage('', { attachments: [file] })!
+    const signal = await started.promise
+    const apply = beginPolicyLoad()
+    noteExpiredHello('another')
+    expect(signal.aborted).toBe(false)
+    noteExpiredHello('chn_test')
+    apply({ channel: { id: 'chn_test' }, policy: { channel_id: 'chn_test', state: 'active' } as EffectivePolicy })
+    expect(signal.aborted).toBe(true)
+    await vi.waitFor(() => expect(store.failedActiveMessages[0]?.messageId).toBe(local.id))
+    const [record] = await listScopedOutboxRecords(getActiveCacheScope())
+    expect(await (record!.attachmentSources![0] as Blob).text()).toBe(file.name)
+    expect(record!.attempts).toBe(0)
+    expect(post).not.toHaveBeenCalled()
+    expect(store.discardFailedMessage(local.id)).toBe(true)
+    await vi.waitFor(async () => expect(await listScopedOutboxRecords(getActiveCacheScope())).toEqual([]))
+  })
 
   it('persists partial uploads and replays after a lost message response without uploading again', async () => {
     let store = useWorkspaceStore()

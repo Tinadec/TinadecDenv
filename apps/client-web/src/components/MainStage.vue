@@ -36,7 +36,7 @@ import { openBusinessCard } from '../lib/businessCard'
 import { activeChannelEntry, channelScope, getActiveBaseUrl, joinedChannels } from '../lib/channelRegistry'
 import { adapterStatus, session } from '../lib/client'
 import { syncedCompanions } from '../lib/officeBridge'
-import { inGrace, readonly } from '../lib/perm'
+import { inGrace, loadPolicy, readonly } from '../lib/perm'
 import { usePrefs } from '../lib/prefs'
 import {
   downloadAuthenticatedAttachment,
@@ -122,6 +122,17 @@ const draft = ref('')
 const composerError = ref('')
 const dispatching = ref(false)
 const composingTopic = ref(false)
+const refreshingPolicy = ref(false)
+
+async function refreshPolicy(): Promise<void> {
+  if (refreshingPolicy.value) return
+  refreshingPolicy.value = true
+  try {
+    await loadPolicy()
+  } finally {
+    refreshingPolicy.value = false
+  }
+}
 const newTopicTitle = ref('')
 const directDispatch = ref<DirectDispatchSelection>({
   enabled: false,
@@ -132,6 +143,10 @@ const directDispatch = ref<DirectDispatchSelection>({
   modeSlug: '',
   externalAgentId: '',
 })
+
+// The license gate blocks channel writes only; global DMs are served by the DM
+// endpoints, so their composer and message actions must stay available.
+const channelReadonly = computed(() => readonly.value && !isGlobalDmConversationId(workspace.activeConvId))
 
 function handlePickFastCompanion(companionName: string): void {
   const prefix = `@${companionName} `
@@ -664,7 +679,7 @@ watch(draft, (next) => {
 })
 
 async function handleVoiceSend(payload: DenvVoiceRecordingResult): Promise<void> {
-  if (readonly.value) return
+  if (channelReadonly.value) return
   await workspace.sendVoiceMessage(payload)
   void nextTick(() => streamRef.value?.scrollToBottom())
 }
@@ -832,7 +847,7 @@ function onSearchInputKeydown(event: KeyboardEvent): void {
 
 // ---- Message Stream & Composer Handlers ----
 async function handleMainSubmit(payload: DenvComposerSubmitPayload): Promise<void> {
-  if (readonly.value || dispatching.value) return
+  if (channelReadonly.value || dispatching.value) return
   composerError.value = ''
   if (directDispatch.value.enabled && workspace.activeConvId) {
     const sel = directDispatch.value
@@ -966,7 +981,7 @@ let taskCreatedTimer: ReturnType<typeof setTimeout> | null = null
 
 async function onCreateTaskFromMessage(message: MessageDto): Promise<void> {
   const raw = (message.body_text ?? '').trim()
-  if (!raw || !workspace.activeConvId) return
+  if (readonly.value || !raw || !workspace.activeConvId) return
   const firstLine = raw.split(/\r?\n/)[0]?.trim() || raw
   const title = firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine
   const source = activeDraftKey.value
@@ -1142,7 +1157,7 @@ function handleSlashCommand(event: ChatSlashCommandEvent): void {
 
 function handleFocusTopicReply(payload: DenvTopicReplySubmitPayload): void {
   const rootId = workspace.threadRootId
-  if (!rootId || readonly.value) return
+  if (!rootId || channelReadonly.value) return
   workspace.sendThreadReply(rootId, payload.body, {
     alsoSendToMain: payload.alsoSendToMain,
     mentionedIds: payload.mentionedIds,
@@ -1180,11 +1195,14 @@ function handleFocusTopicTitle(title: string): void {
       <TriangleExclamationPoint class="ui-icon" />
       {{ t('shell.authError') }}
     </div>
-    <div v-if="readonly" class="auth-error-banner" data-testid="readonly-banner" role="alert">
+    <div v-if="workspace.mainView !== 'home' && channelReadonly" class="auth-error-banner" data-testid="readonly-banner" role="alert">
       <Lock class="ui-icon" />
-      {{ t('shell.readonly') }}
+      <span>{{ t('shell.readonly') }}</span>
+      <UiButton variant="ghost" size="xs" :disabled="refreshingPolicy" data-testid="refresh-license" @click="refreshPolicy">
+        {{ refreshingPolicy ? (isZh ? '刷新中…' : 'Checking…') : (isZh ? '刷新许可' : 'Check license') }}
+      </UiButton>
     </div>
-    <div v-else-if="inGrace" class="grace-banner" data-testid="grace-banner" role="status">
+    <div v-else-if="workspace.mainView !== 'home' && inGrace" class="grace-banner" data-testid="grace-banner" role="status">
       <Clock class="ui-icon" />
       {{ t('shell.grace') }}
     </div>
@@ -1234,7 +1252,7 @@ function handleFocusTopicTitle(title: string): void {
           :mention-candidates="workspace.mentionCandidates"
           :reactions-by-msg-id="workspace.reactionsByMsgId"
           :editing-message-id="workspace.editingMessageId"
-          :disabled="readonly"
+          :disabled="channelReadonly"
           :send-on-enter="prefs.sendOnEnter"
           :default-also-send-to-main="prefs.topicReplyAlsoBroadcast"
           :resolve-attachment-url="resolveAuthenticatedAttachmentUrl"
@@ -1287,7 +1305,7 @@ function handleFocusTopicTitle(title: string): void {
                 variant="outline"
                 size="xs"
                 class="delivery-failed-btn"
-                :disabled="readonly"
+                :disabled="channelReadonly"
                 data-testid="retry-failed-reply-btn"
                 @click="workspace.retryFailedMessage(item.messageId)"
               >
@@ -1750,6 +1768,12 @@ function handleFocusTopicTitle(title: string): void {
               :pinned-message-ids="workspace.pinnedMessageIds"
               :editing-message-id="workspace.editingMessageId"
               :delivery-status-by-msg-id="deliveryStatusByMsgId"
+              :can-edit="!readonly"
+              :can-delete="!readonly"
+              :can-pin="!readonly"
+              :can-react="!readonly"
+              :can-create-task="!readonly"
+              :can-retry="!channelReadonly"
               :first-unread-message-id="firstUnreadMessageId"
               :search-query="activeSearchQuery"
               :highlight-message-id="activeHighlightMessageId"
@@ -1828,7 +1852,7 @@ function handleFocusTopicTitle(title: string): void {
                 variant="outline"
                 size="xs"
                 class="delivery-failed-btn"
-                :disabled="readonly"
+                :disabled="channelReadonly"
                 data-testid="retry-failed-msg-btn"
                 @click="workspace.retryFailedMessage(item.messageId)"
               >
@@ -1894,7 +1918,7 @@ function handleFocusTopicTitle(title: string): void {
             ref="composerRef"
             v-model="draft"
             :placeholder="composerPlaceholder"
-            :disabled="readonly"
+            :disabled="channelReadonly"
             :busy="dispatching"
             :send-on-enter="prefs.sendOnEnter"
             :locale="locale"
@@ -1941,7 +1965,7 @@ function handleFocusTopicTitle(title: string): void {
                 :key="activeDraftKey || ''"
                 v-model="directDispatch"
                 :locale="locale"
-                :disabled="readonly || dispatching || composingTopic || Boolean(workspace.quotedMessage)"
+                :disabled="channelReadonly || dispatching || composingTopic || Boolean(workspace.quotedMessage)"
                 @connect="emit('open-new-companion')"
                 @pick-companion="handlePickFastCompanion"
               />
@@ -1949,7 +1973,7 @@ function handleFocusTopicTitle(title: string): void {
                 type="button"
                 class="composer-topic-trigger"
                 :class="{ 'is-active': composingTopic }"
-                :disabled="readonly || directDispatch.enabled"
+                :disabled="channelReadonly || directDispatch.enabled"
                 data-testid="start-new-topic-btn"
                 @click="toggleNewTopicMode"
               >

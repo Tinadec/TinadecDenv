@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 
 export type ChannelHostMode = 'selfhost' | 'official'
 
@@ -234,6 +234,26 @@ export const activeChannelEntry = computed<JoinedChannelEntry | null>(() => {
 /** Token refresh does not change the owner of a workspace request. */
 export function channelScope(entry: JoinedChannelEntry | null): string {
   return entry ? JSON.stringify([entry.id, entry.userId, entry.baseUrl, entry.channelId]) : ''
+}
+
+// A response belongs to one activation, not just a channel ID: A → B → A
+// must retire A's old requests. Persist only a confirmed restriction.
+type WriteScope = { baseUrl: string; channelId: string; key: string; expired: boolean }
+export const channelWriteScope = shallowRef<WriteScope>({ baseUrl: '', channelId: '', key: '', expired: false })
+
+export function bindChannelWrites(baseUrl: string, channelId: string, userId: string): void {
+  const key = channelId && userId ? 'denv_readonly_expired:' + JSON.stringify([baseUrl, channelId, userId]) : ''
+  channelWriteScope.value = { baseUrl, channelId, key, expired: Boolean(key && safeGet(key) === '1') }
+}
+
+export function setChannelExpired(scope: WriteScope, expired: boolean): void {
+  if (scope !== channelWriteScope.value || (!expired && !scope.expired)) return
+  if (scope.key && scope.expired !== expired) {
+    if (expired) safeSet(scope.key, '1')
+    else safeRemove(scope.key)
+  }
+  // Repeated expiry also invalidates channel reads that are still in flight.
+  channelWriteScope.value = { ...scope, expired }
 }
 
 export const activeBaseUrl = computed<string>(() => activeChannelEntry.value?.baseUrl ?? '')

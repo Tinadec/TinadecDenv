@@ -31,7 +31,7 @@ import { officialAccount } from '../lib/client'
 import {
   createOfficialChannel,
   getAuthMe,
-  getChannelPreview,
+  getSetupStatus,
   postAuthLogin,
   postAuthOfficialExchange,
   postAuthRegister,
@@ -39,10 +39,10 @@ import {
   postOfficialHandoffCreate,
   previewInvite,
   redeemInvite,
-  type ChannelPreviewDto,
   type InvitePreviewDto,
+  type SetupStatusDto,
 } from '../lib/realApi'
-import { currentAuthUser, setupStatus } from '../lib/sessionBoot'
+import { setupStatus } from '../lib/sessionBoot'
 import { useWorkspaceStore } from '../stores/workspace'
 
 const props = defineProps<{
@@ -70,10 +70,11 @@ const joinAuthMode = ref<JoinAuthMode>('register')
 const previewLoading = ref(false)
 const previewError = ref('')
 const invitePreview = ref<InvitePreviewDto | null>(null)
-const serverPreview = ref<ChannelPreviewDto | null>(null)
+const serverPreview = ref<SetupStatusDto | null>(null)
 const resolvedServerUrl = ref('')
 const resolvedInviteCode = ref('')
-const resolvedKind = ref<'invite' | 'server' | null>(null)
+const useLocalAccount = ref(false)
+let joinRevision = 0
 
 // Join credentials
 const regDisplayName = ref('')
@@ -104,12 +105,12 @@ const isOfficialActive = computed(
     activeChannelEntry.value?.hostMode === 'official',
 )
 const mixedContentLanUrl = ref('')
-const canUseOfficialOneClickJoin = computed(
-  () =>
-    Boolean(officialAccount.value) &&
-    previewHostMode.value === 'selfhost' &&
-    Boolean(resolvedServerUrl.value),
-)
+const canUseLocalAuth = computed(() => previewHostMode.value !== 'selfhost' ||
+  (!serverPreview.value?.official_auth_required && serverPreview.value?.allow_local_auth !== false))
+const canUseOfficialOneClickJoin = computed(() => Boolean(
+  officialAccount.value && previewHostMode.value === 'selfhost' &&
+  resolvedServerUrl.value && serverPreview.value?.official_url?.trim(),
+))
 
 const styleOptions = computed(() => [
   { value: 'compact', label: copy('紧凑模式', 'Compact') },
@@ -154,19 +155,12 @@ const previewRequireApproval = computed(() => {
   return false
 })
 
-const hasValidPreview = computed(() => {
-  if (resolvedKind.value === 'invite') {
-    return Boolean(invitePreview.value && invitePreview.value.valid)
-  }
-  if (resolvedKind.value === 'server') {
-    return Boolean(serverPreview.value && serverPreview.value.initialized)
-  }
-  return false
-})
+const hasValidPreview = computed(() => Boolean(invitePreview.value?.valid ?? serverPreview.value?.initialized))
 
-function resetState(): void {
-  activeTab.value = 'join'
-  rawInput.value = props.initialInput?.trim() ?? ''
+function clearPreview(): void {
+  joinRevision++
+  useLocalAccount.value = false
+  mixedContentLanUrl.value = ''
   joinAuthMode.value = 'register'
   previewLoading.value = false
   previewError.value = ''
@@ -174,7 +168,6 @@ function resetState(): void {
   serverPreview.value = null
   resolvedServerUrl.value = ''
   resolvedInviteCode.value = ''
-  resolvedKind.value = null
   submitError.value = ''
   pendingApprovalMessage.value = ''
   regDisplayName.value = ''
@@ -183,22 +176,15 @@ function resetState(): void {
   regPassword.value = ''
   loginIdentifier.value = ''
   loginPassword.value = ''
-  createName.value = ''
-  createDesc.value = ''
-  createStyle.value = 'compact'
 }
 
+watch(rawInput, clearPreview, { flush: 'sync' })
+
 async function handlePreview(): Promise<void> {
+  if (submitting.value || previewLoading.value) return
+  clearPreview()
+  const revision = joinRevision
   const parsed = parseJoinInput(rawInput.value)
-  previewError.value = ''
-  mixedContentLanUrl.value = ''
-  submitError.value = ''
-  pendingApprovalMessage.value = ''
-  invitePreview.value = null
-  serverPreview.value = null
-  resolvedKind.value = null
-  resolvedServerUrl.value = ''
-  resolvedInviteCode.value = ''
 
   if (parsed.kind === 'empty') {
     previewError.value = copy(
@@ -224,38 +210,35 @@ async function handlePreview(): Promise<void> {
 
   previewLoading.value = true
   try {
-    if (parsed.kind === 'invite_url' || parsed.kind === 'invite_code') {
-      const targetServer = parsed.serverUrl || ''
-      const data = await previewInvite(parsed.code, targetServer)
-      invitePreview.value = data
-      resolvedServerUrl.value = targetServer
-      resolvedInviteCode.value = parsed.code
-      resolvedKind.value = 'invite'
-      if (!data.valid) {
-        previewError.value =
-          data.reason || copy('邀请码无效、已用完或已过期', 'Invite code is invalid or expired')
-      }
+    const baseUrl = parsed.serverUrl
+    const invite = parsed.kind === 'server_url' ? null : await previewInvite(parsed.code, baseUrl)
+    if (revision !== joinRevision) return
+    if (invite && !invite.valid) {
+      previewError.value = invite.reason || copy('邀请码无效、已用完或已过期', 'Invite code is invalid or expired')
       return
     }
-
-    // Direct self-hosted server URL
-    const data = await getChannelPreview(parsed.serverUrl)
-    serverPreview.value = data
-    resolvedServerUrl.value = parsed.serverUrl
-    resolvedKind.value = 'server'
-    if (!data.initialized) {
+    // The target, not the current workspace, determines which accounts can join.
+    const status = !invite || invite.host_mode === 'selfhost' ? await getSetupStatus({ baseUrl }) : null
+    if (revision !== joinRevision) return
+    if (status && !status.initialized) {
       previewError.value = copy(
         '该服务端尚未初始化，请先访问该节点完成初始化向导。',
         'This server is not initialized yet. Open it directly to run setup.',
       )
+      return
     }
+    serverPreview.value = status
+    invitePreview.value = invite
+    resolvedServerUrl.value = baseUrl
+    resolvedInviteCode.value = parsed.code
   } catch (err: unknown) {
+    if (revision !== joinRevision) return
     previewError.value =
       err instanceof Error
         ? err.message
         : copy('无法连接目标服务端，请检查地址与网络。', 'Failed to reach target server.')
   } finally {
-    previewLoading.value = false
+    if (revision === joinRevision) previewLoading.value = false
   }
 }
 
@@ -272,6 +255,7 @@ async function finalizeJoinedServer(params: {
   spaceId?: string
   hostMode: ChannelHostMode
 }): Promise<void> {
+  const revision = joinRevision
   let finalChannelId = params.channelId || ''
   let finalChannelName = params.channelName || ''
   let finalDesc = params.description || ''
@@ -289,6 +273,7 @@ async function finalizeJoinedServer(params: {
     // Keep values returned by auth/redeem response
   }
 
+  if (revision !== joinRevision) return
   const entry = upsertJoinedChannel({
     id: buildRegistryEntryId(params.hostMode, params.baseUrl, finalChannelId),
     name: finalChannelName || previewTitle.value || copy('协作频道', 'Channel'),
@@ -308,19 +293,16 @@ async function finalizeJoinedServer(params: {
   })
 
   await workspace.switchChannelEntry(entry.id)
+  if (revision !== joinRevision) return
   emit('joined', entry.id)
   emit('close')
 }
 
 async function handleJoinSubmit(): Promise<void> {
-  if (submitting.value) return
+  if (submitting.value || !hasValidPreview.value || !canUseLocalAuth.value) return
+  const revision = joinRevision
   submitError.value = ''
   pendingApprovalMessage.value = ''
-
-  if (!hasValidPreview.value) {
-    await handlePreview()
-    if (!hasValidPreview.value) return
-  }
 
   const targetBaseUrl = resolvedServerUrl.value
   const hostMode = previewHostMode.value
@@ -339,7 +321,7 @@ async function handleJoinSubmit(): Promise<void> {
 
   submitting.value = true
   try {
-    if (resolvedKind.value === 'invite') {
+    if (invitePreview.value) {
       const code = resolvedInviteCode.value
       if (joinAuthMode.value === 'register') {
         const res = await redeemInvite(
@@ -352,6 +334,7 @@ async function handleJoinSubmit(): Promise<void> {
           },
           { baseUrl: targetBaseUrl, token: null },
         )
+        if (revision !== joinRevision) return
         if (res.pending_approval || res.status === 'pending_approval') {
           pendingApprovalMessage.value = copy(
             '加入申请已提交，待该频道管理员审批通过后即可登录进入。',
@@ -380,10 +363,12 @@ async function handleJoinSubmit(): Promise<void> {
 
       // Existing account login + redeem invite
       const loginRes = await postAuthLogin(loginIdentifier.value.trim(), loginPassword.value, targetBaseUrl)
+      if (revision !== joinRevision) return
       const redeemRes = await redeemInvite(
         { code_or_token: code },
         { baseUrl: targetBaseUrl, token: loginRes.access_token },
       )
+      if (revision !== joinRevision) return
       if (redeemRes.pending_approval || redeemRes.status === 'pending_approval') {
         pendingApprovalMessage.value = copy(
           '加入申请已提交，待管理员审批通过后即可进入。',
@@ -418,6 +403,7 @@ async function handleJoinSubmit(): Promise<void> {
         },
         targetBaseUrl,
       )
+      if (revision !== joinRevision) return
       if (regRes.pending_approval) {
         pendingApprovalMessage.value = copy(
           '注册申请已提交，待该频道管理员审批通过后即可进入。',
@@ -445,6 +431,7 @@ async function handleJoinSubmit(): Promise<void> {
     }
 
     const loginRes = await postAuthLogin(loginIdentifier.value.trim(), loginPassword.value, targetBaseUrl)
+    if (revision !== joinRevision) return
     await finalizeJoinedServer({
       baseUrl: targetBaseUrl,
       accessToken: loginRes.access_token,
@@ -459,15 +446,17 @@ async function handleJoinSubmit(): Promise<void> {
       hostMode,
     })
   } catch (err: unknown) {
+    if (revision !== joinRevision) return
     submitError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    submitting.value = false
+    if (revision === joinRevision) submitting.value = false
   }
 }
 
 async function handleOfficialSsoJoin(): Promise<void> {
   if (submitting.value || !canUseOfficialOneClickJoin.value) return
   const targetBaseUrl = resolvedServerUrl.value
+  const revision = joinRevision
   const hub = officialAccount.value
   if (!targetBaseUrl || !hub) return
 
@@ -485,6 +474,7 @@ async function handleOfficialSsoJoin(): Promise<void> {
       hub.baseUrl,
       hub.accessToken,
     )
+    if (revision !== joinRevision) return
     const ex = await postAuthOfficialExchange(
       {
         code: handoff.code,
@@ -492,6 +482,7 @@ async function handleOfficialSsoJoin(): Promise<void> {
       },
       targetBaseUrl,
     )
+    if (revision !== joinRevision) return
     if (ex.status === 'pending_approval') {
       pendingApprovalMessage.value = copy(
         '加入申请已提交，待该自部署频道管理员审批通过后即可进入。',
@@ -507,8 +498,8 @@ async function handleOfficialSsoJoin(): Promise<void> {
       accessToken: ex.access_token,
       refreshToken: ex.refresh_token ?? '',
       userId: ex.user.id,
-      handle: ex.user.handle || currentAuthUser.value?.handle || '',
-      displayName: ex.user.display_name || currentAuthUser.value?.display_name || '',
+      handle: ex.user.handle || hub.user.handle || '',
+      displayName: ex.user.display_name || hub.user.display_name || '',
       channelId: ex.channel?.id || invitePreview.value?.channel_id || serverPreview.value?.channel_id,
       channelName: ex.channel?.name || previewTitle.value,
       description: ex.channel?.description || previewDesc.value,
@@ -516,9 +507,10 @@ async function handleOfficialSsoJoin(): Promise<void> {
       hostMode: 'selfhost',
     })
   } catch (err: unknown) {
+    if (revision !== joinRevision) return
     submitError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    submitting.value = false
+    if (revision === joinRevision) submitting.value = false
   }
 }
 
@@ -607,17 +599,17 @@ async function handleCreateOfficialChannel(): Promise<void> {
   }
 }
 
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) {
-      resetState()
-      if (props.initialInput?.trim()) {
-        void handlePreview()
-      }
-    }
-  },
-)
+watch(() => props.open, (isOpen) => {
+  clearPreview()
+  submitting.value = false
+  if (!isOpen) return
+  activeTab.value = 'join'
+  rawInput.value = props.initialInput?.trim() ?? ''
+  createName.value = ''
+  createDesc.value = ''
+  createStyle.value = 'compact'
+  if (rawInput.value) void handlePreview()
+}, { immediate: true })
 </script>
 
 <template>
@@ -709,6 +701,7 @@ watch(
               <div class="jcm-lookup-row">
                 <UiInput
                   v-model="rawInput"
+                  :disabled="submitting"
                   data-testid="join-channel-input"
                   :placeholder="copy('粘贴邀请链接 / 6 位邀请码 / 自建服务器地址…', 'Invite URL, 6-digit code, or https://host…')"
                   @keydown.enter.prevent="handlePreview"
@@ -719,7 +712,7 @@ watch(
                   size="sm"
                   class="jcm-inline-btn"
                   data-testid="join-channel-preview-btn"
-                  :disabled="previewLoading || !rawInput.trim()"
+                  :disabled="submitting || previewLoading || !rawInput.trim()"
                   @click="handlePreview"
                 >
                   <Search :size="13" aria-hidden="true" />
@@ -789,7 +782,7 @@ watch(
 
               <!-- 1-Click Unified Official Account SSO Join when signed into Official Hub -->
               <div
-                v-if="hasValidPreview && canUseOfficialOneClickJoin"
+                v-if="hasValidPreview && canUseOfficialOneClickJoin && !useLocalAccount"
                 class="jcm-auth-form"
                 data-testid="join-channel-official-sso-panel"
               >
@@ -800,11 +793,15 @@ watch(
                 <p class="jcm-lead" style="margin: 0">
                   {{
                     copy(
-                      `将使用当前已登录的 Tinadec 官方账号（@${currentAuthUser?.handle || 'me'}）无缝连接该自部署服务器，数据直连该服务器，无需重新注册或输入密码。`,
-                      `Connect directly to this self-hosted server using your signed-in Tinadec Official account (@${currentAuthUser?.handle || 'me'}).`,
+                      `将使用当前已登录的 Tinadec 官方账号（@${officialAccount?.user.handle || 'me'}）无缝连接该自部署服务器，数据直连该服务器，无需重新注册或输入密码。`,
+                      `Connect directly to this self-hosted server using your signed-in Tinadec Official account (@${officialAccount?.user.handle || 'me'}).`,
                     )
                   }}
                 </p>
+                <UiButton v-if="canUseLocalAuth" type="button" variant="ghost" size="sm" :disabled="submitting"
+                  @click="useLocalAccount = true; joinAuthMode = 'login'; submitError = ''">
+                  {{ copy('改用此服务器的本地账号', 'Use a local account on this server') }}
+                </UiButton>
                 <div class="jcm-footer">
                   <UiButton type="button" variant="ghost" size="sm" @click="emit('close')">
                     {{ copy('取消', 'Cancel') }}
@@ -832,11 +829,15 @@ watch(
 
               <!-- 1-Step Register or Login inside the Modal (selfhost local-auth fallback) -->
               <form
-                v-else-if="hasValidPreview"
+                v-else-if="hasValidPreview && canUseLocalAuth"
                 class="jcm-auth-form"
                 data-testid="join-channel-auth-form"
                 @submit.prevent="handleJoinSubmit"
               >
+                <UiButton v-if="canUseOfficialOneClickJoin" type="button" variant="ghost" size="sm" :disabled="submitting"
+                  @click="useLocalAccount = false; submitError = ''">
+                  {{ copy('改用官方账号', 'Use Tinadec account') }}
+                </UiButton>
                 <div class="jcm-subtabs" role="tablist">
                   <button
                     type="button"
@@ -953,6 +954,9 @@ watch(
                   </UiButton>
                 </div>
               </form>
+              <p v-else-if="hasValidPreview" class="jcm-hint" role="status">
+                {{ copy('此服务器不支持本地登录，请先登录官方账号或联系服务器管理员。', 'Local sign-in is disabled. Sign in to Tinadec Official or contact the server administrator.') }}
+              </p>
             </template>
           </div>
 

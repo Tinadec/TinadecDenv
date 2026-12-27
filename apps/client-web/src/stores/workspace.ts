@@ -86,6 +86,7 @@ import {
   outboxGapReloadNotice,
   outboxPending,
   pauseConversationSends,
+  pauseReadOnlySends,
   refreshOutbox,
   sendQueuedOutboxNow,
   replayScopedOutbox,
@@ -150,7 +151,7 @@ import {
   onWireEvent,
   sendWireFrame,
 } from '../lib/wireClient'
-import { beginPolicyLoad, readonly } from '../lib/perm'
+import { beginPolicyLoad, noteExpiredHello, readonly } from '../lib/perm'
 import { loadWorkViews, workItems } from '../lib/work'
 import { loadProjects } from '../lib/projects'
 import {
@@ -727,7 +728,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return members?.find((m) => conversationMemberKey(m) === `user:${selfUserId.value}`)
   }
 
-  const canCreateConversation = computed(() => currentBaseRole.value !== 'guest')
+  const canCreateConversation = computed(() => !readonly.value && currentBaseRole.value !== 'guest')
+
+  function conversationReadOnly(id: string): boolean {
+    return readonly.value && !isGlobalDmConversationId(id)
+  }
+
+  function requireChannelWrite(): void {
+    if (readonly.value) throw new Error('频道许可已过期，当前只读')
+  }
 
   function canManageGroup(conv: ConversationDetailDto): boolean {
     if ((conv.kind !== 'group' && conv.kind !== 'announcement') || !canCreateConversation.value) return false
@@ -1299,12 +1308,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const targetBaseUrl = entry?.baseUrl ?? ''
     const targetToken = session.baseUrl === targetBaseUrl && (!entry || session.userId === entry.userId)
       ? session.accessToken : entry?.accessToken
+    const initialScope = getActiveCacheScope({
+      serverOrigin: targetBaseUrl,
+      userId: entry?.userId || session.userId || '',
+      channelId: entry?.channelId || activeChannelId.value,
+    })
     try {
-      const initialScope = getActiveCacheScope({
-        serverOrigin: targetBaseUrl,
-        userId: entry?.userId || session.userId || '',
-        channelId: entry?.channelId || activeChannelId.value,
-      })
       if (conversations.value.length === 0 && initialScope.userId && initialScope.channelId) {
         const cachedConvs = await getScopedConversations(initialScope).catch(() => [])
         if (cachedConvs.length > 0 && gen === switchGeneration) {
@@ -1462,6 +1471,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         updateChannelEntryStatus(entry.id, { online: false, lastError: msg })
       }
       recordError('workspace_hydrate_failed', msg)
+      // A failed policy or list request must not hide local deliveries or start a replay.
+      if (session.accessToken && initialScope.userId && initialScope.channelId &&
+          initialChannelScope === channelScope(activeChannelEntry.value) &&
+          buildScopePrefix(initialScope) === buildScopePrefix(currentScope())) {
+        await refreshOutbox(initialScope)
+      }
     } finally {
       if (gen === switchGeneration) {
         hydrating.value = false
@@ -1571,6 +1586,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function createRealSpace(name: string, description = ''): Promise<DenvSpace> {
+    requireChannelWrite()
     const gen = switchGeneration
     const created = await createSpace({ name: name.trim(), description: description.trim() || undefined })
     const space: DenvSpace = {
@@ -1653,6 +1669,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         (input.kind === 'member_dm' ? !userIds[0] || userIds[0] === selfUserId.value : !agents[0]))) {
       throw new Error('A private direct message requires one matching recipient')
     }
+    requireChannelWrite()
     const created = await createConversation({
       title: input.title.trim(),
       kind: input.kind,
@@ -1721,6 +1738,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function conversationWriteGuard(id: string) {
+    requireChannelWrite()
     const check = conversationRequestGuard()
     if (isGlobalDmConversationId(id) || unavailable.has(id)) throw new DOMException('Conversation unavailable', 'AbortError')
     const state = changeFor(id)
@@ -2297,7 +2315,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function leaveConversation(convId: string): Promise<boolean> {
     const conv = conversations.value.find((c) => c.id === convId)
-    if (!conv || isGlobalDmConversationId(convId) || leavingConversations.has(convId)) return false
+    if (readonly.value || !conv || isGlobalDmConversationId(convId) || leavingConversations.has(convId)) return false
     if (!session.accessToken) {
       removeLocalConversation(convId, 'left')
       return true
@@ -2323,6 +2341,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function dissolveConversation(convId: string): Promise<boolean> {
+    if (readonly.value) return false
     const conv = conversations.value.find((c) => c.id === convId)
     // Archived groups are only in the administrative directory.
     const allowed = conv ? canManageGroup(conv) : ['owner', 'admin'].includes(currentBaseRole.value)
@@ -2985,6 +3004,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function startEditingMessage(messageId: string): boolean {
+    if (readonly.value) return false
     const target =
       messages.value.find((m) => m.id === messageId) ??
       Object.values(localThreadReplies.value)
@@ -3136,6 +3156,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function toggleReaction(messageId: string, emoji: string, userId?: string): boolean {
+    if (readonly.value) return false
     const cleanEmoji = emoji.trim()
     const actor = userId || selfUserId.value
     const gen = switchGeneration
@@ -3164,6 +3185,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function togglePinMessage(messageId: string): boolean {
+    if (readonly.value) return false
     let previousPayload: Record<string, unknown> | undefined
     let nextPinned = false
     const updated = updateMessageById(messageId, (msg) => {
@@ -3200,6 +3222,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function editMessage(messageId: string, nextBody: string): boolean {
+    if (readonly.value) return false
     const trimmed = nextBody.trim()
     if (!trimmed) return false
     let didEdit = false
@@ -3234,6 +3257,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function deleteMessage(messageId: string): boolean {
+    if (readonly.value) return false
     let didDelete = false
     const updated = updateMessageById(messageId, (msg) => {
       if (!isSelfSender(msg.sender_id)) return msg
@@ -3346,7 +3370,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function retryFailedMessage(messageId: string): Promise<boolean> {
     const entry = deliveryFor(messageId)
-    if (!entry || entry.status !== 'failed' || readonly.value || !session.accessToken) return false
+    if (!entry || entry.status !== 'failed' || conversationReadOnly(entry.conversationId) || !session.accessToken) return false
     if (entry.enqueueFailed) return startMessageDelivery(entry)
     const gen = switchGeneration
     const scope = { ...currentScope(), conversationId: entry.conversationId }
@@ -3408,7 +3432,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const target = options.conversationId ?? activeConvId.value
     const active = target === activeConvId.value
     const conv = active ? activeConversation.value : conversations.value.find((c) => c.id === target)
-    if (!conv || readonly.value || unavailable.has(target) || leavingConversations.has(target)) return null
+    if (!conv || conversationReadOnly(target) || unavailable.has(target) || leavingConversations.has(target)) return null
     const rows = active ? activeMessages.value : messages.value
     const seq = rows.reduce((max, m) => m.conversation_id === target ? Math.max(max, m.seq) : max, 0) + 1
     const clientMsgId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
@@ -3517,7 +3541,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function sendFileViaBlobStore(file: File, conversationId?: string): Promise<MessageDto | null> {
     const targetConvId = conversationId || activeConvId.value
-    if (!targetConvId || unavailable.has(targetConvId)) return null
+    if (!targetConvId || conversationReadOnly(targetConvId) || unavailable.has(targetConvId)) return null
     const previewUrl =
       file.type.startsWith('image/') && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
         ? URL.createObjectURL(file)
@@ -3564,7 +3588,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } = {},
   ): Promise<void> {
     const conv = activeConversation.value
-    if (!conv || readonly.value) return
+    if (!conv || conversationReadOnly(conv.id)) return
     const dmPeer = resolveDmPeerForConversation(conv.id)
     if (!dmPeer || options.body?.trim() || !attachments.length) {
       sendMessage(options.body ?? '', { ...options, attachments })
@@ -3574,7 +3598,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const gen = switchGeneration
     const scope = buildScopePrefix(currentScope())
     const available = () => gen === switchGeneration && scope === buildScopePrefix(currentScope()) &&
-      !unavailable.has(conv.id) && !leavingConversations.has(conv.id) && !readonly.value
+      !unavailable.has(conv.id) && !leavingConversations.has(conv.id) && !conversationReadOnly(conv.id)
     const policy = await fetchStorageTransferPolicy()
     if (!available()) return
     const serverBound: WorkspaceAttachment[] = []
@@ -3680,6 +3704,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   })
 
   function emitTypingStatus(isTyping: boolean): void {
+    if (isTyping && conversationReadOnly(activeConvId.value)) return
     const convId = activeConvId.value
     if (!convId || !session.accessToken) return
     const now = Date.now()
@@ -3886,7 +3911,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
       }
     }),
-    onWireEvent(WireOp.CtrlHelloOk, recoverRealtimeSnapshot),
+    onWireEvent(WireOp.CtrlHelloOk, (_op, data) => {
+      if (isRecord(data) && data.channel_id === activeChannelId.value &&
+          isRecord(data.user) && data.user.id === selfUserId.value && isRecord(data.quota_state) &&
+          data.quota_state.channel_id === data.channel_id && data.quota_state.state === 'readonly_expired') {
+        noteExpiredHello(activeChannelId.value)
+      }
+      recoverRealtimeSnapshot()
+    }),
     onWireEvent(WireOp.ImEvent, (_op, data) => {
       if (!isRecord(data) || (data.channel_id && data.channel_id !== activeChannelId.value)) return
       if (data.event_kind === 'reaction.toggled' && isRecord(data.reaction)) {
@@ -3979,8 +4011,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     recoveryRequested = false
   })
 
+  watch(readonly, (locked) => {
+    if (locked) pauseReadOnlySends(currentScope())
+  }, { flush: 'sync' })
+
   configureOutboxCallbacks({
-    canReplay: (rec, automatic) => Boolean(session.accessToken) && !readonly.value &&
+    isReadOnly: conversationReadOnly,
+    canReplay: (rec, automatic) => Boolean(session.accessToken) &&
       !(automatic && startingDeliveries.has(rec.localMessageId)) &&
       rec.scopePrefix === buildScopePrefix(currentScope()) && !unavailable.has(rec.conversationId) &&
       !leavingConversations.has(rec.conversationId) &&
@@ -4039,6 +4076,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function uploadActiveChannelIcon(file: Blob, mimeType?: string): Promise<string> {
+    requireChannelWrite()
     const assertCurrent = conversationRequestGuard()
     const res = await uploadChannelAvatar(file, mimeType)
     assertCurrent()
@@ -4050,6 +4088,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function updateActiveChannelIconUrl(avatarUrl: string): Promise<string> {
+    requireChannelWrite()
     const assertCurrent = conversationRequestGuard()
     const res = await patchChannelProfile({ avatar_url: avatarUrl })
     assertCurrent()

@@ -20,11 +20,10 @@ installProbe()
 adapter.onEvent(recordEvent)
 setChannelMeta(session.channelId)
 adapter.onStatus((status) => {
-  // Before the worker is up, outbox.list has no worker to answer it.
-  if (status === 'ready' || status === 'ws_connected') {
-    if (session.accessToken) {
+  if ((status === 'ready' || status === 'ws_connected') && session.accessToken) {
+    void loadToday()
+    if (session.channelId) {
       void refreshOutbox()
-      void loadToday()
       void loadPolicy()
     }
   }
