@@ -62,6 +62,8 @@ func (m *AppModel) resetConversation() {
 	m.closeThread()
 	m.ActiveConvID = ""
 	m.Messages, m.liveStart = nil, 0
+	m.dm.stop()
+	m.dm = dmRecovery{}
 	m.draftReply, m.ReplyToMessage, m.EditingMessage = nil, nil, nil
 	m.contextView = messageContext{}
 	m.board.detail = nil
@@ -73,6 +75,11 @@ func (m *AppModel) resetConversation() {
 
 func (m *AppModel) loadConversation(id string) {
 	m.ActiveConvID = id
+	if sdk.IsGlobalDMID(id) {
+		if c := m.conversation(id); c != nil {
+			m.dm.through = c.ReadSeq
+		}
+	}
 	m.Messages = m.localStore.GetMessages(id)
 	m.ComposerInput.Set(m.localStore.Draft(id))
 	m.scrollToEnd()
@@ -109,6 +116,7 @@ func (m *AppModel) showConversation(id string) bool {
 	} else {
 		// Retire both requests immediately, before an asynchronous tail refresh starts.
 		m.timelineRequest++
+		m.dm.stop()
 		m.contextView = messageContext{}
 		m.closeSearch()
 		m.closeThread()
@@ -214,6 +222,106 @@ func (m *AppModel) queueRead(id string, seq int64) {
 	}()
 }
 
+// The sidebar and live pushes can run ahead of an interrupted DM page.
+// Track the confirmed prefix separately from the bounded message cache.
+type dmRecovery struct {
+	through int64
+	more    bool
+	cancel  context.CancelFunc
+	failed  bool
+}
+
+func (d *dmRecovery) stop() {
+	if d.cancel != nil {
+		d.cancel()
+		d.cancel = nil
+	}
+}
+
+func (m *AppModel) reconcileDM() {
+	id := m.ActiveConvID
+	if m.contextView.historical() || m.contextView.paging {
+		return
+	}
+	c := m.conversation(id)
+	if c == nil {
+		return
+	}
+	d := &m.dm
+	items := m.visibleMessages()
+	for len(items) > 0 && items[len(items)-1].Seq == 0 {
+		items = items[:len(items)-1]
+	}
+	// Confirmed rows are ordered. Usually only the last row is new.
+	i := len(items)
+	for i > 0 && items[i-1].Seq > d.through {
+		i--
+	}
+	for i < len(items) && items[i].Seq == d.through+1 {
+		d.through++
+		i++
+	}
+	if i == len(items) && d.through >= c.LastSeq && !d.more {
+		d.failed = false
+		if len(items) > 0 && m.readable(id) {
+			m.queueRead(id, items[len(items)-1].Seq)
+		}
+		return
+	}
+	if d.cancel != nil || d.failed {
+		return
+	}
+	m.fetchDMGap(id, d.through)
+}
+
+func (m *AppModel) fetchDMGap(id string, after int64) {
+	client, ticket := m.activeClient, m.timelineRequest
+	ctx, cancel := context.WithTimeout(m.workspaceCtx, 12*time.Second)
+	m.dm.cancel = cancel
+	go func() {
+		defer cancel()
+		page, err := client.MessagePageAfter(ctx, id, after, 100)
+		m.onClient(client, func() {
+			if ticket != m.timelineRequest || id != m.ActiveConvID {
+				return
+			}
+			m.dm.cancel = nil
+			c := m.conversation(id)
+			if c == nil {
+				return
+			}
+			if err != nil || !validDMPage(page.Items, id, after) {
+				// A late live frame can close the gap while the page is in flight.
+				m.dm.failed = m.dm.more || m.dm.through < c.LastSeq
+				m.bumpTimelineLocked()
+				return
+			}
+			follow := m.readable(id)
+			m.Messages = m.localStore.MergeMessages(id, page.Items, true)
+			last := page.Items[len(page.Items)-1]
+			m.dm.through = max(m.dm.through, last.Seq)
+			m.dm.more = page.HasMore && last.Seq >= c.LastSeq
+			m.updatePreview(last)
+			m.reconcileDM()
+			m.bumpLocked()
+			if follow {
+				m.scrollToEnd()
+			}
+		})
+	}()
+}
+
+func validDMPage(items []protocol.MessageDto, id string, after int64) bool {
+	for i := range items {
+		msg := &items[i]
+		if msg.ConversationID != id || msg.ChannelID != "" || msg.Seq != after+int64(i)+1 ||
+			msg.ID == "" || strings.HasPrefix(msg.ID, "local_") {
+			return false
+		}
+	}
+	return len(items) > 0
+}
+
 func (m *AppModel) RefreshActiveMessagesAsync() {
 	client, id, parent := m.activeClient, m.ActiveConvID, m.workspaceCtx
 	if id == "" {
@@ -232,6 +340,7 @@ func (m *AppModel) refreshMessages(ctx context.Context, client *sdk.Client, id s
 		if id != m.ActiveConvID || m.contextView.historical() || m.contextView.paging {
 			return
 		}
+		m.dm.stop()
 		m.timelineRequest++
 		ticket = m.timelineRequest
 	})
@@ -257,17 +366,24 @@ func (m *AppModel) refreshMessages(ctx context.Context, client *sdk.Client, id s
 		m.liveStart = 0
 		if page.HasMore && len(page.Items) > 0 {
 			m.liveStart = page.Items[0].Seq
+			if sdk.IsGlobalDMID(id) {
+				m.liveStart = min(m.liveStart, m.dm.through+1)
+			}
 		}
 		if len(m.Messages) > 0 {
 			for i := len(m.Messages) - 1; i >= 0; i-- {
 				if msg := m.Messages[i]; msg.Seq > 0 {
 					m.updatePreview(msg)
-					if follow {
+					if follow && !sdk.IsGlobalDMID(id) {
 						m.queueRead(id, msg.Seq)
 					}
 					break
 				}
 			}
+		}
+		if sdk.IsGlobalDMID(id) {
+			m.dm.failed = false
+			m.reconcileDM()
 		}
 		m.bumpLocked()
 		if follow {
@@ -442,6 +558,9 @@ func (m *AppModel) upsertMessageLocked(msg protocol.MessageDto) {
 		}
 	}
 	m.updatePreview(msg)
+	if id == m.ActiveConvID && sdk.IsGlobalDMID(id) {
+		m.reconcileDM()
+	}
 }
 
 func (m *AppModel) applyReaction(convID string, delta protocol.ReactionToggleDto) {

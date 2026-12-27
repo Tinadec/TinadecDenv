@@ -62,6 +62,7 @@ type AppModel struct {
 	inboxRev             uint64
 	contextView          messageContext
 	liveStart            int64
+	dm                   dmRecovery
 	threadPage           replyPage
 	chatScroll           *ui.ScrollState
 	board                boardState
@@ -399,6 +400,10 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 				return
 			}
 		}
+		if sdk.IsGlobalDMID(msg.ConversationID) &&
+			((event.ChannelID != nil && *event.ChannelID != "") || msg.ChannelID != "" || (event.ConversationID != "" && event.ConversationID != msg.ConversationID)) {
+			return
+		}
 		if msg.ChannelID != "" && msg.ChannelID != m.activeClient.ChannelID() {
 			return
 		}
@@ -422,7 +427,7 @@ func (m *AppModel) handleWireEvent(ev sdk.WireEvent) {
 			(msg.ReplyToID != nil || msg.ThreadRootID != nil || msg.PayloadJSON["mentions"] != nil || strings.Contains(msg.BodyText, "@")) {
 			m.invalidateInbox()
 		}
-		if m.SelfUser != nil && msg.SenderID != m.SelfUser.ID && m.readable(msg.ConversationID) {
+		if m.SelfUser != nil && msg.SenderID != m.SelfUser.ID && !sdk.IsGlobalDMID(msg.ConversationID) && m.readable(msg.ConversationID) {
 			m.queueRead(msg.ConversationID, msg.Seq)
 		}
 	case "channel.updated":

@@ -113,6 +113,33 @@ func TestSendReceiptMatchesRequestIdentity(t *testing.T) {
 	}
 }
 
+func TestMessagePageZeroCursor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/dms/dmc_peer/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Query().Get("after_seq") {
+		case "":
+			_, _ = w.Write([]byte(`{"items":[{"id":"last","seq":9}]}`))
+		case "0":
+			_, _ = w.Write([]byte(`{"items":[{"id":"first","seq":1}],"has_more":true}`))
+		default:
+			http.Error(w, "unexpected cursor", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL)
+	tail, err := c.MessagePage(t.Context(), "dmc_peer", 0, 0, 1)
+	if err != nil || len(tail.Items) != 1 || tail.Items[0].ID != "last" {
+		t.Fatalf("unexpected latest page: %+v, %v", tail, err)
+	}
+	first, err := c.MessagePageAfter(t.Context(), "dmc_peer", 0, 1)
+	if err != nil || len(first.Items) != 1 || first.Items[0].ID != "first" || !first.HasMore {
+		t.Fatalf("unexpected initial forward page: %+v, %v", first, err)
+	}
+}
+
 func TestClientFullIMOperationsAndDMRouting(t *testing.T) {
 	var hitDMPost, hitDMList, hitDMReadAck, hitChannelAvatar atomic.Bool
 

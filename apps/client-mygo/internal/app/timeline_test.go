@@ -79,6 +79,262 @@ func TestReadCursorFollowsOnlyOurConsecutiveReceipts(t *testing.T) {
 	}
 }
 
+func openTestDM(t *testing.T, url string, read int64) (*AppModel, func()) {
+	t.Helper()
+	m, deliver := newChatTestModel(t, url)
+	m.Authenticated = true
+	m.Conversations = append(m.Conversations, protocol.ConversationDto{ID: "dmc_peer", Title: "Meadow", LastSeq: read, ReadSeq: read})
+	m.showConversation("dmc_peer")
+	m.bumpLocked()
+	return m, deliver
+}
+
+func pushTestDM(m *AppModel, seq int64) {
+	body := fmt.Sprintf(`{"conversation_id":"dmc_peer","message":{"id":"dm_%d","conversation_id":"dmc_peer","seq":%d,"sender_id":"peer","body_text":"live %d"}}`, seq, seq, seq)
+	m.handleWireEvent(sdk.WireEvent{Op: protocol.WireOpIMEvent, Data: json.RawMessage(body)})
+}
+
+func TestDMGapRetryAndLiveTail(t *testing.T) {
+	for _, width := range []int{1220, 360} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			requests := make(chan string, 8)
+			retry := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/dms/dmc_peer/messages":
+					after := r.URL.Query().Get("after_seq")
+					requests <- "page " + after
+					lo, hi := 1, 100
+					switch after {
+					case "0":
+					case "100":
+						select {
+						case <-retry:
+							lo, hi = 101, 102
+						default:
+							http.Error(w, "offline", http.StatusServiceUnavailable)
+							return
+						}
+					default:
+						t.Errorf("unexpected page: %s", r.URL)
+						return
+					}
+					page := protocol.DmMessagesPageResponse{HasMore: hi == 100}
+					for n := lo; n <= hi; n++ {
+						page.Items = append(page.Items, protocol.DmMessageDto{ID: fmt.Sprintf("dm_%d", n), DMID: "dmc_peer", Seq: int64(n), SenderID: "peer", BodyJSON: map[string]json.RawMessage{"text": json.RawMessage(`"from server"`)}})
+					}
+					_ = json.NewEncoder(w).Encode(page)
+				case "/api/v1/dms/dmc_peer/read-ack":
+					var body struct {
+						Seq int64 `json:"read_seq"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					requests <- fmt.Sprint("read ", body.Seq)
+					fmt.Fprintf(w, `{"dm_id":"dmc_peer","read_seq":%d}`, body.Seq)
+				default:
+					t.Errorf("unexpected request: %s", r.URL)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			m, deliver := openTestDM(t, srv.URL, 0)
+			screen, click := groupUI(t, m, width)
+			m.ComposerInput.Set("keep draft")
+			pushTestDM(m, 103)
+			pushTestDM(m, 104)
+			deliver()
+			deliver()
+			screen.Advance(time.Second)
+			if !screen.HasText("私信同步失败") || m.ActiveConversation().ReadSeq != 0 || len(m.queuedReads) != 0 {
+				t.Fatalf("incomplete page was acknowledged or not retryable: %v", screen.Texts())
+			}
+			close(retry)
+			click("重试同步")
+			pushTestDM(m, 105)
+			if len(m.queuedReads) != 0 {
+				t.Fatal("newer live message crossed the missing page")
+			}
+			deliver()
+			deliver()
+			screen.Advance(time.Second)
+			if screen.HasText("私信同步失败") || !screen.HasText("live 105") || m.ActiveConversation().ReadSeq != 105 || m.ComposerInput.Peek() != "keep draft" {
+				t.Fatalf("wrong restored chat: read=%d draft=%q", m.ActiveConversation().ReadSeq, m.ComposerInput.Peek())
+			}
+			if len(m.Messages) != 105 {
+				t.Fatalf("message count=%d", len(m.Messages))
+			}
+			for i := range m.Messages {
+				if m.Messages[i].Seq != int64(i+1) || m.Messages[i].ID != fmt.Sprintf("dm_%d", i+1) {
+					t.Fatalf("missing or duplicate message at %d: %+v", i, m.Messages[i])
+				}
+			}
+			for _, want := range []string{"page 0", "page 100", "page 100", "read 105"} {
+				select {
+				case got := <-requests:
+					if got != want {
+						t.Fatalf("got %s, want %s", got, want)
+					}
+				default:
+					t.Fatalf("missing %s", want)
+				}
+			}
+		})
+	}
+}
+
+func TestDMGapInvalidPageAndManualRead(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":   `{"items":[],"has_more":true}`,
+		"gap":     `{"items":[{"id":"bad","seq":7}]}`,
+		"foreign": `{"items":[{"id":"bad","seq":6,"dm_id":"dmc_other"}]}`,
+		"channel": `{"items":[{"id":"bad","seq":6,"channel_id":"chn_elsewhere"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/dms/dmc_peer/messages":
+					if r.URL.Query().Get("after_seq") != "5" {
+						t.Errorf("wrong resume point: %s", r.URL)
+					}
+					fmt.Fprint(w, body)
+				case "/api/v1/dms/dmc_peer/read-ack":
+					fmt.Fprint(w, `{"dm_id":"dmc_peer","read_seq":8}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			m, deliver := openTestDM(t, srv.URL, 5)
+			pushTestDM(m, 8)
+			deliver()
+			if !m.dm.failed || m.MessageByID("bad") != nil || len(m.queuedReads) != 0 || m.ActiveConversation().ReadSeq != 5 {
+				t.Fatal("invalid page changed the conversation or acknowledged a missing message")
+			}
+			m.markConversationRead("dmc_peer")
+			deliver()
+			if m.ActiveConversation().ReadSeq != 8 {
+				t.Fatal("explicit mark as read was blocked by the gap")
+			}
+		})
+	}
+}
+
+func TestDMGapLatePage(t *testing.T) {
+	for _, destination := range []string{"another chat", "history", "covered", "different device"} {
+		t.Run(destination, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/dms/dmc_peer/messages" {
+					t.Errorf("unexpected request: %s", r.URL)
+					return
+				}
+				if r.URL.Query().Get("before_seq") == "3" {
+					fmt.Fprint(w, `{"items":[{"id":"older","seq":2,"body_text":"earlier"}]}`)
+					return
+				}
+				fmt.Fprint(w, `{"items":[{"id":"first","seq":1},{"id":"second","seq":2}]}`)
+			}))
+			t.Cleanup(srv.Close)
+			m, deliver := openTestDM(t, srv.URL, 0)
+			pushTestDM(m, 3)
+			switch destination {
+			case "another chat":
+				m.showConversation("cnv_other")
+			case "history":
+				m.loadHistory(false)
+			case "covered":
+				m.QuickSwitcherOpen.Set(true)
+			case "different device":
+				m.advanceRead("dmc_peer", 3)
+			}
+			deliver()
+			if destination == "history" {
+				deliver()
+				if !m.contextView.historical() || m.visibleMessages()[0].ID != "older" {
+					t.Fatal("late page replaced the selected history")
+				}
+			}
+			if len(m.queuedReads) != 0 || (destination != "different device" && m.conversation("dmc_peer").ReadSeq != 0) {
+				t.Fatal("late page acknowledged a hidden chat")
+			}
+			if destination == "another chat" || destination == "history" {
+				if m.MessageByID("first") != nil || m.dm.failed {
+					t.Fatal("retired page changed the active timeline")
+				}
+			} else if m.MessageByID("first") == nil || m.MessageByID("second") == nil {
+				t.Fatal("missing messages were skipped")
+			}
+		})
+	}
+}
+
+func TestDMGapBeyondCache(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/dms/dmc_peer/read-ack" {
+			var ack protocol.ImReadAckPayload
+			if json.NewDecoder(r.Body).Decode(&ack) != nil || ack.ReadSeq != 505 {
+				t.Errorf("premature read receipt: %d", ack.ReadSeq)
+			}
+			fmt.Fprint(w, `{"dm_id":"dmc_peer","read_seq":505}`)
+			return
+		}
+		var after int
+		if _, err := fmt.Sscan(r.URL.Query().Get("after_seq"), &after); err != nil || after%100 != 0 || after > 500 {
+			t.Errorf("invalid resume point: %s", r.URL)
+			return
+		}
+		page := protocol.DmMessagesPageResponse{HasMore: after < 500}
+		for i := after + 1; i <= min(after+100, 504); i++ {
+			page.Items = append(page.Items, protocol.DmMessageDto{ID: fmt.Sprintf("dm_%d", i), DMID: "dmc_peer", Seq: int64(i), SenderID: "peer"})
+		}
+		_ = json.NewEncoder(w).Encode(page)
+	}))
+	defer srv.Close()
+	m, deliver := openTestDM(t, srv.URL, 0)
+	pushTestDM(m, 505)
+	for range 7 {
+		deliver()
+	}
+	if m.ActiveConversation().ReadSeq != 505 || m.MessageByID("dm_504") == nil || m.MessageByID("dm_505") == nil {
+		t.Fatal("eviction interrupted forward recovery or lost the live tail")
+	}
+}
+
+func TestDMGapSendReceiptAndOverlay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/dms/dmc_peer/read-ack":
+			fmt.Fprint(w, `{"dm_id":"dmc_peer","read_seq":3}`)
+		case r.Method == http.MethodPost:
+			fmt.Fprint(w, `{"id":"sent","seq":3,"body_text":"reply"}`)
+		case r.URL.Query().Get("after_seq") == "1":
+			fmt.Fprint(w, `{"items":[{"id":"missing","seq":2,"sender_id":"peer","body_text":"unread"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	m, deliver := openTestDM(t, srv.URL, 1)
+	screen, click := groupUI(t, m, 1220)
+	m.ComposerInput.Set("reply")
+	if err := m.SendMessageSync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	deliver()
+	if m.ActiveConversation().ReadSeq != 1 || len(m.queuedReads) != 0 {
+		t.Fatal("send receipt advanced over missing peer message")
+	}
+	click("当前会话选项")
+	deliver()
+	screen.Advance(time.Second)
+	if m.MessageByID("missing") == nil || m.ActiveConversation().ReadSeq != 1 || len(m.queuedReads) != 0 {
+		t.Fatal("covered DM was dropped or marked read")
+	}
+	click("完成")
+	deliver()
+	if m.ActiveConversation().ReadSeq != 3 || !screen.HasText("unread") || !screen.HasText("reply") {
+		t.Fatal("return to DM did not acknowledge the visible timeline")
+	}
+}
+
 func TestReturningToBottomAcknowledgesOnlyRenderedTail(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {

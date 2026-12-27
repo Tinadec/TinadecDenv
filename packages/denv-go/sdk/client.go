@@ -1137,9 +1137,21 @@ func (c *Client) ListMessagesAfterSeq(ctx context.Context, conversationID string
 // MessagePage returns messages in sequence order. Cursors are exclusive;
 // omit both to read the live tail. Group chats and DMs share this view.
 func (c *Client) MessagePage(ctx context.Context, conversationID string, beforeSeq, afterSeq int64, limit int) (*protocol.MessagesPageResponse, error) {
-	if beforeSeq > 0 && afterSeq > 0 {
-		return nil, errors.New("choose either before_seq or after_seq")
+	if afterSeq > 0 {
+		if beforeSeq > 0 {
+			return nil, errors.New("choose either before_seq or after_seq")
+		}
+		return c.MessagePageAfter(ctx, conversationID, afterSeq, limit)
 	}
+	return c.messagePage(ctx, conversationID, beforeSeq, nil, limit)
+}
+
+// MessagePageAfter reads forward, including from the first message when afterSeq is zero.
+func (c *Client) MessagePageAfter(ctx context.Context, conversationID string, afterSeq int64, limit int) (*protocol.MessagesPageResponse, error) {
+	return c.messagePage(ctx, conversationID, 0, &afterSeq, limit)
+}
+
+func (c *Client) messagePage(ctx context.Context, conversationID string, beforeSeq int64, afterSeq *int64, limit int) (*protocol.MessagesPageResponse, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -1151,8 +1163,8 @@ func (c *Client) MessagePage(ctx context.Context, conversationID string, beforeS
 	path := fmt.Sprintf("%s%s/messages?limit=%d", prefix, url.PathEscape(conversationID), limit)
 	if beforeSeq > 0 {
 		path += fmt.Sprintf("&before_seq=%d", beforeSeq)
-	} else if afterSeq > 0 {
-		path += fmt.Sprintf("&after_seq=%d", afterSeq)
+	} else if afterSeq != nil {
+		path += fmt.Sprintf("&after_seq=%d", *afterSeq)
 	}
 	var page protocol.MessagesPageResponse
 	if isDM {

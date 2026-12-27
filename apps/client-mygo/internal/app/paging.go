@@ -34,6 +34,7 @@ func (m *AppModel) loadHistory(newer bool) {
 	} else {
 		before, boundary = visible[0].Seq, visible[0].ID
 	}
+	m.dm.stop()
 	m.timelineRequest++
 	ticket, id := m.timelineRequest, m.ActiveConvID
 	view.paging = true
@@ -46,6 +47,9 @@ func (m *AppModel) loadHistory(newer bool) {
 			}
 			view.paging = false
 			defer m.bumpTimelineLocked()
+			if sdk.IsGlobalDMID(id) {
+				defer m.reconcileDM()
+			}
 			if err != nil {
 				m.ShowToast("历史消息加载失败：" + err.Error())
 				return
@@ -98,6 +102,9 @@ func (m *AppModel) loadHistory(newer bool) {
 }
 
 func scopedPage(items []protocol.MessageDto, convID, channelID string, before, after int64) []protocol.MessageDto {
+	if sdk.IsGlobalDMID(convID) {
+		channelID = ""
+	}
 	return slices.DeleteFunc(items, func(msg protocol.MessageDto) bool {
 		return msg.ID == "" || strings.HasPrefix(msg.ID, "local_") || msg.ConversationID != convID ||
 			(msg.ChannelID != "" && msg.ChannelID != channelID) ||

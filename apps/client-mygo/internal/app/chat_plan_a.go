@@ -99,6 +99,10 @@ func (m *AppModel) renderChatStagePlanA(c *ui.Context, t tinadecui.Tokens, conv 
 				returned := wasAway && !away
 				wasAway = away
 				if returned && m.readable(id) {
+					if sdk.IsGlobalDMID(id) {
+						m.reconcileDM()
+						return
+					}
 					// The sidebar and the cached history can extend beyond the rendered page.
 					items := m.visibleMessages()
 					for i := len(items) - 1; i >= 0; i-- {
@@ -590,6 +594,17 @@ func (m *AppModel) renderComposerPlanA(c *ui.Context, t tinadecui.Tokens, conv *
 		ui.DynamicOn(m.TimelineRev.Get, func(int) {
 			if typingLabel := m.ActiveTypingLabel(); typingLabel != "" {
 				ui.Text(typingLabel).Style(style.FontSize(11.5), style.TextColor(t.TextMuted))
+			}
+			if m.dm.failed && !m.contextView.historical() {
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
+					tinadecui.Badge(c, "私信同步失败", tinadecui.ToneDanger)
+					ui.Spacer()
+					m.renderMiniMsgAction(c, t, "重试同步", func() {
+						m.dm.failed = false
+						m.reconcileDM()
+						m.bumpTimelineLocked()
+					})
+				})
 			}
 			if m.ErrorMessage != "" {
 				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(tinadecui.Space(2))).Children(func() {

@@ -116,9 +116,7 @@ func (m *AppModel) hydrateWorkspace() {
 		m.includeConfirmedSends(c)
 	}
 	if m.ActiveConvID != "" {
-		m.Messages = m.localStore.GetMessages(m.ActiveConvID)
-		m.ComposerInput.Set(m.localStore.Draft(m.ActiveConvID))
-		m.scrollToEnd()
+		m.loadConversation(m.ActiveConvID)
 	}
 }
 
