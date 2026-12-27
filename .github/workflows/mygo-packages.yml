@@ -1,0 +1,131 @@
+name: MyGO test packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Build test packages without publishing to stores
+        type: choice
+        options: [all, windows, android, ios]
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platform == 'all' && '["windows","android","ios"]' || format('["{0}"]', inputs.platform)) }}
+    runs-on: ${{ matrix.platform == 'windows' && 'windows-2025' || matrix.platform == 'ios' && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/client-mygo
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/client-mygo/go.mod
+          cache-dependency-path: |
+            apps/client-mygo/go.sum
+            packages/denv-go/go.sum
+      - name: Install the CLI pinned by the client
+        run: |
+          version=$(go list -mod=readonly -m -f '{{.Version}}' github.com/egoist/mygo)
+          go install github.com/egoist/mygo/cmd/mygo@"$version"
+          mkdir -p dist/packages
+
+      - name: Build and verify Windows x64
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          MYGO_RUNNER: ${{ runner.environment }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          mygo build -platform windows/amd64
+          ./verify-install.ps1
+          $config = Get-Content -Raw mygo.json | ConvertFrom-Json
+          $dir = 'dist/windows-amd64'
+          Copy-Item "$dir/$($config.slug)-setup-$($config.version)-amd64.exe" dist/packages/
+          Compress-Archive -Path "$dir/$($config.name).exe","$dir/LICENSE","$dir/NOTICE" -DestinationPath "dist/packages/$($config.slug)-$($config.version)-windows-amd64.zip"
+
+      - uses: actions/setup-java@v5
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build and check the Android test APK and bundle
+        if: matrix.platform == 'android'
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          mygo build -platform android
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose dist/android/*.apk
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -tq dist/android/*.apk "lib/$abi/libmygoapp.so"
+          done
+          unzip -tq dist/android/*.apk assets/resources/LICENSE assets/resources/NOTICE
+          unzip -tq dist/android/*.aab
+          cp dist/android/*.{apk,aab} dist/packages/
+      - name: Install and launch in an Android emulator
+        if: matrix.platform == 'android'
+        timeout-minutes: 8
+        run: |
+          sudo chown "$(id -un)" /dev/kvm
+          echo no | avdmanager create avd -n denv -k 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd denv -no-snapshot -no-window -no-audio -gpu swiftshader_indirect &
+          trap 'adb emu kill || true' EXIT
+          adb wait-for-device
+          until [[ $(adb shell getprop sys.boot_completed | tr -d '[:space:]') == 1 ]]; do sleep 2; done
+          adb shell input keyevent 82
+          app=$(jq -r .identifier mygo.json)
+          adb install dist/android/*.apk
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$app" | grep 'Status: ok'
+          adb shell dumpsys activity activities | grep -E "(mResumedActivity|topResumedActivity).* $app/"
+          adb exec-out screencap -p > dist/packages/android.png
+          adb shell pidof "$app"
+          adb uninstall "$app"
+
+      - name: Build unsigned iOS device package and simulator app
+        if: matrix.platform == 'ios'
+        run: |
+          cp mygo.json "$RUNNER_TEMP/mygo.json"
+          trap 'cp "$RUNNER_TEMP/mygo.json" mygo.json' EXIT
+          jq '.ios.distribution = "unsigned"' "$RUNNER_TEMP/mygo.json" > mygo.json
+          mygo build -platform ios,ios/simulator
+          unzip -tq dist/ios-arm64/*.ipa 'Payload/*.app/LICENSE' 'Payload/*.app/NOTICE'
+          mv dist/ios-arm64/*.ipa "dist/packages/$(jq -r '.slug + "-" + .version' mygo.json)-unsigned.ipa"
+          ditto -c -k --keepParent dist/ios-simulator/*.app dist/packages/ios-simulator.zip
+      - name: Install and launch in an iPhone simulator
+        if: matrix.platform == 'ios'
+        timeout-minutes: 8
+        run: |
+          udid=$(xcrun simctl list devices available -j | jq -er '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid')
+          app=$(jq -r .identifier mygo.json)
+          xcrun simctl bootstatus "$udid" -b
+          trap 'xcrun simctl shutdown "$udid"' EXIT
+          xcrun simctl install "$udid" dist/ios-simulator/*.app
+          xcrun simctl launch "$udid" "$app"
+          xcrun simctl io "$udid" screenshot dist/packages/ios.png
+          xcrun simctl terminate "$udid" "$app"
+          xcrun simctl uninstall "$udid" "$app"
+
+      - name: Record source and checksums
+        run: |
+          cp ../../LICENSE ../../NOTICE dist/packages/
+          cd dist/packages
+          echo "$GITHUB_SHA" > SOURCE.txt
+          if [[ $RUNNER_OS == macOS ]]; then shasum -a 256 * > SHA256SUMS; else sha256sum * > SHA256SUMS; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mygo-${{ matrix.platform }}-test-${{ github.sha }}
+          path: apps/client-mygo/dist/packages/
+          if-no-files-found: error
+          retention-days: 14

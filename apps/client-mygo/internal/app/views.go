@@ -470,37 +470,37 @@ func (m *AppModel) renderOfficialLanding(c *ui.Context, t tinadecui.Tokens) {
 				})
 			})
 
-			// 3 Feature Pillars matching OfficialLandingPage.vue monochrome card language
+			cards := func() {
+				for _, card := range landingCards {
+					m.renderLandingCard(t, card.icon, card.title, card.description)
+				}
+			}
 			if m.MobileMode {
-				ui.Column().Style(
-					style.Width(style.Fill),
-					style.MaxWidth(420),
-					style.Gap(tinadecui.Space(3)),
-				).Children(func() {
-					m.renderLandingCard(c, t, tinadecui.IconShield, "官方统一身份认证", "仅通过 GitHub 绑定 Tinadec 官方身份，接入任意自部署实例均签发一次性官方凭证，零密码泄露。")
-					m.renderLandingCard(c, t, iconKanban, "每频道 Agent 任务看板", "聊天流与 Agent 实时执行看板一键切换，审批门禁卡片直接拍板，进度全透明。")
-					m.renderLandingCard(c, t, iconPhone, "桌面浮岛与手机底部 Tab", "纯 Go GPU 原生直绘，轻量低内存，桌面沉浸无边框、手机单手底部导航。")
-				})
+				ui.Column().Style(style.Width(style.Fill), style.MaxWidth(420), style.Gap(tinadecui.Space(3))).Children(cards)
 			} else {
-				ui.Row().Style(
-					style.Width(860),
-					style.MaxWidth(style.Fill),
-					style.Gap(tinadecui.Space(3)),
-				).Children(func() {
-					m.renderLandingCard(c, t, tinadecui.IconShield, "官方统一身份认证", "仅通过 GitHub 绑定 Tinadec 官方身份，接入任意自部署实例均签发一次性官方凭证，零密码泄露。")
-					m.renderLandingCard(c, t, iconKanban, "每频道 Agent 任务看板", "聊天流与 Agent 实时执行看板一键切换，审批门禁卡片直接拍板，进度全透明。")
-					m.renderLandingCard(c, t, iconPhone, "桌面浮岛与手机底部 Tab", "纯 Go GPU 原生直绘，轻量低内存，桌面沉浸无边框、手机单手底部导航。")
-				})
+				ui.Row().Style(style.Width(860), style.MaxWidth(style.Fill), style.Gap(tinadecui.Space(3))).Children(cards)
 			}
 		})
 	})
 }
 
-func (m *AppModel) renderLandingCard(c *ui.Context, t tinadecui.Tokens, icon *ui.SVG, title, desc string) {
-	ui.Column().Style(
-		style.Grow(1),
-		style.Basis(0),
-		style.MinWidth(0),
+var landingCards = [...]struct {
+	icon               *ui.SVG
+	title, description string
+}{
+	{tinadecui.IconShield, "官方统一身份认证", "仅通过 GitHub 绑定 Tinadec 官方身份，接入任意自部署实例均签发一次性官方凭证，零密码泄露。"},
+	{iconKanban, "每频道 Agent 任务看板", "聊天流与 Agent 实时执行看板一键切换，审批门禁卡片直接拍板，进度全透明。"},
+	{iconPhone, "桌面浮岛与手机底部 Tab", "纯 Go GPU 原生直绘，轻量低内存，桌面沉浸无边框、手机单手底部导航。"},
+}
+
+func (m *AppModel) renderLandingCard(t tinadecui.Tokens, icon *ui.SVG, title, desc string) {
+	card := ui.Column()
+	if m.MobileMode {
+		card = card.Style(style.Width(style.Fill), style.Shrink(0))
+	} else {
+		card = card.Style(style.Grow(1), style.Basis(0), style.MinWidth(0))
+	}
+	card.Style(
 		style.Padding(tinadecui.Space(4)),
 		style.Gap(tinadecui.Space(2)),
 		style.Radius(tinadecui.RadiusIsland),

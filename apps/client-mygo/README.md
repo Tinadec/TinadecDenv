@@ -1,6 +1,6 @@
 # TinadecDenv Native Client (`apps/client-mygo`)
 
-Unified pure-Go (`CGO_ENABLED=0`) native desktop (Windows / macOS / Linux) and mobile (iOS / Android) client powered by:
+Native desktop (Windows / macOS / Linux) and mobile (iOS / Android) client powered by:
 
 - **Runtime**: [`github.com/egoist/mygo`](https://github.com/egoist/mygo) (GPU-rendered native UI, frameless custom window chrome)
 - **Design System**: [`github.com/Tinadec/TinadecUI/mygo`](https://github.com/Tinadec/TinadecUI) + official Tinadec Glasses SVG & TinadecCalligraphy SVG wordmark
@@ -24,6 +24,28 @@ Unified pure-Go (`CGO_ENABLED=0`) native desktop (Windows / macOS / Linux) and m
 - Select **+** in a channel conversation or drop files onto it to send each file separately (non-empty, up to 64 MiB each). Files are copied into the local outbox before upload, so retries use the selected bytes even if the original moves. Once an upload is confirmed, a retry reuses the uploaded file. Sending a file keeps the current text draft. Files are not supported in global direct messages.
 - Retries are manual. A confirmed copy in message history or search context clears its retry prompt without marking later messages read. Message edits are not queued. If the local cache cannot be written, the client does not send the file or clear the text in the composer.
 - When the channel license expires, messages and files remain readable. Drafts and pending deliveries stay on this device. Global DMs, read receipts and personal conversation preferences remain available. After renewal, use **刷新频道许可** and retry pending deliveries manually.
+
+## Native test packages
+
+Run [MyGO test packages](../../.github/workflows/mygo-packages.yml) in the public repository under **Actions → Run workflow**. Choose a platform and download its artifact after the checks pass. Each artifact includes the public source commit, SHA-256 checksums, `LICENSE` and `NOTICE`. No private repository, production signing keys or store upload is involved.
+
+| Target | What to use |
+| --- | --- |
+| Windows x64 | Run the unsigned setup EXE for a per-user installation and Start menu shortcut. Run setup again to reinstall. Remove it from Settings → Apps. The portable ZIP needs no installation. `--mobile` only previews a narrow desktop window. |
+| Android 8+ | Use the test-signed APK on a device, not the AAB. The hosted runner uses a temporary signing key. A different signature cannot upgrade an existing install. Uninstalling clears local data; use a separate test profile. |
+| iOS 17+ | The simulator ZIP is for Xcode Simulator. The unsigned IPA cannot be installed directly on a phone: sign it with a matching Apple certificate and provisioning profile before device distribution. |
+
+Run these commands in `apps/client-mygo` with `GOWORK=off`. Go alone can build the desktop executable. The Windows installer uses NSIS; Android requires JDK 17+, SDK platform 36 and the NDK; iOS requires a Mac with Xcode. Do not force `CGO_ENABLED=0` for mobile builds.
+
+```sh
+version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo)
+go install github.com/egoist/mygo/cmd/mygo@"$version"
+mygo build -platform windows/amd64
+mygo build -platform android
+mygo build -platform ios/simulator
+```
+
+The official hub must have GitHub OAuth enabled for this client. A `github_auth_not_configured` response requires server configuration, not a client secret. Never put OAuth secrets in the app. After changing authentication or mobile packaging, verify a browser round trip on the target device: complete official login, return to the app, then join a self-hosted workspace through the hub. Simulator startup alone does not verify sign-in.
 
 ## Quick Start (Local MyGo — No Emulator Needed)
 

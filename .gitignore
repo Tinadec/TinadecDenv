@@ -68,6 +68,8 @@ services/server/internal/opsui/dist/
 artifacts/
 release-artifacts/
 .cs-verify-*/
+apps/client-mygo/.mygo/
+apps/client-mygo/mygo_windows_*.syso
 dist/
 release/
 *.pdb

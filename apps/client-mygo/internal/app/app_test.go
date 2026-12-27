@@ -236,6 +236,59 @@ func startMockOfficialAndSelfHost(t *testing.T) (officialSrv *httptest.Server, s
 	return officialSrv, selfHostSrv
 }
 
+func TestLandingCardsReflowAndScroll(t *testing.T) {
+	m := NewAppModel(Options{StatePath: "memory", CacheDir: testutil.CacheDir(t)})
+	defer m.Close()
+	screen := ui.NewTester(m.Render, 1280, 820)
+	defer screen.Close()
+	screen.Frame()
+	check := func(width, height float32, stacked bool) {
+		t.Helper()
+		screen.Resize(width, height)
+		screen.Advance(time.Second)
+		bounds := func(text string) ui.Rect {
+			t.Helper()
+			r, ok := screen.Find(text)
+			if !ok || r.W <= 0 || r.H <= 0 || r.X < 0 || r.X+r.W > width+1 {
+				t.Fatalf("%q at %.0fx%.0f: invalid bounds %+v", text, width, height, r)
+			}
+			return r
+		}
+		var last ui.Rect
+		for i, card := range landingCards {
+			title, body := bounds(card.title), bounds(card.description)
+			if title.Y+title.H > body.Y || (i > 0 && stacked && last.Y+last.H >= title.Y) ||
+				(i > 0 && !stacked && last.X+last.W >= title.X) {
+				t.Fatalf("overlapping cards at %.0fx%.0f: previous=%+v title=%+v body=%+v", width, height, last, title, body)
+			}
+			last = body
+		}
+		center := ui.Point{X: width / 2, Y: height / 2}
+		screen.Scroll(center, 0, 2000)
+		screen.Advance(time.Second)
+		tail := bounds(landingCards[len(landingCards)-1].description)
+		if tail.Y < 0 || tail.Y+tail.H > height {
+			t.Fatalf("last feature unreachable at %.0fx%.0f: %+v", width, height, tail)
+		}
+		screen.Scroll(center, 0, -2000)
+		screen.Advance(time.Second)
+		login := bounds("使用 GitHub 登录 Tinadec")
+		if login.Y < 0 || login.Y+login.H > height {
+			t.Fatalf("login unreachable at %.0fx%.0f: %+v", width, height, login)
+		}
+	}
+	check(1280, 820, false)
+	check(759, 560, true)
+	check(360, 560, true)
+	check(320, 640, true)
+	check(760, 560, false)
+	m.ToggleMobilePreview()
+	check(420, 820, true)
+	check(1280, 820, true)
+	m.ToggleMobilePreview()
+	check(1280, 820, false)
+}
+
 func TestOfficialGitHubOnlyLandingFramelessWindowAndSelfHostHandoff(t *testing.T) {
 	officialSrv, selfHostSrv := startMockOfficialAndSelfHost(t)
 	defer officialSrv.Close()
