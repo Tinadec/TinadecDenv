@@ -1,0 +1,37 @@
+# Zero-Public-IP Self-hosted / Community denv-relayd behind Cloudflare Free Tunnel
+# Usage:
+#   1. Create a free Cloudflare Tunnel pointing your hostname to http://denv-relayd:48741
+#   2. Set CLOUDFLARE_TUNNEL_TOKEN, DENV_RELAY_NODE_ID, DENV_RELAY_VERIFY_PUBKEYS in .env
+#   3. Run: docker compose -f docker-compose.cloudflare-tunnel.yml up -d
+#   4. Register your node URL under your Lincube account at POST https://denv.lincube.top/api/v1/network/nodes/register
+#      with transport_backend = "denv_relayd_cf_tunnel" and scope = "personal" | "space" | "community"
+services:
+  denv-relayd:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.relayd
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.75
+    pids_limit: 256
+    volumes:
+      - ./data:/data
+    environment:
+      DENV_RELAY_LISTEN: ":48741"
+      DENV_RELAY_NODE_ID: "${DENV_RELAY_NODE_ID:-rly_cf_tunnel_01}"
+      DENV_RELAY_VERIFY_PUBKEYS: "${DENV_RELAY_VERIFY_PUBKEYS:?Set kid:hex64 from https://denv.lincube.top/api/v1/network/relay-pubkeys}"
+      DENV_RELAY_BEHIND_TUNNEL: "true"
+      DENV_RELAY_MAX_LINKS: "${DENV_RELAY_MAX_LINKS:-50}"
+      DENV_RELAY_MAX_TOTAL_MBPS: "${DENV_RELAY_MAX_TOTAL_MBPS:-50}"
+      DENV_RELAY_MAX_PER_LINK_KBPS: "${DENV_RELAY_MAX_PER_LINK_KBPS:-10240}"
+      DENV_RELAY_CONTROL_URL: "${DENV_RELAY_CONTROL_URL:-https://denv.lincube.top}"
+      DENV_RELAY_NODE_KEY_FILE: "/data/node-ed25519.key"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      - denv-relayd
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:?Set your free Cloudflare Tunnel token}"

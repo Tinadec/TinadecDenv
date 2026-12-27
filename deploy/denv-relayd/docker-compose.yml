@@ -1,0 +1,28 @@
+# Self-hosted / Community denv-relayd (Direct HTTPS behind Caddy/Nginx)
+# Usage:
+#   1. Fetch official verification pubkey:
+#        curl -fsS https://denv.lincube.top/api/v1/network/relay-pubkeys
+#   2. Copy .env.example to .env, set DENV_RELAY_NODE_ID and DENV_RELAY_VERIFY_PUBKEYS
+#   3. Run: docker compose up -d
+services:
+  denv-relayd:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.relayd
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.75
+    pids_limit: 256
+    ports:
+      - "127.0.0.1:48741:48741"
+    volumes:
+      - ./data:/data
+    environment:
+      DENV_RELAY_LISTEN: ":48741"
+      DENV_RELAY_NODE_ID: "${DENV_RELAY_NODE_ID:-rly_selfhost_01}"
+      DENV_RELAY_VERIFY_PUBKEYS: "${DENV_RELAY_VERIFY_PUBKEYS:?Set kid:hex64 from https://denv.lincube.top/api/v1/network/relay-pubkeys}"
+      DENV_RELAY_MAX_LINKS: "${DENV_RELAY_MAX_LINKS:-100}"
+      DENV_RELAY_MAX_TOTAL_MBPS: "${DENV_RELAY_MAX_TOTAL_MBPS:-100}"
+      DENV_RELAY_MAX_PER_LINK_KBPS: "${DENV_RELAY_MAX_PER_LINK_KBPS:-10240}"
+      DENV_RELAY_CONTROL_URL: "${DENV_RELAY_CONTROL_URL:-https://denv.lincube.top}"
+      DENV_RELAY_NODE_KEY_FILE: "/data/node-ed25519.key"
