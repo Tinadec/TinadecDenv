@@ -128,6 +128,33 @@ jobs:
             sleep 1
           done
           adb shell dumpsys window | grep 'mCurrentFocus=' | grep -F "$component"
+          # Window focus can still belong to the app while Android shows its splash.
+          python3 - "$app" <<'PY'
+          import re
+          import subprocess
+          import sys
+          import time
+          import xml.etree.ElementTree as ET
+
+          app = sys.argv[1]
+          path = '/data/local/tmp/denv-landing.xml'
+          deadline = time.monotonic() + 45
+          while time.monotonic() < deadline:
+              subprocess.run(['adb', 'shell', 'pidof', app], check=True, stdout=subprocess.DEVNULL)
+              subprocess.run(['adb', 'shell', 'uiautomator', 'dump', path], check=True)
+              root = ET.fromstring(subprocess.check_output(['adb', 'exec-out', 'cat', path]))
+              login = root.find(f".//node[@package='{app}'][@class='android.widget.Button']"
+                                "[@text='使用 GitHub 登录 Tinadec'][@clickable='true'][@enabled='true']")
+              if login is not None:
+                  left, top, right, bottom = map(int, re.findall(r'-?[0-9]+', login.get('bounds', '')))
+                  if 0 <= left < right and 0 <= top < bottom:
+                      print('Verified actionable Tinadec GitHub sign-in button:', login.get('bounds'))
+                      break
+              time.sleep(1)
+          else:
+              sys.exit('No visible, enabled Tinadec GitHub sign-in button after launch')
+          PY
+          adb shell dumpsys window | grep 'mCurrentFocus=' | grep -F "$component"
           adb exec-out screencap -p > dist/packages/android.png
           adb shell pidof "$app"
           adb uninstall "$app"
