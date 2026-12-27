@@ -34,8 +34,8 @@ func NewOfficialRelayProvider(nowFn func() time.Time) *OfficialRelayProvider {
 	return &OfficialRelayProvider{
 		nowFn:       nowFn,
 		state:       StateUnconfigured,
-		relayURL:    "https://relay.tinadec.dev",
-		turnURLs:    []string{"turns:turn.relay.tinadec.dev:5349?transport=tcp", "turn:turn.relay.tinadec.dev:3478?transport=udp"},
+		relayURL:    "https://relay.lincube.top",
+		turnURLs:    []string{"turns:turn.lincube.top:5349?transport=tcp", "turn:turn.lincube.top:3478?transport=udp"},
 		updatedAtMs: nowFn().UnixMilli(),
 	}
 }

@@ -278,7 +278,7 @@ func TestP2pSignalingBrokerRankingTicketsAndMTLS(t *testing.T) {
 	broker := NewP2pSignalingBroker([]byte("super-secret-signing-key-32bytes!"), nowFn)
 
 	candidates := []DirectEndpointCandidate{
-		{TransportHint: TransportRelay, Address: "wss://relay.tinadec.dev/p2p", EstimatedRTTMs: 70, Healthy: true},
+		{TransportHint: TransportRelay, Address: "wss://relay.lincube.top/p2p", EstimatedRTTMs: 70, Healthy: true},
 		{TransportHint: TransportICE, Address: "ice://203.0.113.5:50000", EstimatedRTTMs: 30, Healthy: true},
 		{TransportHint: TransportLAN, Address: "mtls://10.0.0.99:48740", EstimatedRTTMs: 1, Healthy: false}, // unhealthy excluded
 		{TransportHint: TransportTailscale, Address: "mtls://100.64.0.22:48740", EstimatedRTTMs: 16, Healthy: true},
@@ -311,7 +311,7 @@ func TestP2pSignalingBrokerRankingTicketsAndMTLS(t *testing.T) {
 		"mtls://192.168.1.21:48740",
 		"mtls://100.64.0.22:48740",
 		"ice://203.0.113.5:50000",
-		"wss://relay.tinadec.dev/p2p",
+		"wss://relay.lincube.top/p2p",
 	}
 	if len(neg.RankedCandidates) != len(wantAddrs) {
 		t.Fatalf("expected %d ranked candidates, got %d", len(wantAddrs), len(neg.RankedCandidates))
