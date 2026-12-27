@@ -140,6 +140,7 @@ func (m *AppModel) resetWorkspace() {
 	m.InboxUnreadCount = 0
 	m.inboxBusy, m.creatingConversation = false, false
 	m.inboxCursor, m.inboxErr = "", ""
+	m.closeReview()
 	m.inboxFilter, m.inboxCounts = inboxFilter{}, nil
 	m.inboxPaged, m.inboxChanged = false, false
 	clear(m.decisions)

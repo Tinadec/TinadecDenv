@@ -100,8 +100,10 @@ func (m *AppModel) renderInboxView(c *ui.Context, t tinadecui.Tokens, mobile boo
 							// Read status is not a decision. Only execution approvals use /exec/approvals.
 							if item.SourceType == "approval" && item.ApprovalID != "" {
 								m.renderApprovalActions(c, item.ApprovalID)
+							} else if m.mayReview(item) {
+								tinadecui.ButtonWith(c, "查看申请", tinadecui.ButtonOptions{Variant: tinadecui.ButtonSecondary, Size: tinadecui.SizeSM, OnClick: func() { m.openReview(item) }})
 							} else if item.ApprovalID != "" {
-								ui.Text("请在 Web 收件箱查看申请详情并处理").Style(style.TextColor(t.TextMuted), style.FontSize(12))
+								ui.Text("当前身份或会话无法处理此申请").Style(style.TextColor(t.TextMuted), style.FontSize(12))
 							}
 						}).Style(style.Width(style.Fill))
 					}

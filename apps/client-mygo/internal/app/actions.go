@@ -281,6 +281,7 @@ func (m *AppModel) changeInboxFilter(next inboxFilter) {
 	if next == m.inboxFilter {
 		return
 	}
+	m.closeReview()
 	m.inboxFilter = next
 	m.InboxItems, m.inboxCursor, m.inboxErr = nil, "", ""
 	m.inboxPaged, m.inboxChanged = false, false
@@ -428,8 +429,6 @@ func (m *AppModel) openInboxItem(item sdk.InboxItem) {
 		m.openBoardItem(item.WorkItemID)
 	case item.ConversationID != "":
 		m.locateMessage(item.ConversationID, item.MessageID, item.MessageSeq)
-	default:
-		m.ShowToast("请在 Web 收件箱查看此审批的完整详情")
 	}
 }
 

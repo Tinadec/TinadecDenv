@@ -198,6 +198,9 @@ func (m *AppModel) updatePreference(id string, change conversationChange, level 
 
 func (m *AppModel) clearConversationSession(id string) {
 	m.pauseFileTransfers(id)
+	if d := m.review.Peek(); d != nil && d.item.ConversationID == id {
+		m.closeReview()
+	}
 	if g := m.newGroup.Peek(); g != nil && g.id == id {
 		g.busy.Set(false)
 		m.newGroup.Set(nil)

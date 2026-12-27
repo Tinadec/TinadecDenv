@@ -25,6 +25,10 @@ Native desktop (Windows / macOS / Linux) and mobile (iOS / Android) client power
 - Retries are manual. A confirmed copy in message history or search context clears its retry prompt without marking later messages read. Message edits are not queued. If the local cache cannot be written, the client does not send the file or clear the text in the composer.
 - When the channel license expires, messages and files remain readable. Drafts and pending deliveries stay on this device. Global DMs, read receipts and personal conversation preferences remain available. After renewal, use **刷新频道许可** and retry pending deliveries manually.
 
+## Inbox reviews
+
+Under **收件箱 → 审批**, use **查看申请** to inspect a join request (channel admins and owners), code change or interactive request. Read the file and diff before approving. For agent questions, choose or type an answer, then press **发送回答**; plans, specifications and supervision reviews also accept **发送纠偏反馈**. **标为已读** never submits a decision. In a read-only channel you can still inspect details. If the result is uncertain, reload before deciding again.
+
 ## Native test packages
 
 Run [MyGO test packages](../../.github/workflows/mygo-packages.yml) in the public repository under **Actions → Run workflow**. Choose a platform and download its artifact after the checks pass. Each artifact includes the public source commit, SHA-256 checksums, `LICENSE` and `NOTICE`. No private repository, production signing keys or store upload is involved.

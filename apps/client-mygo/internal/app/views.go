@@ -38,14 +38,14 @@ func (m *AppModel) Render() {
 	})
 	// Global Slack/Feishu/Discord keyboard shortcuts (mounted once at root).
 	openQuickSwitch := func() {
-		if !m.Authenticated || m.newGroup.Peek() != nil || m.conversationOptions.Peek() != "" {
+		if !m.Authenticated || m.review.Peek() != nil || m.newGroup.Peek() != nil || m.conversationOptions.Peek() != "" {
 			return
 		}
 		m.QuickSwitcherQuery.Set("")
 		m.QuickSwitcherOpen.Set(!m.QuickSwitcherOpen.Peek())
 	}
 	toggleSearch := func() {
-		if m.Authenticated && m.newGroup.Peek() == nil && m.conversationOptions.Peek() == "" {
+		if m.Authenticated && m.review.Peek() == nil && m.newGroup.Peek() == nil && m.conversationOptions.Peek() == "" {
 			m.toggleSearch()
 		}
 	}
@@ -56,7 +56,7 @@ func (m *AppModel) Render() {
 	for i, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5} {
 		section := []string{"messages", "inbox", "board", "contacts", "channels"}[i]
 		selectSection := func() {
-			if !m.Authenticated {
+			if !m.Authenticated || m.review.Peek() != nil {
 				return
 			}
 			if m.MobileMode {
@@ -126,6 +126,7 @@ func (m *AppModel) Render() {
 		m.renderOverlaysPlanA(c, tokens)
 		if m.Authenticated {
 			m.renderConversationDialogs(c, tokens)
+			m.renderReviewDialog(c, tokens)
 		}
 	})
 }
@@ -465,7 +466,7 @@ func (m *AppModel) renderOfficialLanding(c *ui.Context, t tinadecui.Tokens) {
 						})
 					}
 					if m.ErrorMessage != "" {
-						tinadecui.Badge(c, m.ErrorMessage, tinadecui.ToneDanger)
+						ui.Text(m.ErrorMessage).Style(style.MaxWidth(style.Fill), style.TextAlign(style.Center), style.TextColor(t.Danger), style.FontSize(t.Type.Body))
 					}
 				})
 			})

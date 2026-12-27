@@ -140,7 +140,7 @@ func (m *AppModel) SelectConversation(id string) {
 
 func (m *AppModel) readable(id string) bool {
 	return m.ActiveConvID == id && m.ShellState.ActiveSection == "messages" && m.StageMode == "chat" && !m.SearchOpen &&
-		m.newGroup.Peek() == nil && m.conversationOptions.Peek() == "" && !m.QuickSwitcherOpen.Peek() && m.LightboxURL.Peek() == "" &&
+		m.review.Peek() == nil && m.newGroup.Peek() == nil && m.conversationOptions.Peek() == "" && !m.QuickSwitcherOpen.Peek() && m.LightboxURL.Peek() == "" &&
 		(!m.MobileMode || (m.MobileInChat && m.ActiveThreadRoot == nil)) && !m.contextView.historical() &&
 		!m.contextView.paging && m.chatScroll.MaxY()-m.chatScroll.Y() < 48
 }

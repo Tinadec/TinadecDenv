@@ -83,6 +83,7 @@ type AppModel struct {
 	threadTarget         string
 	draftReply           *protocol.MessageDto
 	creatingConversation bool
+	review               *ui.Signal[*reviewDialog]
 	newGroup             *ui.Signal[*groupDraft]
 	conversationOptions  *ui.Signal[string]
 	conversationRequest  uint64
@@ -290,6 +291,7 @@ func NewAppModel(opts Options) *AppModel {
 		QuickTaskInput:      ui.NewSignal(""),
 		SearchInput:         ui.NewSignal(""),
 		MsgSearchInput:      ui.NewSignal(""),
+		review:              ui.NewSignal[*reviewDialog](nil),
 		newGroup:            ui.NewSignal[*groupDraft](nil),
 		conversationOptions: ui.NewSignal(""),
 		preferenceBusy:      make(map[string]preferenceRequest),
@@ -688,6 +690,9 @@ func (m *AppModel) computeStageKeyLocked() string {
 }
 
 func (m *AppModel) syncShellSignalsLocked() {
+	if d := m.review.Peek(); d != nil && (m.ShellState.ActiveSection != "inbox" || !m.mayReview(d.item)) {
+		m.closeReview()
+	}
 	if sk := m.computeShellKeyLocked(); m.ShellKeySig.Peek() != sk {
 		m.ShellKeySig.Set(sk)
 	}
@@ -792,37 +797,42 @@ func (m *AppModel) StartOfficialGitHubLogin(c *ui.Context) {
 	m.AuthPending = true
 	m.AuthPendingURL = sess.StartURL
 	m.ErrorMessage = ""
-	m.StatusMessage = "已在浏览器打开 GitHub 授权页，完成后将自动返回客户端…"
+	m.StatusMessage = ""
 	m.bumpLocked()
 
 	m.openExternalURL(c, sess.StartURL)
 
 	go func() {
 		defer cancel()
-		code, waitErr := sess.WaitForCode(ctx)
-		if waitErr != nil {
-			if ctx.Err() == context.Canceled {
-				return
-			}
-			m.post(func() {
-				if sess != m.authSess {
-					return
-				}
-				m.AuthPending = false
-				m.AuthPendingURL = ""
-				m.ErrorMessage = fmt.Sprintf("GitHub 登录未完成: %v", waitErr)
-				m.bumpLocked()
-			})
+		m.waitForGitHubLogin(ctx, sess)
+	}()
+}
+
+func (m *AppModel) waitForGitHubLogin(ctx context.Context, sess *sdk.LoopbackAuthSession) {
+	code, err := sess.WaitForCode(ctx)
+	if err == nil {
+		err = m.CompleteOfficialGitHubCodeSync(ctx, code)
+	}
+	if ctx.Err() == context.Canceled {
+		return
+	}
+	m.post(func() {
+		if sess != m.authSess {
 			return
 		}
-		if err := m.CompleteOfficialGitHubCodeSync(ctx, code); err == nil {
-			m.post(func() {
-				if sess == m.authSess && m.Authenticated && m.windowControls != nil && m.windowControls.Focus != nil {
-					m.windowControls.Focus()
-				}
-			})
+		m.authSess, m.authCancel = nil, nil
+		if err != nil && m.AuthPending {
+			m.AuthPending, m.AuthPendingURL, m.StatusMessage = false, "", ""
+			m.ErrorMessage = "GitHub 授权未完成，请重新登录"
+			if ctx.Err() == context.DeadlineExceeded {
+				m.ErrorMessage = "GitHub 登录超时，请重新登录"
+			}
+			m.bumpLocked()
 		}
-	}()
+		if err == nil && m.Authenticated && m.windowControls != nil && m.windowControls.Focus != nil {
+			m.windowControls.Focus()
+		}
+	})
 }
 
 // CancelGitHubLogin aborts any pending browser OAuth handshake.

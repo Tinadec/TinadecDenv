@@ -784,6 +784,9 @@ type InboxItem struct {
 	SourceID          string `json:"source_id"`
 	Category          string `json:"category"`
 	ChannelID         string `json:"channel_id"`
+	SpaceID           string `json:"space_id,omitempty"`
+	ThreadID          string `json:"thread_id,omitempty"`
+	GateKind          string `json:"gate_kind,omitempty"`
 	ConversationID    string `json:"conversation_id,omitempty"`
 	ConversationTitle string `json:"conversation_title,omitempty"`
 	MessageID         string `json:"message_id,omitempty"`
