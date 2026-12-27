@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: apps/client-mygo/go.mod
           cache-dependency-path: |
@@ -62,16 +62,29 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Build and check the Android test APK and bundle
+      - name: Configure hosted Android command-line tools
         if: matrix.platform == 'android'
         run: |
-          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - name: Build and check the Android test APK and bundle
+        if: matrix.platform == 'android'
+        env:
+          NDK_VERSION: '27.3.13750724'
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' "ndk;$NDK_VERSION" 'emulator' 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
           mygo build -platform android
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose dist/android/*.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs dist/android/*.apk
+          jarsigner -J-Duser.language=en -verify dist/android/*.aab | grep -F 'jar verified.'
           for abi in arm64-v8a armeabi-v7a x86_64; do
             unzip -tq dist/android/*.apk "lib/$abi/libmygoapp.so"
+            unzip -tq dist/android/*.aab "base/lib/$abi/libmygoapp.so"
           done
-          unzip -tq dist/android/*.apk assets/resources/LICENSE assets/resources/NOTICE
+          for file in LICENSE NOTICE; do
+            unzip -p dist/android/*.apk "assets/resources/$file" | cmp - "../../$file"
+            unzip -p dist/android/*.aab "base/assets/resources/$file" | cmp - "../../$file"
+          done
           unzip -tq dist/android/*.aab
           cp dist/android/*.{apk,aab} dist/packages/
       - name: Install and launch in an Android emulator
@@ -100,7 +113,11 @@ jobs:
           trap 'cp "$RUNNER_TEMP/mygo.json" mygo.json' EXIT
           jq '.ios.distribution = "unsigned"' "$RUNNER_TEMP/mygo.json" > mygo.json
           mygo build -platform ios,ios/simulator
-          unzip -tq dist/ios-arm64/*.ipa 'Payload/*.app/LICENSE' 'Payload/*.app/NOTICE'
+          for file in LICENSE NOTICE; do
+            unzip -p dist/ios-arm64/*.ipa "Payload/*.app/$file" | cmp - "../../$file"
+            cmp dist/ios-simulator/*.app/"$file" "../../$file"
+          done
+          codesign --verify dist/ios-simulator/*.app
           mv dist/ios-arm64/*.ipa "dist/packages/$(jq -r '.slug + "-" + .version' mygo.json)-unsigned.ipa"
           ditto -c -k --keepParent dist/ios-simulator/*.app dist/packages/ios-simulator.zip
       - name: Install and launch in an iPhone simulator
