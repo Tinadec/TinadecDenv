@@ -1,8 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Bot, Check, Copy, Link2, Pin, Shield, UserCheck, X } from '@lucide/vue'
-import { UiButton, UiInput, UiSwitch } from '@denv/tinadec-ui/ui'
+import { Bot, Check, Clock, Copy, Link2, Pin, Shield, UserCheck, X } from '@lucide/vue'
+import { UiButton, UiInput, UiSelectField, UiSwitch } from '@denv/tinadec-ui/ui'
+import {
+  getConversationP2Policy,
+  purgeConversationTTL,
+  putConversationP2Policy,
+  type HistoryVisibility,
+} from '../lib/p2Api'
 import {
   createGroupInviteLink,
   decideGroupJoinRequest,
@@ -43,7 +49,15 @@ const inviteCode = ref('')
 const inviteRequireApproval = ref(false)
 const companionPolicy = ref<'all' | 'allowlist' | 'none'>('all')
 const autonomousAgentIds = ref<string[]>([])
+const historyVisibility = ref<HistoryVisibility>('all')
+const messageTtlDays = ref('0')
 const busy = ref(false)
+
+const historyOptions = computed(() => [
+  { value: 'all', label: copy('全部历史消息', 'All history') },
+  { value: 'recent_100', label: copy('仅最近 100 条', 'Recent 100 messages') },
+  { value: 'since_join', label: copy('仅入群后消息', 'Since joining') },
+])
 
 const agentMembers = computed(() =>
   props.members.filter((m) => m.member_kind === 'agent' || m.member_kind === 'companion'),
@@ -67,14 +81,19 @@ async function loadAll(): Promise<void> {
   if (!props.convId) return
   error.value = ''
   try {
-    const [pinRes, aiRes] = await Promise.all([
+    const [pinRes, aiRes, p2Res] = await Promise.all([
       listPinnedMessages(props.convId).catch(() => ({ items: [] })),
       getGroupAiPolicy(props.convId).catch(() => null),
+      getConversationP2Policy(props.convId).catch(() => null),
     ])
     pinnedItems.value = pinRes.items ?? []
     if (aiRes) {
       companionPolicy.value = aiRes.companion_policy
       autonomousAgentIds.value = aiRes.autonomous_agent_ids ?? []
+    }
+    if (p2Res) {
+      historyVisibility.value = p2Res.history_visibility
+      messageTtlDays.value = String(Math.round((p2Res.message_ttl_seconds || 0) / 86400))
     }
     if (props.canManage) {
       const jrRes = await listGroupJoinRequests(props.convId).catch(() => ({ items: [] }))
@@ -164,6 +183,38 @@ async function handleTransfer(m: ConversationMemberDetailDto): Promise<void> {
     emit('refresh')
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function saveP2Policy(): Promise<void> {
+  busy.value = true
+  error.value = ''
+  try {
+    const days = Math.max(0, Math.min(365, Number.parseInt(messageTtlDays.value, 10) || 0))
+    await putConversationP2Policy(props.convId, {
+      history_visibility: historyVisibility.value,
+      message_ttl_seconds: days * 86400,
+    })
+    notice.value = copy('历史可见范围与 TTL 策略已保存', 'History & TTL policy saved')
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handlePurgeTTL(): Promise<void> {
+  if (typeof window !== 'undefined' && !window.confirm(copy('确认立即清理超过 TTL 的非置顶消息？', 'Purge expired non-pinned messages now?'))) return
+  busy.value = true
+  error.value = ''
+  try {
+    const res = await purgeConversationTTL(props.convId)
+    notice.value = copy(`已清理 ${res.purged} 条过期消息`, `Purged ${res.purged} expired message(s)`)
+    emit('refresh')
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
   } finally {
     busy.value = false
   }
@@ -275,6 +326,25 @@ async function toggleAutonomous(agentId: string, enabled: boolean): Promise<void
             </div>
           </li>
         </ul>
+      </div>
+
+      <div class="gp1-card" data-testid="group-p2-policy-card">
+        <div class="gp1-label"><Clock :size="12" aria-hidden="true" /> {{ copy('新成员历史可见与自动销毁 (TTL)', 'History visibility & message TTL') }}</div>
+        <div class="gp1-row">
+          <UiSelectField
+            v-model="historyVisibility"
+            :options="historyOptions"
+            :aria-label="copy('历史消息可见范围', 'History visibility')"
+          />
+          <UiInput v-model="messageTtlDays" type="number" class="gp1-code" :placeholder="copy('TTL 天数(0=永久)', 'TTL days')" />
+          <UiButton variant="outline" size="xs" :disabled="busy" @click="saveP2Policy">
+            {{ copy('保存', 'Save') }}
+          </UiButton>
+          <UiButton variant="ghost" size="xs" :disabled="busy" @click="handlePurgeTTL">
+            {{ copy('清理过期', 'Purge') }}
+          </UiButton>
+        </div>
+        <p class="gp1-muted">{{ copy('TTL 设为 0 表示永久保留；置顶消息不会被自动销毁。', '0 days keeps messages forever; pinned messages are never purged.') }}</p>
       </div>
 
       <div v-if="agentMembers.length" class="gp1-card">

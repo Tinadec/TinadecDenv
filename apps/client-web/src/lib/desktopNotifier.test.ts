@@ -24,6 +24,9 @@ const basePrefs: LocalPrefs = {
   autoApproveReadOnlyTools: false,
   reducedMotion: false,
   linkPreviewEnabled: true,
+  fontScale: 'md',
+  density: 'comfortable',
+  timezone: 'UTC',
 }
 
 const baseMsg = {

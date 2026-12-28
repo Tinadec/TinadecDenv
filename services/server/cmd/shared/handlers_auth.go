@@ -251,11 +251,20 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 	})
 
 	mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
-		var req protocol.LoginRequest
-		if err := decodeJSONBody(r, &req, 1<<20); err != nil {
+		raw, err := readRawBody(r, 1<<20)
+		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		var req protocol.LoginRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "invalid login JSON", nil, err))
+			return
+		}
+		var extra struct {
+			TOTPCode string `json:"totp_code"`
+		}
+		_ = json.Unmarshal(raw, &extra)
 		if strings.TrimSpace(req.DeviceID) == "" {
 			req.DeviceID = "dev_web"
 		}
@@ -268,6 +277,13 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 		resp, err := s.authProv.Login(r.Context(), req)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
+			return
+		}
+		if totpErr := s.verifyLoginTOTP(r.Context(), resp.User.ID, extra.TOTPCode); totpErr != nil {
+			if p, pErr := s.authProv.AuthenticateAccessToken(r.Context(), resp.AccessToken); pErr == nil {
+				_, _ = s.authProv.Logout(r.Context(), &p, protocol.LogoutRequest{RefreshToken: &resp.RefreshToken})
+			}
+			WriteProblemDetails(w, r, totpErr)
 			return
 		}
 		s.recordSessionClientInfo(r, resp.AccessToken)

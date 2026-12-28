@@ -11,7 +11,7 @@ import {
 import { ACCENT_PRESETS, CUSTOM_ACCENT_KEY, isValidHex, useAccent } from '../../composables/useAccent'
 import { useTheme, type ThemeMode } from '../../composables/useTheme'
 import { setDenvLocale, type DenvLocale } from '../../i18n'
-import { usePrefs } from '../../lib/prefs'
+import { usePrefs, type FontScale, type UiDensity } from '../../lib/prefs'
 import { settingsFailed, settingsSaved } from '../../lib/settings'
 
 const { t, locale } = useI18n()
@@ -91,6 +91,47 @@ function handleLocaleChange(next: string): void {
 function toggleReducedMotion(next: boolean): void {
   setPref('reducedMotion', next)
   settingsSaved(t('settings.saved'))
+}
+
+const fontScaleOptions = computed(() => [
+  { value: 'sm', label: String(locale.value).toLowerCase().startsWith('zh') ? '紧凑小号' : 'Small' },
+  { value: 'md', label: String(locale.value).toLowerCase().startsWith('zh') ? '标准默认' : 'Default' },
+  { value: 'lg', label: String(locale.value).toLowerCase().startsWith('zh') ? '清晰大号' : 'Large' },
+])
+
+const densityOptions = computed(() => [
+  { value: 'compact', label: String(locale.value).toLowerCase().startsWith('zh') ? '紧凑密度' : 'Compact' },
+  { value: 'comfortable', label: String(locale.value).toLowerCase().startsWith('zh') ? '舒展密度' : 'Comfortable' },
+])
+
+const timezoneOptions = [
+  { value: 'Asia/Shanghai', label: 'Asia/Shanghai (UTC+8)' },
+  { value: 'Asia/Tokyo', label: 'Asia/Tokyo (UTC+9)' },
+  { value: 'UTC', label: 'UTC (UTC+0)' },
+  { value: 'America/Los_Angeles', label: 'America/Los_Angeles' },
+  { value: 'America/New_York', label: 'America/New_York' },
+  { value: 'Europe/London', label: 'Europe/London' },
+]
+
+function handleFontScale(val: string): void {
+  if (val === 'sm' || val === 'md' || val === 'lg') {
+    setPref('fontScale', val as FontScale)
+    settingsSaved(t('settings.saved'))
+  }
+}
+
+function handleDensity(val: string): void {
+  if (val === 'compact' || val === 'comfortable') {
+    setPref('density', val as UiDensity)
+    settingsSaved(t('settings.saved'))
+  }
+}
+
+function handleTimezone(val: string): void {
+  if (val.trim()) {
+    setPref('timezone', val.trim())
+    settingsSaved(t('settings.saved'))
+  }
 }
 
 onMounted(() => {
@@ -262,6 +303,34 @@ onMounted(() => {
             data-testid="settings-reduced-motion"
             @update:model-value="toggleReducedMotion"
           />
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <span class="settings-row-title">{{ String(locale).toLowerCase().startsWith('zh') ? '界面字号' : 'Font size' }}</span>
+          <span class="settings-row-desc">{{ String(locale).toLowerCase().startsWith('zh') ? '已启用云端同步，跨设备自动生效' : 'Cloud-synced across devices' }}</span>
+        </div>
+        <div class="settings-row-control">
+          <UiSelectField class="appearance-locale-select" :value="prefs.fontScale" :options="fontScaleOptions" @change="handleFontScale" />
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <span class="settings-row-title">{{ String(locale).toLowerCase().startsWith('zh') ? '信息密度' : 'Layout density' }}</span>
+        </div>
+        <div class="settings-row-control">
+          <UiSelectField class="appearance-locale-select" :value="prefs.density" :options="densityOptions" @change="handleDensity" />
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <span class="settings-row-title">{{ String(locale).toLowerCase().startsWith('zh') ? '偏好时区' : 'Timezone' }}</span>
+        </div>
+        <div class="settings-row-control">
+          <UiSelectField class="appearance-locale-select" :value="prefs.timezone" :options="timezoneOptions" @change="handleTimezone" />
         </div>
       </div>
     </div>

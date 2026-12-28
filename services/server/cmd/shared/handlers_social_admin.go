@@ -3280,6 +3280,7 @@ func (s *Server) handleInviteRedeemForAuthedUser(w http.ResponseWriter, r *http.
 	)
 	_, _ = db.ExecContext(ctx, `UPDATE invites SET uses_count = uses_count + 1 WHERE id = ?`, inv.ID)
 	scopedConvID, _ := s.handleConversationInviteScopeOnRedeem(ctx, inv.ChannelID, inv.ID, uRec.ID, note, false)
+	s.applyChannelWelcomeOnJoin(ctx, inv.ChannelID, uRec.ID)
 
 	WriteJSON(w, http.StatusOK, map[string]any{
 		"status":           "joined",

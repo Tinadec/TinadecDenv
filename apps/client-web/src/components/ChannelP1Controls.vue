@@ -1,8 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Ban, History, LogOut, Search, Trash2, UserMinus, UserPen } from '@lucide/vue'
-import { UiButton, UiInput } from '@denv/tinadec-ui/ui'
+import { Ban, History, LogOut, Search, ShieldCheck, Sparkles, Trash2, UserMinus, UserPen } from '@lucide/vue'
+import { UiButton, UiInput, UiTextarea } from '@denv/tinadec-ui/ui'
+import {
+  explainChannelPermissions,
+  getChannelWelcomeConfig,
+  putChannelWelcomeConfig,
+  type PermissionExplainDto,
+} from '../lib/p2Api'
 import {
   banChannelMember,
   deleteActiveChannel,
@@ -42,6 +48,9 @@ const banReason = ref('')
 const bans = ref<ChannelBanItem[]>([])
 const audits = ref<Array<{ id: string; action: string; actor_handle: string; resource_type: string; resource_id: string; status: string; created_at: number }>>([])
 const confirmDeleteName = ref('')
+const permExplain = ref<PermissionExplainDto | null>(null)
+const welcomeMsg = ref('')
+const welcomeConvIds = ref('')
 
 const filteredMembers = computed(() => {
   const q = memberSearch.value.trim().toLowerCase()
@@ -56,12 +65,17 @@ async function loadData(): Promise<void> {
     const nickRes = await getMyChannelNickname().catch(() => ({ nickname: '' }))
     nickname.value = nickRes.nickname || ''
     if (props.isAdmin) {
-      const [banRes, audRes] = await Promise.all([
+      const [banRes, audRes, welRes] = await Promise.all([
         listChannelBans().catch(() => ({ items: [] })),
         listChannelAuditLogs(25).catch(() => ({ items: [] })),
+        getChannelWelcomeConfig().catch(() => null),
       ])
       bans.value = banRes.items ?? []
       audits.value = audRes.items ?? []
+      if (welRes) {
+        welcomeMsg.value = welRes.welcome_message || ''
+        welcomeConvIds.value = (welRes.default_conversation_ids ?? []).join(', ')
+      }
     }
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
@@ -169,6 +183,38 @@ async function handleDeleteChannel(): Promise<void> {
   }
 }
 
+async function handleExplainPerms(): Promise<void> {
+  busy.value = true
+  error.value = ''
+  try {
+    permExplain.value = await explainChannelPermissions()
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function saveWelcomeConfig(): Promise<void> {
+  busy.value = true
+  error.value = ''
+  try {
+    const ids = welcomeConvIds.value
+      .split(/[\s,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    await putChannelWelcomeConfig({
+      welcome_message: welcomeMsg.value.trim(),
+      default_conversation_ids: ids,
+    })
+    notice.value = copy('欢迎语与默认入群群组已保存', 'Welcome config saved')
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    busy.value = false
+  }
+}
+
 function fmtTime(ms: number): string {
   try {
     return new Date(ms).toLocaleString(locale.value || 'zh-CN')
@@ -192,8 +238,28 @@ function fmtTime(ms: number): string {
       </div>
     </section>
 
+    <!-- Permission Explain -->
+    <section class="cp1-card" data-testid="channel-perm-explain">
+      <div class="cp1-row-between">
+        <div class="cp1-title"><ShieldCheck :size="13" aria-hidden="true" /> {{ copy('我的当前权限解释', 'Explain my permissions') }}</div>
+        <UiButton variant="outline" size="xs" :disabled="busy" @click="handleExplainPerms">{{ copy('一键检测', 'Explain') }}</UiButton>
+      </div>
+      <div v-if="permExplain" class="cp1-muted" style="line-height:1.5">
+        <div>{{ copy('基础角色', 'Role') }}: <strong>{{ permExplain.base_role }}</strong>, {{ copy('封禁状态', 'Banned') }}: <strong>{{ permExplain.banned ? copy('是', 'Yes') : copy('否', 'No') }}</strong></div>
+        <div>{{ permExplain.summary }}</div>
+      </div>
+    </section>
+
     <!-- Admin: member search, single-channel kick & ban list -->
     <template v-if="isAdmin">
+      <section class="cp1-card" data-testid="channel-welcome-config">
+        <div class="cp1-title"><Sparkles :size="13" aria-hidden="true" /> {{ copy('新成员欢迎语与默认入群群组', 'Welcome message & default groups') }}</div>
+        <UiTextarea v-model="welcomeMsg" :rows="2" :placeholder="copy('新成员通过邀请加入时显示的欢迎语', 'Welcome text for new members')" />
+        <div class="cp1-row">
+          <UiInput v-model="welcomeConvIds" :placeholder="copy('默认自动加入的群 ID（逗号分隔）', 'Default conversation IDs (comma-separated)')" />
+          <UiButton variant="outline" size="sm" :disabled="busy" @click="saveWelcomeConfig">{{ copy('保存', 'Save') }}</UiButton>
+        </div>
+      </section>
       <section class="cp1-card">
         <div class="cp1-title"><Search :size="13" aria-hidden="true" /> {{ copy('成员快速检索与移出/封禁', 'Search, kick & ban members') }}</div>
         <div class="cp1-row">

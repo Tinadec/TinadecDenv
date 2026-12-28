@@ -528,6 +528,12 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 		for i := range allowed {
 			allowed[i] = strings.TrimSpace(allowed[i])
 		}
+		if req.Kind == protocol.ConversationKindMemberDM {
+			if err := s.enforceDMPolicyAndBlocks(r.Context(), cctx.ChannelID, cctx.Principal.UserID, req.MemberRefs); err != nil {
+				WriteProblemDetails(w, r, err)
+				return
+			}
+		}
 		dto, err := s.imSvc.CreateConversationWithMetadata(r.Context(), cctx.ChannelID, cctx.Principal.UserID, req, store.ConversationMetadata{
 			SpaceID: spaceID, Topic: strings.TrimSpace(body.Topic), Description: strings.TrimSpace(body.Description),
 			AllowedCompanionIDs: allowed, CompanionPolicy: policy,
@@ -580,6 +586,7 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		resp.Items = s.filterMessagesByP2Policy(r.Context(), cctx.ChannelID, cctx.Principal.UserID, r.PathValue("id"), resp.Items)
 		WriteJSON(w, http.StatusOK, resp)
 	}))
 
@@ -648,6 +655,7 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"conversation_id": r.PathValue("id"),
 			"read_seq":        clamped,
+			"receipt_shared":  s.userWantsReadReceipts(r.Context(), cctx.Principal.UserID),
 		})
 	}))
 

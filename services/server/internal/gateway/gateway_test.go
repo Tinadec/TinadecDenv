@@ -1107,7 +1107,8 @@ func TestGateway_SlowConsumerEviction_1008(t *testing.T) {
 	}
 
 	// wsSlow must drain buffered frames and terminate with close code 1008 (StatusPolicyViolation).
-	deadline := time.Now().Add(5 * time.Second)
+	// Match the burst headroom under `go test -race` on 2-vCPU CI runners so draining ~8 MiB never times out falsely.
+	deadline := time.Now().Add(15 * time.Second)
 	var slowCloseErr error
 	for time.Now().Before(deadline) {
 		_, _, err := wsSlow.readFrame(time.Until(deadline))

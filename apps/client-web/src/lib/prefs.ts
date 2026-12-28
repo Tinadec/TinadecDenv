@@ -5,6 +5,8 @@ export type DetailViewMode = 'focus' | 'drawer'
 export type TopicOpenMode = DetailViewMode
 export type DmPolicy = 'everyone' | 'channel_members' | 'friends_only'
 export type HighRiskToolPolicy = 'ask' | 'deny'
+export type FontScale = 'sm' | 'md' | 'lg'
+export type UiDensity = 'compact' | 'comfortable'
 
 /**
  * Client-local user preferences persisted per browser.
@@ -35,6 +37,9 @@ export interface LocalPrefs {
   // Display
   reducedMotion: boolean
   linkPreviewEnabled: boolean
+  fontScale: FontScale
+  density: UiDensity
+  timezone: string
 }
 
 const STORAGE_KEY = 'denv_prefs'
@@ -61,6 +66,9 @@ const DEFAULTS: LocalPrefs = {
   autoApproveReadOnlyTools: false,
   reducedMotion: false,
   linkPreviewEnabled: true,
+  fontScale: 'md',
+  density: 'comfortable',
+  timezone: typeof Intl !== 'undefined' ? (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC') : 'UTC',
 }
 
 function isDetailViewMode(value: unknown): value is DetailViewMode {
@@ -91,19 +99,21 @@ function read(): LocalPrefs {
 
 const prefs = ref<LocalPrefs>(read())
 
-function applyReducedMotion(enabled: boolean): void {
+function applyDisplayPrefs(next: LocalPrefs): void {
   if (typeof document === 'undefined') return
-  if (enabled) {
+  if (next.reducedMotion) {
     document.documentElement.dataset.reducedMotion = 'true'
   } else {
     delete document.documentElement.dataset.reducedMotion
   }
+  document.documentElement.dataset.fontScale = next.fontScale || 'md'
+  document.documentElement.dataset.density = next.density || 'comfortable'
 }
 
 watch(
   prefs,
   (next) => {
-    applyReducedMotion(next.reducedMotion)
+    applyDisplayPrefs(next)
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
     } catch {

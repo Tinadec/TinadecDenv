@@ -13,3 +13,15 @@
 @source not '../**/*.test.ts';
 @source not '../../../../packages/tinadec-ui/src/**/*.test.ts';
 @source not '../../../../packages/chat-kit/src/**/*.test.ts';
+
+/* P2 cloud-synced display preferences */
+:root[data-font-scale='sm'] {
+  font-size: 13px;
+}
+:root[data-font-scale='lg'] {
+  font-size: 16px;
+}
+:root[data-density='compact'] .settings-row {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}

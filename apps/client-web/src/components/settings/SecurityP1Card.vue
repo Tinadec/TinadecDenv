@@ -1,8 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Copy, KeyRound, Link2, Lock, Plus, Trash2 } from '@lucide/vue'
+import { Copy, Download, KeyRound, Link2, Lock, Plus, ShieldCheck, Trash2 } from '@lucide/vue'
 import { UiButton, UiInput, UiSwitch } from '@denv/tinadec-ui/ui'
+import {
+  disableTwoFA,
+  downloadPersonalDataExport,
+  getTwoFAStatus,
+  setupTwoFA,
+  verifyTwoFA,
+} from '../../lib/p2Api'
 import {
   changeMyPassword,
   createPersonalApiToken,
@@ -39,16 +46,86 @@ const tokens = ref<PersonalApiTokenItem[]>([])
 const newTokenName = ref('')
 const createdPlaintext = ref('')
 
+// 2FA TOTP
+const twoFAEnabled = ref(false)
+const twoFARecoveryLeft = ref(0)
+const twoFASetupSecret = ref('')
+const twoFARecoveryCodes = ref<string[]>([])
+const twoFACode = ref('')
+
 async function loadAll(): Promise<void> {
   try {
-    const [idRes, tokRes] = await Promise.all([
+    const [idRes, tokRes, tfaRes] = await Promise.all([
       listMyIdentities().catch(() => ({ items: [] })),
       listPersonalApiTokens().catch(() => ({ items: [] })),
+      getTwoFAStatus().catch(() => ({ enabled: false, recovery_codes_remaining: 0 })),
     ])
     identities.value = idRes.items ?? []
     tokens.value = (tokRes.items ?? []).filter((t) => !t.revoked_at)
+    twoFAEnabled.value = Boolean(tfaRes.enabled)
+    twoFARecoveryLeft.value = tfaRes.recovery_codes_remaining ?? 0
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+async function handleStart2FA(): Promise<void> {
+  busy.value = true
+  error.value = ''
+  try {
+    const res = await setupTwoFA()
+    twoFASetupSecret.value = res.secret
+    twoFARecoveryCodes.value = res.recovery_codes ?? []
+    notice.value = copy('请将密钥添加到验证器 App，并妥善保存一次性恢复码后输入 6 位验证码启用。', 'Add secret to authenticator app, save recovery codes, then verify 6-digit code.')
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleVerify2FA(): Promise<void> {
+  busy.value = true
+  error.value = ''
+  try {
+    await verifyTwoFA(twoFACode.value.trim())
+    twoFAEnabled.value = true
+    twoFASetupSecret.value = ''
+    twoFACode.value = ''
+    notice.value = copy('两步验证 (TOTP) 已启用', 'Two-factor authentication enabled')
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleDisable2FA(): Promise<void> {
+  busy.value = true
+  error.value = ''
+  try {
+    await disableTwoFA(twoFACode.value.trim())
+    twoFAEnabled.value = false
+    twoFARecoveryCodes.value = []
+    twoFACode.value = ''
+    notice.value = copy('两步验证已关闭', 'Two-factor authentication disabled')
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleExportData(): Promise<void> {
+  busy.value = true
+  error.value = ''
+  try {
+    await downloadPersonalDataExport()
+    notice.value = copy('已导出个人数据 JSON 文件', 'Personal data exported')
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    busy.value = false
   }
 }
 
@@ -204,6 +281,46 @@ onMounted(() => { void loadAll() })
         </div>
         <UiButton variant="ghost" size="xs" :disabled="busy" @click="handleRevokeToken(tok.id)">
           <Trash2 :size="12" /> {{ copy('吊销', 'Revoke') }}
+        </UiButton>
+      </div>
+    </div>
+
+    <!-- Card D: TOTP 2FA -->
+    <div v-if="!props.hidePassword" class="settings-card" data-testid="security-2fa-card">
+      <div class="settings-card-head">
+        <div>
+          <h3><ShieldCheck :size="14" style="display:inline;margin-right:6px" />{{ copy('两步验证 (TOTP 2FA)', 'Two-Factor Authentication (TOTP)') }}</h3>
+          <p>{{ twoFAEnabled ? copy(`已启用，剩余恢复码：${twoFARecoveryLeft}`, `Enabled (${twoFARecoveryLeft} recovery codes left)`) : copy('为本地账号登录增加 6 位动态验证码保护。', 'Protect local sign-in with 6-digit TOTP codes.') }}</p>
+        </div>
+        <UiButton v-if="!twoFAEnabled && !twoFASetupSecret" variant="outline" size="sm" :disabled="busy" @click="handleStart2FA">
+          {{ copy('开启 2FA', 'Enable 2FA') }}
+        </UiButton>
+      </div>
+      <template v-if="twoFASetupSecret && !twoFAEnabled">
+        <div class="sec-p1-token-box"><code>{{ twoFASetupSecret }}</code></div>
+        <div v-if="twoFARecoveryCodes.length" class="settings-field-hint">
+          {{ copy('一次性恢复码：', 'Recovery codes: ') }}<code>{{ twoFARecoveryCodes.join('  ') }}</code>
+        </div>
+        <div class="sec-p1-row">
+          <UiInput v-model="twoFACode" :placeholder="copy('输入验证器 6 位数字确认启用', '6-digit code')" />
+          <UiButton size="sm" :disabled="busy || twoFACode.trim().length < 6" @click="handleVerify2FA">{{ copy('确认启用', 'Verify & enable') }}</UiButton>
+        </div>
+      </template>
+      <div v-else-if="twoFAEnabled" class="sec-p1-row">
+        <UiInput v-model="twoFACode" :placeholder="copy('输入当前 6 位验证码或恢复码以关闭', '6-digit code or recovery code')" />
+        <UiButton variant="destructive" size="sm" :disabled="busy || !twoFACode.trim()" @click="handleDisable2FA">{{ copy('关闭 2FA', 'Disable 2FA') }}</UiButton>
+      </div>
+    </div>
+
+    <!-- Card E: Personal Data Export -->
+    <div class="settings-card" data-testid="security-data-export-card">
+      <div class="settings-row">
+        <div>
+          <strong>{{ copy('导出我的个人数据', 'Export personal data') }}</strong>
+          <div class="settings-field-hint">{{ copy('下载包含资料、云端偏好、设备列表与黑名单的 JSON 副本（不含密码与密钥）。', 'Download a JSON copy of your profile, prefs, sessions, and blocklist.') }}</div>
+        </div>
+        <UiButton variant="outline" size="sm" :disabled="busy" @click="handleExportData">
+          <Download :size="13" /> {{ copy('导出 JSON', 'Export JSON') }}
         </UiButton>
       </div>
     </div>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Check, Copy, Keyboard } from '@lucide/vue'
+import { Check, Copy, HardDrive, Keyboard, Trash2 } from '@lucide/vue'
 import { BrandLogo, TinadecCalligraphy } from '@denv/tinadec-ui'
 import { UiButton } from '@denv/tinadec-ui/ui'
 import { adapterStatus } from '../../lib/client'
@@ -27,6 +27,50 @@ const isConnected = computed(
 )
 
 const copied = ref(false)
+const cacheKb = ref(0)
+const idbCount = ref(0)
+
+async function refreshCacheStats(): Promise<void> {
+  try {
+    let bytes = 0
+    if (typeof localStorage !== 'undefined') {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i) || ''
+        bytes += (k.length + (localStorage.getItem(k)?.length || 0)) * 2
+      }
+    }
+    cacheKb.value = Math.round((bytes / 1024) * 10) / 10
+    if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+      const dbs = await indexedDB.databases()
+      idbCount.value = dbs.length
+    }
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+}
+
+function clearNonAuthCache(): void {
+  if (typeof window !== 'undefined' && !window.confirm('确认清理非登录态的本地缓存（保留账号登录状态）？')) return
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const keep = new Set(['denv_session', 'denv.session', 'tinadec.denv.session', 'denv_channel_registry'])
+      const toRemove: string[] = []
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i) || ''
+        if (k && !keep.has(k) && !k.includes('token') && !k.includes('session') && !k.includes('registry')) {
+          toRemove.push(k)
+        }
+      }
+      toRemove.forEach((k) => localStorage.removeItem(k))
+    }
+    void refreshCacheStats()
+    settingsSaved(t('settings.saved'))
+  } catch (err) {
+    settingsFailed(err)
+  }
+}
+
+onMounted(() => { void refreshCacheStats() })
 
 async function copyEnvironmentInfo(): Promise<void> {
   const lines = [
@@ -135,6 +179,19 @@ const shortcuts = computed(() => [
         <span class="about-kbd-group">
           <kbd v-for="key in item.keys" :key="key" class="about-kbd">{{ key }}</kbd>
         </span>
+      </div>
+    </div>
+
+    <!-- Card 4: Local Cache Stats & Cleanup -->
+    <div class="settings-card" data-testid="settings-cache-card">
+      <div class="settings-card-head">
+        <div>
+          <h3><HardDrive :size="14" style="display:inline;margin-right:6px" />{{ t('settings.environmentTitle') === 'Client runtime environment' ? 'Local cache & storage' : '本地缓存与存储管理' }}</h3>
+          <p>{{ t('settings.environmentTitle') === 'Client runtime environment' ? `localStorage: ${cacheKb} KiB, IndexedDB databases: ${idbCount}` : `localStorage 占用约 ${cacheKb} KiB，IndexedDB 数据库 ${idbCount} 个` }}</p>
+        </div>
+        <UiButton variant="outline" size="xs" @click="clearNonAuthCache">
+          <Trash2 :size="12" /> {{ t('settings.environmentTitle') === 'Client runtime environment' ? 'Clear cache' : '清理缓存' }}
+        </UiButton>
       </div>
     </div>
 

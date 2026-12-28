@@ -396,11 +396,15 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []Ro
 	registerPolicyRoutes(mux, s)
 	registerP1SocialRoutes(mux, s)
 	registerP1OpsMeRoutes(mux, s)
+	registerP2EnterpriseRoutes(mux, s)
 	registerOrgRoutes(mux, s)
 	registerWorkRoutes(mux, s)
 	registerProjectRoutes(mux, s)
 	registerCanvasRoutes(mux, s)
 	registerNetBridgeRoutes(mux, s)
+	s.onStart = append(s.onStart, func(runCtx context.Context) {
+		s.startP2MessageTTLSweeper(runCtx)
+	})
 	if s.mode == protocol.HostModeSelfhost {
 		s.onStart = append(s.onStart, func(runCtx context.Context) {
 			s.startBackupScheduler(runCtx)

@@ -271,13 +271,12 @@ async function saveGuestVisibility(): Promise<void> {
 
       <div class="settings-row">
         <div class="settings-row-info">
-          <span class="settings-row-title">{{ t('settings.sendReadReceipts') }} <span class="settings-pill">{{ t('settings.comingSoonBadge') }}</span></span>
+          <span class="settings-row-title">{{ t('settings.sendReadReceipts') }}</span>
           <span class="settings-row-desc">{{ t('settings.sendReadReceiptsDesc') }}</span>
         </div>
         <div class="settings-row-control">
           <UiSwitch
             :model-value="prefs.sendReadReceipts"
-            :disabled="true"
             :aria-label="t('settings.sendReadReceipts')"
             data-testid="settings-read-receipts"
             @update:model-value="updateToggle('sendReadReceipts', $event)"
@@ -287,7 +286,7 @@ async function saveGuestVisibility(): Promise<void> {
 
       <div class="settings-row">
         <div class="settings-row-info">
-          <span class="settings-row-title">{{ t('settings.dmPolicy') }} <span class="settings-pill">{{ t('settings.comingSoonBadge') }}</span></span>
+          <span class="settings-row-title">{{ t('settings.dmPolicy') }}</span>
           <span class="settings-row-desc">{{ t('settings.dmPolicyDesc') }}</span>
         </div>
         <div class="settings-row-control">
@@ -295,7 +294,6 @@ async function saveGuestVisibility(): Promise<void> {
             class="privacy-select"
             :value="prefs.dmPolicy"
             :options="dmPolicyOptions"
-            :disabled="true"
             :aria-label="t('settings.dmPolicy')"
             data-testid="settings-dm-policy"
             @change="updateDmPolicy"
