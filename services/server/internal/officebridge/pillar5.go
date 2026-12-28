@@ -967,6 +967,24 @@ func (s *Service) handleChatDiffApproval(ctx context.Context, nc *nodeConn, p Ch
 
 	if dto.Decision == "pending" {
 		s.recordStatus(d, protocol.AgentDispatchStatusAwaitingApproval, "")
+		if hook := s.getApprovalEventHook(); hook != nil {
+			hook(ctx, ApprovalNotification{
+				Kind:           "diff_approval",
+				ID:             dto.ApprovalID,
+				SpaceID:        spaceID,
+				ChannelID:      channelID,
+				ConversationID: convID,
+				TopicID:        topicID,
+				DispatchID:     p.DispatchID,
+				NodeID:         nc.nodeID,
+				CompanionID:    compID,
+				Title:          "Diff approval: " + dto.FilePath,
+				Summary:        dto.Summary,
+				RiskLevel:      dto.RiskLevel,
+				DeepLink:       s.BuildDeepLink(spaceID, convID, dto.ApprovalID),
+				ExpiresAt:      dto.ExpiresAt,
+			})
+		}
 	}
 	s.publishSSETagged(spaceID, convID, p.DispatchID, "office.chat_diff_approval", dto)
 }

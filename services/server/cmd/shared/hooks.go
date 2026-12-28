@@ -8,6 +8,7 @@ import (
 	"tinadec.dev/denv/server/internal/gateway"
 	"tinadec.dev/denv/server/internal/im"
 	"tinadec.dev/denv/server/internal/license"
+	"tinadec.dev/denv/server/internal/officebridge"
 	"tinadec.dev/denv/server/internal/perm"
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/store"
@@ -58,6 +59,7 @@ type ServerDeps struct {
 	Perm         *perm.Service
 	Work         *work.Service
 	Hub          *gateway.Hub
+	OfficeBridge *officebridge.Service
 	Evaluator    *perm.Evaluator
 	DataDir      string
 	IssuerURL    string

@@ -25,6 +25,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"tinadec.dev/denv/server/internal/protocol"
 )
 
@@ -32,6 +34,10 @@ type wecomDriver struct {
 	mu          sync.Mutex
 	cachedToken string
 	tokenExpAt  int64
+
+	wsMu     sync.Mutex
+	wsCancel context.CancelFunc
+	wsWg     sync.WaitGroup
 }
 
 func newWeComDriver() ConnectorDriver {
@@ -54,8 +60,93 @@ func (d *wecomDriver) ValidateCredentials(creds map[string]string) error {
 	return nil
 }
 
-func (d *wecomDriver) Start(context.Context, DriverContext) error { return nil }
-func (d *wecomDriver) Stop(context.Context) error                 { return nil }
+// Start establishes an optional WeCom intelligent bot openws long connection when
+// openws_url (or openws=true with bot_id+secret) is configured.
+func (d *wecomDriver) Start(ctx context.Context, dctx DriverContext) error {
+	wsURL := strings.TrimSpace(dctx.Credentials["openws_url"])
+	botID := strings.TrimSpace(dctx.Credentials["bot_id"])
+	secret := strings.TrimSpace(dctx.Credentials["bot_secret"])
+	if wsURL == "" && !(strings.EqualFold(strings.TrimSpace(dctx.Credentials["openws"]), "true") && botID != "" && secret != "") {
+		return nil
+	}
+	if wsURL == "" {
+		wsURL = "wss://openws.work.weixin.qq.com"
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	d.wsMu.Lock()
+	d.wsCancel = cancel
+	d.wsWg.Add(1)
+	d.wsMu.Unlock()
+
+	conn, _, err := websocket.Dial(runCtx, wsURL, nil)
+	if err != nil {
+		cancel()
+		d.wsWg.Done()
+		return err
+	}
+	go func() {
+		defer d.wsWg.Done()
+		defer conn.Close(websocket.StatusNormalClosure, "shutdown")
+		if botID != "" && secret != "" {
+			sub, _ := json.Marshal(map[string]any{
+				"cmd":     "aibot_subscribe",
+				"headers": map[string]string{"req_id": fmt.Sprintf("sub_%d", time.Now().UnixMilli())},
+				"body":    map[string]string{"bot_id": botID, "secret": secret},
+			})
+			_ = conn.Write(runCtx, websocket.MessageText, sub)
+		}
+		for {
+			_, data, err := conn.Read(runCtx)
+			if err != nil {
+				return
+			}
+			var frame struct {
+				Cmd     string            `json:"cmd"`
+				Headers map[string]string `json:"headers"`
+				Body    struct {
+					MsgID string `json:"msgid"`
+					Chat  string `json:"chatid"`
+					From  struct {
+						UserID string `json:"userid"`
+					} `json:"from"`
+					Text struct {
+						Content string `json:"content"`
+					} `json:"text"`
+				} `json:"body"`
+			}
+			if json.Unmarshal(data, &frame) != nil {
+				continue
+			}
+			if frame.Cmd == "ping" {
+				pong, _ := json.Marshal(map[string]any{"cmd": "pong", "headers": frame.Headers})
+				_ = conn.Write(runCtx, websocket.MessageText, pong)
+				continue
+			}
+			if frame.Cmd == "aibot_msg_callback" && frame.Body.MsgID != "" && strings.TrimSpace(frame.Body.Text.Content) != "" && dctx.OnInbound != nil {
+				_ = dctx.OnInbound(runCtx, dctx.Binding.ID, InboundEvent{
+					ExternalMsgID:       frame.Body.MsgID,
+					ExternalChannelID:   firstNonEmpty(frame.Body.Chat, dctx.Binding.ExternalChannelID),
+					ExternalUserID:      frame.Body.From.UserID,
+					ExternalDisplayName: frame.Body.From.UserID,
+					BodyText:            strings.TrimSpace(frame.Body.Text.Content),
+				})
+			}
+		}
+	}()
+	return nil
+}
+
+func (d *wecomDriver) Stop(context.Context) error {
+	d.wsMu.Lock()
+	cancel := d.wsCancel
+	d.wsCancel = nil
+	d.wsMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	d.wsWg.Wait()
+	return nil
+}
 
 func decodeWeComAESKey(encodingAESKey string) ([]byte, error) {
 	k, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encodingAESKey) + "=")

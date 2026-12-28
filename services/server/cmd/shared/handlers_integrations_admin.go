@@ -128,6 +128,8 @@ var connectorKindsOrder = []struct {
 }{
 	{"lark", "Feishu / Lark"},
 	{"wecom", "WeCom"},
+	{"dingtalk", "DingTalk"},
+	{"discord", "Discord"},
 	{"slack", "Slack"},
 	{"telegram", "Telegram"},
 	{"qq", "QQ Bot"},

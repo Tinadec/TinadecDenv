@@ -328,10 +328,12 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		obSvc.SetSessionValidator(srv.ValidateOfficeSession)
 		workSvc.SetRuntimeNodeSource(officeRuntimeAdapter{ob: obSvc})
 		workSvc.SetNodeSessionDispatcher(officeNodeDispatcherAdapter{ob: obSvc})
+		obSvc.SetMessagePersistedHook(imSvc.NotifyMessageCreated)
 		obSvc.SetWorkSessionHooks(officebridge.WorkSessionHooks{
 			OnSessionFailed: workSvc.OnNodeSessionFailed,
 			OnNodeOnline: func(oCtx context.Context, channelID, _, _ string) {
 				_, _ = workSvc.PumpDispatchQueue(oCtx, channelID)
+				imSvc.WakeDispatches()
 			},
 			OnSessionArtifact: func(aCtx context.Context, channelID, _, threadID, dispatchID string, art protocol.SessionArtifactPayload) {
 				workSvc.OnNodeSessionArtifact(aCtx, channelID, threadID, dispatchID, art)
@@ -477,6 +479,7 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []Ro
 		Perm:         s.permSvc,
 		Work:         s.workSvc,
 		Hub:          s.hub,
+		OfficeBridge: s.OfficeBridge(),
 		Evaluator:    s.permSvc.Evaluator(),
 		DataDir:      s.dataDir,
 		IssuerURL:    s.issuerURL,

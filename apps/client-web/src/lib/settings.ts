@@ -7,6 +7,7 @@ export type SettingsSectionKey =
   | 'chat'
   | 'notifications'
   | 'privacy'
+  | 'integrations'
   | 'about'
 
 export type SettingsGroupKey = 'personal' | 'preferences' | 'system'
@@ -69,6 +70,16 @@ export const SETTINGS_SECTION_CATALOG: readonly SettingsSearchEntry[] = [
     keywords: [
       'privacy', 'permissions', 'presence', 'receipt', 'dm', 'agent', 'approval', 'guest',
       '隐私', '权限', '在线状态', '已读回执', '私信', '智能体', '审批', '访客', '可见范围',
+    ],
+  },
+  {
+    section: 'integrations',
+    group: 'system',
+    labelKey: 'settings.section.integrations',
+    descriptionKey: 'settings.sectionDesc.integrations',
+    keywords: [
+      'im', 'bot', 'lark', 'feishu', 'dingtalk', 'wecom', 'telegram', 'discord', 'slack', 'qq', 'app', 'push',
+      '外部im', '机器人', '飞书', '钉钉', '企微', '企业微信', '推送', '应用', '长连接', 'webhook',
     ],
   },
   {

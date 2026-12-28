@@ -121,6 +121,38 @@ func (s *Service) SetHooks(h DomainHooks) {
 	s.wiringMu.Unlock()
 }
 
+// NotifyMessageCreated forwards externally persisted IM messages (e.g. OfficeBridge companion
+// replies or bridged messages) to registered DomainHooks (notify, connectors) and observers.
+func (s *Service) NotifyMessageCreated(ctx context.Context, msg protocol.MessageDto) {
+	if hooks := s.getHooks(); hooks != nil {
+		hooks.OnMessageCreated(ctx, msg)
+	}
+	s.wiringMu.RLock()
+	observers := append([]func(context.Context, protocol.MessageDto){}, s.msgObservers...)
+	s.wiringMu.RUnlock()
+	if len(observers) > 0 {
+		msgCopy := msg
+		for _, obs := range observers {
+			fn := obs
+			go fn(context.WithoutCancel(ctx), msgCopy)
+		}
+	}
+}
+
+// WakeDispatches wakes the background dispatch worker immediately (e.g. when an Office node reconnects).
+func (s *Service) WakeDispatches() {
+	s.wiringMu.RLock()
+	wake := s.dispatchWake
+	s.wiringMu.RUnlock()
+	if wake == nil {
+		return
+	}
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Service) AddMessageObserver(fn func(context.Context, protocol.MessageDto)) {
 	if fn == nil {
 		return

@@ -17,6 +17,8 @@ type WebhookResponse struct {
 	PlainToken        string `json:"plain_token,omitempty"`
 	Signature         string `json:"signature,omitempty"`
 	UpdatedWorkItemID string `json:"updated_work_item_id,omitempty"`
+	ApprovalID        string `json:"approval_id,omitempty"`
+	ActionKind        string `json:"action_kind,omitempty"`
 	Status            string `json:"status,omitempty"`
 	Ignored           bool   `json:"ignored,omitempty"`
 	Reason            string `json:"reason,omitempty"`
@@ -33,22 +35,56 @@ type InboundEvent struct {
 	RawMetadata         map[string]any
 }
 
-// CardActionEvent represents an interactive card button callback (e.g. Lark task card status action).
+// CardActionKind identifies the semantic intent of an interactive card button callback.
+type CardActionKind string
+
+const (
+	CardActionWorkItemStatus  CardActionKind = "work_item_status"
+	CardActionApprovalApprove CardActionKind = "approval_approve"
+	CardActionApprovalReject  CardActionKind = "approval_reject"
+	CardActionCompanionCancel CardActionKind = "companion_cancel"
+)
+
+// CardActionEvent represents an interactive card button callback (Lark, DingTalk, Telegram, Discord, Slack).
 type CardActionEvent struct {
+	ActionKind        CardActionKind
 	ExternalChannelID string
 	ExternalUserID    string
 	WorkItemID        string
 	Status            protocol.WorkItemStatus
+	ApprovalID        string
+	ApprovalKind      string // diff_approval | interaction_gate | work_approval
+	SpaceID           string
+	DispatchID        string
+	Reason            string
 }
 
-// OutboundMessage represents a Denv IM message formatted for external delivery.
+// OutboundAction describes a button/link rendered onto interactive IM cards.
+type OutboundAction struct {
+	Label        string
+	Style        string // primary | danger | default
+	URL          string
+	ActionKind   CardActionKind
+	WorkItemID   string
+	Status       string
+	ApprovalID   string
+	ApprovalKind string
+	SpaceID      string
+	DispatchID   string
+}
+
+// OutboundMessage represents a Denv IM / Work / Approval message formatted for external delivery.
 type OutboundMessage struct {
-	MessageID   string
-	Kind        protocol.MessageKind
-	SenderID    string
-	SenderName  string
-	BodyText    string
-	PayloadJSON map[string]json.RawMessage
+	MessageID       string
+	Kind            protocol.MessageKind
+	SenderID        string
+	SenderName      string
+	Title           string
+	BodyText        string
+	DeepLink        string
+	ThreadRootMsgID string
+	Actions         []OutboundAction
+	PayloadJSON     map[string]json.RawMessage
 }
 
 // InboundResult is returned by ConnectorDriver.HandleInboundEvent.
@@ -99,6 +135,10 @@ func platformBadge(platform protocol.ConnectorPlatform) string {
 		return "[企微]"
 	case protocol.ConnectorPlatformLark:
 		return "[飞书]"
+	case protocol.ConnectorPlatformDingtalk:
+		return "[钉钉]"
+	case protocol.ConnectorPlatformDiscord:
+		return "[Discord]"
 	case protocol.ConnectorPlatformSlack:
 		return "[Slack]"
 	case protocol.ConnectorPlatformTelegram:

@@ -62,6 +62,12 @@ type Service struct {
 	updaterMu   sync.RWMutex
 	workUpdater WorkUpdater
 
+	creatorMu   sync.RWMutex
+	workCreator WorkCreator
+
+	compMu     sync.RWMutex
+	compRouter CompanionDispatcher
+
 	rtMu     sync.Mutex
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -97,6 +103,15 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 	if cfg.LarkAPIBaseURL == "" {
 		cfg.LarkAPIBaseURL = "https://open.feishu.cn"
 	}
+	if cfg.DingTalkAPIBaseURL == "" {
+		cfg.DingTalkAPIBaseURL = "https://api.dingtalk.com"
+	}
+	if cfg.DiscordAPIBaseURL == "" {
+		cfg.DiscordAPIBaseURL = "https://discord.com/api/v10"
+	}
+	if cfg.PublicBaseURL == "" {
+		cfg.PublicBaseURL = "https://denv.lincube.top"
+	}
 	if cfg.SlackAPIBaseURL == "" {
 		cfg.SlackAPIBaseURL = "https://slack.com/api"
 	}
@@ -126,6 +141,8 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 		im:          cfg.IM,
 		bcast:       cfg.WorkBroadcaster,
 		workUpdater: cfg.WorkUpdater,
+		workCreator: cfg.WorkCreator,
+		compRouter:  cfg.CompanionDispatcher,
 		runtimes:    make(map[string]*runtimeEntry),
 	}
 	s.factories = map[protocol.ConnectorPlatform]driverFactory{
@@ -133,6 +150,8 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 		protocol.ConnectorPlatformWecom:    func() ConnectorDriver { return newWeComDriver() },
 		protocol.ConnectorPlatformWechat:   func() ConnectorDriver { return newWeChatDriver() },
 		protocol.ConnectorPlatformLark:     func() ConnectorDriver { return newLarkDriver() },
+		protocol.ConnectorPlatformDingtalk: func() ConnectorDriver { return newDingTalkDriver() },
+		protocol.ConnectorPlatformDiscord:  func() ConnectorDriver { return newDiscordDriver() },
 		protocol.ConnectorPlatformSlack:    func() ConnectorDriver { return newSlackDriver() },
 		protocol.ConnectorPlatformTelegram: func() ConnectorDriver { return newTelegramDriver() },
 	}
@@ -158,6 +177,47 @@ func (s *Service) SetWorkUpdater(u WorkUpdater) {
 	s.updaterMu.Lock()
 	s.workUpdater = u
 	s.updaterMu.Unlock()
+}
+
+// SetWorkCreator wires or replaces the WorkCreator after construction.
+func (s *Service) SetWorkCreator(c WorkCreator) {
+	s.creatorMu.Lock()
+	s.workCreator = c
+	s.creatorMu.Unlock()
+}
+
+// SetCompanionDispatcher wires or replaces the CompanionDispatcher (OfficeBridge adapter).
+func (s *Service) SetCompanionDispatcher(d CompanionDispatcher) {
+	s.compMu.Lock()
+	s.compRouter = d
+	s.compMu.Unlock()
+}
+
+func (s *Service) getWorkCreator() WorkCreator {
+	s.creatorMu.RLock()
+	defer s.creatorMu.RUnlock()
+	return s.workCreator
+}
+
+func (s *Service) getCompanionDispatcher() CompanionDispatcher {
+	s.compMu.RLock()
+	defer s.compMu.RUnlock()
+	return s.compRouter
+}
+
+func (s *Service) buildDeepLink(spaceID, convID, focusID string) string {
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
+	if base == "" {
+		base = "https://denv.lincube.top"
+	}
+	link := base + "/s/" + spaceID
+	if convID != "" {
+		link += "/c/" + convID
+	}
+	if focusID != "" {
+		link += "?focus=" + focusID
+	}
+	return link
 }
 
 func (s *Service) getIM() IMBridge {
@@ -601,15 +661,30 @@ func (s *Service) HandleWebhook(ctx context.Context, platformStr, bindingID stri
 		}, res, nil
 	}
 	if res.CardAction != nil {
-		wi, err := s.applyCardAction(ctx, binding, *res.CardAction)
-		if err != nil {
-			return WebhookResponse{}, InboundResult{}, err
+		card := *res.CardAction
+		switch card.ActionKind {
+		case CardActionApprovalApprove, CardActionApprovalReject, CardActionCompanionCancel:
+			if err := s.applyGovernanceCardAction(ctx, binding, card); err != nil {
+				return WebhookResponse{}, InboundResult{}, err
+			}
+			return WebhookResponse{
+				OK:         true,
+				ApprovalID: card.ApprovalID,
+				ActionKind: string(card.ActionKind),
+				Status:     "applied",
+			}, res, nil
+		default:
+			wi, err := s.applyCardAction(ctx, binding, card)
+			if err != nil {
+				return WebhookResponse{}, InboundResult{}, err
+			}
+			return WebhookResponse{
+				OK:                true,
+				UpdatedWorkItemID: wi.ID,
+				ActionKind:        string(CardActionWorkItemStatus),
+				Status:            string(wi.Status),
+			}, res, nil
 		}
-		return WebhookResponse{
-			OK:                true,
-			UpdatedWorkItemID: wi.ID,
-			Status:            string(wi.Status),
-		}, res, nil
 	}
 	if res.Ignored || len(res.Events) == 0 {
 		return WebhookResponse{
@@ -667,6 +742,40 @@ func (s *Service) applyCardAction(ctx context.Context, binding bindingRecord, ca
 		return protocol.WorkItemDto{}, errors.New("connectors: work service unavailable")
 	}
 	return updater.PatchWorkItem(ctx, binding.ChannelID, userID, wid, protocol.PatchWorkItemRequest{Status: &card.Status})
+}
+
+func (s *Service) applyGovernanceCardAction(ctx context.Context, binding bindingRecord, card CardActionEvent) error {
+	if err := s.allowWrite(ctx); err != nil {
+		return err
+	}
+	if card.ExternalChannelID != "" && card.ExternalChannelID != binding.ExternalChannelID {
+		return ErrConnectorExternalForbidden
+	}
+	if strings.TrimSpace(card.ExternalUserID) == "" {
+		return ErrConnectorExternalForbidden
+	}
+	userID, linked, err := s.GetUserLink(ctx, binding.ChannelID, binding.Platform, card.ExternalUserID)
+	if err != nil || !linked {
+		return ErrConnectorExternalForbidden
+	}
+	dispatcher := s.getCompanionDispatcher()
+	if dispatcher == nil {
+		return errors.New("connectors: companion dispatcher unavailable")
+	}
+	spaceID := firstNonEmpty(card.SpaceID, binding.ChannelID)
+	switch card.ActionKind {
+	case CardActionCompanionCancel:
+		if strings.TrimSpace(card.DispatchID) == "" {
+			return newError(ErrValidation.HTTPStatus, ErrValidation.Code, "dispatch_id is required", nil)
+		}
+		return dispatcher.CancelFromExternalIM(ctx, binding.ChannelID, spaceID, card.DispatchID, userID, card.Reason)
+	case CardActionApprovalApprove:
+		return dispatcher.DecideApprovalFromExternalIM(ctx, binding.ChannelID, spaceID, card.ApprovalKind, card.ApprovalID, "approve", userID, card.Reason)
+	case CardActionApprovalReject:
+		return dispatcher.DecideApprovalFromExternalIM(ctx, binding.ChannelID, spaceID, card.ApprovalKind, card.ApprovalID, "reject", userID, card.Reason)
+	default:
+		return newError(ErrValidation.HTTPStatus, ErrValidation.Code, "unsupported card action kind", nil)
+	}
 }
 
 func matchesGroup(binding bindingRecord, evt InboundEvent) bool {
@@ -754,7 +863,181 @@ func (s *Service) ingestInbound(ctx context.Context, binding bindingRecord, evt 
 	if err := s.insertMessageLinkIdempotent(ctx, binding.ID, extMsgID, msgDto.ID, nil, s.clock()); err != nil {
 		return "", false, err
 	}
+	// Controlled external IM -> Office Companion / Work routing:
+	// ONLY for identity-linked Denv members (senderKind == User), never for unlinked external users.
+	if !dedup && senderKind == protocol.MessageSenderKindUser {
+		go s.routeLinkedMemberCommand(context.WithoutCancel(ctx), binding, senderID, dispName, msgDto)
+	}
 	return msgDto.ID, dedup, nil
+}
+
+func (s *Service) routeLinkedMemberCommand(ctx context.Context, binding bindingRecord, userID, displayName string, msg protocol.MessageDto) {
+	text := strings.TrimSpace(msg.BodyText)
+	if text == "" {
+		return
+	}
+	creds, err := s.decryptCredsMap(binding.ChannelID, binding.CredentialsEnc)
+	if err == nil && strings.EqualFold(strings.TrimSpace(creds["allow_companion_commands"]), "false") {
+		return
+	}
+	if strings.HasPrefix(text, "/task ") {
+		title := strings.TrimSpace(strings.TrimPrefix(text, "/task "))
+		if title == "" {
+			return
+		}
+		if creator := s.getWorkCreator(); creator != nil {
+			wi, cErr := creator.CreateWorkItem(ctx, binding.ChannelID, userID, protocol.CreateWorkItemRequest{
+				Title: title,
+			})
+			if cErr == nil {
+				s.OnWorkItemChanged(ctx, wi, false, nil)
+			}
+		}
+		return
+	}
+	if strings.HasPrefix(text, "/stop ") {
+		dispatchID := strings.TrimSpace(strings.TrimPrefix(text, "/stop "))
+		if dispatchID != "" {
+			if dispatcher := s.getCompanionDispatcher(); dispatcher != nil {
+				_ = dispatcher.CancelFromExternalIM(ctx, binding.ChannelID, binding.ChannelID, dispatchID, userID, "cancelled from external IM")
+			}
+		}
+		return
+	}
+	if strings.HasPrefix(text, "@") {
+		fields := strings.SplitN(strings.TrimPrefix(text, "@"), " ", 2)
+		compQuery := strings.TrimSpace(fields[0])
+		if compQuery == "" {
+			return
+		}
+		if dispatcher := s.getCompanionDispatcher(); dispatcher != nil {
+			_, _ = dispatcher.DispatchFromExternalIM(ctx, CompanionDispatchRequest{
+				ChannelID:      binding.ChannelID,
+				SpaceID:        binding.ChannelID,
+				ConversationID: binding.ConversationID,
+				CompanionQuery: compQuery,
+				SenderUserID:   userID,
+				SenderName:     displayName,
+				MessageID:      msg.ID,
+				Text:           text,
+			})
+		}
+	}
+}
+
+// OnWorkItemChanged mirrors Denv Kanban/work-item updates to subscribed external IM bindings.
+func (s *Service) OnWorkItemChanged(ctx context.Context, item protocol.WorkItemDto, _ bool, _ *string) {
+	bindings, err := s.listBindingsRecordsByChannel(ctx, item.ChannelID)
+	if err != nil || len(bindings) == 0 {
+		return
+	}
+	deepLink := s.buildDeepLink(item.ChannelID, "", item.ID)
+	outMsg := OutboundMessage{
+		MessageID: "wi_" + item.ID,
+		Kind:      protocol.MessageKindWorkCard,
+		SenderID:  "denv_work",
+		SenderName: "TinadecDenv",
+		Title:     "Task: " + item.Title,
+		BodyText:  "Status: " + string(item.Status) + " | Priority: " + string(item.Priority),
+		DeepLink:  deepLink,
+		Actions: []OutboundAction{
+			{Label: "Mark In Progress", Style: "default", ActionKind: CardActionWorkItemStatus, WorkItemID: item.ID, Status: string(protocol.WorkItemStatusInProgress)},
+			{Label: "Mark Done", Style: "primary", ActionKind: CardActionWorkItemStatus, WorkItemID: item.ID, Status: string(protocol.WorkItemStatusDone)},
+		},
+	}
+	s.broadcastCardToBindings(ctx, bindings, outMsg, &item.ID)
+}
+
+// OnApprovalRequested mirrors Denv Work approval requests to subscribed external IM bindings.
+func (s *Service) OnApprovalRequested(ctx context.Context, approval protocol.ApprovalRequestDto) {
+	bindings, err := s.listBindingsRecordsByChannel(ctx, approval.ChannelID)
+	if err != nil || len(bindings) == 0 {
+		return
+	}
+	deepLink := s.buildDeepLink(approval.ChannelID, approval.ConversationID, approval.ID)
+	outMsg := OutboundMessage{
+		MessageID:  "apr_" + approval.ID,
+		Kind:       protocol.MessageKindWorkCard,
+		SenderID:   "denv_approval",
+		SenderName: "TinadecDenv Approval",
+		Title:      "Approval Required: " + approval.ToolName,
+		BodyText:   "Tool: " + approval.ToolName + " | Risk: " + string(approval.RiskLevel),
+		DeepLink:   deepLink,
+		Actions: []OutboundAction{
+			{Label: "Approve", Style: "primary", ActionKind: CardActionApprovalApprove, ApprovalKind: "work_approval", ApprovalID: approval.ID, SpaceID: approval.ChannelID},
+			{Label: "Reject", Style: "danger", ActionKind: CardActionApprovalReject, ApprovalKind: "work_approval", ApprovalID: approval.ID, SpaceID: approval.ChannelID},
+		},
+	}
+	s.broadcastCardToBindings(ctx, bindings, outMsg, nil)
+}
+
+// OnOfficeApprovalRequested mirrors Office inline diff approvals & interaction gates to external IM.
+func (s *Service) OnOfficeApprovalRequested(ctx context.Context, evt OfficeApprovalNotification) {
+	var bindings []bindingRecord
+	var err error
+	if evt.ConversationID != "" && evt.ChannelID != "" {
+		bindings, err = s.listActiveBindingsForConversation(ctx, evt.ChannelID, evt.ConversationID)
+	}
+	if (err != nil || len(bindings) == 0) && evt.ChannelID != "" {
+		bindings, err = s.listBindingsRecordsByChannel(ctx, evt.ChannelID)
+	}
+	if err != nil || len(bindings) == 0 {
+		return
+	}
+	link := evt.DeepLink
+	if link == "" {
+		link = s.buildDeepLink(firstNonEmpty(evt.SpaceID, evt.ChannelID), evt.ConversationID, evt.ID)
+	}
+	outMsg := OutboundMessage{
+		MessageID:  "obapr_" + evt.ID,
+		Kind:       protocol.MessageKindWorkCard,
+		SenderID:   "office_companion",
+		SenderName: "TinadecOffice",
+		Title:      evt.Title,
+		BodyText:   firstNonEmpty(evt.Summary, evt.Title),
+		DeepLink:   link,
+		Actions: []OutboundAction{
+			{Label: "Approve", Style: "primary", ActionKind: CardActionApprovalApprove, ApprovalKind: evt.Kind, ApprovalID: evt.ID, SpaceID: evt.SpaceID},
+			{Label: "Reject", Style: "danger", ActionKind: CardActionApprovalReject, ApprovalKind: evt.Kind, ApprovalID: evt.ID, SpaceID: evt.SpaceID},
+		},
+	}
+	s.broadcastCardToBindings(ctx, bindings, outMsg, nil)
+}
+
+func (s *Service) broadcastCardToBindings(ctx context.Context, bindings []bindingRecord, outMsg OutboundMessage, workItemID *string) {
+	for _, b := range bindings {
+		if !b.Enabled || b.SyncMode == protocol.ConnectorSyncModeInboundOnly {
+			continue
+		}
+		creds, dErr := s.decryptCredsMap(b.ChannelID, b.CredentialsEnc)
+		if dErr != nil {
+			continue
+		}
+		drv, drvErr := s.driverForBinding(b.ID, b.Platform, creds)
+		if drvErr != nil {
+			continue
+		}
+		dctx := s.buildDriverContext(b, creds)
+		extMsgID, sErr := drv.SendToExternal(ctx, dctx, outMsg)
+		if sErr != nil || strings.TrimSpace(extMsgID) == "" {
+			continue
+		}
+		_ = s.insertMessageLinkIdempotent(ctx, b.ID, extMsgID, outMsg.MessageID, workItemID, s.clock())
+	}
+}
+
+func (s *Service) listBindingsRecordsByChannel(ctx context.Context, channelID string) ([]bindingRecord, error) {
+	all, err := s.listAllEnabledBindings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]bindingRecord, 0)
+	for _, b := range all {
+		if b.ChannelID == channelID {
+			out = append(out, b)
+		}
+	}
+	return out, nil
 }
 
 // OnMessageCreated implements im.DomainHooks for outbound Denv -> External forwarding with strict echo suppression.
@@ -802,7 +1085,19 @@ func (s *Service) OnMessageCreated(ctx context.Context, msg protocol.MessageDto)
 		SenderID:    msg.SenderID,
 		SenderName:  senderName,
 		BodyText:    msg.BodyText,
+		DeepLink:    s.buildDeepLink(msg.ChannelID, msg.ConversationID, msg.ID),
 		PayloadJSON: msg.PayloadJSON,
+	}
+	if msg.ThreadRootID != nil {
+		outMsg.ThreadRootMsgID = *msg.ThreadRootID
+	}
+	if rawMeta, ok := msg.PayloadJSON["office_companion"]; ok && len(rawMeta) > 0 {
+		var meta struct {
+			CompanionName string `json:"companion_name"`
+		}
+		if json.Unmarshal(rawMeta, &meta) == nil && strings.TrimSpace(meta.CompanionName) != "" {
+			outMsg.SenderName = meta.CompanionName
+		}
 	}
 
 	for _, b := range bindings {

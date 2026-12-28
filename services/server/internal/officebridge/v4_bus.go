@@ -193,6 +193,7 @@ func (s *Service) handleNodeManifestSync(ctx context.Context, nc *nodeConn, p pr
 		"companions":      len(p.Companions),
 	})
 
+	go s.DrainQueuedDispatches(context.Background(), nc.nodeID)
 	if hooks := s.getWorkSessionHooks(); hooks.OnNodeOnline != nil {
 		if chID, err := s.cfg.Store.LookupSpaceChannelID(ctx, node.SpaceID); err == nil && chID != "" {
 			hooks.OnNodeOnline(ctx, chID, node.SpaceID, nc.nodeID)
@@ -1102,6 +1103,29 @@ func (s *Service) handleInteractionGateRequested(ctx context.Context, nc *nodeCo
 	if !inserted {
 		if existing, gErr := s.cfg.Store.GetInteractionGate(ctx, gateID); gErr == nil {
 			dto = existing.ToDto()
+		}
+	}
+	if dto.Decision == protocol.InteractionGateDecisionPending {
+		if hook := s.getApprovalEventHook(); hook != nil {
+			chID, _ := s.cfg.Store.LookupSpaceChannelID(ctx, spaceID)
+			summaryStr := ""
+			if dto.Summary != nil {
+				summaryStr = *dto.Summary
+			}
+			hook(ctx, ApprovalNotification{
+				Kind:           "interaction_gate",
+				ID:             dto.GateID,
+				SpaceID:        spaceID,
+				ChannelID:      chID,
+				ConversationID: convID,
+				TopicID:        threadID,
+				DispatchID:     strings.TrimSpace(p.DispatchID),
+				NodeID:         nc.nodeID,
+				Title:          dto.Title,
+				Summary:        summaryStr,
+				DeepLink:       s.BuildDeepLink(spaceID, convID, dto.GateID),
+				ExpiresAt:      dto.ExpiresAt,
+			})
 		}
 	}
 	s.publishSSETagged(spaceID, convID, p.DispatchID, "office.interaction_gate_requested", dto)

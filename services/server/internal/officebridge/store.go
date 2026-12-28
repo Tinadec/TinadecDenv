@@ -203,7 +203,7 @@ func (s *Store) q(query string) string {
 	return b.String()
 }
 
-const latestBridgeSchemaVersion = 4
+const latestBridgeSchemaVersion = 5
 
 var bridgeV3Migrations = []string{
 	`CREATE TABLE IF NOT EXISTS office_diff_approvals (
@@ -384,9 +384,20 @@ func (s *Store) Migrate(ctx context.Context) error {
 		INSERT INTO office_bridge_schema_migrations (version, name, applied_at)
 		VALUES (?, ?, ?)
 		ON CONFLICT(version) DO NOTHING`),
-		latestBridgeSchemaVersion, "004_unified_node_bus_and_gates", nowMs,
+		4, "004_unified_node_bus_and_gates", nowMs,
 	); err != nil {
 		return fmt.Errorf("officebridge: record migration v4 failed: %w", err)
+	}
+	if err := s.migrateNodeV5(ctx); err != nil {
+		return fmt.Errorf("officebridge: migrate v5 failed: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, s.q(`
+		INSERT INTO office_bridge_schema_migrations (version, name, applied_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(version) DO NOTHING`),
+		latestBridgeSchemaVersion, "005_persistent_bridges_and_dispatch_queue", nowMs,
+	); err != nil {
+		return fmt.Errorf("officebridge: record migration v5 failed: %w", err)
 	}
 	return nil
 }

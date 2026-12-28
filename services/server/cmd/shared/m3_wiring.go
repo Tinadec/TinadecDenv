@@ -12,6 +12,7 @@ import (
 
 	"tinadec.dev/denv/server/internal/connectors"
 	"tinadec.dev/denv/server/internal/notify"
+	"tinadec.dev/denv/server/internal/officebridge"
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/rtc"
 	"tinadec.dev/denv/server/internal/scm"
@@ -88,6 +89,7 @@ func (h compositeIMHooks) OnMessageCreated(ctx context.Context, msg protocol.Mes
 type compositeWorkHooks struct {
 	notify *notify.Service
 	scm    *scm.Service
+	conn   *connectors.Service
 }
 
 func (h compositeWorkHooks) OnApprovalRequested(ctx context.Context, approval protocol.ApprovalRequestDto) {
@@ -96,6 +98,9 @@ func (h compositeWorkHooks) OnApprovalRequested(ctx context.Context, approval pr
 	}
 	if h.scm != nil {
 		h.scm.OnApprovalRequested(ctx, approval)
+	}
+	if h.conn != nil {
+		h.conn.OnApprovalRequested(ctx, approval)
 	}
 }
 
@@ -106,6 +111,93 @@ func (h compositeWorkHooks) OnWorkItemChanged(ctx context.Context, item protocol
 	if h.scm != nil {
 		h.scm.OnWorkItemChanged(ctx, item, createSCMIssue, scmConnectionID)
 	}
+	if h.conn != nil {
+		h.conn.OnWorkItemChanged(ctx, item, createSCMIssue, scmConnectionID)
+	}
+}
+
+type officeBridgeConnectorAdapter struct {
+	ob *officebridge.Service
+}
+
+func (a officeBridgeConnectorAdapter) DispatchFromExternalIM(ctx context.Context, req connectors.CompanionDispatchRequest) (connectors.CompanionDispatchOutcome, error) {
+	if a.ob == nil {
+		return connectors.CompanionDispatchOutcome{}, officebridge.ErrNodeUnbound
+	}
+	res, err := a.ob.RouteMessageToCompanion(ctx, officebridge.DispatchInput{
+		ChannelID:      req.ChannelID,
+		SpaceID:        req.SpaceID,
+		ConversationID: req.ConversationID,
+		CompanionID:    req.CompanionQuery,
+		SenderUserID:   req.SenderUserID,
+		SenderName:     req.SenderName,
+		MessageID:      req.MessageID,
+		Text:           req.Text,
+		QueueIfOffline: true,
+	})
+	if err != nil {
+		return connectors.CompanionDispatchOutcome{}, err
+	}
+	return connectors.CompanionDispatchOutcome{
+		DispatchID: res.DispatchID,
+		Status:     res.Status,
+		NodeID:     res.NodeID,
+	}, nil
+}
+
+func (a officeBridgeConnectorAdapter) CancelFromExternalIM(ctx context.Context, channelID, spaceID, dispatchID, actorUserID, reason string) error {
+	if a.ob == nil {
+		return officebridge.ErrNodeUnbound
+	}
+	_, err := a.ob.CancelDispatch(ctx, channelID, spaceID, dispatchID, actorUserID, false, reason)
+	return err
+}
+
+func (a officeBridgeConnectorAdapter) DecideApprovalFromExternalIM(ctx context.Context, channelID, spaceID, approvalKind, approvalID, decision, actorUserID, reason string) error {
+	if a.ob == nil {
+		return officebridge.ErrNodeUnbound
+	}
+	if approvalKind == "interaction_gate" {
+		gates, err := a.ob.ListInteractionGates(ctx, channelID, spaceID, "", "", 100, false)
+		if err != nil {
+			return err
+		}
+		var nonce string
+		for _, g := range gates {
+			if g.GateID == approvalID {
+				nonce = g.Nonce
+				break
+			}
+		}
+		dec := protocol.InteractionGateDecisionRejected
+		if decision == "approve" {
+			dec = protocol.InteractionGateDecisionApproved
+		}
+		_, err = a.ob.DecideInteractionGate(ctx, channelID, approvalID, actorUserID, false, protocol.DecideInteractionGateRequest{
+			Nonce:          nonce,
+			Decision:       dec,
+			IdempotencyKey: "extim_" + approvalID + "_" + decision,
+		})
+		return err
+	}
+	// Default: inline diff approval
+	apr, err := a.ob.GetDiffApproval(ctx, channelID, spaceID, approvalID)
+	if err != nil {
+		return err
+	}
+	_, err = a.ob.DecideDiffApproval(ctx, officebridge.DiffDecisionRequest{
+		ChannelID:          channelID,
+		SpaceID:            spaceID,
+		ApprovalID:         approvalID,
+		Action:             decision,
+		ExpectedBaseSHA256: apr.BaseSHA256,
+		ExpectedDiffSHA256: apr.DiffSHA256,
+		Nonce:              apr.Nonce,
+		Reason:             reason,
+		ActorUserID:        actorUserID,
+		IdempotencyKey:     "extim_" + approvalID + "_" + decision,
+	})
+	return err
 }
 
 // IsZeroExtensions reports whether exts has no custom registrars, hooks, or lifecycle callbacks configured.
@@ -216,8 +308,10 @@ func NewM3Extensions(opts ...M3Option) Extensions {
 			IM:                   deps.IM,
 			WorkBroadcaster:      deps.Hub,
 			WorkUpdater:          deps.Work,
+			WorkCreator:          deps.Work,
 			Evaluator:            deps.Evaluator,
 			DataDir:              deps.DataDir,
+			PublicBaseURL:        deps.IssuerURL,
 			HTTPClient:           cfg.ConnectorsHTTPClient,
 			Clock:                deps.Clock,
 			QQAPIBaseURL:         cfg.QQAPIBaseURL,
@@ -236,6 +330,27 @@ func NewM3Extensions(opts ...M3Option) Extensions {
 			rt.mu.Unlock()
 			return
 		}
+		if deps.OfficeBridge != nil {
+			connSvc.SetCompanionDispatcher(officeBridgeConnectorAdapter{ob: deps.OfficeBridge})
+			deps.OfficeBridge.SetApprovalEventHook(func(evCtx context.Context, evt officebridge.ApprovalNotification) {
+				connSvc.OnOfficeApprovalRequested(evCtx, connectors.OfficeApprovalNotification{
+					Kind:           evt.Kind,
+					ID:             evt.ID,
+					SpaceID:        evt.SpaceID,
+					ChannelID:      evt.ChannelID,
+					ConversationID: evt.ConversationID,
+					TopicID:        evt.TopicID,
+					DispatchID:     evt.DispatchID,
+					NodeID:         evt.NodeID,
+					CompanionID:    evt.CompanionID,
+					Title:          evt.Title,
+					Summary:        evt.Summary,
+					RiskLevel:      evt.RiskLevel,
+					DeepLink:       evt.DeepLink,
+					ExpiresAt:      evt.ExpiresAt,
+				})
+			})
+		}
 
 		rt.mu.Lock()
 		rt.rtcSvc = rtcSvc
@@ -253,7 +368,7 @@ func NewM3Extensions(opts ...M3Option) Extensions {
 			deps.IM.SetHooks(compositeIMHooks{notify: notifySvc, conn: connSvc})
 		}
 		if deps.Work != nil {
-			deps.Work.SetHooks(compositeWorkHooks{notify: notifySvc, scm: scmSvc})
+			deps.Work.SetHooks(compositeWorkHooks{notify: notifySvc, scm: scmSvc, conn: connSvc})
 			scmSvc.SetEventHook(func(evCtx context.Context, evt scm.InboundEventSummary) {
 				var triggerKind protocol.AutopilotTriggerKind
 				switch evt.Kind {
@@ -323,11 +438,76 @@ func NewM3Extensions(opts ...M3Option) Extensions {
 		mount.Handle("POST /api/v1/webhooks/scm/{provider}/{bindingId}", http.HandlerFunc(scmSvc.ServeWebhook))
 
 		// Connector routes
+		_ = connSvc.EnsureAppSchema(initCtx)
 		mount.Handle("GET /api/v1/connectors", mount.Helpers.AuthenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 			connSvc.ServeListConnectors(w, r, cctx.ChannelID, cctx.Principal.UserID)
 		}))
 		mount.Handle("POST /api/v1/connectors/{platform}", adminWrite(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 			connSvc.ServeUpsertConnector(w, r, cctx.ChannelID, cctx.Principal.UserID, r.PathValue("platform"))
+		}))
+		mount.Handle("GET /api/v1/connectors/apps/catalog", mount.Helpers.AuthenticateChannel(func(w http.ResponseWriter, r *http.Request, _ ChannelContext) {
+			mount.Helpers.WriteJSON(w, http.StatusOK, map[string]any{"items": connSvc.ListAppCatalog()})
+		}))
+		mount.Handle("GET /api/v1/connectors/apps/installations", mount.Helpers.AuthenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+			items, err := connSvc.ListAppInstallations(r.Context(), cctx.ChannelID)
+			if err != nil {
+				mount.Helpers.WriteError(w, r, err)
+				return
+			}
+			mount.Helpers.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+		}))
+		mount.Handle("DELETE /api/v1/connectors/apps/installations/{id}", adminWrite(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+			if err := connSvc.DeleteAppInstallation(r.Context(), cctx.ChannelID, r.PathValue("id")); err != nil {
+				mount.Helpers.WriteError(w, r, err)
+				return
+			}
+			mount.Helpers.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+		}))
+		mount.Handle("GET /api/v1/connectors/apps/{platform}/install", adminWrite(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+			res, err := connSvc.BeginAppInstall(
+				r.Context(),
+				r.PathValue("platform"),
+				cctx.ChannelID,
+				strings.TrimSpace(r.URL.Query().Get("space_id")),
+				strings.TrimSpace(r.URL.Query().Get("conversation_id")),
+				cctx.Principal.UserID,
+				derivePublicBaseURL(r),
+			)
+			if err != nil {
+				mount.Helpers.WriteError(w, r, err)
+				return
+			}
+			mount.Helpers.WriteJSON(w, http.StatusOK, res)
+		}))
+		mount.Handle("GET /api/v1/connectors/apps/{platform}/callback", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inst, err := connSvc.HandleAppCallback(r.Context(), r.PathValue("platform"), r.URL.Query())
+			if err != nil {
+				mount.Helpers.WriteError(w, r, err)
+				return
+			}
+			mount.Helpers.WriteJSON(w, http.StatusOK, map[string]any{"installation": inst})
+		}))
+		mount.Handle("GET /api/v1/connectors/apps/subscriptions", mount.Helpers.AuthenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+			items, err := connSvc.ListChannelSubscriptions(r.Context(), cctx.ChannelID)
+			if err != nil {
+				mount.Helpers.WriteError(w, r, err)
+				return
+			}
+			mount.Helpers.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+		}))
+		mount.Handle("PUT /api/v1/connectors/apps/subscriptions", adminWrite(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+			var req connectors.ChannelSubscriptionDto
+			if err := decodeJSONBody(r, &req, 1<<20); err != nil {
+				mount.Helpers.WriteError(w, r, err)
+				return
+			}
+			req.ChannelID = cctx.ChannelID
+			saved, err := connSvc.UpsertChannelSubscription(r.Context(), req)
+			if err != nil {
+				mount.Helpers.WriteError(w, r, err)
+				return
+			}
+			mount.Helpers.WriteJSON(w, http.StatusOK, map[string]any{"subscription": saved})
 		}))
 		mount.Handle("GET /api/v1/webhooks/connectors/{platform}/{bindingId}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			connSvc.ServeInboundWebhook(w, r, r.PathValue("platform"), r.PathValue("bindingId"))

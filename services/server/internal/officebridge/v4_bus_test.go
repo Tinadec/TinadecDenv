@@ -112,8 +112,8 @@ func TestV4SchemaMigrationAndPGSQL(t *testing.T) {
 	defer st.Close()
 
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 4 {
-		t.Fatalf("expected schema version 4, got %d (err=%v)", ver, err)
+	if err != nil || ver < 4 || ver != latestBridgeSchemaVersion {
+		t.Fatalf("expected schema version %d (>= 4), got %d (err=%v)", latestBridgeSchemaVersion, ver, err)
 	}
 	pgSQL := BuildPGNodeBusV4MigrationSQL()
 	joined := strings.Join(pgSQL, "\n")

@@ -246,6 +246,8 @@ type Service struct {
 	conversationSpaceChecker       ConversationSpaceChecker
 	sessionValidator               SessionValidator
 	spaceMemberChecker             SpaceMemberChecker
+	msgPersistedHook               MessagePersistedHook
+	approvalEventHook              ApprovalEventHook
 	p2pBroker                      *netbridge.P2pSignalingBroker
 
 	bridgeMu               sync.RWMutex
@@ -1226,6 +1228,12 @@ func (s *Service) handleNodeFrame(ctx context.Context, nc *nodeConn, env WireEnv
 			"space_id":   node.SpaceID,
 			"companions": synced,
 		})
+		go s.DrainQueuedDispatches(context.Background(), nc.nodeID)
+		if hooks := s.getWorkSessionHooks(); hooks.OnNodeOnline != nil {
+			if chID, chErr := s.cfg.Store.LookupSpaceChannelID(ctx, node.SpaceID); chErr == nil && chID != "" {
+				go hooks.OnNodeOnline(context.Background(), chID, node.SpaceID, nc.nodeID)
+			}
+		}
 
 	case FrameTypeCompanionCreated, FrameTypeRecruitmentDecisionResult:
 		s.resolveRPC(env)
@@ -1776,6 +1784,11 @@ func (s *Service) handleChatComplete(ctx context.Context, nc *nodeConn, p ChatCo
 	} else {
 		s.recordStatus(disp, protocol.AgentDispatchStatusCompleted, "")
 	}
+	if persistedMsg != nil {
+		if hook := s.getMessagePersistedHook(); hook != nil {
+			hook(ctx, *persistedMsg)
+		}
+	}
 	s.publishSSETagged(spaceID, convID, disp.dispatchID, "office.chat_complete", map[string]any{
 		"dispatch_id":        disp.dispatchID,
 		"node_id":            nc.nodeID,
@@ -1787,6 +1800,7 @@ func (s *Service) handleChatComplete(ctx context.Context, nc *nodeConn, p ChatCo
 		"text":               finalText,
 		"message_id":         persistedMsgID,
 		"message":            persistedMsg,
+		"deep_link":          s.BuildDeepLink(spaceID, convID, persistedMsgID),
 		"work_sessions":      workSessions,
 		"recruitment_events": recruitmentEvents,
 		"tool_trace":         toolTrace,
@@ -1998,6 +2012,29 @@ func (s *Service) RouteMessageToCompanion(ctx context.Context, input DispatchInp
 			comp, err = s.cfg.Store.FindCompanionByName(ctx, input.SpaceID, input.CompanionID)
 		}
 	}
+	if errors.Is(err, ErrAmbiguousCompanion) && reqNodeID == "" {
+		// Safe multi-node failover: ONLY resolve ambiguity automatically when exactly ONE
+		// sibling node hosting this companion is currently online and unpaused. If 2+ are
+		// online simultaneously, preserve strict ErrAmbiguousCompanion.
+		if sibs, sErr := s.cfg.Store.ListSiblingCompanions(ctx, input.SpaceID, input.CompanionID, ""); sErr == nil && len(sibs) > 0 {
+			nowMs := s.cfg.Clock()
+			var onlineMatches []CompanionRecord
+			for _, sib := range sibs {
+				if !s.isNodeOnline(sib.NodeID) {
+					continue
+				}
+				if n, nErr := s.cfg.Store.GetNode(ctx, sib.NodeID); nErr == nil && !n.Paused && n.RevokedAt == 0 && (n.TokenExpiresAt == 0 || nowMs <= n.TokenExpiresAt) {
+					if _, ok := s.getNodeConn(n.NodeID); ok {
+						onlineMatches = append(onlineMatches, sib)
+					}
+				}
+			}
+			if len(onlineMatches) == 1 {
+				comp = onlineMatches[0]
+				err = nil
+			}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, ErrAmbiguousCompanion) {
 			return DispatchResult{}, ErrAmbiguousCompanion
@@ -2076,8 +2113,69 @@ func (s *Service) RouteMessageToCompanion(ctx context.Context, input DispatchInp
 	if node.Paused {
 		return DispatchResult{}, ErrNodePaused
 	}
+
 	nc, ok := s.getNodeConn(node.NodeID)
 	if !ok || !s.isNodeOnline(node.NodeID) {
+		// Multi-node failover: when caller did not pin a specific node_id, try another online
+		// Office node in the same space that has the same companion synced and enabled.
+		if reqNodeID == "" {
+			if altNode, altComp, found := s.findFailoverNodeCompanion(ctx, comp.SpaceID, comp.CompanionID, node.NodeID); found {
+				node = altNode
+				comp = altComp
+				nc, ok = s.getNodeConn(node.NodeID)
+			}
+		}
+	}
+	if !ok || !s.isNodeOnline(node.NodeID) {
+		// Durable 24h offline queue when requested (REST /dispatch, external IM connectors).
+		// IM @mention dispatches carry ExecutionID and are already retried by im.Service's
+		// persistent dispatch table. Callers expecting strict ErrNodeOffline keep QueueIfOffline=false.
+		if input.QueueIfOffline && input.ExecutionID == "" {
+			nowMs := s.cfg.Clock()
+			dispatchID := "dsp_" + randomHex(12)
+			convKind := strings.TrimSpace(input.ConversationKind)
+			if convKind == "" {
+				if strings.HasPrefix(convID, "dm_") {
+					convKind = "dm"
+				} else {
+					convKind = "channel"
+				}
+			}
+			rec := QueuedDispatchRecord{
+				DispatchID:       dispatchID,
+				SpaceID:          comp.SpaceID,
+				ChannelID:        ownerChannelID,
+				NodeID:           node.NodeID,
+				CompanionID:      comp.CompanionID,
+				ConversationID:   convID,
+				ConversationKind: convKind,
+				TopicID:          input.TopicID,
+				SenderUserID:     input.SenderUserID,
+				SenderName:       input.SenderName,
+				MessageID:        input.MessageID,
+				Text:             input.Text,
+				History:          input.History,
+				Status:           "queued",
+				CreatedAt:        nowMs,
+				UpdatedAt:        nowMs,
+				ExpiresAt:        nowMs + DefaultQueuedDispatchTTLMs,
+			}
+			if qErr := s.cfg.Store.EnqueueDispatch(ctx, rec); qErr == nil {
+				s.publishSSETagged(comp.SpaceID, convID, dispatchID, "office.dispatch_queued", map[string]any{
+					"dispatch_id":     dispatchID,
+					"node_id":         node.NodeID,
+					"companion_id":    comp.CompanionID,
+					"conversation_id": convID,
+					"expires_at":      rec.ExpiresAt,
+				})
+				return DispatchResult{
+					DispatchID:  dispatchID,
+					NodeID:      node.NodeID,
+					CompanionID: comp.CompanionID,
+					Status:      "queued",
+				}, nil
+			}
+		}
 		return DispatchResult{}, ErrNodeOffline
 	}
 

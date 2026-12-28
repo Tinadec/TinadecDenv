@@ -59,7 +59,12 @@ func (d *telegramDriver) Start(ctx context.Context, dctx DriverContext) error {
 			updates, _, err := d.fetchUpdates(runCtx, dctx, offset)
 			if err == nil {
 				for _, u := range updates {
-					if evt, ok := parseTelegramUpdate(u, dctx.Binding.ExternalChannelID); ok && dctx.OnInbound != nil {
+					if u.CallbackQuery != nil && dctx.OnCard != nil {
+						if card, ok := parseTelegramCallbackQuery(u.CallbackQuery, dctx.Binding.ExternalChannelID); ok {
+							_ = dctx.OnCard(runCtx, dctx.Binding.ID, card)
+							d.answerCallbackQuery(runCtx, dctx, u.CallbackQuery.ID)
+						}
+					} else if evt, ok := parseTelegramUpdate(u, dctx.Binding.ExternalChannelID); ok && dctx.OnInbound != nil {
 						if err := dctx.OnInbound(runCtx, dctx.Binding.ID, evt); err != nil {
 							break
 						}
@@ -89,11 +94,25 @@ func (d *telegramDriver) Stop(context.Context) error {
 	return nil
 }
 
+type telegramCallbackQuery struct {
+	ID   string `json:"id"`
+	From struct {
+		ID int64 `json:"id"`
+	} `json:"from"`
+	Message *struct {
+		Chat struct {
+			ID int64 `json:"id"`
+		} `json:"chat"`
+	} `json:"message"`
+	Data string `json:"data"`
+}
+
 type telegramUpdate struct {
-	UpdateID      int64            `json:"update_id"`
-	Message       *telegramMessage `json:"message"`
-	EditedMessage *telegramMessage `json:"edited_message"`
-	ChannelPost   *telegramMessage `json:"channel_post"`
+	UpdateID      int64                  `json:"update_id"`
+	Message       *telegramMessage       `json:"message"`
+	EditedMessage *telegramMessage       `json:"edited_message"`
+	ChannelPost   *telegramMessage       `json:"channel_post"`
+	CallbackQuery *telegramCallbackQuery `json:"callback_query"`
 }
 
 type telegramMessage struct {
@@ -184,11 +203,75 @@ func (d *telegramDriver) HandleInboundEvent(_ context.Context, dctx DriverContex
 	if err := json.Unmarshal(rawBody, &upd); err != nil {
 		return InboundResult{}, newError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid Telegram update payload", err)
 	}
+	if upd.CallbackQuery != nil {
+		if card, ok := parseTelegramCallbackQuery(upd.CallbackQuery, dctx.Binding.ExternalChannelID); ok {
+			return InboundResult{CardAction: &card}, nil
+		}
+		return InboundResult{Ignored: true, Reason: "unhandled_telegram_callback"}, nil
+	}
 	evt, ok := parseTelegramUpdate(upd, dctx.Binding.ExternalChannelID)
 	if !ok {
 		return InboundResult{Ignored: true, Reason: "non_text_telegram_update"}, nil
 	}
 	return InboundResult{Events: []InboundEvent{evt}}, nil
+}
+
+func parseTelegramCallbackQuery(cq *telegramCallbackQuery, defaultChannel string) (CardActionEvent, bool) {
+	if cq == nil || !strings.HasPrefix(cq.Data, "tinadec:") {
+		return CardActionEvent{}, false
+	}
+	// Format: tinadec:<action_kind>:<kind>:<id>:<space_id>
+	parts := strings.Split(cq.Data, ":")
+	if len(parts) < 4 {
+		return CardActionEvent{}, false
+	}
+	chID := defaultChannel
+	if cq.Message != nil && cq.Message.Chat.ID != 0 {
+		chID = strconv.FormatInt(cq.Message.Chat.ID, 10)
+	}
+	card := CardActionEvent{
+		ActionKind:        CardActionKind(parts[1]),
+		ExternalChannelID: chID,
+		ExternalUserID:    strconv.FormatInt(cq.From.ID, 10),
+	}
+	if card.ActionKind == CardActionWorkItemStatus {
+		card.WorkItemID = parts[3]
+		if len(parts) >= 5 {
+			card.Status = protocol.WorkItemStatus(parts[4])
+		}
+	} else if card.ActionKind == CardActionCompanionCancel {
+		card.DispatchID = parts[3]
+		if len(parts) >= 5 {
+			card.SpaceID = parts[4]
+		}
+	} else {
+		card.ApprovalKind = parts[2]
+		card.ApprovalID = parts[3]
+		if len(parts) >= 5 {
+			card.SpaceID = parts[4]
+		}
+	}
+	return card, true
+}
+
+func (d *telegramDriver) answerCallbackQuery(ctx context.Context, dctx DriverContext, callbackID string) {
+	if strings.TrimSpace(callbackID) == "" {
+		return
+	}
+	base := strings.TrimRight(strings.TrimSpace(dctx.Credentials["api_base_url"]), "/")
+	if base == "" {
+		base = strings.TrimRight(dctx.Config.TelegramAPIBaseURL, "/")
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/answerCallbackQuery", base, dctx.Credentials["bot_token"])
+	b, _ := json.Marshal(map[string]any{"callback_query_id": callbackID})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if resp, err := dctx.HTTPClient.Do(req); err == nil {
+		_ = resp.Body.Close()
+	}
 }
 
 func (d *telegramDriver) SendToExternal(ctx context.Context, dctx DriverContext, msg OutboundMessage) (string, error) {
@@ -197,10 +280,38 @@ func (d *telegramDriver) SendToExternal(ctx context.Context, dctx DriverContext,
 		base = strings.TrimRight(dctx.Config.TelegramAPIBaseURL, "/")
 	}
 	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", base, dctx.Credentials["bot_token"])
-	b, _ := json.Marshal(map[string]any{
+	text := fmt.Sprintf("[%s] %s", msg.SenderName, msg.BodyText)
+	if msg.Title != "" {
+		text = fmt.Sprintf("%s\n%s", msg.Title, text)
+	}
+	payload := map[string]any{
 		"chat_id": dctx.Binding.ExternalChannelID,
-		"text":    fmt.Sprintf("[%s] %s", msg.SenderName, msg.BodyText),
-	})
+		"text":    text,
+	}
+	var row []map[string]any
+	for _, act := range msg.Actions {
+		if act.URL != "" {
+			row = append(row, map[string]any{"text": act.Label, "url": act.URL})
+			continue
+		}
+		targetID := firstNonEmpty(act.ApprovalID, act.WorkItemID, act.DispatchID)
+		kind := firstNonEmpty(act.ApprovalKind, "work")
+		data := fmt.Sprintf("tinadec:%s:%s:%s:%s", act.ActionKind, kind, targetID, act.SpaceID)
+		if act.ActionKind == CardActionWorkItemStatus {
+			data = fmt.Sprintf("tinadec:%s:work:%s:%s", act.ActionKind, act.WorkItemID, act.Status)
+		}
+		if len(data) > 64 {
+			data = data[:64]
+		}
+		row = append(row, map[string]any{"text": act.Label, "callback_data": data})
+	}
+	if msg.DeepLink != "" {
+		row = append(row, map[string]any{"text": "在 Denv 中查看", "url": msg.DeepLink})
+	}
+	if len(row) > 0 {
+		payload["reply_markup"] = map[string]any{"inline_keyboard": [][]map[string]any{row}}
+	}
+	b, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
 	if err != nil {
 		return "", err

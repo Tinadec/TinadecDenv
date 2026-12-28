@@ -291,6 +291,9 @@ func registerOfficeBridgeRoutes(mux *http.ServeMux, s *Server) {
 				req.SenderName = cctx.Member.Handle
 			}
 		}
+		if !req.QueueIfOffline {
+			req.QueueIfOffline = true
+		}
 		res, err := svc.RouteMessageToCompanion(r.Context(), req)
 		if err != nil {
 			writeOfficeBridgeError(w, r, err)

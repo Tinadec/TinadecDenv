@@ -116,6 +116,10 @@ func (d *slackDriver) Start(ctx context.Context, dctx DriverContext) error {
 				} else {
 					ingestErr = pErr
 				}
+			} else if env.Type == "interactive" && len(env.Payload) > 0 {
+				if res, pErr := parseSlackInteractivePayload(env.Payload, dctx.Binding.ExternalChannelID); pErr == nil && res.CardAction != nil && dctx.OnCard != nil {
+					ingestErr = dctx.OnCard(runCtx, dctx.Binding.ID, *res.CardAction)
+				}
 			}
 			if env.EnvelopeID != "" && ingestErr == nil {
 				ack, _ := json.Marshal(map[string]string{"envelope_id": env.EnvelopeID})
@@ -236,6 +240,53 @@ func parseSlackEventPayload(rawBody []byte, defaultChannel string) (InboundResul
 	}, nil
 }
 
+func parseSlackInteractivePayload(rawBody []byte, defaultChannel string) (InboundResult, error) {
+	var inter struct {
+		Type    string `json:"type"`
+		User    struct {
+			ID string `json:"id"`
+		} `json:"user"`
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
+		Actions []struct {
+			ActionID string `json:"action_id"`
+			Value    string `json:"value"`
+		} `json:"actions"`
+	}
+	if err := json.Unmarshal(rawBody, &inter); err != nil {
+		return InboundResult{}, err
+	}
+	if inter.Type != "block_actions" || len(inter.Actions) == 0 {
+		return InboundResult{Ignored: true, Reason: "non_block_actions_slack"}, nil
+	}
+	var val struct {
+		ActionKind   string `json:"action_kind"`
+		WorkItemID   string `json:"work_item_id"`
+		Status       string `json:"status"`
+		ApprovalID   string `json:"approval_id"`
+		ApprovalKind string `json:"approval_kind"`
+		SpaceID      string `json:"space_id"`
+		DispatchID   string `json:"dispatch_id"`
+	}
+	if json.Unmarshal([]byte(inter.Actions[0].Value), &val) != nil {
+		return InboundResult{Ignored: true, Reason: "invalid_slack_action_value"}, nil
+	}
+	return InboundResult{
+		CardAction: &CardActionEvent{
+			ActionKind:        CardActionKind(firstNonEmpty(val.ActionKind, string(CardActionWorkItemStatus))),
+			ExternalChannelID: firstNonEmpty(inter.Channel.ID, defaultChannel),
+			ExternalUserID:    inter.User.ID,
+			WorkItemID:        val.WorkItemID,
+			Status:            protocol.WorkItemStatus(val.Status),
+			ApprovalID:        val.ApprovalID,
+			ApprovalKind:      val.ApprovalKind,
+			SpaceID:           val.SpaceID,
+			DispatchID:        val.DispatchID,
+		},
+	}, nil
+}
+
 func (d *slackDriver) SendToExternal(ctx context.Context, dctx DriverContext, msg OutboundMessage) (string, error) {
 	botToken := strings.TrimSpace(dctx.Credentials["bot_token"])
 	if botToken == "" {
@@ -250,16 +301,57 @@ func (d *slackDriver) SendToExternal(ctx context.Context, dctx DriverContext, ms
 		"channel": dctx.Binding.ExternalChannelID,
 		"text":    text,
 	}
-	if msg.Kind == protocol.MessageKindWorkCard || msg.Kind == protocol.MessageKindAgentReport {
-		body["blocks"] = []map[string]any{
+	if msg.Kind == protocol.MessageKindWorkCard || msg.Kind == protocol.MessageKindAgentReport || msg.DeepLink != "" || len(msg.Actions) > 0 {
+		blocks := []map[string]any{
 			{
 				"type": "section",
 				"text": map[string]string{
 					"type": "mrkdwn",
-					"text": fmt.Sprintf("*%s*\n%s", msg.SenderName, msg.BodyText),
+					"text": fmt.Sprintf("*%s*\n%s", firstNonEmpty(msg.Title, msg.SenderName), msg.BodyText),
 				},
 			},
 		}
+		var elems []map[string]any
+		for _, act := range msg.Actions {
+			if act.URL != "" {
+				elems = append(elems, map[string]any{
+					"type": "button",
+					"text": map[string]string{"type": "plain_text", "text": act.Label},
+					"url":  act.URL,
+				})
+				continue
+			}
+			valBytes, _ := json.Marshal(map[string]string{
+				"action_kind":   string(act.ActionKind),
+				"work_item_id":  act.WorkItemID,
+				"status":        act.Status,
+				"approval_id":   act.ApprovalID,
+				"approval_kind": act.ApprovalKind,
+				"space_id":      act.SpaceID,
+				"dispatch_id":   act.DispatchID,
+			})
+			btn := map[string]any{
+				"type":      "button",
+				"action_id": fmt.Sprintf("tinadec_%s_%s", act.ActionKind, firstNonEmpty(act.ApprovalID, act.WorkItemID, act.DispatchID)),
+				"text":      map[string]string{"type": "plain_text", "text": act.Label},
+				"value":     string(valBytes),
+			}
+			if act.Style == "primary" || act.Style == "danger" {
+				btn["style"] = act.Style
+			}
+			elems = append(elems, btn)
+		}
+		if msg.DeepLink != "" {
+			elems = append(elems, map[string]any{
+				"type": "button",
+				"text": map[string]string{"type": "plain_text", "text": "Open in Denv"},
+				"url":  msg.DeepLink,
+			})
+		}
+		if len(elems) > 0 {
+			blocks = append(blocks, map[string]any{"type": "actions", "elements": elems})
+		}
+		body["blocks"] = blocks
 	}
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat.postMessage", bytes.NewReader(b))

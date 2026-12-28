@@ -1796,13 +1796,15 @@ const (
 	ConnectorPlatformWechat   ConnectorPlatform = "wechat"
 	ConnectorPlatformWecom    ConnectorPlatform = "wecom"
 	ConnectorPlatformLark     ConnectorPlatform = "lark"
+	ConnectorPlatformDingtalk ConnectorPlatform = "dingtalk"
+	ConnectorPlatformDiscord  ConnectorPlatform = "discord"
 	ConnectorPlatformSlack    ConnectorPlatform = "slack"
 	ConnectorPlatformTelegram ConnectorPlatform = "telegram"
 )
 
 func (v ConnectorPlatform) Valid() bool {
 	switch v {
-	case ConnectorPlatformEmail, ConnectorPlatformQq, ConnectorPlatformWechat, ConnectorPlatformWecom, ConnectorPlatformLark, ConnectorPlatformSlack, ConnectorPlatformTelegram:
+	case ConnectorPlatformEmail, ConnectorPlatformQq, ConnectorPlatformWechat, ConnectorPlatformWecom, ConnectorPlatformLark, ConnectorPlatformDingtalk, ConnectorPlatformDiscord, ConnectorPlatformSlack, ConnectorPlatformTelegram:
 		return true
 	default:
 		return false

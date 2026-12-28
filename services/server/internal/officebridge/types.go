@@ -289,6 +289,7 @@ type DispatchInput struct {
 	MessageID        string                `json:"message_id,omitempty"`
 	Text             string                `json:"text"`
 	History          []DispatchHistoryItem `json:"history,omitempty"`
+	QueueIfOffline   bool                  `json:"queue_if_offline,omitempty"`
 }
 
 type DispatchResult struct {

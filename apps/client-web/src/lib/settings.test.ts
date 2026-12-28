@@ -24,13 +24,14 @@ function translate(key: string): string {
 }
 
 describe('settings catalog & search filtering', () => {
-  it('exposes strictly the 6 user-facing settings sections (no SMTP/ops admin sections)', () => {
+  it('exposes the 7 user-facing settings sections (including external IM apps, no SMTP/ops admin)', () => {
     expect(SETTINGS_SECTIONS).toEqual([
       'account',
       'appearance',
       'chat',
       'notifications',
       'privacy',
+      'integrations',
       'about',
     ])
     expect(SETTINGS_SECTION_CATALOG.map((e) => e.group)).toEqual([
@@ -40,11 +41,12 @@ describe('settings catalog & search filtering', () => {
       'preferences',
       'preferences',
       'system',
+      'system',
     ])
   })
 
   it('filters sections across Chinese and English keywords, labels, and multi-token queries', () => {
-    expect(filterSettingsSections('', translate)).toHaveLength(6)
+    expect(filterSettingsSections('', translate)).toHaveLength(7)
 
     const glassMatches = filterSettingsSections('毛玻璃', translate)
     expect(glassMatches.map((m) => m.section)).toEqual(['appearance'])

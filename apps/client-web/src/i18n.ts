@@ -131,6 +131,7 @@ const messages = {
         chat: '聊天与话题',
         notifications: '通知',
         privacy: '隐私与权限',
+        integrations: '外部 IM 应用',
         about: '关于',
       },
       sectionDesc: {
@@ -139,6 +140,7 @@ const messages = {
         chat: '私聊与群聊默认布局、发送按键与话题打开方式',
         notifications: '桌面通知、提及提醒、提示音与免打扰时段',
         privacy: '在线状态、私信权限、Agent 审批与访客可见性',
+        integrations: '连接飞书、钉钉、企微、Telegram、Discord、Slack 与项目推送订阅',
         about: '版本信息、客户端运行环境与常用快捷键',
       },
       adminConsole: '前往管理后台',
@@ -461,6 +463,7 @@ const messages = {
         chat: 'Chat & Topics',
         notifications: 'Notifications',
         privacy: 'Privacy & Permissions',
+        integrations: 'External IM Apps',
         about: 'About',
       },
       sectionDesc: {
@@ -469,6 +472,7 @@ const messages = {
         chat: 'Default DM & group layouts, send shortcut, and topic behaviour',
         notifications: 'Desktop alerts, mention filters, sounds, and quiet hours',
         privacy: 'Presence, direct messages, agent approvals, and guest scope',
+        integrations: 'Connect Feishu, DingTalk, WeCom, Telegram, Discord, Slack, and project push rules',
         about: 'Version info, runtime environment, and keyboard shortcuts',
       },
       adminConsole: 'Admin Console',

@@ -52,11 +52,21 @@ func (d *larkDriver) ValidateCredentials(creds map[string]string) error {
 
 func (d *larkDriver) Start(ctx context.Context, dctx DriverContext) error {
 	wsURL := strings.TrimSpace(dctx.Credentials["ws_url"])
-	if wsURL == "" && !strings.EqualFold(strings.TrimSpace(dctx.Credentials["long_conn"]), "true") {
+	longConn := strings.EqualFold(strings.TrimSpace(dctx.Credentials["long_conn"]), "true")
+	if wsURL == "" && !longConn {
 		return nil
 	}
+	var pingInterval time.Duration
+	var serviceID int32
 	if wsURL == "" {
-		return nil
+		if strings.TrimSpace(dctx.Credentials["app_id"]) == "" || strings.TrimSpace(dctx.Credentials["app_secret"]) == "" {
+			return nil
+		}
+		var err error
+		wsURL, pingInterval, serviceID, err = d.fetchLongConnEndpoint(ctx, dctx)
+		if err != nil {
+			return err
+		}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	d.wsMu.Lock()
@@ -72,39 +82,7 @@ func (d *larkDriver) Start(ctx context.Context, dctx DriverContext) error {
 	d.wsWg.Add(1)
 	go func() {
 		defer d.wsWg.Done()
-		defer conn.Close(websocket.StatusNormalClosure, "shutdown")
-		for {
-			_, data, err := conn.Read(runCtx)
-			if err != nil {
-				return
-			}
-			var frame struct {
-				FrameID string          `json:"frame_id"`
-				Payload json.RawMessage `json:"payload"`
-			}
-			rawEvt := data
-			if json.Unmarshal(data, &frame) == nil && len(frame.Payload) > 0 {
-				rawEvt = frame.Payload
-			}
-			res, pErr := parseLarkEventJSON(rawEvt)
-			if pErr == nil {
-				for _, evt := range res.Events {
-					if dctx.OnInbound != nil {
-						pErr = dctx.OnInbound(runCtx, dctx.Binding.ID, evt)
-						if pErr != nil {
-							break
-						}
-					}
-				}
-				if res.CardAction != nil && dctx.OnCard != nil {
-					pErr = dctx.OnCard(runCtx, dctx.Binding.ID, *res.CardAction)
-				}
-			}
-			if frame.FrameID != "" && pErr == nil {
-				ack, _ := json.Marshal(map[string]any{"type": "ack", "frame_id": frame.FrameID, "code": 200})
-				_ = conn.Write(runCtx, websocket.MessageText, ack)
-			}
-		}
+		d.runPbbp2Loop(runCtx, conn, dctx, pingInterval, serviceID)
 	}()
 	return nil
 }
@@ -188,8 +166,14 @@ func parseLarkEventJSON(plainBody []byte) (InboundResult, error) {
 		} `json:"context"`
 		Action *struct {
 			Value struct {
-				WorkItemID string `json:"work_item_id"`
-				Status     string `json:"status"`
+				ActionKind   string `json:"action_kind"`
+				WorkItemID   string `json:"work_item_id"`
+				Status       string `json:"status"`
+				ApprovalID   string `json:"approval_id"`
+				ApprovalKind string `json:"approval_kind"`
+				SpaceID      string `json:"space_id"`
+				DispatchID   string `json:"dispatch_id"`
+				Reason       string `json:"reason"`
 			} `json:"value"`
 		} `json:"action"`
 	}
@@ -214,17 +198,37 @@ func parseLarkEventJSON(plainBody []byte) (InboundResult, error) {
 			return InboundResult{}, ErrValidation
 		}
 	}
-	if base.Action != nil && (base.Action.Value.WorkItemID != "" || base.Action.Value.Status != "") {
-		st := protocol.WorkItemStatus(strings.TrimSpace(base.Action.Value.Status))
-		if strings.TrimSpace(base.Action.Value.WorkItemID) == "" || !st.Valid() {
-			return InboundResult{}, newError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid Lark card action work_item_id or status", nil)
+	if base.Action != nil && (base.Action.Value.WorkItemID != "" || base.Action.Value.Status != "" || base.Action.Value.ApprovalID != "" || base.Action.Value.DispatchID != "") {
+		val := base.Action.Value
+		actionKind := CardActionKind(strings.TrimSpace(val.ActionKind))
+		if actionKind == "" {
+			actionKind = CardActionWorkItemStatus
+		}
+		if actionKind == CardActionWorkItemStatus {
+			st := protocol.WorkItemStatus(strings.TrimSpace(val.Status))
+			if strings.TrimSpace(val.WorkItemID) == "" || !st.Valid() {
+				return InboundResult{}, newError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid Lark card action work_item_id or status", nil)
+			}
+			return InboundResult{
+				CardAction: &CardActionEvent{
+					ActionKind:        CardActionWorkItemStatus,
+					ExternalUserID:    firstNonEmpty(base.Operator.OpenID, base.OpenID),
+					ExternalChannelID: firstNonEmpty(base.Context.OpenChatID, base.OpenChatID),
+					WorkItemID:        strings.TrimSpace(val.WorkItemID),
+					Status:            st,
+				},
+			}, nil
 		}
 		return InboundResult{
 			CardAction: &CardActionEvent{
+				ActionKind:        actionKind,
 				ExternalUserID:    firstNonEmpty(base.Operator.OpenID, base.OpenID),
 				ExternalChannelID: firstNonEmpty(base.Context.OpenChatID, base.OpenChatID),
-				WorkItemID:        strings.TrimSpace(base.Action.Value.WorkItemID),
-				Status:            st,
+				ApprovalID:        strings.TrimSpace(val.ApprovalID),
+				ApprovalKind:      strings.TrimSpace(val.ApprovalKind),
+				SpaceID:           strings.TrimSpace(val.SpaceID),
+				DispatchID:        strings.TrimSpace(val.DispatchID),
+				Reason:            strings.TrimSpace(val.Reason),
 			},
 		}, nil
 	}
@@ -340,16 +344,60 @@ func (d *larkDriver) SendToExternal(ctx context.Context, dctx DriverContext, msg
 
 	msgType := "text"
 	var contentStr string
-	if msg.Kind == protocol.MessageKindWorkCard || msg.Kind == protocol.MessageKindAgentReport {
+	if msg.Kind == protocol.MessageKindWorkCard || msg.Kind == protocol.MessageKindAgentReport || msg.DeepLink != "" || len(msg.Actions) > 0 {
 		msgType = "interactive"
+		elements := []any{
+			map[string]any{"tag": "markdown", "content": fmt.Sprintf("**%s**: %s", msg.SenderName, msg.BodyText)},
+		}
+		var btns []any
+		for _, act := range msg.Actions {
+			btnType := "default"
+			if act.Style == "primary" {
+				btnType = "primary"
+			} else if act.Style == "danger" {
+				btnType = "danger"
+			}
+			if act.URL != "" {
+				btns = append(btns, map[string]any{
+					"tag":  "button",
+					"text": map[string]string{"tag": "plain_text", "content": act.Label},
+					"type": btnType,
+					"url":  act.URL,
+				})
+				continue
+			}
+			btns = append(btns, map[string]any{
+				"tag":  "button",
+				"text": map[string]string{"tag": "plain_text", "content": act.Label},
+				"type": btnType,
+				"value": map[string]string{
+					"action_kind":   string(act.ActionKind),
+					"work_item_id":  act.WorkItemID,
+					"status":        act.Status,
+					"approval_id":   act.ApprovalID,
+					"approval_kind": act.ApprovalKind,
+					"space_id":      act.SpaceID,
+					"dispatch_id":   act.DispatchID,
+				},
+			})
+		}
+		if msg.DeepLink != "" {
+			btns = append(btns, map[string]any{
+				"tag":  "button",
+				"text": map[string]string{"tag": "plain_text", "content": "在 Denv 中查看"},
+				"type": "default",
+				"url":  msg.DeepLink,
+			})
+		}
+		if len(btns) > 0 {
+			elements = append(elements, map[string]any{"tag": "action", "actions": btns})
+		}
 		cardBytes, _ := json.Marshal(map[string]any{
 			"schema": "2.0",
 			"header": map[string]any{
-				"title": map[string]any{"tag": "plain_text", "content": "TinadecDenv Task Update"},
+				"title": map[string]any{"tag": "plain_text", "content": firstNonEmpty(msg.Title, "TinadecDenv Task Update")},
 			},
-			"body": map[string]any{"elements": []any{
-				map[string]any{"tag": "markdown", "content": fmt.Sprintf("**%s**: %s", msg.SenderName, msg.BodyText)},
-			}},
+			"body": map[string]any{"elements": elements},
 		})
 		contentStr = string(cardBytes)
 	} else {

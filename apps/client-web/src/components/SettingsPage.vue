@@ -25,6 +25,7 @@ import AppearanceSection from './settings/AppearanceSection.vue'
 import ChatDefaultsSection from './settings/ChatDefaultsSection.vue'
 import NotificationsSection from './settings/NotificationsSection.vue'
 import PrivacyPermissionsSection from './settings/PrivacyPermissionsSection.vue'
+import ExternalImAppsSection from './settings/ExternalImAppsSection.vue'
 import AboutSection from './settings/AboutSection.vue'
 import { resolveActiveAdminUrl } from '../lib/channelRegistry'
 import { currentBaseRole, currentIsOpsAdmin, setupStatus } from '../lib/sessionBoot'
@@ -84,6 +85,7 @@ const SECTION_ICONS: Record<SettingsSectionKey, Component> = {
   chat: MessageSquare,
   notifications: Bell,
   privacy: Shield,
+  integrations: Cloud,
   about: Info,
 }
 
@@ -121,7 +123,13 @@ watch(filteredEntries, (entries) => {
   }
 })
 
-const activeSectionTitle = computed(() => t(`settings.section.${activeSection.value}`))
+const activeSectionTitle = computed(() =>
+  activeSection.value === 'integrations'
+    ? String(locale.value).toLowerCase().startsWith('zh')
+      ? '外部 IM 应用与推送'
+      : 'External IM Apps'
+    : t(`settings.section.${activeSection.value}`),
+)
 const feedbackError = computed(() => settingsError.value)
 const feedbackStatus = computed(() => settingsStatus.value)
 
@@ -286,7 +294,13 @@ onBeforeUnmount(() => {
                 @click="selectSection(item.section)"
               >
                 <component :is="SECTION_ICONS[item.section]" :size="15" aria-hidden="true" />
-                <span class="settings-nav-item-label">{{ t(item.labelKey) }}</span>
+                <span class="settings-nav-item-label">{{
+                  item.section === 'integrations'
+                    ? String(locale.value).toLowerCase().startsWith('zh')
+                      ? '外部 IM 应用'
+                      : 'External IM Apps'
+                    : t(item.labelKey)
+                }}</span>
               </UiButton>
             </div>
           </template>
@@ -377,6 +391,7 @@ onBeforeUnmount(() => {
             <ChatDefaultsSection v-else-if="activeSection === 'chat'" />
             <NotificationsSection v-else-if="activeSection === 'notifications'" />
             <PrivacyPermissionsSection v-else-if="activeSection === 'privacy'" />
+            <ExternalImAppsSection v-else-if="activeSection === 'integrations'" />
             <AboutSection v-else />
           </div>
         </Transition>
