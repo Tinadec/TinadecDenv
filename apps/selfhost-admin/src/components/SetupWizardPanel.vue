@@ -77,7 +77,7 @@ async function handleActivate(): Promise<void> {
         registration_policy: initRegPolicy.value,
         device_id: `dev_admin_setup_${Date.now().toString(36)}`,
         device_name: 'Self-Host Admin Console',
-        client_kind: 'pwa_wasm',
+        client_kind: 'web',
       })
       feedbackOk.value = `组织「${res.channel.name}」已完成本地初始化并自动登录管理员账号。`
       await store.signInWithToken(res.access_token)

@@ -394,7 +394,7 @@ export const useAdminSessionStore = defineStore('adminSession', () => {
       password,
       device_id: `dev_admin_web_${Date.now().toString(36)}`,
       device_name: 'Self-Host Admin Console',
-      client_kind: 'pwa_wasm',
+      client_kind: 'web',
     })
     if (!isCurrentOperation(generation)) return
     await signInWithToken(authResp.access_token, generation)
