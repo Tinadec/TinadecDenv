@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { BellRing } from '@lucide/vue'
 import { UiButton, UiSelectField, UiSwitch } from '@denv/tinadec-ui/ui'
+import { getWebPushPublicKey, subscribeWebPush } from '../../lib/p1Api'
 import { usePrefs } from '../../lib/prefs'
 import { settingsFailed, settingsSaved } from '../../lib/settings'
 
@@ -58,6 +59,65 @@ async function requestBrowserPermission(): Promise<void> {
     }
   } catch (err: unknown) {
     settingsFailed(err)
+  }
+}
+
+const pushBusy = ref(false)
+const pushStatus = ref('')
+
+function applyQuickDnd(hours: number): void {
+  const now = new Date()
+  const end = new Date(now.getTime() + hours * 3600 * 1000)
+  const fmt = (d: Date) => `${String(d.getHours()).padStart(2, '0')}:00`
+  setPref('quietHoursEnabled', true)
+  setPref('quietHoursStart', fmt(now))
+  setPref('quietHoursEnd', fmt(end))
+  settingsSaved(t('settings.saved'))
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4)
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/')
+  const raw = atob(base64)
+  const buf = new ArrayBuffer(raw.length)
+  const out = new Uint8Array(buf)
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
+  return out
+}
+
+async function enableWebPush(): Promise<void> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+    pushStatus.value = '当前浏览器不支持 WebPush'
+    return
+  }
+  pushBusy.value = true
+  pushStatus.value = ''
+  try {
+    const keyRes = await getWebPushPublicKey()
+    const vapid = (keyRes.public_key || keyRes.vapid_public_key || '').trim()
+    if (!vapid) {
+      pushStatus.value = '服务端尚未配置 VAPID 公钥'
+      return
+    }
+    const perm = await Notification.requestPermission()
+    browserPermission.value = perm
+    if (perm !== 'granted') {
+      pushStatus.value = '浏览器通知权限未授予'
+      return
+    }
+    const reg = await navigator.serviceWorker.ready
+    const sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(vapid),
+    })
+    await subscribeWebPush(sub.toJSON())
+    pushStatus.value = 'WebPush 推送已订阅生效'
+    settingsSaved(t('settings.saved'))
+  } catch (err) {
+    pushStatus.value = err instanceof Error ? err.message : String(err)
+    settingsFailed(err)
+  } finally {
+    pushBusy.value = false
   }
 }
 </script>
@@ -202,6 +262,13 @@ async function requestBrowserPermission(): Promise<void> {
             @change="updateQuietHour('quietHoursEnd', $event)"
           />
         </div>
+      </div>
+      <div class="settings-row" style="gap:8px;flex-wrap:wrap;">
+        <UiButton variant="outline" size="xs" @click="applyQuickDnd(1)">1h 免打扰</UiButton>
+        <UiButton variant="outline" size="xs" @click="applyQuickDnd(4)">4h 免打扰</UiButton>
+        <UiButton variant="outline" size="xs" @click="applyQuickDnd(8)">8h 免打扰</UiButton>
+        <UiButton variant="outline" size="xs" :disabled="pushBusy" @click="enableWebPush">订阅 WebPush 推送</UiButton>
+        <span v-if="pushStatus" class="settings-field-hint">{{ pushStatus }}</span>
       </div>
     </div>
 

@@ -3177,15 +3177,26 @@ func (s *Server) handleInviteRedeemForAuthedUser(w http.ResponseWriter, r *http.
 	db := s.socialDB()
 	nowMs := s.clock()
 
+	if banned, reason := s.isUserBannedFromChannel(ctx, inv.ChannelID, p.UserID); banned {
+		msg := "you are banned from this channel"
+		if reason != "" {
+			msg += ": " + reason
+		}
+		WriteProblem(w, http.StatusForbidden, "member_banned", msg, GetRequestID(ctx), nil)
+		return
+	}
+
 	// Check if already a member
 	if mem, mErr := s.store.GetChannelMember(ctx, inv.ChannelID, p.UserID); mErr == nil {
 		ch, _ := s.store.GetChannel(ctx, inv.ChannelID)
+		scopedConvID, pendingConv := s.handleConversationInviteScopeOnRedeem(ctx, inv.ChannelID, inv.ID, p.UserID, note, inv.RequireApproval)
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"status":           "joined",
-			"pending_approval": false,
+			"pending_approval": pendingConv,
 			"member":           mem.ToDto(),
 			"channel":          ch.ToDto(),
 			"space_id":         inv.SpaceID,
+			"conversation_id":  scopedConvID,
 		})
 		return
 	}
@@ -3268,6 +3279,7 @@ func (s *Server) handleInviteRedeemForAuthedUser(w http.ResponseWriter, r *http.
 		protocol.NewID("ird_"), inv.ID, inv.ChannelID, uRec.ID, uRec.Handle, uRec.DisplayName, nowMs,
 	)
 	_, _ = db.ExecContext(ctx, `UPDATE invites SET uses_count = uses_count + 1 WHERE id = ?`, inv.ID)
+	scopedConvID, _ := s.handleConversationInviteScopeOnRedeem(ctx, inv.ChannelID, inv.ID, uRec.ID, note, false)
 
 	WriteJSON(w, http.StatusOK, map[string]any{
 		"status":           "joined",
@@ -3275,6 +3287,7 @@ func (s *Server) handleInviteRedeemForAuthedUser(w http.ResponseWriter, r *http.
 		"member":           mem.ToDto(),
 		"channel":          ch.ToDto(),
 		"space_id":         inv.SpaceID,
+		"conversation_id":  scopedConvID,
 	})
 }
 

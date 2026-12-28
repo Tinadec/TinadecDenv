@@ -201,14 +201,21 @@ async function handleCreateInvite(): Promise<void> {
   try {
     const maxUsesNum = Number.parseInt(inviteMaxUses.value, 10)
     const expHoursNum = Number.parseInt(inviteExpiresHours.value, 10)
-    const inv = await store.api.createInvite({
-      base_role: inviteRole.value,
+    const socialInv = await store.api.createSocialInvite({
+      space_id: store.setupStatus?.channel_id || store.session?.channel_id || undefined,
+      default_role: inviteRole.value === 'guest' ? 'guest' : 'member',
       max_uses: Number.isFinite(maxUsesNum) && maxUsesNum > 0 ? maxUsesNum : undefined,
-      expires_in_sec:
-        Number.isFinite(expHoursNum) && expHoursNum > 0 ? expHoursNum * 3600 : undefined,
+      expires_in_hours: Number.isFinite(expHoursNum) && expHoursNum > 0 ? expHoursNum : undefined,
+      label: 'ChannelLicensePanel',
     })
-    latestInvite.value = inv
-    setStatus(`已生成 ${inv.base_role} 邀请码：${inv.invite_code}`, null)
+    latestInvite.value = {
+      invite_id: socialInv.id,
+      invite_code: socialInv.code,
+      invite_url: socialInv.invite_url || '',
+      base_role: inviteRole.value,
+      expires_at: socialInv.expires_at ?? null,
+    }
+    setStatus(`已生成 ${inviteRole.value} 邀请码：${socialInv.code}`, null)
   } catch (err) {
     setStatus(null, formatApiError(err))
   } finally {

@@ -26,11 +26,7 @@ func (s *Server) backupDirPath() string {
 }
 
 func (s *Server) backupBlobRootDir() string {
-	base := strings.TrimSpace(s.dataDir)
-	if base == "" {
-		base = "./data"
-	}
-	return filepath.Join(base, "blobs")
+	return s.effectiveBlobRootDir()
 }
 
 func (s *Server) backupRetentionCount() int {

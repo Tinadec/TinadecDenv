@@ -4,12 +4,33 @@ import (
 	"context"
 	"database/sql"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"tinadec.dev/denv/server/internal/blobstore"
 )
+
+// RelayCleanupStats reports the latest and cumulative 7-day free relay media cleanup counters.
+type RelayCleanupStats struct {
+	LastRunAt    int64  `json:"last_run_at"`
+	LastDeleted  int    `json:"last_deleted"`
+	TotalDeleted int64  `json:"total_deleted"`
+	LastError    string `json:"last_error,omitempty"`
+}
+
+var (
+	relayCleanupMu    sync.RWMutex
+	relayCleanupState RelayCleanupStats
+)
+
+// GetRelayCleanupStats returns the latest cumulative cleanup counters.
+func GetRelayCleanupStats() RelayCleanupStats {
+	relayCleanupMu.RLock()
+	defer relayCleanupMu.RUnlock()
+	return relayCleanupState
+}
 
 type relayAttachmentRow struct {
 	id             string
@@ -25,13 +46,24 @@ func (s *Service) PurgeExpiredFreeRelayMedia(ctx context.Context) (int, error) {
 	cutoffMs := s.clock() - int64(FreeRelayRetentionDays)*24*60*60*1000
 	likePrefix := FreeRelayStoragePrefix + "%"
 
+	var deleted int
+	var err error
 	if pgProv, ok := s.store.(interface{ Pool() *pgxpool.Pool }); ok && pgProv.Pool() != nil {
-		return s.purgeExpiredRelayPG(ctx, pgProv.Pool(), likePrefix, cutoffMs)
+		deleted, err = s.purgeExpiredRelayPG(ctx, pgProv.Pool(), likePrefix, cutoffMs)
+	} else if sqProv, ok := s.store.(interface{ DB() *sql.DB }); ok && sqProv.DB() != nil {
+		deleted, err = s.purgeExpiredRelaySQLite(ctx, sqProv.DB(), likePrefix, cutoffMs)
 	}
-	if sqProv, ok := s.store.(interface{ DB() *sql.DB }); ok && sqProv.DB() != nil {
-		return s.purgeExpiredRelaySQLite(ctx, sqProv.DB(), likePrefix, cutoffMs)
+	relayCleanupMu.Lock()
+	relayCleanupState.LastRunAt = s.clock()
+	relayCleanupState.LastDeleted = deleted
+	if err != nil {
+		relayCleanupState.LastError = err.Error()
+	} else {
+		relayCleanupState.LastError = ""
+		relayCleanupState.TotalDeleted += int64(deleted)
 	}
-	return 0, nil
+	relayCleanupMu.Unlock()
+	return deleted, err
 }
 
 func (s *Service) purgeExpiredRelayPG(ctx context.Context, pool *pgxpool.Pool, likePrefix string, cutoffMs int64) (int, error) {

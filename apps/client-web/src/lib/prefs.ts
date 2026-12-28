@@ -113,6 +113,71 @@ watch(
   { deep: true, immediate: true },
 )
 
+const PREF_KEYS = new Set<string>(Object.keys(DEFAULTS))
+let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null
+let cloudSyncPending: Partial<LocalPrefs> = {}
+let applyingRemote = false
+
+function scheduleCloudPrefSync(patch: Partial<LocalPrefs>): void {
+  if (applyingRemote || typeof fetch === 'undefined') return
+  cloudSyncPending = { ...cloudSyncPending, ...patch }
+  if (cloudSyncTimer) clearTimeout(cloudSyncTimer)
+  cloudSyncTimer = setTimeout(() => {
+    const payload = { ...cloudSyncPending }
+    cloudSyncPending = {}
+    cloudSyncTimer = null
+    void (async () => {
+      try {
+        const [{ session }, { patchMePreferences }] = await Promise.all([
+          import('./client'),
+          import('./p1Api'),
+        ])
+        if (!session.accessToken) return
+        await patchMePreferences(payload as Record<string, unknown>)
+      } catch {
+        // Offline or unauthenticated: local preference remains saved.
+      }
+    })()
+  }, 350)
+}
+
+export async function hydratePrefsFromServer(): Promise<void> {
+  if (typeof fetch === 'undefined') return
+  try {
+    const [{ session }, { getMePreferences }] = await Promise.all([
+      import('./client'),
+      import('./p1Api'),
+    ])
+    if (!session.accessToken) return
+    const res = await getMePreferences()
+    const remote = res?.preferences
+    if (!remote || typeof remote !== 'object') return
+    const merged: Partial<LocalPrefs> = {}
+    for (const [k, v] of Object.entries(remote)) {
+      if (PREF_KEYS.has(k) && v !== undefined) {
+        ;(merged as Record<string, unknown>)[k] = v
+      }
+    }
+    if (Object.keys(merged).length === 0) return
+    const resolvedMode: DetailViewMode = isDetailViewMode(merged.detailViewMode)
+      ? merged.detailViewMode
+      : isDetailViewMode(merged.topicOpenMode)
+        ? merged.topicOpenMode
+        : prefs.value.detailViewMode
+    applyingRemote = true
+    prefs.value = {
+      ...prefs.value,
+      ...merged,
+      detailViewMode: resolvedMode,
+      topicOpenMode: resolvedMode,
+    }
+  } catch {
+    // Ignore when server doesn't support cloud prefs yet or user is offline.
+  } finally {
+    applyingRemote = false
+  }
+}
+
 export function usePrefs() {
   function setPref<K extends keyof LocalPrefs>(key: K, value: LocalPrefs[K]): void {
     if (key === 'detailViewMode' || key === 'topicOpenMode') {
@@ -122,13 +187,16 @@ export function usePrefs() {
         detailViewMode: mode,
         topicOpenMode: mode,
       }
+      scheduleCloudPrefSync({ detailViewMode: mode, topicOpenMode: mode })
       return
     }
     prefs.value = { ...prefs.value, [key]: value }
+    scheduleCloudPrefSync({ [key]: value } as Partial<LocalPrefs>)
   }
 
   function resetPrefs(): void {
     prefs.value = { ...DEFAULTS }
+    scheduleCloudPrefSync({ ...DEFAULTS })
   }
 
   return { prefs, setPref, resetPrefs }

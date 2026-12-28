@@ -18,6 +18,7 @@ import {
   UiSwitch,
 } from '@denv/tinadec-ui/ui'
 import { formatApiError, type AdminBackupItem } from '@/lib/api'
+import BackupP1Bar from './BackupP1Bar.vue'
 import { settlePanelLoads, shouldShowEmptyState } from '@/lib/panelLoad'
 import { useAdminSessionStore } from '@/stores/adminSession'
 
@@ -210,6 +211,7 @@ onMounted(() => {
     </Transition>
 
     <!-- Card 1: Link Unfurl Master Toggle (Pillar 3.2) -->
+    <BackupP1Bar />
     <section class="settings-group-card" data-testid="admin-link-unfurl-card">
       <div class="settings-group-header">
         <div>

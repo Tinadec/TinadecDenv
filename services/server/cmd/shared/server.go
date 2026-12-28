@@ -394,11 +394,18 @@ func (s *Server) mountRoutes(serveWebUI bool, serveAdminUI bool, registrars []Ro
 	registerChannelAndIMRoutes(mux, s)
 	registerPermRoutes(mux, s)
 	registerPolicyRoutes(mux, s)
+	registerP1SocialRoutes(mux, s)
+	registerP1OpsMeRoutes(mux, s)
 	registerOrgRoutes(mux, s)
 	registerWorkRoutes(mux, s)
 	registerProjectRoutes(mux, s)
 	registerCanvasRoutes(mux, s)
 	registerNetBridgeRoutes(mux, s)
+	if s.mode == protocol.HostModeSelfhost {
+		s.onStart = append(s.onStart, func(runCtx context.Context) {
+			s.startBackupScheduler(runCtx)
+		})
+	}
 	registerAdminRoutes(mux, s)
 	registerAuditRoutes(mux, s)
 	registerAdminBackupRoutes(mux, s)

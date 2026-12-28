@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { UiButton, UiInput, UiSelectField, UiSwitch } from '@denv/tinadec-ui/ui'
 import type { GuestVisibilityDto } from '@denv/ui-core/generated/contracts.gen'
@@ -7,6 +7,7 @@ import { activeChannelEntry, channelScope } from '../../lib/channelRegistry'
 import { loadRoles, policy, readonly as channelReadOnly, roles } from '../../lib/perm'
 import { usePrefs, type DmPolicy, type HighRiskToolPolicy } from '../../lib/prefs'
 import { getGuestVisibility, listDirectoryMembers, putGuestVisibility } from '../../lib/realApi'
+import { blockUser, getMyPresence, listMyBlocks, putMyPresence, unblockUser, type BlockedUserItem } from '../../lib/p1Api'
 import { currentBaseRole, currentRoleTagIds } from '../../lib/sessionBoot'
 import { canManageGuestVisibility, clearSettingsFeedback, settingsFailed, settingsSaved } from '../../lib/settings'
 import { loadWorkViews, workItems, workMilestones } from '../../lib/work'
@@ -28,6 +29,65 @@ const highRiskPolicyOptions = computed(() => [
   { value: 'ask', label: t('settings.highRiskAsk') },
   { value: 'deny', label: t('settings.highRiskDeny') },
 ])
+
+const presenceStatus = ref<'online' | 'busy' | 'away' | 'invisible'>('online')
+const blockedUsers = ref<BlockedUserItem[]>([])
+const newBlockUserId = ref('')
+const presenceOptions = computed(() => [
+  { value: 'online', label: copy('在线', 'Online') },
+  { value: 'busy', label: copy('忙碌', 'Busy') },
+  { value: 'away', label: copy('离开', 'Away') },
+  { value: 'invisible', label: copy('隐身', 'Invisible') },
+])
+
+async function loadPresenceAndBlocks(): Promise<void> {
+  try {
+    const [pr, bl] = await Promise.all([
+      getMyPresence().catch(() => null),
+      listMyBlocks().catch(() => ({ items: [] })),
+    ])
+    if (pr?.status) presenceStatus.value = pr.status
+    blockedUsers.value = bl.items ?? []
+  } catch {
+    // Ignore when signed out.
+  }
+}
+
+async function handlePresenceChange(val: string): Promise<void> {
+  if (val !== 'online' && val !== 'busy' && val !== 'away' && val !== 'invisible') return
+  presenceStatus.value = val
+  try {
+    await putMyPresence(val)
+    settingsSaved(t('settings.saved'))
+  } catch (err) {
+    settingsFailed(err)
+  }
+}
+
+async function handleAddBlock(): Promise<void> {
+  const uid = newBlockUserId.value.trim()
+  if (!uid) return
+  try {
+    await blockUser(uid)
+    newBlockUserId.value = ''
+    await loadPresenceAndBlocks()
+    settingsSaved(copy('已加入黑名单', 'User blocked'))
+  } catch (err) {
+    settingsFailed(err)
+  }
+}
+
+async function handleRemoveBlock(uid: string): Promise<void> {
+  try {
+    await unblockUser(uid)
+    blockedUsers.value = blockedUsers.value.filter((b) => b.blocked_user_id !== uid)
+    settingsSaved(copy('已移出黑名单', 'User unblocked'))
+  } catch (err) {
+    settingsFailed(err)
+  }
+}
+
+onMounted(() => { void loadPresenceAndBlocks() })
 
 function updateToggle<K extends 'showPresence' | 'sendReadReceipts' | 'autoApproveReadOnlyTools'>(
   key: K,
@@ -240,6 +300,41 @@ async function saveGuestVisibility(): Promise<void> {
             data-testid="settings-dm-policy"
             @change="updateDmPolicy"
           />
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Cross-Device Presence & Blocklist (P1) -->
+    <div class="settings-card" data-testid="settings-presence-blocks">
+      <div class="settings-card-head">
+        <div>
+          <h3>{{ copy('在线状态与黑名单', 'Presence & Blocklist') }}</h3>
+          <p>{{ copy('状态会实时同步至服务端并在多设备间保持一致。', 'Synced across your signed-in devices.') }}</p>
+        </div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <span class="settings-row-title">{{ copy('当前在线状态', 'Current presence') }}</span>
+        </div>
+        <div class="settings-row-control">
+          <UiSelectField
+            class="privacy-select"
+            :value="presenceStatus"
+            :options="presenceOptions"
+            :aria-label="copy('当前在线状态', 'Current presence')"
+            @change="handlePresenceChange"
+          />
+        </div>
+      </div>
+      <div class="settings-field-col" style="gap:8px;margin-top:8px;">
+        <span class="settings-field-label">{{ copy('已屏蔽用户（黑名单）', 'Blocked users') }} ({{ blockedUsers.length }})</span>
+        <div style="display:flex;gap:8px;">
+          <UiInput v-model="newBlockUserId" :placeholder="copy('输入要屏蔽的用户 ID', 'User ID to block')" />
+          <UiButton variant="outline" size="sm" :disabled="!newBlockUserId.trim()" @click="handleAddBlock">{{ copy('屏蔽', 'Block') }}</UiButton>
+        </div>
+        <div v-for="b in blockedUsers" :key="b.blocked_user_id" class="settings-row">
+          <code class="settings-field-hint">{{ b.blocked_user_id }}</code>
+          <UiButton variant="ghost" size="xs" @click="handleRemoveBlock(b.blocked_user_id)">{{ copy('解除屏蔽', 'Unblock') }}</UiButton>
         </div>
       </div>
     </div>

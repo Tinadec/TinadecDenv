@@ -1372,6 +1372,16 @@ function handleFocusTopicTitle(title: string): void {
             />
             <div class="stream-title-group">
               <strong class="stream-title" :title="workspace.activeConversation?.title ?? ''">{{ workspace.activeConversation?.title ?? '' }}</strong>
+              <span
+                v-if="workspace.activeConversation && (workspace.activeConversation.kind === 'group' || workspace.activeConversation.kind === 'announcement')"
+                class="stream-subtitle-meta"
+                style="font-size:11px;color:var(--text-secondary);display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:360px;"
+                @click="shell.rightCollapsed.value = !shell.rightCollapsed.value"
+              >
+                <span>{{ workspace.activeConversation.kind === 'announcement' ? (isZh ? '公告群' : 'Announcement') : (workspace.activeConversation.visibility === 'private' ? (isZh ? '私密群' : 'Private') : (isZh ? '公开群' : 'Public')) }}</span>
+                <span v-if="workspace.activeConversation.members?.length">· {{ workspace.activeConversation.members.length }} {{ isZh ? '人' : 'members' }}</span>
+                <span v-if="workspace.activeConversation.topic" class="truncate">· {{ workspace.activeConversation.topic }}</span>
+              </span>
             </div>
           </div>
 

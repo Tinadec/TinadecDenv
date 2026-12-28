@@ -41,6 +41,7 @@ import { loadWorkViews, workItems } from '../lib/work'
 import { useWorkspaceStore } from '../stores/workspace'
 import AgentPermPanel from './AgentPermPanel.vue'
 import AvatarUrlEditor from './settings/AvatarUrlEditor.vue'
+import GroupP1Controls from './GroupP1Controls.vue'
 import SemanticCard from './SemanticCard.vue'
 import AgentDispatchStatus from './AgentDispatchStatus.vue'
 import WorkItemDetailPanel from './WorkItemDetailPanel.vue'
@@ -807,6 +808,7 @@ onMounted(() => {
                         {{ member.memberKind === 'agent' ? 'Worker' : (isZh ? '伙伴' : 'Companion') }}
                       </span>
                       <span v-else-if="member.role === 'owner'" class="inspector-member-tag">{{ isZh ? '群主' : 'Owner' }}</span>
+                      <span v-else-if="member.role === 'admin'" class="inspector-member-tag">{{ isZh ? '管理员' : 'Admin' }}</span>
                       <span v-else-if="member.role === 'guest'" class="inspector-member-tag" :title="isZh ? '在访客可见范围中管理' : 'Managed in guest visibility settings'">{{ isZh ? '访客' : 'Guest' }}</span>
                       <UiButton
                         v-if="removable(member)" variant="ghost" size="xs"
@@ -820,6 +822,17 @@ onMounted(() => {
                   <p v-else class="inspector-empty">
                     {{ isZh ? '暂无成员信息' : 'No members listed yet' }}
                   </p>
+                  <GroupP1Controls
+                    v-if="workspace.activeConversation && (workspace.activeConversation.kind === 'group' || workspace.activeConversation.kind === 'announcement')"
+                    :conv-id="workspace.activeConversation.id"
+                    :description="workspace.activeConversation.description"
+                    :visibility="workspace.activeConversation.visibility"
+                    :can-manage="canManageGroup"
+                    :is-owner="conversationMembers.some((m) => m.id === workspace.selfUserId && m.role === 'owner')"
+                    :self-user-id="workspace.selfUserId || ''"
+                    :members="workspace.activeConversation.members ?? []"
+                    @refresh="workspace.loadConversationDetails(workspace.activeConversation.id)"
+                  />
                   <button
                     v-if="workspace.activeSpaceId !== 'home'"
                     type="button"

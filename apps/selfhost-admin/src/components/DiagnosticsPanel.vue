@@ -18,6 +18,7 @@ import type {
   WorkerDeviceDto,
 } from '@denv/ui-core/generated/contracts.gen'
 import { formatApiError, type AdminDiagnosticsResponse } from '@/lib/api'
+import RuntimeMetricsBar from './RuntimeMetricsBar.vue'
 import { useAdminSessionStore } from '@/stores/adminSession'
 
 const store = useAdminSessionStore()
@@ -164,6 +165,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Card 1: Server & Ticket Auth Diagnostics -->
+    <RuntimeMetricsBar />
     <section class="settings-group-card">
       <div class="settings-group-header">
         <div>

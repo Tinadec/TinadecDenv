@@ -468,6 +468,16 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 		}
 		spaceFilter := strings.TrimSpace(r.URL.Query().Get("space_id"))
 		enriched := s.enrichConversationItems(r.Context(), cctx.ChannelID, resp.Items, spaceFilter)
+		if hidden := s.hiddenConversationSet(r.Context(), cctx.ChannelID, cctx.Principal.UserID); len(hidden) > 0 {
+			filtered := make([]ConversationListItemDTO, 0, len(enriched))
+			for _, it := range enriched {
+				if hidden[it.ID] {
+					continue
+				}
+				filtered = append(filtered, it)
+			}
+			enriched = filtered
+		}
 		WriteJSON(w, http.StatusOK, map[string]any{"items": enriched})
 	}))
 

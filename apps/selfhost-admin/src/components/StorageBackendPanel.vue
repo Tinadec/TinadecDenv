@@ -32,6 +32,7 @@ import {
   type StorageBackendKind,
   type StorageTransferMode,
 } from '@/lib/api'
+import StorageStatsBar from './StorageStatsBar.vue'
 import { useAdminSessionStore } from '@/stores/adminSession'
 
 interface ExtraFieldRow {
@@ -458,6 +459,7 @@ onMounted(() => {
     </section>
 
     <!-- Card 2: Driver-Specific Configuration -->
+    <StorageStatsBar />
     <section class="settings-group-card" data-testid="storage-config-card">
       <div class="settings-group-header">
         <div>

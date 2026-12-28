@@ -16,6 +16,7 @@ import {
 import { DenvAvatar } from '@denv/chat-kit'
 import { UiButton, UiInput, UiSelectField, UiTextarea } from '@denv/tinadec-ui/ui'
 import AvatarUrlEditor from './settings/AvatarUrlEditor.vue'
+import ChannelP1Controls from './ChannelP1Controls.vue'
 import type { ChannelDto } from '@denv/ui-core/generated/contracts.gen'
 import {
   createInvite as apiCreateInvite,
@@ -35,7 +36,7 @@ import { readonly as channelReadOnly } from '../lib/perm'
 import { currentBaseRole } from '../lib/sessionBoot'
 import { useWorkspaceStore } from '../stores/workspace'
 
-type TabKey = 'general' | 'members' | 'groups' | 'invites'
+type TabKey = 'general' | 'members' | 'groups' | 'invites' | 'governance'
 
 const props = defineProps<{
   open: boolean
@@ -492,6 +493,9 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
           <button v-if="isAdminOrOwner" type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'invites' }" @click="activeTab = 'invites'">
             <Ticket :size="13" /><span>{{ copy('邀请与节点', 'Invites & Nodes') }}</span>
           </button>
+          <button type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'governance' }" @click="activeTab = 'governance'">
+            <Settings :size="13" /><span>{{ copy('封禁 / 审计 / 退出', 'Governance') }}</span>
+          </button>
         </nav>
 
         <div class="cmm-body" :aria-busy="loading || busy">
@@ -708,6 +712,18 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
                 </UiButton>
               </div>
             </div>
+          </section>
+
+          <!-- Tab 5: Governance (Channel Nickname, Kick/Ban, Audit, Leave/Dissolve) -->
+          <section v-show="activeTab === 'governance'" class="cmm-section">
+            <ChannelP1Controls
+              :channel-name="channel?.name || channelName || ''"
+              :is-admin="isAdminOrOwner"
+              :is-owner="isOwner"
+              :members="members"
+              @refresh="loadAll"
+              @left-or-deleted="close"
+            />
           </section>
         </div>
       </div>

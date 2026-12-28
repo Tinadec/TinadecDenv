@@ -9,6 +9,7 @@ import {
   Laptop,
   LogIn,
   LogOut,
+  Pencil,
   RefreshCw,
   Shield,
   Sparkles,
@@ -41,7 +42,9 @@ import {
   setDesktopGlobalShortcutPref,
 } from '../../lib/desktopBridge'
 import { usePrefs } from '../../lib/prefs'
+import { renameMySession } from '../../lib/p1Api'
 import { formatRoleLabel } from '../../lib/labels'
+import SecurityP1Card from './SecurityP1Card.vue'
 import {
   listAuthSessions,
   patchAuthMeProfile,
@@ -459,6 +462,25 @@ async function loadSessions(): Promise<void> {
     sessionsError.value = err instanceof Error ? err.message : String(err)
   } finally {
     sessionsLoading.value = false
+  }
+}
+
+async function handleRenameSession(item: AuthSessionDto): Promise<void> {
+  const sid = item.id || item.session_id || ''
+  if (!sid || typeof window === 'undefined') return
+  const currentLabel = formatSessionDeviceLabel(item)
+  const next = window.prompt(copy('输入新的设备备注名称：', 'Enter a new device label:'), currentLabel)
+  if (next === null) return
+  const trimmed = next.trim()
+  if (!trimmed || trimmed === currentLabel) return
+  sessionsError.value = ''
+  try {
+    await renameMySession(sid, trimmed)
+    item.device_name = trimmed
+    settingsSaved(copy('设备名称已更新', 'Device renamed'))
+  } catch (err: unknown) {
+    sessionsError.value = err instanceof Error ? err.message : String(err)
+    settingsFailed(err)
   }
 }
 
@@ -929,20 +951,34 @@ onMounted(() => {
               {{ item.ip_addr || item.ip_address || '—' }}{{ isZh ? '，最近活跃：' : ', Last active: ' }}{{ formatSessionTime(item.last_seen_at || item.created_at) }}
             </span>
           </div>
-          <UiButton
-            v-if="!(item.is_current || item.current || (currentSessionId && item.id === currentSessionId))"
-            variant="ghost"
-            size="xs"
-            :disabled="revokingSessionId === (item.id || item.session_id)"
-            :data-testid="`settings-session-revoke-${item.id || item.session_id}`"
-            @click="handleRevokeSession(item.id || item.session_id || '')"
-          >
-            <Trash2 :size="12" />
-            <span>{{ copy('吊销', 'Revoke') }}</span>
-          </UiButton>
+          <div class="session-row-actions">
+            <UiButton
+              variant="ghost"
+              size="xs"
+              :title="copy('重命名设备', 'Rename device')"
+              :data-testid="`settings-session-rename-${item.id || item.session_id}`"
+              @click="handleRenameSession(item)"
+            >
+              <Pencil :size="12" />
+              <span>{{ copy('重命名', 'Rename') }}</span>
+            </UiButton>
+            <UiButton
+              v-if="!(item.is_current || item.current || (currentSessionId && item.id === currentSessionId))"
+              variant="ghost"
+              size="xs"
+              :disabled="revokingSessionId === (item.id || item.session_id)"
+              :data-testid="`settings-session-revoke-${item.id || item.session_id}`"
+              @click="handleRevokeSession(item.id || item.session_id || '')"
+            >
+              <Trash2 :size="12" />
+              <span>{{ copy('吊销', 'Revoke') }}</span>
+            </UiButton>
+          </div>
         </div>
       </div>
     </div>
+
+    <SecurityP1Card v-if="signedIn" />
 
     <!-- Card 4: Link Previews & Desktop Native Shell Controls -->
     <div class="settings-card" data-testid="settings-desktop-privacy-card">
@@ -1237,6 +1273,13 @@ onMounted(() => {
   gap: 6px;
   flex-wrap: wrap;
   font-size: 12.5px;
+}
+
+.session-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .settings-switch-row {

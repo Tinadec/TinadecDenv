@@ -25,6 +25,7 @@ import {
   type SetupStatusDto,
 } from './realApi'
 import { useUserProfile } from './userProfile'
+import { hydratePrefsFromServer } from './prefs'
 import { resolvePresetDefaultServerUrl } from './serverPresets'
 
 export type AppGateState =
@@ -245,6 +246,9 @@ export function applyAuthenticatedUser(me: AuthMeResponse, baseUrl = '', hostMod
   // On official_cloud hub logins without a bound channel_id, do NOT register a phantom channel entry!
   const token = session.accessToken ?? ''
   const refresh = session.refreshToken ?? ''
+  if (token) {
+    void hydratePrefsFromServer()
+  }
   if (hostMode === 'official' && token) {
     session.rememberOfficial(me.user)
     syncChannelCredentials(baseUrl, me.user.id, token, refresh)
