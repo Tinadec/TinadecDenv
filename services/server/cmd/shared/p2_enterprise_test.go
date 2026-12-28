@@ -230,4 +230,41 @@ func TestP2EnterpriseAllDomains(t *testing.T) {
 	if c, b, _ := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/auth/me/2fa/disable", ownerTok, nil, map[string]any{"code": validCode}); c != http.StatusOK {
 		t.Fatalf("2fa disable %d: %s", c, string(b))
 	}
+
+	// 10. Granular per-admin capabilities enforcement (perm_admin_capabilities)
+	c, b, _ := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/admin/members", ownerTok, nil, map[string]any{
+		"handle": "mod1", "email": "mod1@p2.local", "password": "Password123!", "display_name": "Mod1", "base_role": "admin",
+	})
+	if c != http.StatusCreated {
+		t.Fatalf("add mod1 failed: %d %s", c, string(b))
+	}
+	var modMem struct {
+		UserID string `json:"user_id"`
+		User   struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	_ = json.Unmarshal(b, &modMem)
+	modID := modMem.UserID
+	if modID == "" {
+		modID = modMem.User.ID
+	}
+	c, b, _ = doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/auth/login", "", nil, map[string]any{
+		"identifier": "mod1", "password": "Password123!",
+	})
+	var modAuth struct {
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.Unmarshal(b, &modAuth)
+	// Restrict mod1 to manage_members only (no ban_users)
+	if c, b, _ := doJSONReq(t, http.MethodPut, ts.URL+"/api/v1/permissions/admin-caps/"+modID, ownerTok, nil, map[string]any{
+		"capabilities": []string{"manage_members"},
+	}); c != http.StatusOK {
+		t.Fatalf("put admin caps %d: %s", c, string(b))
+	}
+	if c, b, _ := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/admin/bans", modAuth.AccessToken, nil, map[string]any{
+		"user_id": bobID, "reason": "nope",
+	}); c != http.StatusForbidden || !strings.Contains(string(b), "admin_capability_required") {
+		t.Fatalf("expected 403 admin_capability_required, got %d: %s", c, string(b))
+	}
 }

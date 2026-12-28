@@ -59,7 +59,8 @@ import {
   type RtcCallMode,
 } from '../lib/rtcClient'
 import { useUserProfile } from '../lib/userProfile'
-import { currentBaseRole } from '../lib/sessionBoot'
+import { currentAuthUser, currentBaseRole } from '../lib/sessionBoot'
+import { policyApi, type ResourcePolicyDto } from '../lib/policy'
 import {
   serverUpdate,
   showTopBarIncompatibleHint,
@@ -341,6 +342,46 @@ const isAnnouncementLockedForMe = computed(() => {
   if (!conv || conv.kind !== 'announcement') return false
   return currentBaseRole.value !== 'owner' && currentBaseRole.value !== 'admin'
 })
+
+// Content protection & watermark (wired to perm_resource_policies)
+const activeConvPolicy = ref<ResourcePolicyDto | null>(null)
+const isProtectedForMe = computed(() =>
+  Boolean(activeConvPolicy.value?.protected_content) &&
+  currentBaseRole.value !== 'owner' &&
+  currentBaseRole.value !== 'admin',
+)
+const showWatermark = computed(() => Boolean(activeConvPolicy.value?.watermark_enabled))
+const watermarkBgStyle = computed(() => {
+  if (!showWatermark.value) return {}
+  const rawLabel = (currentAuthUser.value?.handle || userProfile.value.displayName || 'Denv').replace(/[<>&"'\\]/g, '')
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="220" height="120"><text x="16" y="70" transform="rotate(-18 110 60)" fill="%23888888" fill-opacity="0.16" font-family="sans-serif" font-size="13">@${rawLabel}</text></svg>`
+  return { backgroundImage: `url("data:image/svg+xml;utf8,${encodeURIComponent(svg)}")` }
+})
+
+function blockProtectedCopy(event: ClipboardEvent): void {
+  if (isProtectedForMe.value) {
+    event.preventDefault()
+  }
+}
+
+watch(
+  () => workspace.activeConvId,
+  (convId) => {
+    activeConvPolicy.value = null
+    if (!convId || !workspace.activeChannelId) return
+    void policyApi
+      .getResourcePolicy('conversation', convId)
+      .then((pol) => {
+        if (workspace.activeConvId === convId) {
+          activeConvPolicy.value = pol
+        }
+      })
+      .catch(() => {
+        // Ignore when policy API is unavailable or conversation has no custom policy.
+      })
+  },
+  { immediate: true },
+)
 
 const composerPlaceholder = computed(() => {
   if (isAnnouncementLockedForMe.value) {
@@ -1346,9 +1387,19 @@ function handleFocusTopicTitle(title: string): void {
             id="message-stream-view"
             key="chat"
             class="message-stream"
+            :class="{ 'is-protected-content': isProtectedForMe }"
             data-testid="message-stream"
             :data-chat-style="workspace.chatStyle"
+            @copy="blockProtectedCopy"
+            @cut="blockProtectedCopy"
           >
+        <div
+          v-if="showWatermark"
+          class="stream-watermark-layer"
+          :style="watermarkBgStyle"
+          aria-hidden="true"
+          data-testid="stream-watermark-layer"
+        />
         <header class="stream-toolbar">
           <button
             v-if="shell.isMobileViewport.value"
@@ -1766,6 +1817,9 @@ function handleFocusTopicTitle(title: string): void {
             class="stream-transition-wrap"
             @click="handleStreamAvatarClick"
           >
+            <div v-if="isProtectedForMe" class="protected-content-banner" data-testid="protected-content-banner">
+              {{ isZh ? '此会话已启用内容保护，禁止复制与转发' : 'Protected content: copying and forwarding are disabled' }}
+            </div>
             <div v-if="workspace.messagesFailed" class="history-error" role="alert">
               <span>{{ isZh ? '消息同步失败' : 'Message sync failed' }}</span>
               <UiButton variant="outline" size="xs" @click="workspace.loadMessagesForConversation(workspace.activeConvId)">
@@ -2230,6 +2284,7 @@ function handleFocusTopicTitle(title: string): void {
 }
 
 .message-stream {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
@@ -3146,5 +3201,27 @@ function handleFocusTopicTitle(title: string): void {
 .task-created-toast-close:hover {
   background: var(--surface-hover);
   color: var(--text-primary);
+}
+
+.is-protected-content {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.stream-watermark-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+  background-repeat: repeat;
+}
+
+.protected-content-banner {
+  padding: 4px 12px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--surface-section);
+  text-align: center;
 }
 </style>

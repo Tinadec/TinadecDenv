@@ -190,6 +190,26 @@ func (s *Server) handleConversationInviteScopeOnRedeem(ctx context.Context, chan
 	return convID, false
 }
 
+func (s *Server) adminHasCapOrUnrestricted(ctx context.Context, cctx ChannelContext, capKey string) bool {
+	if cctx.Member.BaseRole == protocol.BaseRoleOwner {
+		return true
+	}
+	dto, err := s.permSvc.GetAdminCapabilities(ctx, cctx.ChannelID, cctx.Principal.UserID)
+	if err != nil {
+		return true
+	}
+	// Legacy unrestricted admin: no explicit granular capability profile configured yet.
+	if dto.UpdatedAt == 0 && len(dto.Capabilities) == 0 {
+		return true
+	}
+	for _, c := range dto.Capabilities {
+		if c == "*" || c == capKey {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) lookupConversationRole(ctx context.Context, convID, userID string) string {
 	db := s.socialDB()
 	if db == nil {
@@ -857,6 +877,10 @@ func registerP1SocialRoutes(mux *http.ServeMux, s *Server) {
 	// Single-channel kick (preserves user's global account for multi-channel deployments)
 	mux.HandleFunc("DELETE /api/v1/admin/members/{id}", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		ctx := r.Context()
+		if !s.adminHasCapOrUnrestricted(ctx, cctx, "manage_members") {
+			WriteProblem(w, http.StatusForbidden, "admin_capability_required", "missing granular admin capability: manage_members", GetRequestID(ctx), nil)
+			return
+		}
 		targetID := strings.TrimSpace(r.PathValue("id"))
 		if targetID == "" || targetID == cctx.Principal.UserID {
 			WriteProblem(w, http.StatusBadRequest, "validation_error", "cannot kick yourself", GetRequestID(ctx), nil)
@@ -920,6 +944,10 @@ func registerP1SocialRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("POST /api/v1/admin/bans", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		if !s.adminHasCapOrUnrestricted(r.Context(), cctx, "ban_users") {
+			WriteProblem(w, http.StatusForbidden, "admin_capability_required", "missing granular admin capability: ban_users", GetRequestID(r.Context()), nil)
+			return
+		}
 		var req struct {
 			UserID    string `json:"user_id"`
 			Reason    string `json:"reason"`
@@ -963,6 +991,10 @@ func registerP1SocialRoutes(mux *http.ServeMux, s *Server) {
 
 	mux.HandleFunc("DELETE /api/v1/admin/bans/{userId}", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		ctx := r.Context()
+		if !s.adminHasCapOrUnrestricted(ctx, cctx, "ban_users") {
+			WriteProblem(w, http.StatusForbidden, "admin_capability_required", "missing granular admin capability: ban_users", GetRequestID(ctx), nil)
+			return
+		}
 		targetID := strings.TrimSpace(r.PathValue("userId"))
 		items, err := s.permSvc.ListSanctions(ctx, cctx.ChannelID, cctx.Principal.UserID, targetID, false)
 		if err != nil {

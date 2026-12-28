@@ -109,6 +109,17 @@ export interface WorkflowGuardDto {
   enabled: boolean
 }
 
+export interface CategoryDto {
+  id: string
+  channel_id: string
+  name: string
+  sort_order: number
+  is_private: boolean
+  member_ids: string[]
+  role_tag_ids: string[]
+  created_at: number
+}
+
 export interface MemberSanctionDto {
   id: string
   user_id: string

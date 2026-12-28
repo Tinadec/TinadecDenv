@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import ArchivedGroupsDrawer from './ArchivedGroupsDrawer.vue'
+import PermCategoriesBar from './PermCategoriesBar.vue'
 import { useI18n } from 'vue-i18n'
 import {
   Archive,
@@ -1058,6 +1059,7 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
+        <PermCategoriesBar v-if="workspace.activeSpaceId !== 'home'" />
         <ArchivedGroupsDrawer v-if="workspace.activeSpaceId !== 'home'" />
 
         <div v-if="groupedRows.length === 0" class="conv-empty" data-testid="conv-empty">

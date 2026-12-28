@@ -206,6 +206,10 @@ func registerPolicyRoutes(mux *http.ServeMux, s *Server) {
 	}))
 
 	mux.HandleFunc("POST /api/v1/permissions/sanctions", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		if cctx.Member.BaseRole == "admin" && !s.adminHasCapOrUnrestricted(r.Context(), cctx, "ban_users") {
+			WriteProblem(w, http.StatusForbidden, "admin_capability_required", "missing granular admin capability: ban_users", GetRequestID(r.Context()), nil)
+			return
+		}
 		var req perm.MemberSanctionDto
 		if err := decodeJSONBody(r, &req, 1<<20); err != nil {
 			WriteProblemDetails(w, r, err)
