@@ -417,13 +417,14 @@ const (
 type ClientKind string
 
 const (
-	ClientKindDesktopAot ClientKind = "desktop_aot"
-	ClientKindPwaWasm    ClientKind = "pwa_wasm"
+	ClientKindWeb         ClientKind = "web"
+	ClientKindMygoDesktop ClientKind = "mygo_desktop"
+	ClientKindMygoMobile  ClientKind = "mygo_mobile"
 )
 
 func (v ClientKind) Valid() bool {
 	switch v {
-	case ClientKindDesktopAot, ClientKindPwaWasm:
+	case ClientKindWeb, ClientKindMygoDesktop, ClientKindMygoMobile:
 		return true
 	default:
 		return false
@@ -1796,13 +1797,15 @@ const (
 	ConnectorPlatformWechat   ConnectorPlatform = "wechat"
 	ConnectorPlatformWecom    ConnectorPlatform = "wecom"
 	ConnectorPlatformLark     ConnectorPlatform = "lark"
+	ConnectorPlatformDingtalk ConnectorPlatform = "dingtalk"
+	ConnectorPlatformDiscord  ConnectorPlatform = "discord"
 	ConnectorPlatformSlack    ConnectorPlatform = "slack"
 	ConnectorPlatformTelegram ConnectorPlatform = "telegram"
 )
 
 func (v ConnectorPlatform) Valid() bool {
 	switch v {
-	case ConnectorPlatformEmail, ConnectorPlatformQq, ConnectorPlatformWechat, ConnectorPlatformWecom, ConnectorPlatformLark, ConnectorPlatformSlack, ConnectorPlatformTelegram:
+	case ConnectorPlatformEmail, ConnectorPlatformQq, ConnectorPlatformWechat, ConnectorPlatformWecom, ConnectorPlatformLark, ConnectorPlatformDingtalk, ConnectorPlatformDiscord, ConnectorPlatformSlack, ConnectorPlatformTelegram:
 		return true
 	default:
 		return false

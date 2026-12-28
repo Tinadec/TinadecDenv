@@ -417,13 +417,14 @@ const (
 type ClientKind string
 
 const (
-	ClientKindDesktopAot ClientKind = "desktop_aot"
-	ClientKindPwaWasm    ClientKind = "pwa_wasm"
+	ClientKindWeb         ClientKind = "web"
+	ClientKindMygoDesktop ClientKind = "mygo_desktop"
+	ClientKindMygoMobile  ClientKind = "mygo_mobile"
 )
 
 func (v ClientKind) Valid() bool {
 	switch v {
-	case ClientKindDesktopAot, ClientKindPwaWasm:
+	case ClientKindWeb, ClientKindMygoDesktop, ClientKindMygoMobile:
 		return true
 	default:
 		return false

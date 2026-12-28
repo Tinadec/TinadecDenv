@@ -31,18 +31,14 @@
     "typecheck:web": "bun run --cwd apps/client-web typecheck",
     "typecheck:admin": "bun run --cwd apps/selfhost-admin typecheck",
     "test": "vitest run --root packages/tinadec-ui",
+    "test:ui-core": "vitest run packages/ui-core/src",
     "test:web": "vitest run apps/client-web/src",
     "dev:web": "bun run --cwd apps/client-web dev",
     "dev:admin": "bun run --cwd apps/selfhost-admin dev",
     "build:web": "bun run --cwd apps/client-web build",
-    "build:wasm": "bun run bootstrap:dotnet && node services/client-core/TinadecDenv.WasmWorker/build-wasm.mjs",
-    "build:web:standalone": "bun run build:wasm && bun run build:web",
     "build:admin": "bun run --cwd apps/selfhost-admin build",
     "build:server": "bun scripts/build-server.mjs",
-    "build:daemon": "bun scripts/build-daemon.mjs",
-    "build:all": "bun scripts/build-all.mjs",
-    "bootstrap:dotnet": "bun scripts/bootstrap-dotnet-wasm.mjs",
-    "dotnet": "node scripts/dotnet.mjs"
+    "build:all": "bun scripts/build-all.mjs"
   },
   "devDependencies": {
     "typescript": "^6.0.3",

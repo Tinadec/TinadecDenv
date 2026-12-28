@@ -111,7 +111,13 @@ func DecodeWireFrame(raw []byte) (*WireEvent, error) {
 		return nil, fmt.Errorf("unsupported wire version %d", raw[1])
 	}
 	chID := raw[2]
+	if chID > protocol.WireChannelSignal {
+		return nil, fmt.Errorf("invalid wire channel id 0x%02x", chID)
+	}
 	ft := raw[3]
+	if ft < protocol.WireFrameKindJSONEvent || ft > protocol.WireFrameKindPong {
+		return nil, fmt.Errorf("invalid wire frame type 0x%02x", ft)
+	}
 	flags := binary.BigEndian.Uint16(raw[4:6])
 	reserved := binary.BigEndian.Uint16(raw[6:8])
 	if reserved != 0 {
@@ -393,7 +399,7 @@ func (w *WireClient) connect(parent context.Context, scope requestAuth) bool {
 		protocol.WireChannelCtrl, protocol.WireFrameKindJSONEvent, helloReqID,
 		protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
 			Token:         scope.tokens.access,
-			ClientKind:    protocol.ClientKindDesktopAot,
+			ClientKind:    protocol.ClientKindMygoDesktop,
 			DeviceID:      scope.deviceID,
 			DeviceRole:    protocol.DeviceRoleViewer,
 			Subscriptions: subs,

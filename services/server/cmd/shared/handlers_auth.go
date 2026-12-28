@@ -280,7 +280,7 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 			req.DeviceName = detectDeviceNameFromUA(r.UserAgent())
 		}
 		if req.ClientKind == "" {
-			req.ClientKind = protocol.ClientKindPwaWasm
+			req.ClientKind = protocol.ClientKindWeb
 		}
 		resp, err := s.authProv.Login(r.Context(), req)
 		if err != nil {

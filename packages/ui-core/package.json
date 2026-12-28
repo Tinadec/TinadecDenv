@@ -12,5 +12,8 @@
     "./socialAdminClient": "./src/socialAdminClient.ts",
     "./officeBridgeClient": "./src/officeBridgeClient.ts",
     "./*": "./src/*"
+  },
+  "dependencies": {
+    "fzstd": "^0.1.1"
   }
 }

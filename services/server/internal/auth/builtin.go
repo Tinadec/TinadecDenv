@@ -191,7 +191,7 @@ func (p *BuiltInAuthProvider) JWKS(ctx context.Context) (protocol.JwksResponse, 
 }
 
 func (p *BuiltInAuthProvider) Register(ctx context.Context, req protocol.RegisterRequest) (protocol.AuthResponse, error) {
-	return p.RegisterWithDevice(ctx, req, "dev_web", "web", protocol.ClientKindPwaWasm)
+	return p.RegisterWithDevice(ctx, req, "dev_web", "web", protocol.ClientKindWeb)
 }
 
 func (p *BuiltInAuthProvider) RegisterWithDevice(
@@ -224,8 +224,10 @@ func (p *BuiltInAuthProvider) RegisterWithDevice(
 	if deviceName == "" {
 		deviceName = "web"
 	}
-	if !clientKind.Valid() {
-		clientKind = protocol.ClientKindPwaWasm
+	if normKind, ok := protocol.NormalizeClientKind(clientKind); ok {
+		clientKind = normKind
+	} else {
+		clientKind = protocol.ClientKindWeb
 	}
 
 	channelID, maxMembers := p.resolveChannelScope(ctx)
@@ -309,7 +311,9 @@ func (p *BuiltInAuthProvider) Login(ctx context.Context, req protocol.LoginReque
 	if req.DeviceID == "" {
 		return protocol.AuthResponse{}, newAuthError(ErrValidation.HTTPStatus, ErrValidation.Code, "device_id is required", nil)
 	}
-	if !req.ClientKind.Valid() {
+	if normKind, ok := protocol.NormalizeClientKind(req.ClientKind); ok {
+		req.ClientKind = normKind
+	} else {
 		return protocol.AuthResponse{}, newAuthError(ErrValidation.HTTPStatus, ErrValidation.Code, "invalid client_kind", nil)
 	}
 
@@ -391,7 +395,7 @@ func (p *BuiltInAuthProvider) Refresh(ctx context.Context, req protocol.RefreshR
 		RefreshTokenHash: HashRefreshToken(placeholderRT),
 		DeviceID:         initDeviceID,
 		DeviceName:       initDeviceID,
-		ClientKind:       protocol.ClientKindDesktopAot,
+		ClientKind:       protocol.ClientKindMygoDesktop,
 		ExpiresAt:        nowMs + p.cfg.RefreshTTL.Milliseconds(),
 		CreatedAt:        nowMs,
 	}
@@ -443,9 +447,9 @@ func (p *BuiltInAuthProvider) Refresh(ctx context.Context, req protocol.RefreshR
 	if resolvedDeviceName == "" {
 		resolvedDeviceName = resolvedDeviceID
 	}
-	resolvedClientKind := oldSess.ClientKind
-	if !resolvedClientKind.Valid() {
-		resolvedClientKind = protocol.ClientKindDesktopAot
+	resolvedClientKind, ok := protocol.NormalizeClientKind(oldSess.ClientKind)
+	if !ok {
+		resolvedClientKind = protocol.ClientKindMygoDesktop
 	}
 
 	finalSessID := placeholderSessID
@@ -751,8 +755,10 @@ func (p *BuiltInAuthProvider) IssueSessionForUser(
 	if deviceName == "" {
 		deviceName = deviceID
 	}
-	if !clientKind.Valid() {
-		clientKind = protocol.ClientKindPwaWasm
+	if normKind, ok := protocol.NormalizeClientKind(clientKind); ok {
+		clientKind = normKind
+	} else {
+		clientKind = protocol.ClientKindWeb
 	}
 	return p.issueSessionAndTokens(ctx, userRec, deviceID, deviceName, clientKind, channelID)
 }
@@ -792,8 +798,10 @@ func (p *BuiltInAuthProvider) IssueOfficialSSOSession(
 	if strings.TrimSpace(deviceName) == "" {
 		deviceName = "Web Browser"
 	}
-	if !clientKind.Valid() {
-		clientKind = protocol.ClientKindPwaWasm
+	if normKind, ok := protocol.NormalizeClientKind(clientKind); ok {
+		clientKind = normKind
+	} else {
+		clientKind = protocol.ClientKindWeb
 	}
 	return p.issueSSOSessionAndTokens(ctx, userRec, deviceID, deviceName, clientKind, channelID)
 }

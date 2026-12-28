@@ -310,8 +310,10 @@ func (p *ExternalOIDCProvider) Callback(
 	if strings.TrimSpace(req.Code) == "" || strings.TrimSpace(req.State) == "" || strings.TrimSpace(req.CodeVerifier) == "" {
 		return protocol.AuthResponse{}, newAuthError(ErrValidation.HTTPStatus, ErrValidation.Code, "code, state, and code_verifier are required", nil)
 	}
-	if !req.ClientKind.Valid() {
-		req.ClientKind = protocol.ClientKindPwaWasm
+	if normKind, ok := protocol.NormalizeClientKind(req.ClientKind); ok {
+		req.ClientKind = normKind
+	} else {
+		req.ClientKind = protocol.ClientKindWeb
 	}
 	deviceID := strings.TrimSpace(req.DeviceID)
 	if deviceID == "" {

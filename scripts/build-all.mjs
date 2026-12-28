@@ -1,16 +1,14 @@
 #!/usr/bin/env node
-// 6-step full repository build pipeline for TinadecDenv (Open-Source Self-Host & Clients).
+// 4-step pure Go + Bun build pipeline for TinadecDenv (zero .NET dependency).
 //
 // Steps:
 //   1. gen-contracts   : bun scripts/gen-contracts.mjs
-//   2. wasm-worker     : bun run --cwd services/client-core/TinadecDenv.WasmWorker build-wasm
-//   3. client-web      : bun run --cwd apps/client-web build
-//   4. selfhost-admin  : bun run --cwd apps/selfhost-admin build
-//   5. build-server    : bun scripts/build-server.mjs
-//   6. build-daemon    : bun scripts/build-daemon.mjs
+//   2. client-web      : bun run --cwd apps/client-web build
+//   3. selfhost-admin  : bun run --cwd apps/selfhost-admin build
+//   4. build-server    : bun scripts/build-server.mjs
 //
 // Usage:
-//   bun scripts/build-all.mjs [--dry-run] [--step <list>] [--from <step>] [--target <serverTarget>] [--rid <daemonRid>] [--version <ver>]
+//   bun scripts/build-all.mjs [--dry-run] [--step <list>] [--from <step>] [--target <serverTarget>] [--version <ver>]
 
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -23,14 +21,13 @@ const repoRoot = resolve(dirname(scriptPath), "..");
 export function resolvePipelineSteps(options = {}) {
   const rootDir = resolve(options.rootDir ?? repoRoot);
   const serverTarget = options.target ?? "all";
-  const daemonRid = options.rid;
   const version = typeof options.version === "string" && options.version.trim() ? options.version.trim() : undefined;
 
   const steps = [
     {
       index: 1,
       id: "gen-contracts",
-      title: "Generate Go / C# / TypeScript contracts",
+      title: "Generate Go & TypeScript contracts",
       cmd: "bun",
       args: ["scripts/gen-contracts.mjs"],
       cwd: rootDir,
@@ -39,21 +36,8 @@ export function resolvePipelineSteps(options = {}) {
     },
     {
       index: 2,
-      id: "wasm-worker",
-      title: "Build .NET 11 WASM AOT Worker -> apps/client-web/public/_framework",
-      cmd: "bun",
-      args: ["run", "--cwd", "services/client-core/TinadecDenv.WasmWorker", "build-wasm"],
-      cwd: rootDir,
-      requiredPaths: [
-        "services/client-core/TinadecDenv.WasmWorker/package.json",
-        "services/client-core/TinadecDenv.WasmWorker/TinadecDenv.WasmWorker.csproj",
-      ],
-      expectedMilestone: "M4",
-    },
-    {
-      index: 3,
       id: "client-web",
-      title: "Build Vite client-web -> services/server/internal/webui/dist",
+      title: "Build Vite client-web (pure TS Worker) -> services/server/internal/webui/dist",
       cmd: "bun",
       args: ["run", "--cwd", "apps/client-web", "build"],
       cwd: rootDir,
@@ -61,7 +45,7 @@ export function resolvePipelineSteps(options = {}) {
       expectedMilestone: "M5",
     },
     {
-      index: 4,
+      index: 3,
       id: "selfhost-admin",
       title: "Build Vite selfhost-admin -> services/server/internal/adminui/dist",
       cmd: "bun",
@@ -71,7 +55,7 @@ export function resolvePipelineSteps(options = {}) {
       expectedMilestone: "M5",
     },
     {
-      index: 5,
+      index: 4,
       id: "build-server",
       title: "Build Go 6-target denv-selfhost (CGO_ENABLED=0)",
       cmd: "bun",
@@ -84,18 +68,6 @@ export function resolvePipelineSteps(options = {}) {
         "services/server/cmd/denv-selfhost",
       ],
       expectedMilestone: "M2",
-    },
-    {
-      index: 6,
-      id: "build-daemon",
-      title: "Build .NET 11 NativeAOT desktop daemon (denv-clientd)",
-      cmd: "bun",
-      args: daemonRid
-        ? ["scripts/build-daemon.mjs", "--rid", daemonRid]
-        : ["scripts/build-daemon.mjs"],
-      cwd: rootDir,
-      requiredPaths: ["services/client-core/TinadecDenv.Daemon/TinadecDenv.Daemon.csproj"],
-      expectedMilestone: "M4",
     },
   ];
 
@@ -185,7 +157,6 @@ function parseCliArgs(argv) {
   let step;
   let from;
   let target;
-  let rid;
   let version;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -200,9 +171,6 @@ function parseCliArgs(argv) {
     } else if (arg === "--target") {
       target = argv[++i];
       if (!target) throw new Error("--target requires a value");
-    } else if (arg === "--rid") {
-      rid = argv[++i];
-      if (!rid) throw new Error("--rid requires a value");
     } else if (arg === "--version") {
       version = argv[++i];
       if (!version) throw new Error("--version requires a value");
@@ -210,7 +178,7 @@ function parseCliArgs(argv) {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { dryRun, step, from, target, rid, version };
+  return { dryRun, step, from, target, version };
 }
 
 const isMain =

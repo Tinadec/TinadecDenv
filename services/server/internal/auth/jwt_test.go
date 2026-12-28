@@ -117,7 +117,7 @@ func TestJWT_SessionBoundClaims_ShortTTL_AndVersionRevocation(t *testing.T) {
 		Email:       "alice_sec@example.com",
 		Password:    "StrongPass!2026",
 		DisplayName: "Alice Sec",
-	}, "dev_laptop_1", "MacBook Pro", protocol.ClientKindDesktopAot)
+	}, "dev_laptop_1", "MacBook Pro", protocol.ClientKindMygoDesktop)
 	if err != nil {
 		t.Fatalf("RegisterWithDevice: %v", err)
 	}
@@ -202,7 +202,7 @@ func TestJWT_RefreshRotation_ReplayRevokesEntireFamily(t *testing.T) {
 		Handle:   "bob_replay",
 		Email:    "bob_replay@example.com",
 		Password: "StrongPass!2026",
-	}, "dev_phone", "iPhone", protocol.ClientKindPwaWasm)
+	}, "dev_phone", "iPhone", protocol.ClientKindWeb)
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}

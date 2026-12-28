@@ -463,7 +463,7 @@ func (c *Client) Login(ctx context.Context, identifier, password string) (*proto
 		"password":    password,
 		"device_id":   devID,
 		"device_name": "TinadecDenv MyGo Native",
-		"client_kind": "desktop_aot",
+		"client_kind": "mygo_desktop",
 	}
 	var res protocol.AuthResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/auth/login", false, payload, &res); err != nil {

@@ -105,7 +105,7 @@ func dialWSAndHello(t *testing.T, httpURL, token, channelID, deviceID string, ro
 
 	hello := protocol.CtrlHelloPayload{
 		Token:         token,
-		ClientKind:    protocol.ClientKindDesktopAot,
+		ClientKind:    protocol.ClientKindMygoDesktop,
 		DeviceID:      deviceID,
 		DeviceRole:    role,
 		Subscriptions: []protocol.ConversationSyncCursor{},

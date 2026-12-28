@@ -188,13 +188,13 @@ func TestSessions_EndToEnd_RevocationOwnerCheck_AndAdminAuditEndpoints(t *testin
 	_ = json.Unmarshal(regA.Body.Bytes(), &authA1)
 
 	loginA2 := doJSON(http.MethodPost, "/api/v1/auth/login", "", map[string]any{
-		"identifier": "alice_sess", "password": "StrongPass!2026", "device_id": "dev_a2", "device_name": "Laptop 2", "client_kind": "desktop_aot",
+		"identifier": "alice_sess", "password": "StrongPass!2026", "device_id": "dev_a2", "device_name": "Laptop 2", "client_kind": "mygo_desktop",
 	})
 	var authA2 protocol.AuthResponse
 	_ = json.Unmarshal(loginA2.Body.Bytes(), &authA2)
 
 	loginA3 := doJSON(http.MethodPost, "/api/v1/auth/login", "", map[string]any{
-		"identifier": "alice_sess", "password": "StrongPass!2026", "device_id": "dev_a3", "device_name": "Phone 3", "client_kind": "pwa_wasm",
+		"identifier": "alice_sess", "password": "StrongPass!2026", "device_id": "dev_a3", "device_name": "Phone 3", "client_kind": "web",
 	})
 	var authA3 protocol.AuthResponse
 	_ = json.Unmarshal(loginA3.Body.Bytes(), &authA3)

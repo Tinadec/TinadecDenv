@@ -60,25 +60,25 @@ import {
 } from './lib/rtcClient'
 import { useUserProfile } from './lib/userProfile'
 import { useWorkspaceStore } from './stores/workspace'
-import AuthGateView from './components/AuthGateView.vue'
-import BusinessCardIsland from './components/BusinessCardIsland.vue'
 import ConvList from './components/ConvList.vue'
-import InspectorDrawer from './components/InspectorDrawer.vue'
-import InviteModal from './components/InviteModal.vue'
-import JoinChannelModal from './components/JoinChannelModal.vue'
 import MainStage from './components/MainStage.vue'
 import MobileBottomNav from './components/MobileBottomNav.vue'
-import MobileMeView from './components/MobileMeView.vue'
-import NewCompanionModal from './components/NewCompanionModal.vue'
-import P2pTransferTray from './components/P2pTransferTray.vue'
-import QuickSwitcherModal from './components/QuickSwitcherModal.vue'
-import RtcCallOverlay from './components/RtcCallOverlay.vue'
-import ShuttleMemberPickerModal from './components/ShuttleMemberPickerModal.vue'
 import SpaceRail from './components/SpaceRail.vue'
 import TopBar from './components/TopBar.vue'
-import UpdateReminderIsland from './components/UpdateReminderIsland.vue'
 
+const AuthGateView = defineAsyncComponent(() => import('./components/AuthGateView.vue'))
+const BusinessCardIsland = defineAsyncComponent(() => import('./components/BusinessCardIsland.vue'))
+const InspectorDrawer = defineAsyncComponent(() => import('./components/InspectorDrawer.vue'))
+const InviteModal = defineAsyncComponent(() => import('./components/InviteModal.vue'))
+const JoinChannelModal = defineAsyncComponent(() => import('./components/JoinChannelModal.vue'))
+const MobileMeView = defineAsyncComponent(() => import('./components/MobileMeView.vue'))
+const NewCompanionModal = defineAsyncComponent(() => import('./components/NewCompanionModal.vue'))
+const P2pTransferTray = defineAsyncComponent(() => import('./components/P2pTransferTray.vue'))
+const QuickSwitcherModal = defineAsyncComponent(() => import('./components/QuickSwitcherModal.vue'))
+const RtcCallOverlay = defineAsyncComponent(() => import('./components/RtcCallOverlay.vue'))
 const SettingsPage = defineAsyncComponent(() => import('./components/SettingsPage.vue'))
+const ShuttleMemberPickerModal = defineAsyncComponent(() => import('./components/ShuttleMemberPickerModal.vue'))
+const UpdateReminderIsland = defineAsyncComponent(() => import('./components/UpdateReminderIsland.vue'))
 
 // Initialize theme & accent on the root shell so Monochrome Zinc (or a user-selected
 // override) applies immediately on first load and stays synced on every Light/Dark toggle.

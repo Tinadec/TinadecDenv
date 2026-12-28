@@ -93,7 +93,7 @@ export const COMMON_CONSTANTS: readonly ConstantGroup[] = [
   },
 ];
 
-export const ClientKind = T.Enum("ClientKind", ["desktop_aot", "pwa_wasm"]);
+export const ClientKind = T.Enum("ClientKind", ["web", "mygo_desktop", "mygo_mobile"]);
 export const DeviceRole = T.Enum("DeviceRole", ["worker", "viewer"]);
 export const HostMode = T.Enum("HostMode", ["selfhost", "official_cloud"]);
 export const PlanTier = T.Enum("PlanTier", ["free", "pro_expanded", "enterprise_custom"]);

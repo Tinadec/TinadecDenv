@@ -327,22 +327,22 @@ func TestPGStoreLiveIntegration(t *testing.T) {
 
 	if err := st.CreateAuthSession(ctx, store.AuthSessionRecord{
 		ID: "ses_pg1", UserID: uA, TokenFamilyID: "fam_pg", RefreshTokenHash: "pg_r1",
-		DeviceID: "dev_pg", DeviceName: "Win", ClientKind: protocol.ClientKindDesktopAot, ExpiresAt: now + 86400_000, CreatedAt: now,
+		DeviceID: "dev_pg", DeviceName: "Win", ClientKind: protocol.ClientKindMygoDesktop, ExpiresAt: now + 86400_000, CreatedAt: now,
 	}); err != nil {
 		t.Fatalf("CreateAuthSession failed: %v", err)
 	}
 	if _, err := st.RotateAuthSession(ctx, "pg_r1", store.AuthSessionRecord{
-		ID: "ses_pg2", RefreshTokenHash: "pg_r2", DeviceID: "dev_pg", DeviceName: "Win", ClientKind: protocol.ClientKindDesktopAot, ExpiresAt: now + 86400_000, CreatedAt: now + 10,
+		ID: "ses_pg2", RefreshTokenHash: "pg_r2", DeviceID: "dev_pg", DeviceName: "Win", ClientKind: protocol.ClientKindMygoDesktop, ExpiresAt: now + 86400_000, CreatedAt: now + 10,
 	}, now+10); err != nil {
 		t.Fatalf("RotateAuthSession R1->R2 failed: %v", err)
 	}
 	if _, err := st.RotateAuthSession(ctx, "pg_r1", store.AuthSessionRecord{
-		ID: "ses_pg3", RefreshTokenHash: "pg_r3", DeviceID: "dev_pg", DeviceName: "Win", ClientKind: protocol.ClientKindDesktopAot, ExpiresAt: now + 86400_000, CreatedAt: now + 20,
+		ID: "ses_pg3", RefreshTokenHash: "pg_r3", DeviceID: "dev_pg", DeviceName: "Win", ClientKind: protocol.ClientKindMygoDesktop, ExpiresAt: now + 86400_000, CreatedAt: now + 20,
 	}, now+20); !errors.Is(err, store.ErrRefreshTokenReused) {
 		t.Fatalf("expected ErrRefreshTokenReused on R1 replay, got %v", err)
 	}
 	if _, err := st.RotateAuthSession(ctx, "pg_r2", store.AuthSessionRecord{
-		ID: "ses_pg4", RefreshTokenHash: "pg_r4", DeviceID: "dev_pg", DeviceName: "Win", ClientKind: protocol.ClientKindDesktopAot, ExpiresAt: now + 86400_000, CreatedAt: now + 30,
+		ID: "ses_pg4", RefreshTokenHash: "pg_r4", DeviceID: "dev_pg", DeviceName: "Win", ClientKind: protocol.ClientKindMygoDesktop, ExpiresAt: now + 86400_000, CreatedAt: now + 30,
 	}, now+30); !errors.Is(err, store.ErrRefreshTokenReused) {
 		t.Fatalf("expected R2 revoked in family, got %v", err)
 	}

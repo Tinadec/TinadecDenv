@@ -216,7 +216,7 @@ func (c *Client) ExchangeDesktopLoginCode(ctx context.Context, code string) (*Of
 		"intent":      "desktop_login",
 		"device_id":   devID,
 		"device_name": "TinadecDenv Native Client",
-		"client_kind": "desktop_aot",
+		"client_kind": "mygo_desktop",
 	}, &res)
 	if err != nil {
 		return nil, err
@@ -363,7 +363,7 @@ func (c *Client) JoinSelfHostViaOfficial(
 		"code":        handoff.Code,
 		"device_id":   hub.deviceID,
 		"device_name": "TinadecDenv Native Client",
-		"client_kind": "desktop_aot",
+		"client_kind": "mygo_desktop",
 	}
 	if strings.TrimSpace(inviteCode) != "" {
 		exReq["invite_code"] = strings.TrimSpace(inviteCode)

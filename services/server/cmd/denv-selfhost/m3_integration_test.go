@@ -189,7 +189,7 @@ func TestSelfhostBinary_DefaultM3Wiring_No501_And_SFU(t *testing.T) {
 
 	helloRaw, _ := protocol.EncodeJSONFrame(protocol.WireChannelCtrl, protocol.WireFrameKindJSONEvent, 1, protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
 		Token:         tok,
-		ClientKind:    protocol.ClientKindDesktopAot,
+		ClientKind:    protocol.ClientKindMygoDesktop,
 		DeviceID:      "dev_sh_sfu_1",
 		DeviceRole:    protocol.DeviceRoleViewer,
 		Subscriptions: []protocol.ConversationSyncCursor{},

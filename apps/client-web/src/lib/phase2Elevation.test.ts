@@ -314,8 +314,7 @@ describe('Phase 2 v2 Elevation — Positive & Negative Security/Isolation Suite 
   })
 
   it('Pillar 4 (Negative): forbids Service Worker registration in native desktop host mode and ensures sw.js never caches Authorization or /api/*', () => {
-    expect(shouldRegisterServiceWorker('desktop_wasm', 'http:', '127.0.0.1')).toBe(false)
-    expect(shouldRegisterServiceWorker('desktop_daemon', 'http:', '127.0.0.1')).toBe(false)
+    expect(shouldRegisterServiceWorker('desktop_shell', 'http:', '127.0.0.1')).toBe(false)
     expect(shouldRegisterServiceWorker('web_hosted', 'https:', 'chat.tinadec.dev')).toBe(true)
     expect(shouldRegisterServiceWorker('web_hosted', 'http:', 'localhost')).toBe(true)
     expect(shouldRegisterServiceWorker('web_hosted', 'http:', 'insecure.example.com')).toBe(false)

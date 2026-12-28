@@ -138,32 +138,16 @@ describe('#385 B1 Dual-Mode Cold Start, Strict JSON Contract & 3-State Desktop R
     }
   })
 
-  it('client.ts explicitly resolves 3 runtime modes and chooses pwa-wasm when desktop has no healthy daemon', () => {
-    // 1. Plain browser -> web_hosted -> pwa-wasm
+  it('client.ts resolves runtime modes and always uses the pure TS web-worker adapter', () => {
     expect(resolveRuntimeMode(null)).toBe('web_hosted')
-    expect(createAdapterForRuntime(null).kind).toBe('pwa-wasm')
+    expect(createAdapterForRuntime(null).kind).toBe('web-worker')
 
-    // 2. Desktop with NO healthy daemon -> desktop_wasm -> pwa-wasm (NEVER broken daemon path!)
-    const desktopNoDaemon = {
+    const desktopShell = {
       isDesktopClient: true,
-      daemonAvailable: false,
-      daemonUrl: '',
-      localToken: '',
       platform: 'win32',
     }
-    expect(resolveRuntimeMode(desktopNoDaemon)).toBe('desktop_wasm')
-    expect(createAdapterForRuntime(desktopNoDaemon).kind).toBe('pwa-wasm')
-
-    // 3. Desktop with healthy daemon -> desktop_daemon -> desktop-daemon
-    const desktopWithDaemon = {
-      isDesktopClient: true,
-      daemonAvailable: true,
-      daemonUrl: 'http://127.0.0.1:48740',
-      localToken: 'tok_daemon',
-      platform: 'win32',
-    }
-    expect(resolveRuntimeMode(desktopWithDaemon)).toBe('desktop_daemon')
-    expect(createAdapterForRuntime(desktopWithDaemon).kind).toBe('desktop-daemon')
+    expect(resolveRuntimeMode(desktopShell)).toBe('desktop_shell')
+    expect(createAdapterForRuntime(desktopShell).kind).toBe('web-worker')
   })
 
   it('desktop cold start with empty channelRegistry enters connect_server directly with ZERO fetch probes to location.origin', async () => {
@@ -217,158 +201,36 @@ describe('#385 B1 Dual-Mode Cold Start, Strict JSON Contract & 3-State Desktop R
     expect(seenUrls).toEqual(['http://127.0.0.1:8090/api/v1/setup/status'])
   })
 
-  it('desktop startAdapter deduplicates reconnects and never retries a previous channel/user credential', async () => {
-    vi.useFakeTimers()
-    vi.stubGlobal('WebSocket', DesktopTestWebSocket)
-    DesktopTestWebSocket.instances = []
-    const desktop = {
-      isDesktopClient: true,
-      daemonAvailable: true,
-      daemonUrl: 'http://127.0.0.1:48740',
-      officialUrl: 'https://hub.test',
-      localToken: 'local-a',
+  it('startAdapter deduplicates concurrent starts and supersedes stale restarts cleanly', async () => {
+    const created: Array<{ messages: unknown[]; terminated: boolean; onmessage: ((e: MessageEvent) => void) | null; onerror: ((e: ErrorEvent) => void) | null; postMessage: (d: unknown) => void; terminate: () => void }> = []
+    class FakeWorker {
+      messages: unknown[] = []
+      terminated = false
+      onmessage: ((e: MessageEvent) => void) | null = null
+      onerror: ((e: ErrorEvent) => void) | null = null
+      constructor() { created.push(this) }
+      postMessage(d: unknown) { this.messages.push(d) }
+      terminate() { this.terminated = true }
     }
-    mockWindow.denvDesktop = desktop
-    const calls: Array<{ url: string; token: string | null }> = []
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push({ url: String(input), token: new Headers(init?.headers).get('Authorization') })
-      return new Response('{}', { status: 200 })
-    }) as typeof fetch
-    // Runtime mode and the singleton adapter capture the preload bridge at module load.
+    vi.stubGlobal('Worker', FakeWorker)
     vi.resetModules()
     const client = await import('./client')
     try {
       client.session.saveAuth('session-a', 'refresh-a', 'usr_a')
-      client.session.saveChannelTicket('chn_a', 'ticket-a', Date.now() + 60000)
-      await Promise.all([client.startAdapter(), client.startAdapter()])
-      expect(DesktopTestWebSocket.instances).toHaveLength(1)
-      const old = DesktopTestWebSocket.instances[0]!
-      expect(new URL(old.url).searchParams.get('token')).toBe('local-a')
-      old.open()
-      expect(client.adapterStatus.value).toBe('ready')
-      old.disconnect()
-      await client.startAdapter()
-      vi.advanceTimersByTime(500)
-      expect(DesktopTestWebSocket.instances).toHaveLength(2)
-      const reconnecting = DesktopTestWebSocket.instances[1]!
-      reconnecting.disconnect()
-
-      desktop.localToken = 'local-b'
-      client.session.saveAuth('session-b', 'refresh-b', 'usr_b')
-      client.session.saveChannelTicket('chn_b', 'ticket-b', Date.now() + 60000)
-      await client.startAdapter({ token: 'ticket-b' })
-      expect(DesktopTestWebSocket.instances).toHaveLength(3)
-      const current = DesktopTestWebSocket.instances[2]!
-      expect(new URL(current.url).searchParams.get('token')).toBe('local-b')
-      current.open()
-      old.open()
-      old.onerror?.()
-      reconnecting.onclose?.()
-      vi.advanceTimersByTime(60000)
-      expect(DesktopTestWebSocket.instances).toHaveLength(3)
-      expect(client.adapterStatus.value).toBe('ready')
-
-      await client.adapter.rest.call('WorkViewsQuery', { body: {} })
-      await client.adapter.rest.call('AuthMe')
-      expect(calls).toEqual([
-        { url: 'http://127.0.0.1:48740/api/v1/channels/chn_b/work/views/query', token: 'Bearer local-b' },
-        { url: 'https://hub.test/api/v1/auth/me', token: 'Bearer session-b' },
-      ])
-
-      // The daemon token can be process-wide; a different user still invalidates old callbacks/retries.
-      current.disconnect()
-      client.session.saveAuth('session-c', 'refresh-c', 'usr_c')
-      await client.startAdapter()
-      expect(DesktopTestWebSocket.instances).toHaveLength(4)
-      DesktopTestWebSocket.instances[3]!.open()
-      vi.advanceTimersByTime(60000)
-      expect(DesktopTestWebSocket.instances).toHaveLength(4)
-      await client.stopAdapter()
-      current.open()
-      current.onerror?.()
-      vi.advanceTimersByTime(60000)
-      expect(DesktopTestWebSocket.instances).toHaveLength(4)
-      expect(client.adapterStatus.value).toBe('idle')
-      await client.startAdapter()
-      expect(DesktopTestWebSocket.instances).toHaveLength(5)
-    } finally {
-      await client.stopAdapter()
-      client.session.clear()
-      vi.unstubAllGlobals()
-      vi.useRealTimers()
-      vi.resetModules()
-    }
-  })
-
-  it('desktop startup without a local credential never substitutes a channel ticket or session token', async () => {
-    vi.useFakeTimers()
-    vi.stubGlobal('WebSocket', DesktopTestWebSocket)
-    DesktopTestWebSocket.instances = []
-    mockWindow.denvDesktop = {
-      isDesktopClient: true,
-      daemonAvailable: true,
-      daemonUrl: 'http://127.0.0.1:48740',
-      officialUrl: 'https://hub.test',
-    }
-    // Runtime mode and the singleton adapter capture the preload bridge at module load.
-    vi.resetModules()
-    const client = await import('./client')
-    try {
-      client.session.saveAuth('session-secret', 'refresh-secret', 'usr_a')
-      client.session.saveChannelTicket('chn_a', 'ticket-secret', Date.now() + 60000)
-      await client.startAdapter({ token: 'explicit-ticket-secret' })
-      expect(new URL(DesktopTestWebSocket.instances[0]!.url).searchParams.get('token')).toBe('')
-      expect(client.channelBearer.value).toBe(false)
-    } finally {
-      await client.stopAdapter()
-      client.session.clear()
-      vi.unstubAllGlobals()
-      vi.useRealTimers()
-      vi.resetModules()
-    }
-  })
-
-  it('a superseded client restart cannot resurrect an old user/channel after stop or a newer start', async () => {
-    vi.useFakeTimers()
-    vi.stubGlobal('WebSocket', DesktopTestWebSocket)
-    DesktopTestWebSocket.instances = []
-    mockWindow.denvDesktop = {
-      isDesktopClient: true,
-      daemonAvailable: true,
-      daemonUrl: 'http://127.0.0.1:48740',
-      localToken: 'local-token',
-    }
-    // Runtime mode and the singleton adapter capture the preload bridge at module load.
-    vi.resetModules()
-    const client = await import('./client')
-    try {
-      client.session.saveAuth('session-a', 'refresh-a', 'usr_a')
-      await client.startAdapter({ channelId: 'chn_a' })
-      const superseded = client.startAdapter({ channelId: 'chn_b' })
+      await Promise.all([client.startAdapter({ channelId: 'chn_a' }), client.startAdapter({ channelId: 'chn_a' })])
+      expect(created).toHaveLength(1)
+      await client.startAdapter({ channelId: 'chn_b', token: 'tok_b' })
+      expect(created[0]!.terminated).toBe(true)
+      expect(created).toHaveLength(2)
+      const superseded = client.startAdapter({ channelId: 'chn_c', token: 'tok_c' })
       await client.stopAdapter()
       await superseded
-      vi.advanceTimersByTime(60000)
-      expect(DesktopTestWebSocket.instances).toHaveLength(1)
       expect(client.adapterStatus.value).toBe('idle')
-
-      await client.startAdapter({ channelId: 'chn_a' })
-      const startB = client.startAdapter({ channelId: 'chn_b' })
-      client.session.saveAuth('session-c', 'refresh-c', 'usr_c')
-      const startC = client.startAdapter({ channelId: 'chn_c' })
-      await Promise.all([startB, startC])
-      expect(DesktopTestWebSocket.instances).toHaveLength(3)
-      const fetchSpy = vi.fn(async () => new Response('{}', { status: 200 }))
-      globalThis.fetch = fetchSpy as typeof fetch
-      await client.adapter.rest.call('WorkViewsQuery', { body: {} })
-      expect(fetchSpy).toHaveBeenCalledWith(
-        'http://127.0.0.1:48740/api/v1/channels/chn_c/work/views/query',
-        expect.objectContaining({ method: 'GET' }),
-      )
+      expect(created.every((w) => w.terminated)).toBe(true)
     } finally {
       await client.stopAdapter()
       client.session.clear()
       vi.unstubAllGlobals()
-      vi.useRealTimers()
       vi.resetModules()
     }
   })

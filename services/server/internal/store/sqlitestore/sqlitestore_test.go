@@ -571,7 +571,7 @@ func TestSQLiteLocalAuthRefreshFamilyRevocationAndWorkDAG(t *testing.T) {
 		RefreshTokenHash: "hash_r1",
 		DeviceID:         "dev_1",
 		DeviceName:       "Laptop",
-		ClientKind:       protocol.ClientKindDesktopAot,
+		ClientKind:       protocol.ClientKindMygoDesktop,
 		ExpiresAt:        now + 86400_000,
 		CreatedAt:        now,
 	}); err != nil {
@@ -585,7 +585,7 @@ func TestSQLiteLocalAuthRefreshFamilyRevocationAndWorkDAG(t *testing.T) {
 		RefreshTokenHash: "hash_r2",
 		DeviceID:         "dev_1",
 		DeviceName:       "Laptop",
-		ClientKind:       protocol.ClientKindDesktopAot,
+		ClientKind:       protocol.ClientKindMygoDesktop,
 		ExpiresAt:        now + 86400_000,
 		CreatedAt:        now + 100,
 	}, now+100); err != nil {
@@ -599,7 +599,7 @@ func TestSQLiteLocalAuthRefreshFamilyRevocationAndWorkDAG(t *testing.T) {
 		RefreshTokenHash: "hash_r3",
 		DeviceID:         "dev_1",
 		DeviceName:       "Laptop",
-		ClientKind:       protocol.ClientKindDesktopAot,
+		ClientKind:       protocol.ClientKindMygoDesktop,
 		ExpiresAt:        now + 86400_000,
 		CreatedAt:        now + 200,
 	}, now+200); !errors.Is(err, store.ErrRefreshTokenReused) {
@@ -613,7 +613,7 @@ func TestSQLiteLocalAuthRefreshFamilyRevocationAndWorkDAG(t *testing.T) {
 		RefreshTokenHash: "hash_r4",
 		DeviceID:         "dev_1",
 		DeviceName:       "Laptop",
-		ClientKind:       protocol.ClientKindDesktopAot,
+		ClientKind:       protocol.ClientKindMygoDesktop,
 		ExpiresAt:        now + 86400_000,
 		CreatedAt:        now + 300,
 	}, now+300); !errors.Is(err, store.ErrRefreshTokenReused) {

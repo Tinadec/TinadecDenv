@@ -1,9 +1,9 @@
 import type { MessageKind } from '../generated/contracts.gen'
 import type { RestClient } from './rest'
 
-export type AdapterKind = 'pwa-wasm' | 'desktop-daemon' | 'seed'
+export type AdapterKind = 'web-worker' | 'seed'
 
-/** Worker / daemon pushed event, plus the transport's own control messages. */
+/** Worker pushed event, plus the transport's own control messages. */
 export interface AdapterEvent {
   type: string
   [key: string]: unknown
@@ -16,7 +16,6 @@ export type AdapterStatus =
   | 'booting'
   | 'ready'
   | 'ws_connected'
-  | 'missing_framework'
   | 'auth_error'
   | 'error'
 

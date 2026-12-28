@@ -140,7 +140,7 @@ func TestChannelAvatarUploadPermissionsRetrievalAndWSBroadcast(t *testing.T) {
 		"display_name": "Owner Icon",
 		"password":     "SuperSecret123!",
 		"device_id":    "dev_owner_icon",
-		"client_kind":  "desktop_aot",
+		"client_kind":  "mygo_desktop",
 	})
 	if code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("register owner failed: status=%d body=%s", code, string(ownerBody))
@@ -173,7 +173,7 @@ func TestChannelAvatarUploadPermissionsRetrievalAndWSBroadcast(t *testing.T) {
 		"password":     "MemberPass123!",
 		"invite_code":  invResp.Code,
 		"device_id":    "dev_member_icon",
-		"client_kind":  "desktop_aot",
+		"client_kind":  "mygo_desktop",
 	})
 	if code != http.StatusCreated && code != http.StatusOK {
 		t.Fatalf("register member failed: %d %s", code, string(regBody))
@@ -211,7 +211,7 @@ func TestChannelAvatarUploadPermissionsRetrievalAndWSBroadcast(t *testing.T) {
 		protocol.WireOpCtrlHello,
 		protocol.CtrlHelloPayload{
 			Token:         memberTok,
-			ClientKind:    protocol.ClientKindDesktopAot,
+			ClientKind:    protocol.ClientKindMygoDesktop,
 			DeviceID:      "dev_member_icon",
 			DeviceRole:    protocol.DeviceRoleViewer,
 			Subscriptions: []protocol.ConversationSyncCursor{},

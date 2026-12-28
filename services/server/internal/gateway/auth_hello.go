@@ -30,6 +30,9 @@ func (h *Hub) handleCtrlHello(
 		c.closeWithStatus(CloseCodeBadFrame, "invalid ctrl.hello")
 		return
 	}
+	if normKind, ok := protocol.NormalizeClientKind(req.ClientKind); ok {
+		req.ClientKind = normKind
+	}
 	if strings.TrimSpace(req.Token) == "" || strings.TrimSpace(req.DeviceID) == "" ||
 		!req.ClientKind.Valid() || !req.DeviceRole.Valid() {
 		c.sendErrorAck(protocol.WireChannelCtrl, frame.ReqID, newGatewayError(400, "validation_error", "token, device_id, client_kind, and device_role are required", nil))

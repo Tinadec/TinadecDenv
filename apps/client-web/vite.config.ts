@@ -4,7 +4,7 @@ import { defineConfig, type Connect, type Plugin } from 'vite'
 import { Agent as HttpAgent } from 'node:http'
 import { Agent as HttpsAgent } from 'node:https'
 import path from 'node:path'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 
 // denv-selfhost defaults to :8090 (services/server/cmd/denv-selfhost/main.go).
 const selfhost = process.env.DENV_SELFHOST_URL ?? 'http://127.0.0.1:8090'
@@ -64,15 +64,6 @@ export default defineConfig({
   },
   plugins: [
     redirectExactAdminPath(),
-    {
-      name: 'denv-realtime-assets',
-      configureServer(server) {
-        const dir = server.config.publicDir
-        if (!['dotnet.js', 'denv-wasm-worker.mjs'].every((name) => existsSync(path.join(dir, '_framework', name)))) {
-          server.config.logger.warn('[Denv] Missing realtime worker. Run bun run build:wasm at the repository root, then reload this page to receive live messages.')
-        }
-      },
-    },
     vue(),
     // Tailwind's optimize pass runs Lightning CSS over the whole bundle even
     // with minify off, and Lightning CSS prints `#ffffff` as `#fff`. The e2e
@@ -105,5 +96,17 @@ export default defineConfig({
     emptyOutDir: true,
     // Same reason as optimize:false above — the token text is a contract.
     cssMinify: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (id.includes('/katex/') || id.includes('\\katex\\')) return 'vendor-katex'
+          if (id.includes('/mermaid/') || id.includes('\\mermaid\\') || id.includes('/cytoscape/') || id.includes('\\cytoscape\\') || id.includes('/elkjs/') || id.includes('\\elkjs\\')) return
+          if (id.includes('/vue/') || id.includes('\\vue\\') || id.includes('/@vue/') || id.includes('\\@vue\\') || id.includes('/pinia/') || id.includes('\\pinia\\') || id.includes('/vue-i18n/') || id.includes('\\vue-i18n\\') || id.includes('/@vueuse/') || id.includes('\\@vueuse\\')) return 'vendor-vue'
+          if (id.includes('/@lucide/') || id.includes('\\@lucide\\') || id.includes('/reka-ui/') || id.includes('\\reka-ui\\') || id.includes('/@tanstack/') || id.includes('\\@tanstack\\')) return 'vendor-ui'
+          if (id.includes('/dompurify/') || id.includes('\\dompurify\\')) return 'vendor-sanitize'
+        },
+      },
+    },
   },
 })

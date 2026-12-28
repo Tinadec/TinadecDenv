@@ -330,7 +330,7 @@ func (c *testWSClient) hello(token, deviceID string, role protocol.DeviceRole, s
 	}
 	reqID := c.sendJSON(protocol.WireChannelCtrl, protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
 		Token:         token,
-		ClientKind:    protocol.ClientKindDesktopAot,
+		ClientKind:    protocol.ClientKindMygoDesktop,
 		DeviceID:      deviceID,
 		DeviceRole:    role,
 		Subscriptions: subs,
@@ -395,7 +395,7 @@ func TestGateway_AuthTimeout_4001_And_PreAuthRejection_4003(t *testing.T) {
 	ws4 := fx.dialWS()
 	negReqID := ws4.sendJSON(protocol.WireChannelCtrl, protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
 		Token:         fx.ownerToken,
-		ClientKind:    protocol.ClientKindDesktopAot,
+		ClientKind:    protocol.ClientKindMygoDesktop,
 		DeviceID:      "dev_neg_seq",
 		DeviceRole:    protocol.DeviceRoleViewer,
 		Subscriptions: []protocol.ConversationSyncCursor{{ConversationID: "cnv_general", AfterSeq: -1}},
@@ -542,7 +542,7 @@ func TestGateway_JWT_WorkerQuotaDowngrade_CrossUserDevice_GuestWorker(t *testing
 	wrongTicket := fx.mintTicket("usr_owner", "owner", "Owner", "chn_wrong_channel")
 	wsWrongAud := fx.dialWS()
 	wsWrongAud.sendJSON(protocol.WireChannelCtrl, protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
-		Token: wrongTicket, ClientKind: protocol.ClientKindDesktopAot, DeviceID: "dev_x", DeviceRole: protocol.DeviceRoleViewer, Subscriptions: []protocol.ConversationSyncCursor{},
+		Token: wrongTicket, ClientKind: protocol.ClientKindMygoDesktop, DeviceID: "dev_x", DeviceRole: protocol.DeviceRoleViewer, Subscriptions: []protocol.ConversationSyncCursor{},
 	})
 	f, _ := wsWrongAud.waitOp(protocol.WireOpCtrlError, time.Second)
 	if !f.HasFlag(protocol.WireFlagError) {
@@ -613,7 +613,7 @@ func TestGateway_JWT_WorkerQuotaDowngrade_CrossUserDevice_GuestWorker(t *testing
 	// Cross-user registered device_id impersonation -> 4003
 	wsSpoof := fx.dialWS()
 	wsSpoof.sendJSON(protocol.WireChannelCtrl, protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
-		Token: fx.ownerToken, ClientKind: protocol.ClientKindDesktopAot, DeviceID: "dev_reg_3", DeviceRole: protocol.DeviceRoleWorker, Subscriptions: []protocol.ConversationSyncCursor{},
+		Token: fx.ownerToken, ClientKind: protocol.ClientKindMygoDesktop, DeviceID: "dev_reg_3", DeviceRole: protocol.DeviceRoleWorker, Subscriptions: []protocol.ConversationSyncCursor{},
 	})
 	wsSpoof.waitOp(protocol.WireOpCtrlError, time.Second)
 	_, _, err = wsSpoof.readFrame(time.Second)
@@ -624,7 +624,7 @@ func TestGateway_JWT_WorkerQuotaDowngrade_CrossUserDevice_GuestWorker(t *testing
 	// Guest claiming device_role="worker" -> 4003
 	wsGuestW := fx.dialWS()
 	wsGuestW.sendJSON(protocol.WireChannelCtrl, protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
-		Token: guestTok, ClientKind: protocol.ClientKindPwaWasm, DeviceID: "dev_guest_1", DeviceRole: protocol.DeviceRoleWorker, Subscriptions: []protocol.ConversationSyncCursor{},
+		Token: guestTok, ClientKind: protocol.ClientKindWeb, DeviceID: "dev_guest_1", DeviceRole: protocol.DeviceRoleWorker, Subscriptions: []protocol.ConversationSyncCursor{},
 	})
 	wsGuestW.waitOp(protocol.WireOpCtrlError, time.Second)
 	_, _, err = wsGuestW.readFrame(time.Second)
@@ -1258,7 +1258,7 @@ func TestGateway_HelloEdgeCases_And_ConcurrentWiring(t *testing.T) {
 	ws1.hello(fx.ownerToken, "dev_double_hello", protocol.DeviceRoleViewer, nil, 0)
 	dupReq := ws1.sendJSON(protocol.WireChannelCtrl, protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
 		Token:         fx.ownerToken,
-		ClientKind:    protocol.ClientKindDesktopAot,
+		ClientKind:    protocol.ClientKindMygoDesktop,
 		DeviceID:      "dev_double_hello",
 		DeviceRole:    protocol.DeviceRoleViewer,
 		Subscriptions: []protocol.ConversationSyncCursor{},
@@ -1291,7 +1291,7 @@ func TestGateway_HelloEdgeCases_And_ConcurrentWiring(t *testing.T) {
 	wsOut := fx.dialWS()
 	wsOut.sendJSON(protocol.WireChannelCtrl, protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
 		Token:         outsiderTok,
-		ClientKind:    protocol.ClientKindDesktopAot,
+		ClientKind:    protocol.ClientKindMygoDesktop,
 		DeviceID:      "dev_outsider",
 		DeviceRole:    protocol.DeviceRoleViewer,
 		Subscriptions: []protocol.ConversationSyncCursor{},

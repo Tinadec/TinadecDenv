@@ -88,7 +88,7 @@ func TestHub_SessionRevocation_TargetedEviction_ReadAckSync_AndSafeTyping(t *tes
 		Handle:   "alice_hub",
 		Email:    "alice_hub@example.com",
 		Password: "StrongPass!2026",
-	}, "dev_alice_1", "Alice Laptop", protocol.ClientKindDesktopAot)
+	}, "dev_alice_1", "Alice Laptop", protocol.ClientKindMygoDesktop)
 	if err != nil {
 		t.Fatalf("register alice: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestHub_SessionRevocation_TargetedEviction_ReadAckSync_AndSafeTyping(t *tes
 		Password:   ptrStr("StrongPass!2026"),
 		DeviceID:   "dev_alice_2",
 		DeviceName: "Alice Phone",
-		ClientKind: protocol.ClientKindPwaWasm,
+		ClientKind: protocol.ClientKindWeb,
 	})
 	if err != nil {
 		t.Fatalf("login alice device 2: %v", err)
@@ -106,7 +106,7 @@ func TestHub_SessionRevocation_TargetedEviction_ReadAckSync_AndSafeTyping(t *tes
 		Handle:   "bob_hub",
 		Email:    "bob_hub@example.com",
 		Password: "StrongPass!2026",
-	}, "dev_bob_1", "Bob Web", protocol.ClientKindPwaWasm)
+	}, "dev_bob_1", "Bob Web", protocol.ClientKindWeb)
 	if err != nil {
 		t.Fatalf("register bob: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestHub_SessionRevocation_TargetedEviction_ReadAckSync_AndSafeTyping(t *tes
 		tc := newHubWSClient(t, conn)
 		tc.sendJSON(protocol.WireChannelCtrl, protocol.WireFlagExpectACK, protocol.WireOpCtrlHello, protocol.CtrlHelloPayload{
 			Token:         tok,
-			ClientKind:    protocol.ClientKindPwaWasm,
+			ClientKind:    protocol.ClientKindWeb,
 			DeviceID:      deviceID,
 			DeviceRole:    protocol.DeviceRoleViewer,
 			Subscriptions: []protocol.ConversationSyncCursor{},

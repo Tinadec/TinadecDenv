@@ -24,7 +24,7 @@ func DistFS() (fs.FS, error) {
 }
 
 // PathTraversalGuard MUST wrap outside http.ServeMux so raw traversal targets
-// (e.g. /../../etc/passwd, /%2e%2e/secret.txt, /_framework/%2e%2e/...) are
+// (e.g. /../../etc/passwd, /%2e%2e/secret.txt, /assets/%2e%2e/...) are
 // rejected with 400 invalid_uri or 403 path_traversal_denied BEFORE ServeMux
 // cleans paths or emits 301 Moved Permanently redirects.
 // It never touches the OS filesystem and never hijacks non-WS Upgrade headers.
@@ -130,8 +130,8 @@ func Handler() http.Handler {
 			}
 		}
 
-		// Missing /_framework/* or any path containing a file extension MUST return 404, not SPA index.html.
-		if strings.HasPrefix(clean, "/_framework/") || clean == "/_framework" || hasFileExtension(clean) {
+		// Missing asset paths containing a file extension MUST return 404, not SPA index.html.
+		if hasFileExtension(clean) {
 			writeTraversalProblem(w, r, http.StatusNotFound, "not_found", "asset not found")
 			return
 		}
@@ -166,17 +166,7 @@ func acceptsEncoding(r *http.Request, enc string) bool {
 }
 
 func isImmutableHashedAsset(rel string) bool {
-	if strings.HasPrefix(rel, "assets/") {
-		return true
-	}
-	if strings.HasPrefix(rel, "_framework/") {
-		base := path.Base(rel)
-		if base == "dotnet.js" || base == "denv-wasm-worker.mjs" || base == "blazor.boot.json" {
-			return false
-		}
-		return true
-	}
-	return false
+	return strings.HasPrefix(rel, "assets/")
 }
 
 func serveEmbeddedWithCompression(w http.ResponseWriter, r *http.Request, sub fs.FS, rel string) bool {
@@ -203,9 +193,6 @@ func serveEmbeddedWithCompression(w http.ResponseWriter, r *http.Request, sub fs
 	data, err := fs.ReadFile(sub, rel)
 	if err != nil {
 		return false
-	}
-	if ext != ".br" && ext != ".gz" && strings.HasPrefix(rel, "_framework/") {
-		w.Header().Add("Vary", "Accept-Encoding")
 	}
 	serveEmbeddedFile(w, r, rel, data)
 	return true

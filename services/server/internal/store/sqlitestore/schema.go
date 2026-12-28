@@ -1022,7 +1022,7 @@ var sqliteMigrations = []string{
 		user_id TEXT NOT NULL,
 		device_id TEXT NOT NULL,
 		device_name TEXT NOT NULL DEFAULT '',
-		client_kind TEXT NOT NULL DEFAULT 'pwa_wasm',
+		client_kind TEXT NOT NULL DEFAULT 'web',
 		token_family_id TEXT NOT NULL DEFAULT '',
 		refresh_token_hash TEXT NOT NULL DEFAULT '',
 		session_version INTEGER NOT NULL DEFAULT 1,

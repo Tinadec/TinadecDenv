@@ -30,14 +30,8 @@ import {
   WireOpcode,
 } from "../index.ts";
 import * as GenTs from "../../ui-core/src/generated/contracts.gen.ts";
-import { resolveDaemonPlan } from "../../../scripts/build-daemon.mjs";
 import { resolvePipelineSteps } from "../../../scripts/build-all.mjs";
 import { resolveServerPlan } from "../../../scripts/build-server.mjs";
-import {
-  prepareDotnetEnv,
-  resolveUserLocalDotnetRoot,
-  sanitizeDotnetEnv,
-} from "../../../scripts/dotnet.mjs";
 import { generateContracts } from "../../../scripts/gen-contracts.mjs";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -395,7 +389,7 @@ describe("Zero-Protoc Codegen Determinism & Drift Detection", () => {
 
       const relPaths = [
         "services/server/internal/protocol/gen_types.go",
-        "services/client-core/TinadecDenv.Contracts/Generated/Contracts.g.cs",
+        "packages/denv-go/protocol/gen_types.go",
         "packages/ui-core/src/generated/contracts.gen.ts",
       ];
       for (const rel of relPaths) {
@@ -461,8 +455,8 @@ func TestGeneratedContractsRoundTrip(t *testing.T) {
 \tif WireProtocolMagic != 0x44 || WireProtocolVersion != 0x01 || WireProtocolHeaderSize != 16 {
 \t\tt.Fatalf("unexpected wire constants")
 \t}
-\tif !ClientKindDesktopAot.Valid() {
-\t\tt.Fatalf("expected desktop_aot to be valid")
+\tif !ClientKindMygoDesktop.Valid() || !ClientKindWeb.Valid() || !ClientKindMygoMobile.Valid() {
+\t\tt.Fatalf("expected unified client_kind values to be valid")
 \t}
 \tfor _, kind := range []CoreRunStreamKind{
 \t\tCoreRunStreamKindQueued,
@@ -674,176 +668,6 @@ func TestGeneratedContractsRoundTrip(t *testing.T) {
     });
   }, 180_000);
 
-  test("C# Contracts.g.cs compiles cleanly under net11.0 IsAotCompatible + zero reflection", () => {
-    withScratchDir("cs-verify", (scratch) => {
-      const csContractsPath = resolve(
-        repoRoot,
-        "services/client-core/TinadecDenv.Contracts/Generated/Contracts.g.cs",
-      );
-      const csprojPath = resolve(scratch, "CheckContracts.csproj");
-      writeFileSync(
-        csprojPath,
-        `<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <TargetFramework>net11.0</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <IsAotCompatible>true</IsAotCompatible>
-    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
-    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
-    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-  </PropertyGroup>
-  <ItemGroup>
-    <Compile Include="${csContractsPath.replace(/\\/g, "/")}" Link="Contracts.g.cs" />
-  </ItemGroup>
-</Project>
-`,
-        "utf8",
-      );
-
-      writeFileSync(
-        resolve(scratch, "Program.cs"),
-        `using System;
-using System.Collections.Generic;
-using System.Text.Json;
-using TinadecDenv.Contracts.Generated;
-
-if (WireProtocol.Magic != 0x44 || WireProtocol.Version != 0x01 || WireProtocol.HeaderSize != 16 || WireProtocol.MaxPayloadBytes != 4_194_304)
-    throw new InvalidOperationException("Wire constant mismatch");
-
-if (!ClientKindValues.IsValid(ClientKindValues.DesktopAot))
-    throw new InvalidOperationException("Enum validation failed");
-
-foreach (var streamKind in new[] { "queued", "assigned", "answer.started", "answer.failed", "control" })
-{
-    if (!CoreRunStreamKindValues.IsValid(streamKind))
-        throw new InvalidOperationException($"CoreRunStreamKindValues.IsValid failed for {streamKind}");
-}
-
-var work = new WorkItemDto
-{
-    Id = "wrk_01J00000000000000000000000",
-    ChannelId = "chn_01J00000000000000000000000",
-    Title = "AOT roundtrip",
-    DescriptionMd = "desc",
-    Status = WorkItemStatusValues.InProgress,
-    Priority = WorkItemPriorityValues.High,
-    StartAt = 1700000000000L,
-    DueAt = 1700086400000L,
-    ProgressPct = 42,
-    BoardOrder = 1,
-    Labels = new[] { "aot" },
-    CreatedBy = "usr_01J00000000000000000000000",
-    CreatedAt = 1700000000000L,
-    UpdatedAt = 1700086400000L,
-};
-
-var json = JsonSerializer.Serialize(work, DenvJsonContext.Default.WorkItemDto);
-if (!json.Contains("\\"start_at\\":1700000000000") || !json.Contains("\\"due_at\\":1700086400000"))
-    throw new InvalidOperationException($"Unexpected JSON: {json}");
-
-var roundtrip = JsonSerializer.Deserialize(json, DenvJsonContext.Default.WorkItemDto);
-if (roundtrip is null || roundtrip.StartAt != 1700000000000L || roundtrip.DueAt != 1700086400000L)
-    throw new InvalidOperationException("Roundtrip failed");
-
-var approvalsJson = "[{\\"id\\":\\"apr_1\\",\\"kind\\":\\"tool\\",\\"tool_id\\":\\"write_file\\",\\"risk\\":\\"high\\",\\"arguments\\":\\"{\\\\\\"path\\\\\\":\\\\\\"a.txt\\\\\\"}\\",\\"status\\":\\"pending\\",\\"created_at\\":\\"2026-11-27T00:00:00Z\\",\\"updated_at\\":\\"2026-11-27T00:00:00Z\\"},{\\"id\\":\\"apr_2\\",\\"kind\\":\\"tool\\",\\"tool_id\\":\\"read_file\\",\\"risk\\":\\"low\\",\\"status\\":\\"pending\\",\\"created_at\\":\\"2026-11-27T00:00:00Z\\",\\"updated_at\\":\\"2026-11-27T00:00:00Z\\"}]";
-var approvals = JsonSerializer.Deserialize(approvalsJson, DenvJsonContext.Default.IReadOnlyListCoreApprovalDto);
-if (approvals is null || approvals.Count != 2 || approvals[0].ToolId != "write_file" || approvals[0].Arguments != "{\\"path\\":\\"a.txt\\"}" || approvals[1].Arguments is not null)
-    throw new InvalidOperationException("CoreApprovalDto list roundtrip failed");
-
-var dirItemJson = "{\\"id\\":\\"agt_1\\",\\"slug\\":\\"coder\\",\\"display_name\\":\\"Coder\\",\\"layer\\":\\"app\\",\\"role\\":\\"worker\\",\\"source_kind\\":\\"builtin\\",\\"source_key\\":\\"coder\\",\\"managed\\":true,\\"writable\\":false,\\"enabled\\":true,\\"status\\":\\"active\\",\\"revision\\":5000000000,\\"version\\":1,\\"updated_at\\":\\"2026-11-27T00:00:00Z\\",\\"pack_managed\\":false,\\"pack_disabled\\":false}";
-var dirItem = JsonSerializer.Deserialize(dirItemJson, DenvJsonContext.Default.CoreAgentDirectoryItemDto);
-if (dirItem is null || dirItem.Revision != 5_000_000_000L)
-    throw new InvalidOperationException("CoreAgentDirectoryItemDto Int64 revision failed");
-
-var packJson = "{\\"pack_id\\":\\"pack_1\\",\\"owner\\":\\"tinadec\\",\\"product_id\\":\\"denv\\",\\"name\\":\\"Default\\",\\"status\\":\\"installed\\",\\"revision\\":5000000000,\\"installed_at\\":\\"2026-11-27T00:00:00Z\\",\\"updated_at\\":\\"2026-11-27T00:00:00Z\\"}";
-var packItem = JsonSerializer.Deserialize(packJson, DenvJsonContext.Default.CoreAgentPackInstallationDto);
-if (packItem is null || packItem.Revision != 5_000_000_000L)
-    throw new InvalidOperationException("CoreAgentPackInstallationDto Int64 revision failed");
-
-var dmOmitted = new DmMessagesPageResponse { Items = Array.Empty<DmMessageDto>(), HasMore = false };
-var dmOmittedJson = JsonSerializer.Serialize(dmOmitted, DenvJsonContext.Default.DmMessagesPageResponse);
-if (dmOmittedJson.Contains("next_after_seq") || dmOmittedJson.Contains("next_before_seq"))
-    throw new InvalidOperationException($"Expected omitted DM cursors: {dmOmittedJson}");
-var dmPopulated = new DmMessagesPageResponse { Items = Array.Empty<DmMessageDto>(), HasMore = true, NextAfterSeq = 42, NextBeforeSeq = 10 };
-var dmPopJson = JsonSerializer.Serialize(dmPopulated, DenvJsonContext.Default.DmMessagesPageResponse);
-var dmPopRoundtrip = JsonSerializer.Deserialize(dmPopJson, DenvJsonContext.Default.DmMessagesPageResponse);
-if (dmPopRoundtrip is null || dmPopRoundtrip.NextAfterSeq != 42 || dmPopRoundtrip.NextBeforeSeq != 10)
-    throw new InvalidOperationException("DmMessagesPageResponse cursor roundtrip failed");
-
-var msgOmitted = new MessagesPageResponse { Items = Array.Empty<MessageDto>(), HasMore = false };
-var msgOmittedJson = JsonSerializer.Serialize(msgOmitted, DenvJsonContext.Default.MessagesPageResponse);
-if (msgOmittedJson.Contains("next_after_seq") || msgOmittedJson.Contains("next_before_seq"))
-    throw new InvalidOperationException($"Expected omitted channel cursors: {msgOmittedJson}");
-var msgPopulated = new MessagesPageResponse { Items = Array.Empty<MessageDto>(), HasMore = true, NextAfterSeq = 42, NextBeforeSeq = 10 };
-var msgPopJson = JsonSerializer.Serialize(msgPopulated, DenvJsonContext.Default.MessagesPageResponse);
-var msgPopRoundtrip = JsonSerializer.Deserialize(msgPopJson, DenvJsonContext.Default.MessagesPageResponse);
-if (msgPopRoundtrip is null || msgPopRoundtrip.NextAfterSeq != 42 || msgPopRoundtrip.NextBeforeSeq != 10)
-    throw new InvalidOperationException("MessagesPageResponse cursor roundtrip failed");
-
-if (!ScmProviderValues.IsValid(ScmProviderValues.Cnb) || !NodeRingValues.IsValid(NodeRingValues.Hand) || !SessionExecutorKindValues.IsValid(SessionExecutorKindValues.ExternalCli))
-    throw new InvalidOperationException("Track A1 enum validation failed");
-
-var dispatch = new SessionDispatchPayload
-{
-    DispatchId = "dsp_1",
-    ThreadId = "wth_1",
-    ConversationId = "cnv_1",
-    ProjectId = "prj_1",
-    ExecutorKind = SessionExecutorKindValues.ExternalCli,
-    ExternalAgentId = "claude_code",
-    PermissionMode = "trust_first",
-    Text = "Run tests",
-};
-var dispatchJson = JsonSerializer.Serialize(dispatch, DenvJsonContext.Default.SessionDispatchPayload);
-var dispatchRoundtrip = JsonSerializer.Deserialize(dispatchJson, DenvJsonContext.Default.SessionDispatchPayload);
-if (dispatchRoundtrip is null || dispatchRoundtrip.ExecutorKind != SessionExecutorKindValues.ExternalCli || dispatchRoundtrip.ExternalAgentId != "claude_code")
-    throw new InvalidOperationException("SessionDispatchPayload roundtrip failed");
-
-var boardDoc = new BoardDocument
-{
-    BoardId = "brd_1",
-    Title = "Design Canvas",
-    OwnerKind = CanvasOwnerKindValues.Project,
-    ProjectId = "prj_1",
-    Seq = 3,
-    Objects = new Dictionary<string, CanvasObjectDto>(),
-    Comments = Array.Empty<CanvasCommentPin>(),
-    Collaborators = Array.Empty<CanvasCollaboratorPresence>(),
-    CreatedAtUnixMs = 1700000000000L,
-    UpdatedAtUnixMs = 1700000001000L,
-};
-var boardJson = JsonSerializer.Serialize(boardDoc, DenvJsonContext.Default.BoardDocument);
-if (!boardJson.Contains("\\"board_id\\":\\"brd_1\\""))
-    throw new InvalidOperationException($"Unexpected BoardDocument JSON: {boardJson}");
-var boardRoundtrip = JsonSerializer.Deserialize(boardJson, DenvJsonContext.Default.BoardDocument);
-if (boardRoundtrip is null || boardRoundtrip.BoardId != "brd_1" || boardRoundtrip.Seq != 3)
-    throw new InvalidOperationException("BoardDocument roundtrip failed");
-
-Console.WriteLine("CSHARP_AOT_OK");
-`,
-        "utf8",
-      );
-
-      const dotnetRes = spawnSync(
-        "node",
-        [resolve(repoRoot, "scripts/dotnet.mjs"), "run", "--project", csprojPath],
-        {
-          cwd: scratch,
-          encoding: "utf8",
-          windowsHide: true,
-        },
-      );
-      if (dotnetRes.status !== 0) {
-        throw new Error(
-          `dotnet run failed (exit ${dotnetRes.status}):\n${dotnetRes.stdout}\n${dotnetRes.stderr}`,
-        );
-      }
-      expect(dotnetRes.stdout).toContain("CSHARP_AOT_OK");
-    });
-  }, 240_000);
-
   test("TypeScript contracts.gen.ts bundles cleanly with bun build", () => {
     withScratchDir("ts-verify", (scratch) => {
       const outDir = resolve(scratch, "out");
@@ -865,40 +689,8 @@ Console.WriteLine("CSHARP_AOT_OK");
   });
 });
 
-describe("Build Pipeline & Dotnet Wrapper Scripts", () => {
-  test("sanitizeDotnetEnv strips Version and Ice-Version case-insensitively", () => {
-    const cleaned = sanitizeDotnetEnv({
-      Version: "1.0.0",
-      version: "2.0.0",
-      "Ice-Version": "3.0.0",
-      "ICE-VERSION": "4.0.0",
-      PATH: "C:\\Windows",
-      ASPNETCORE_URLS: "http://127.0.0.1:48731",
-    });
-    expect(cleaned.Version).toBeUndefined();
-    expect(cleaned.version).toBeUndefined();
-    expect(cleaned["Ice-Version"]).toBeUndefined();
-    expect(cleaned["ICE-VERSION"]).toBeUndefined();
-    expect(cleaned.PATH).toBe("C:\\Windows");
-    expect(cleaned.ASPNETCORE_URLS).toBe("http://127.0.0.1:48731");
-  });
-
-  test("scripts/dotnet.mjs runs --version cleanly even with polluted Version/Ice-Version env", () => {
-    const res = spawnSync("node", ["scripts/dotnet.mjs", "--version"], {
-      cwd: repoRoot,
-      env: {
-        ...process.env,
-        Version: "9.9.9-polluted",
-        "Ice-Version": "8.8.8-polluted",
-      },
-      encoding: "utf8",
-      windowsHide: true,
-    });
-    expect(res.status).toBe(0);
-    expect(res.stdout).toContain("11.0.");
-  });
-
-  test("build-server.mjs, build-daemon.mjs, and build-all.mjs support --dry-run", () => {
+describe("Full-Go & Pure-TS Build Pipeline Scripts", () => {
+  test("build-server.mjs and build-all.mjs support --dry-run (zero .NET steps)", () => {
     const srv = spawnSync("bun", ["scripts/build-server.mjs", "--version", "0.1.0-alpha.1", "--dry-run"], {
       cwd: repoRoot,
       encoding: "utf8",
@@ -913,39 +705,25 @@ describe("Build Pipeline & Dotnet Wrapper Scripts", () => {
     expect(srv.stdout).toContain("denv-selfhost-linux-arm64");
     expect(srv.stdout).toContain("denv-selfhost-darwin-arm64");
 
-    const dmn = spawnSync("bun", ["scripts/build-daemon.mjs", "--dry-run", "--rid", "win-x64"], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      windowsHide: true,
-    });
-    expect(dmn.status).toBe(0);
-    expect(dmn.stdout).toContain("PublishAot=true");
-    expect(dmn.stdout).toContain("win-x64");
-
     const all = spawnSync("bun", ["scripts/build-all.mjs", "--dry-run"], {
       cwd: repoRoot,
       encoding: "utf8",
       windowsHide: true,
     });
     expect(all.status).toBe(0);
-    expect(all.stdout).toContain("[1/6 gen-contracts]");
-    expect(all.stdout).toContain("[2/6 wasm-worker]");
-    expect(all.stdout).toContain("[3/6 client-web]");
-    expect(all.stdout).toContain("[4/6 selfhost-admin]");
-    expect(all.stdout).toContain("[5/6 build-server]");
-    expect(all.stdout).toContain("[6/6 build-daemon]");
+    expect(all.stdout).toContain("[1/4 gen-contracts]");
+    expect(all.stdout).toContain("[2/4 client-web]");
+    expect(all.stdout).toContain("[3/4 selfhost-admin]");
+    expect(all.stdout).toContain("[4/4 build-server]");
+    expect(all.stdout).not.toContain("wasm-worker");
+    expect(all.stdout).not.toContain("build-daemon");
   });
 
-  test("build-server.mjs, build-daemon.mjs, and build-all.mjs report clear precondition errors when sources are missing", () => {
+  test("build-server.mjs and build-all.mjs report clear precondition errors when sources are missing", () => {
     withScratchDir("missing-preconds", (scratch) => {
       const srvPlan = resolveServerPlan({ rootDir: scratch });
       expect(
         srvPlan.missingPreconditions.some((m) => m.includes("services/server/go.mod not found")),
-      ).toBe(true);
-
-      const dmnPlan = resolveDaemonPlan({ rootDir: scratch, rid: "win-x64" });
-      expect(
-        dmnPlan.missingPreconditions.some((m) => m.includes("TinadecDenv.Daemon.csproj not found")),
       ).toBe(true);
 
       const steps = resolvePipelineSteps({ rootDir: scratch });
@@ -963,32 +741,6 @@ describe("Build Pipeline & Dotnet Wrapper Scripts", () => {
         );
         expect(selfhostMsgs.length).toBe(1);
       }
-    });
-  });
-
-  test("user-local .NET root auto-detection sets DOTNET_ROOT, DOTNET_MULTILEVEL_LOOKUP=0, and prepends PATH", () => {
-    withScratchDir("dotnet-root", (scratch) => {
-      const localAppData = resolve(scratch, "LocalAppData");
-      const msRoot = resolve(localAppData, "Microsoft/dotnet");
-      mkdirSync(resolve(msRoot, "sdk/11.0.100"), { recursive: true });
-      writeFileSync(
-        resolve(msRoot, process.platform === "win32" ? "dotnet.exe" : "dotnet"),
-        "",
-        "utf8",
-      );
-
-      const resolved = resolveUserLocalDotnetRoot({ LOCALAPPDATA: localAppData });
-      expect(resolved?.root).toBe(msRoot);
-
-      const prepared = prepareDotnetEnv({
-        Version: "1.0.0",
-        LOCALAPPDATA: localAppData,
-        PATH: "C:\\Windows\\System32",
-      });
-      expect(prepared.env.Version).toBeUndefined();
-      expect(prepared.env.DOTNET_ROOT).toBe(msRoot);
-      expect(prepared.env.DOTNET_MULTILEVEL_LOOKUP).toBe("0");
-      expect(prepared.env.PATH?.startsWith(msRoot)).toBe(true);
     });
   });
 

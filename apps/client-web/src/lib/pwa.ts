@@ -7,7 +7,7 @@ import { resolveRuntimeMode, session, type DenvRuntimeMode } from './client'
  *
  * Security & Lifecycle Invariants (Codex P1 #4 & #5):
  * - Service Worker registration is STRICTLY limited to `runtimeMode === 'web_hosted'` on HTTPS
- *   or `localhost`. In native desktop shell modes (`desktop_wasm` / `desktop_daemon`), SW registration is FORBIDDEN
+ *   or `localhost`. In native desktop shell mode (`desktop_shell`), SW registration is FORBIDDEN
  *   and any stale registration on the random loopback port is actively unregistered.
  * - Mobile viewport adapter tracks `window.visualViewport` to expose `--vvh` and `--keyboard-inset`
  *   so soft keyboards never obscure the composer or jump the scroll anchor.

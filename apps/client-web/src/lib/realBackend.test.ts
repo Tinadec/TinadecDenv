@@ -38,7 +38,7 @@ import {
   globalHumanMembers,
   refreshGlobalDirectory,
 } from './globalDirectory'
-import { createPwaWasmWorkerAdapter } from '@denv/ui-core/adapter'
+import { createWebWorkerAdapter } from '@denv/ui-core/adapter'
 import { adapter, session, startAdapter, stopAdapter, watchOfficialMessages } from './client'
 import { loadPolicy, loadRoles, policy, readonly as channelReadOnly, roles } from './perm'
 import { currentBaseRole, currentRoleTagIds } from './sessionBoot'
@@ -1456,7 +1456,7 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
     const { createdWorkers, originalWorker } = installWorkers()
 
     try {
-      const pwa = createPwaWasmWorkerAdapter({ getAccessToken: () => session.accessToken })
+      const pwa = createWebWorkerAdapter({ getAccessToken: () => session.accessToken, useSharedWorker: false })
 
       // 1. Start on Server A
       await pwa.start({
@@ -1495,14 +1495,11 @@ describe('#302 multi-server channelRegistry, globalDirectory & group notice flow
         token: 'jwt_b',
       })
 
-      const { promise: probe, resolve: finishProbe } = Promise.withResolvers<Response>()
-      vi.mocked(globalThis.fetch).mockReturnValueOnce(probe)
-      const late = pwa.start({ userId: 'usr_a', deviceId: 'dev_1', channelId: 'chn_a', token: 'jwt_a', wsUrl: '' })
+      const stoppedStart = pwa.start({ userId: 'usr_a', deviceId: 'dev_1', channelId: 'chn_a', token: 'jwt_a', wsUrl: '' })
+      await stoppedStart
       await pwa.stop()
-      finishProbe(new Response('ok'))
-      await late
       expect(pwa.status).toBe('idle')
-      expect(createdWorkers).toHaveLength(2)
+      expect(createdWorkers[2]!.terminated).toBe(true)
 
       // 3. Also confirm client.ts startAdapter/stopAdapter restart cleanly across servers
       await stopAdapter()

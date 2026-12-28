@@ -161,14 +161,14 @@ func TestBuiltInAuthRegisterLoginRefreshLogoutAndTicket(t *testing.T) {
 		Password:   ptrStr("Password123!"),
 		DeviceID:   "dev_1",
 		DeviceName: "WinPC",
-		ClientKind: protocol.ClientKindDesktopAot,
+		ClientKind: protocol.ClientKindMygoDesktop,
 	})
 	_, errWrongPw := prov.Login(ctx, protocol.LoginRequest{
 		Identifier: "ALICE@EXAMPLE.COM",
 		Password:   ptrStr("WrongPass123!"),
 		DeviceID:   "dev_1",
 		DeviceName: "WinPC",
-		ClientKind: protocol.ClientKindDesktopAot,
+		ClientKind: protocol.ClientKindMygoDesktop,
 	})
 	if !errors.Is(errUnknown, auth.ErrInvalidCredentials) || !errors.Is(errWrongPw, auth.ErrInvalidCredentials) {
 		t.Fatalf("expected ErrInvalidCredentials for both, got unknown=%v wrongPw=%v", errUnknown, errWrongPw)
@@ -180,7 +180,7 @@ func TestBuiltInAuthRegisterLoginRefreshLogoutAndTicket(t *testing.T) {
 		Password:   ptrStr("Password123!"),
 		DeviceID:   "dev_1",
 		DeviceName: "WinPC",
-		ClientKind: protocol.ClientKindDesktopAot,
+		ClientKind: protocol.ClientKindMygoDesktop,
 	})
 	if err != nil {
 		t.Fatalf("Login: %v", err)
@@ -240,7 +240,7 @@ func TestBuiltInAuthRegisterLoginRefreshLogoutAndTicket(t *testing.T) {
 		Password:   ptrStr("Password123!"),
 		DeviceID:   "dev_2",
 		DeviceName: "Browser",
-		ClientKind: protocol.ClientKindPwaWasm,
+		ClientKind: protocol.ClientKindWeb,
 	})
 	if err != nil {
 		t.Fatalf("freshLogin: %v", err)
@@ -263,7 +263,7 @@ func TestBuiltInAuthRegisterLoginRefreshLogoutAndTicket(t *testing.T) {
 		Password:   ptrStr("Password123!"),
 		DeviceID:   "dev_3",
 		DeviceName: "Browser",
-		ClientKind: protocol.ClientKindPwaWasm,
+		ClientKind: protocol.ClientKindWeb,
 	})
 	if err != nil {
 		t.Fatalf("expLogin: %v", err)
@@ -533,7 +533,7 @@ func TestExternalOIDCProviderPKCEAndFaultModes(t *testing.T) {
 		RedirectURI:  "https://app/cb",
 		DeviceID:     "dev_sso_1",
 		DeviceName:   "Desktop",
-		ClientKind:   protocol.ClientKindDesktopAot,
+		ClientKind:   protocol.ClientKindMygoDesktop,
 	})
 	if err != nil {
 		t.Fatalf("Callback 1 failed: %v", err)
@@ -542,7 +542,7 @@ func TestExternalOIDCProviderPKCEAndFaultModes(t *testing.T) {
 	// Replay same state -> invalid_state
 	if _, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "code_1", State: "state_1", CodeVerifier: verifier, RedirectURI: "https://app/cb",
-		DeviceID: "dev_sso_1", DeviceName: "Desktop", ClientKind: protocol.ClientKindDesktopAot,
+		DeviceID: "dev_sso_1", DeviceName: "Desktop", ClientKind: protocol.ClientKindMygoDesktop,
 	}); !errors.Is(err, auth.ErrInvalidState) {
 		t.Fatalf("expected ErrInvalidState on state replay, got %v", err)
 	}
@@ -553,7 +553,7 @@ func TestExternalOIDCProviderPKCEAndFaultModes(t *testing.T) {
 	}
 	cb2, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "code_2", State: "state_2", CodeVerifier: verifier, RedirectURI: "https://app/cb",
-		DeviceID: "dev_sso_2", DeviceName: "Desktop", ClientKind: protocol.ClientKindDesktopAot,
+		DeviceID: "dev_sso_2", DeviceName: "Desktop", ClientKind: protocol.ClientKindMygoDesktop,
 	})
 	if err != nil || cb2.User.ID != cb1.User.ID {
 		t.Fatalf("expected idempotent SSO user ID %s, got %s err=%v", cb1.User.ID, cb2.User.ID, err)
@@ -563,7 +563,7 @@ func TestExternalOIDCProviderPKCEAndFaultModes(t *testing.T) {
 	_, _ = oidcProv.Authorize(ctx, "monaca", "state_pkce", challenge, "S256", "https://app/cb")
 	if _, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "c", State: "state_pkce", CodeVerifier: "wrong_verifier", RedirectURI: "https://app/cb",
-		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindPwaWasm,
+		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindWeb,
 	}); !errors.Is(err, auth.ErrInvalidPKCEVerifier) {
 		t.Fatalf("expected ErrInvalidPKCEVerifier, got %v", err)
 	}
@@ -585,7 +585,7 @@ func TestExternalOIDCProviderPKCEAndFaultModes(t *testing.T) {
 		_, _ = oidcProv.Authorize(ctx, "monaca", stKey, challenge, "S256", "https://app/cb")
 		_, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 			Code: "c", State: stKey, CodeVerifier: verifier, RedirectURI: "https://app/cb",
-			DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindPwaWasm,
+			DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindWeb,
 		})
 		if !errors.Is(err, fc.want) {
 			t.Fatalf("fault %s: expected %v, got %v", fc.mode, fc.want, err)
@@ -736,7 +736,7 @@ func TestEnterpriseOIDCAllowedWhenLocalAuthDisabled(t *testing.T) {
 	}
 	if _, err := builtIn.Login(ctx, protocol.LoginRequest{
 		Identifier: "local_emp", Password: ptrStr("Password123!"),
-		DeviceID: "d1", DeviceName: "PC", ClientKind: protocol.ClientKindDesktopAot,
+		DeviceID: "d1", DeviceName: "PC", ClientKind: protocol.ClientKindMygoDesktop,
 	}); !errors.Is(err, auth.ErrLocalAuthDisabled) {
 		t.Fatalf("expected ErrLocalAuthDisabled on Login, got %v", err)
 	}
@@ -798,7 +798,7 @@ func TestEnterpriseOIDCAllowedWhenLocalAuthDisabled(t *testing.T) {
 	}
 	ssoResp, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "code_ent", State: "st_ent_1", CodeVerifier: verifier, RedirectURI: "https://corp.local/cb",
-		DeviceID: "dev_sso_ent", DeviceName: "Corp Laptop", ClientKind: protocol.ClientKindDesktopAot,
+		DeviceID: "dev_sso_ent", DeviceName: "Corp Laptop", ClientKind: protocol.ClientKindMygoDesktop,
 	})
 	if err != nil {
 		t.Fatalf("OIDC Callback: %v", err)
@@ -897,7 +897,7 @@ func TestEnterpriseConcurrentRegisterQuotaBlocksOrphanLogin(t *testing.T) {
 			Password:   ptrStr("Password123!"),
 			DeviceID:   "dev_racer",
 			DeviceName: "Win",
-			ClientKind: protocol.ClientKindDesktopAot,
+			ClientKind: protocol.ClientKindMygoDesktop,
 		})
 		if lErr == nil {
 			loginSuccess++
@@ -927,7 +927,7 @@ func TestRefreshPreservesDeviceMetadataAndRejectsSuspendedUser(t *testing.T) {
 
 	reg, err := prov.RegisterWithDevice(ctx, protocol.RegisterRequest{
 		Handle: "pwa_user", Email: "pwa@example.com", Password: "Password123!",
-	}, "dev_pwa", "Edge PWA", protocol.ClientKindPwaWasm)
+	}, "dev_pwa", "Edge PWA", protocol.ClientKindWeb)
 	if err != nil {
 		t.Fatalf("RegisterWithDevice: %v", err)
 	}
@@ -945,7 +945,7 @@ func TestRefreshPreservesDeviceMetadataAndRejectsSuspendedUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAuthSessionByID: %v", err)
 	}
-	if sess1.DeviceID != "dev_pwa" || sess1.DeviceName != "Edge PWA" || sess1.ClientKind != protocol.ClientKindPwaWasm {
+	if sess1.DeviceID != "dev_pwa" || sess1.DeviceName != "Edge PWA" || sess1.ClientKind != protocol.ClientKindWeb {
 		t.Fatalf("expected preserved metadata (dev_pwa, Edge PWA, pwa_wasm), got (%q, %q, %q)", sess1.DeviceID, sess1.DeviceName, sess1.ClientKind)
 	}
 
@@ -1052,7 +1052,7 @@ func TestOIDCRedirectURIMismatchNonceAndLongSubHandleRetry(t *testing.T) {
 	_, _ = oidcProv.Authorize(ctx, "monaca", "st_redir", challenge, "S256", "https://app/cb")
 	if _, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "c", State: "st_redir", CodeVerifier: verifier, RedirectURI: "https://evil.attacker/cb",
-		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindPwaWasm,
+		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindWeb,
 	}); !errors.Is(err, auth.ErrInvalidState) {
 		t.Fatalf("expected ErrInvalidState on redirect_uri mismatch, got %v", err)
 	}
@@ -1062,7 +1062,7 @@ func TestOIDCRedirectURIMismatchNonceAndLongSubHandleRetry(t *testing.T) {
 	_, _ = oidcProv.Authorize(ctx, "monaca", "st_nonce_unexp", challenge, "S256", "https://app/cb")
 	if _, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "c", State: "st_nonce_unexp", CodeVerifier: verifier, RedirectURI: "https://app/cb",
-		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindPwaWasm,
+		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindWeb,
 	}); !errors.Is(err, auth.ErrInvalidIDToken) {
 		t.Fatalf("expected ErrInvalidIDToken on unexpected nonce, got %v", err)
 	}
@@ -1075,7 +1075,7 @@ func TestOIDCRedirectURIMismatchNonceAndLongSubHandleRetry(t *testing.T) {
 	nextNonce = "different_nonce"
 	if _, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "c", State: "st_nonce_bad", CodeVerifier: verifier, RedirectURI: "https://app/cb",
-		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindPwaWasm,
+		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindWeb,
 	}); !errors.Is(err, auth.ErrInvalidIDToken) {
 		t.Fatalf("expected ErrInvalidIDToken on nonce mismatch, got %v", err)
 	}
@@ -1084,7 +1084,7 @@ func TestOIDCRedirectURIMismatchNonceAndLongSubHandleRetry(t *testing.T) {
 	nextNonce = "expected_nonce_abc"
 	if _, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "c", State: "st_nonce_ok", CodeVerifier: verifier, RedirectURI: "https://app/cb",
-		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindPwaWasm,
+		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindWeb,
 	}); err != nil {
 		t.Fatalf("expected matching nonce to succeed, got %v", err)
 	}
@@ -1109,7 +1109,7 @@ func TestOIDCRedirectURIMismatchNonceAndLongSubHandleRetry(t *testing.T) {
 	_, _ = oidcProv.Authorize(ctx, "monaca", "st_long_sub", challenge, "S256", "https://app/cb")
 	cbLong, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "c", State: "st_long_sub", CodeVerifier: verifier, RedirectURI: "https://app/cb",
-		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindPwaWasm,
+		DeviceID: "d", DeviceName: "d", ClientKind: protocol.ClientKindWeb,
 	})
 	if err != nil {
 		t.Fatalf("expected long-sub handle collision retry to succeed, got %v", err)
@@ -1235,7 +1235,7 @@ func TestLogoutRefreshTokenIDORAndLocalGateAndSuspendedOIDC(t *testing.T) {
 	_, _ = oidcProv.Authorize(ctx, "monaca", "st_sso_1", challenge, "S256", "https://app/cb")
 	ssoResp, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "c1", State: "st_sso_1", CodeVerifier: verifier, RedirectURI: "https://app/cb",
-		DeviceID: "d1", DeviceName: "PC", ClientKind: protocol.ClientKindDesktopAot,
+		DeviceID: "d1", DeviceName: "PC", ClientKind: protocol.ClientKindMygoDesktop,
 	})
 	if err != nil {
 		t.Fatalf("initial OIDC Callback: %v", err)
@@ -1257,7 +1257,7 @@ func TestLogoutRefreshTokenIDORAndLocalGateAndSuspendedOIDC(t *testing.T) {
 	_, _ = oidcProv.Authorize(ctx, "monaca", "st_sso_2", challenge, "S256", "https://app/cb")
 	if _, err := oidcProv.Callback(ctx, "monaca", protocol.SsoCallbackRequest{
 		Code: "c2", State: "st_sso_2", CodeVerifier: verifier, RedirectURI: "https://app/cb",
-		DeviceID: "d2", DeviceName: "PC", ClientKind: protocol.ClientKindDesktopAot,
+		DeviceID: "d2", DeviceName: "PC", ClientKind: protocol.ClientKindMygoDesktop,
 	}); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized on suspended SSO Callback, got %v", err)
 	}

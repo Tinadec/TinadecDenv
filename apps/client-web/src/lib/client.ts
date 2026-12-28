@@ -1,8 +1,7 @@
 import { computed, ref, watch } from 'vue'
 import {
-  createDesktopDaemonAdapter,
-  createPwaWasmWorkerAdapter,
   createRestClient,
+  createWebWorkerAdapter,
   type AdapterStartConfig,
   type AdapterStatus,
   type ApiRouteName,
@@ -25,7 +24,7 @@ const CHANNEL_ID_KEY = 'denv_channel_id'
 const TICKET_KEY = 'denv_channel_ticket'
 const TICKET_EXPIRES_KEY = 'denv_channel_ticket_expires_at'
 
-/** WasmWorkerEngine.InitAsync skips the endpoint entirely for a blank channel. */
+/** Pure TypeScript Worker adapter skips blank channel endpoints cleanly. */
 const DEFAULT_CHANNEL_ID = 'chn_default'
 
 /**
@@ -254,7 +253,7 @@ function wsUrlForBase(explicitBase?: string): string {
   return `${scheme}://${window.location.host}/ws/v1`
 }
 
-export type DenvRuntimeMode = 'web_hosted' | 'desktop_wasm' | 'desktop_daemon'
+export type DenvRuntimeMode = 'web_hosted' | 'desktop_shell'
 
 export interface DesktopDeepLinkPayload {
   ok: boolean
@@ -339,18 +338,14 @@ function desktopBridge(): DesktopBridge | null {
 }
 
 /**
- * Explicit 3-state runtime classification (B1):
- * - `'desktop_daemon'`: running inside a native desktop host AND `denv-clientd` passed health probe (`daemonAvailable === true`).
- * - `'desktop_wasm'`: running inside a native desktop host with NO healthy local daemon -> explicitly uses PWA/WASM adapter.
+ * Runtime classification:
+ * - `'desktop_shell'`: running inside a native host webview bridge (`window.denvDesktop`).
  * - `'web_hosted'`: plain browser served from a `denv-selfhost` / `denv-official` web host.
  */
 export function resolveRuntimeMode(b: DesktopBridge | null = desktopBridge()): DenvRuntimeMode {
   if (!b) return 'web_hosted'
-  if (b.daemonAvailable === true && Boolean(b.daemonUrl)) {
-    return 'desktop_daemon'
-  }
   if (b.isDesktopClient === true || b.platform !== undefined || b.daemonUrl !== undefined) {
-    return 'desktop_wasm'
+    return 'desktop_shell'
   }
   return 'web_hosted'
 }
@@ -369,16 +364,14 @@ export function desktopPlatform(): string {
 
 const bridge = desktopBridge()
 export const runtimeMode: DenvRuntimeMode = resolveRuntimeMode(bridge)
-const useDesktopDaemon = runtimeMode === 'desktop_daemon'
 
 /**
  * Channel-scope REST routes (channel policy, agents, roles, work views, threads)
  * all need a bearer: without one the call can only come back 401/409, so callers
- * skip it and degrade instead of filling the console. In `desktop_daemon` mode
- * only the daemon's local token can authenticate these proxy requests.
+ * skip it and degrade instead of filling the console.
  */
 export const channelBearer = computed(() => {
-  const token = useDesktopDaemon ? bridge?.localToken : accessTokenRef.value
+  const token = accessTokenRef.value
   return typeof token === 'string' && token !== ''
 })
 
@@ -429,18 +422,8 @@ function createDynamicBaseRestClient(getToken: () => string | null): RestClient 
   }
 }
 
-export function createAdapterForRuntime(b: DesktopBridge | null = desktopBridge()): IDenvClientAdapter {
-  const mode = resolveRuntimeMode(b)
-  if (mode === 'desktop_daemon' && b?.daemonUrl) {
-    return createDesktopDaemonAdapter({
-      daemonUrl: b.daemonUrl,
-      officialUrl: b.officialUrl ?? (typeof window !== 'undefined' ? window.location.origin : ''),
-      channelId: activeChannelId(),
-      getAccessToken: () => session.accessToken,
-      getLocalToken: () => b.localToken ?? null,
-    })
-  }
-  const raw = createPwaWasmWorkerAdapter({ getAccessToken: () => session.accessToken })
+export function createAdapterForRuntime(_b: DesktopBridge | null = desktopBridge()): IDenvClientAdapter {
+  const raw = createWebWorkerAdapter({ getAccessToken: () => session.accessToken })
   const dynamicRest = createDynamicBaseRestClient(() => session.baseUrl === getActiveBaseUrl() ? session.accessToken : null)
   return {
     get kind() {
@@ -479,7 +462,7 @@ export function watchOfficialMessages(
   return watch([enabled, officialAccount, sameAccount],
     ([active, hub, shared], _, onCleanup) => {
       if (!active || !hub) return
-      const source = shared ? adapter : createPwaWasmWorkerAdapter()
+      const source = shared ? adapter : createWebWorkerAdapter()
       const offEvent = source.onEvent((event) => {
         if (event.type !== 'channel.wire_event') return
         const channel = event.channel_id ?? event.channelId
@@ -545,15 +528,11 @@ export async function startAdapter(opts?: {
 }): Promise<void> {
   const targetBaseUrl = opts?.baseUrl !== undefined ? opts.baseUrl : getActiveBaseUrl()
   const targetChannelId = opts?.channelId ?? activeChannelId()
-  // A channel ticket or session JWT cannot authenticate the loopback daemon.
-  const token = useDesktopDaemon
-    ? (bridge?.localToken ?? '')
-    : opts?.token !== undefined
+  const token =
+    opts?.token !== undefined
       ? (opts.token ?? '')
       : (ticketFromQuery() ?? session.channelTicket ?? session.accessToken ?? '')
-  const wsUrl = useDesktopDaemon
-    ? `${bridge?.daemonUrl ?? window.location.origin}/local/ws`
-    : token === '' ? '' : wsUrlForBase(targetBaseUrl)
+  const wsUrl = token === '' ? '' : wsUrlForBase(targetBaseUrl)
   const config: AdapterStartConfig = {
     userId: session.userId ?? '',
     deviceId: deviceId(),

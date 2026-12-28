@@ -68,29 +68,14 @@ func TestWebUIServesEmbeddedAssetsAndSPAFallback(t *testing.T) {
 		t.Fatalf("manifest start_url=%v, want '/'", manifest["start_url"])
 	}
 
-	// 3. _framework/blazor.boot.json
-	resp, err = http.Get(srv.URL + "/_framework/blazor.boot.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fwBody, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /_framework/blazor.boot.json status=%d, want 200", resp.StatusCode)
-	}
-	var boot map[string]any
-	if err := json.Unmarshal(fwBody, &boot); err != nil {
-		t.Fatalf("invalid blazor.boot.json: %v", err)
-	}
-
-	// 4. Clean extensionless SPA route falls back to index.html
+	// 3. Clean extensionless SPA route falls back to index.html
 	spaBody := getHTML("/channels/chn_123/board")
 	if !bytes.Equal(spaBody, body) {
 		t.Fatalf("SPA fallback did not return index.html")
 	}
 
-	// 5. Missing _framework/* and missing extensioned asset return 404 (not SPA fallback)
-	for _, p := range []string{"/_framework/missing.wasm", "/_framework/nonexistent", "/assets/missing.js"} {
+	// 4. Missing extensioned assets return 404 (not SPA fallback)
+	for _, p := range []string{"/_framework/missing.wasm", "/assets/missing.js"} {
 		resp, err := http.Get(srv.URL + p)
 		if err != nil {
 			t.Fatal(err)

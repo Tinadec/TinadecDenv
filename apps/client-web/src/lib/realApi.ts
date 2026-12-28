@@ -61,7 +61,7 @@ export interface SetupInitRequest {
   registration_policy?: RegistrationPolicy
   device_id?: string
   device_name?: string
-  client_kind?: 'pwa_wasm' | 'desktop_aot'
+  client_kind?: 'web' | 'mygo_desktop' | 'mygo_mobile'
 }
 
 export interface SetupInitResponse {
@@ -93,7 +93,7 @@ export interface RegisterRequestPayload {
   invite_code?: string
   device_id?: string
   device_name?: string
-  client_kind?: 'pwa_wasm' | 'desktop_aot'
+  client_kind?: 'web' | 'mygo_desktop' | 'mygo_mobile'
 }
 
 export interface RegisterResponse {
@@ -195,7 +195,7 @@ export interface RedeemInviteRequest {
   note?: string
   device_id?: string
   device_name?: string
-  client_kind?: 'pwa_wasm' | 'desktop_aot'
+  client_kind?: 'web' | 'mygo_desktop' | 'mygo_mobile'
 }
 
 export interface RedeemInviteResponse {
@@ -434,7 +434,7 @@ export function postSetupInit(payload: SetupInitRequest, baseUrl?: string): Prom
     body: {
       device_id: deviceId(),
       device_name: DEVICE_NAME,
-      client_kind: 'pwa_wasm',
+      client_kind: 'web',
       ...payload,
     },
   })
@@ -486,7 +486,7 @@ export function postSetupOfficialBind(
     body: {
       device_id: deviceId(),
       device_name: DEVICE_NAME,
-      client_kind: 'pwa_wasm',
+      client_kind: 'web',
       ...payload,
     },
   })
@@ -521,7 +521,7 @@ export function postAuthOfficialExchange(
     body: {
       device_id: deviceId(),
       device_name: DEVICE_NAME,
-      client_kind: 'pwa_wasm',
+      client_kind: 'web',
       ...payload,
     },
   })
@@ -540,7 +540,7 @@ export function postOfficialWebHandoffExchange(
       intent: 'web_login',
       device_id: deviceId(),
       device_name: DEVICE_NAME,
-      client_kind: 'pwa_wasm',
+      client_kind: 'web',
     },
   })
 }
@@ -581,7 +581,7 @@ export function postAuthLogin(identifier: string, password: string, baseUrl?: st
       password,
       device_id: deviceId(),
       device_name: DEVICE_NAME,
-      client_kind: 'pwa_wasm',
+      client_kind: 'web',
     },
   })
 }
@@ -594,7 +594,7 @@ export function postAuthRegister(payload: RegisterRequestPayload, baseUrl?: stri
     body: {
       device_id: deviceId(),
       device_name: DEVICE_NAME,
-      client_kind: 'pwa_wasm',
+      client_kind: 'web',
       ...payload,
     },
   })
@@ -761,7 +761,7 @@ export function redeemInvite(
     body: {
       device_id: deviceId(),
       device_name: DEVICE_NAME,
-      client_kind: 'pwa_wasm',
+      client_kind: 'web',
       ...payload,
     },
   })

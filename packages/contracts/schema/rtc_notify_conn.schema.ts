@@ -8,6 +8,8 @@ export const ConnectorPlatform = T.Enum("ConnectorPlatform", [
   "wechat",
   "wecom",
   "lark",
+  "dingtalk",
+  "discord",
   "slack",
   "telegram",
 ]);

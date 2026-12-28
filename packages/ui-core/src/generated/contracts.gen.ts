@@ -411,8 +411,9 @@ export const ApiRoute = {
 } as const;
 
 export const ClientKindValues = [
-  "desktop_aot",
-  "pwa_wasm",
+  "web",
+  "mygo_desktop",
+  "mygo_mobile",
 ] as const;
 export type ClientKind = (typeof ClientKindValues)[number];
 
@@ -1010,6 +1011,8 @@ export const ConnectorPlatformValues = [
   "wechat",
   "wecom",
   "lark",
+  "dingtalk",
+  "discord",
   "slack",
   "telegram",
 ] as const;
