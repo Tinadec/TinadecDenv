@@ -98,6 +98,7 @@ import WorkThreadLivePanel from './WorkThreadLivePanel.vue'
 const AutomationNodesView = defineAsyncComponent(() => import('./AutomationNodesView.vue'))
 const CanvasWorkspaceView = defineAsyncComponent(() => import('./CanvasWorkspaceView.vue'))
 const ChannelAgentBoard = defineAsyncComponent(() => import('./ChannelAgentBoard.vue'))
+const ChannelManagePage = defineAsyncComponent(() => import('./ChannelManagePage.vue'))
 const ChannelMembersView = defineAsyncComponent(() => import('./ChannelMembersView.vue'))
 const WorkCenterView = defineAsyncComponent(() => import('./WorkCenterView.vue'))
 import {
@@ -2132,6 +2133,11 @@ function handleFocusTopicTitle(title: string): void {
             @open-invite="emit('open-invite')"
             @open-create-group="emit('open-create-group')"
             @open-new-companion="emit('open-new-companion')"
+          />
+          <ChannelManagePage
+            v-else-if="workspace.mainView === 'manage'"
+            key="manage"
+            @close="workspace.closeChannelManage()"
           />
           <ActionInboxView
             v-else-if="workspace.mainView === 'inbox'"

@@ -296,7 +296,7 @@ onBeforeUnmount(() => {
                 <component :is="SECTION_ICONS[item.section]" :size="15" aria-hidden="true" />
                 <span class="settings-nav-item-label">{{
                   item.section === 'integrations'
-                    ? String(locale.value).toLowerCase().startsWith('zh')
+                    ? String(locale).toLowerCase().startsWith('zh')
                       ? '外部 IM 应用'
                       : 'External IM Apps'
                     : t(item.labelKey)

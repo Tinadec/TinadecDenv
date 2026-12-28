@@ -19,7 +19,6 @@ import {
 } from '@denv/tinadec-ui/ui'
 import { DenvAvatar } from '@denv/chat-kit'
 import AvatarUrlEditor from './settings/AvatarUrlEditor.vue'
-import ChannelManageModal from './ChannelManageModal.vue'
 import { useShellLayout } from '../composables/useShellLayout'
 import { logout } from '../lib/auth'
 import {
@@ -113,14 +112,11 @@ const channelAvatarTargetId = ref<string | null>(null)
 const channelAvatarModalOpen = ref(false)
 const channelAvatarBusy = ref(false)
 const channelAvatarError = ref('')
-const channelManageOpen = ref(false)
-const channelManageName = ref('')
-
-async function openChannelManage(spaceId: string, name: string): Promise<void> {
+async function openChannelManage(spaceId: string): Promise<void> {
   closeChannelMenu()
   if (!await workspace.enterWorkspace(spaceId)) return
-  channelManageName.value = name
-  channelManageOpen.value = true
+  if (shell.isMobileViewport.value) shell.selectMobileTab('board')
+  workspace.openChannelManage()
 }
 const channelAvatarTargetSpace = computed(() =>
   channelAvatarTargetId.value
@@ -601,7 +597,7 @@ onBeforeUnmount(() => {
           role="menuitem"
           class="user-menu-row"
           data-testid="rail-ctx-manage-channel"
-          @click="openChannelManage(channelMenuSpace.id, channelMenuSpace.name)"
+          @click="openChannelManage(channelMenuSpace.id)"
         >
           <span class="user-menu-row-left">
             <Settings class="ui-icon-sm" aria-hidden="true" />
@@ -658,12 +654,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </Teleport>
-
-    <ChannelManageModal
-      :open="channelManageOpen"
-      :channel-name="channelManageName"
-      @close="channelManageOpen = false"
-    />
   </nav>
 </template>
 

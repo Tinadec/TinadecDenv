@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
+  ArrowLeft,
   Check,
   Copy,
   Laptop,
   MessageSquare,
   RefreshCw,
   Settings,
+  Shield,
+  ShieldCheck,
   Ticket,
   Trash2,
   Users,
-  X,
 } from '@lucide/vue'
 import { DenvAvatar } from '@denv/chat-kit'
 import { UiButton, UiInput, UiSelectField, UiTextarea } from '@denv/tinadec-ui/ui'
@@ -30,19 +32,18 @@ import {
   type RegistrationPolicy,
   type SocialInviteDto,
 } from '../lib/realApi'
-import type { AdminConversationDto, AdminMemberDto, AdmissionDto, KickDevicesResponse, PatchConversationRequest } from '@denv/ui-core/socialAdminClient'
+import type {
+  AdminConversationDto,
+  AdminMemberDto,
+  AdmissionDto,
+  KickDevicesResponse,
+  PatchConversationRequest,
+} from '@denv/ui-core/socialAdminClient'
 import { activeChannelEntry, channelScope } from '../lib/channelRegistry'
 import type { OfficeNodeDto } from '../lib/officeBridge'
 import { readonly as channelReadOnly } from '../lib/perm'
 import { currentBaseRole } from '../lib/sessionBoot'
-import { useWorkspaceStore } from '../stores/workspace'
-
-type TabKey = 'general' | 'members' | 'groups' | 'invites' | 'permissions' | 'governance'
-
-const props = defineProps<{
-  open: boolean
-  channelName?: string
-}>()
+import { useWorkspaceStore, type ChannelManageTabKey } from '../stores/workspace'
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -56,19 +57,18 @@ const workspace = useWorkspaceStore()
 const isAdminOrOwner = computed(() => !channelReadOnly.value && ['owner', 'admin'].includes(currentBaseRole.value))
 const isOwner = computed(() => isAdminOrOwner.value && currentBaseRole.value === 'owner')
 
-const activeTab = ref<TabKey>('general')
+const activeTab = ref<ChannelManageTabKey>(workspace.manageInitialTab || 'general')
 const loading = ref(false)
 const busy = ref(false)
 const notice = ref('')
 const error = ref('')
 
-// Tab 1: General
+// Channel & admin data
 const channel = ref<ChannelDto | null>(null)
 const nameDraft = ref('')
 const descDraft = ref('')
 const regPolicy = ref<RegistrationPolicy>('open')
 const transferTargetId = ref('')
-
 const basePolicy = ref<RegistrationPolicy | null>(null)
 const members = ref<AdminMemberDto[]>([])
 const admissions = ref<AdmissionDto[]>([])
@@ -84,13 +84,47 @@ let generation = 0
 let flashTimer: ReturnType<typeof setTimeout> | undefined
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 
-function reset(): void {
+const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status === 'pending'))
+
+interface NavItem {
+  key: ChannelManageTabKey
+  label: string
+  icon: Component
+  adminOnly?: boolean
+  badge?: number
+}
+
+const navGroups = computed<Array<{ title: string; items: NavItem[] }>>(() => [
+  {
+    title: copy('基础管理', 'Channel'),
+    items: [
+      { key: 'general' as ChannelManageTabKey, label: copy('概览与设置', 'General'), icon: Settings },
+      { key: 'members' as ChannelManageTabKey, label: copy('成员与审批', 'Members'), icon: Users, adminOnly: true, badge: pendingAdmissions.value.length },
+      { key: 'groups' as ChannelManageTabKey, label: copy('群聊治理', 'Groups'), icon: MessageSquare, adminOnly: true },
+      { key: 'invites' as ChannelManageTabKey, label: copy('邀请与节点', 'Invites & Nodes'), icon: Ticket, adminOnly: true },
+    ].filter((it) => !it.adminOnly || isAdminOrOwner.value),
+  },
+  {
+    title: copy('权限与安全', 'Permissions & Safety'),
+    items: [
+      { key: 'permissions' as ChannelManageTabKey, label: copy('权限与策略', 'Permissions'), icon: Shield, adminOnly: true },
+      { key: 'governance' as ChannelManageTabKey, label: copy('封禁 / 审计 / 退出', 'Governance'), icon: ShieldCheck },
+    ].filter((it) => !it.adminOnly || isAdminOrOwner.value),
+  },
+].filter((g) => g.items.length > 0))
+
+const allNavItems = computed(() => navGroups.value.flatMap((g) => g.items))
+
+const activeChannelName = computed(
+  () => channel.value?.name || activeChannelEntry.value?.name || workspace.channels[0]?.name || copy('当前频道', 'Channel'),
+)
+
+function resetState(): void {
   generation++
   clearTimeout(flashTimer)
   clearTimeout(copyTimer)
   busy.value = loading.value = false
   notice.value = error.value = copiedCode.value = ''
-  activeTab.value = 'general'
   channel.value = editingGroup.value = null
   nameDraft.value = descDraft.value = transferTargetId.value = ''
   editingGroupTitle.value = editingGroupAvatar.value = ''
@@ -103,7 +137,7 @@ function reset(): void {
   nodes.value = []
 }
 
-function close(): void {
+function goBack(): void {
   if (!busy.value) emit('close')
 }
 
@@ -112,7 +146,7 @@ function requireReceipt(matched: boolean): void {
 }
 
 async function loadAll(): Promise<void> {
-  if (!props.open || busy.value || loading.value) return
+  if (busy.value || loading.value) return
   const epoch = generation
   loading.value = true
   error.value = notice.value = ''
@@ -139,8 +173,9 @@ async function loadAll(): Promise<void> {
     } else basePolicy.value = null
     members.value = people.status === 'fulfilled' ? people.value.items ?? [] : []
     admissions.value = pending.status === 'fulfilled' ? pending.value.items ?? [] : []
-    groups.value = catalog.status === 'fulfilled' ? (catalog.value.items ?? []).filter((g) =>
-      g.channel_id === next.id && (g.kind === 'group' || g.kind === 'announcement')) : []
+    groups.value = catalog.status === 'fulfilled'
+      ? (catalog.value.items ?? []).filter((g) => g.channel_id === next.id && (g.kind === 'group' || g.kind === 'announcement'))
+      : []
     invites.value = codes.status === 'fulfilled' ? codes.value.items ?? [] : []
     nodes.value = devices.status === 'fulfilled' ? devices.value.items ?? [] : []
     if ([policy, people, pending, catalog, codes, devices].some((r) => r.status === 'rejected')) {
@@ -153,23 +188,19 @@ async function loadAll(): Promise<void> {
   }
 }
 
-watch(() => props.open, (open) => {
-  reset()
-  if (open) void loadAll()
-}, { immediate: true, flush: 'sync' })
+watch(() => workspace.manageInitialTab, (next) => {
+  if (next) activeTab.value = next
+})
 
-watch([() => channelScope(activeChannelEntry.value), () => workspace.activeChannelId,
-  () => workspace.activeSpaceId, () => workspace.activeBackendSpaceId, () => workspace.selfUserId,
-  currentBaseRole, channelReadOnly], () => {
-  if (!props.open) return
-  reset()
-  emit('close')
+watch([() => channelScope(activeChannelEntry.value), () => workspace.activeChannelId, () => workspace.selfUserId], () => {
+  resetState()
+  if (workspace.activeChannelId) void loadAll()
 }, { flush: 'sync' })
 
 async function writeChange(action: (isCurrent: () => boolean) => Promise<string>): Promise<void> {
-  if (!props.open || !isAdminOrOwner.value || !channel.value || loading.value || busy.value) return
+  if (!isAdminOrOwner.value || !channel.value || loading.value || busy.value) return
   const epoch = generation
-  const isCurrent = () => generation === epoch && props.open && isAdminOrOwner.value
+  const isCurrent = () => generation === epoch && isAdminOrOwner.value
   busy.value = true
   error.value = notice.value = ''
   clearTimeout(flashTimer)
@@ -324,9 +355,7 @@ function setGroupAvatar(group: AdminConversationDto, value: File | string): void
       if (!current()) return ''
       group.avatar_url = url
     }
-    if (editingGroup.value?.id === group.id) {
-      editingGroupAvatar.value = url
-    }
+    if (editingGroup.value?.id === group.id) editingGroupAvatar.value = url
     return url ? copy('群聊头像已更新', 'Group avatar updated') : copy('群聊头像已清除', 'Group avatar cleared')
   })
 }
@@ -349,7 +378,7 @@ function updateGroup(group: AdminConversationDto, patch: PatchConversationReques
 
 function deleteGroup(group: AdminConversationDto): void {
   if (editingGroup.value || busy.value || !isAdminOrOwner.value || group.channel_id !== workspace.activeChannelId) return
-  if (!window.confirm(copy(`确认解散群聊「${group.title}」？此操作不可恢复。`, `Delete group “${group.title}”? This cannot be undone.`))) return
+  if (!window.confirm(copy(`确认解散群聊「${group.title}」？此操作不可恢复。`, `Delete group "${group.title}"? This cannot be undone.`))) return
   void writeChange(async (current) => {
     const deleted = await workspace.dissolveConversation(group.id)
     if (!current()) return ''
@@ -432,19 +461,6 @@ const inviteRoleOptions = computed(() => [
   { value: 'admin', label: copy('管理员', 'Admin') },
 ])
 
-function onKeydown(e: KeyboardEvent): void {
-  if (e.key === 'Escape' && props.open) {
-    if (document.querySelector('[role="listbox"]')) return
-    close()
-  }
-}
-
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => {
-  reset()
-  window.removeEventListener('keydown', onKeydown)
-})
-
 function gVisibilityLabel(vis: unknown): string {
   const v = String(vis || 'members').toLowerCase()
   if (v === 'public') return copy('公开', 'Public')
@@ -452,103 +468,141 @@ function gVisibilityLabel(vis: unknown): string {
   return copy('成员可见', 'Members')
 }
 
-const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status === 'pending'))
+onMounted(() => {
+  void loadAll()
+})
+
+onBeforeUnmount(() => {
+  resetState()
+})
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="cmm-backdrop"
-      data-testid="channel-manage-modal"
-      @click.self="close"
-    >
-      <div class="cmm-dialog" :class="{ 'cmm-dialog--wide': activeTab === 'permissions' }" role="dialog" aria-modal="true">
-        <header class="cmm-head">
-          <div class="cmm-title-row">
-            <Settings :size="16" aria-hidden="true" />
-            <h2>{{ copy('频道管理', 'Channel Management') }}</h2>
-            <span v-if="channel?.name || channelName" class="cmm-sub">{{ channel?.name || channelName }}</span>
+  <section class="cmp-page" data-testid="channel-manage-page">
+    <header class="cmp-topbar">
+      <div class="cmp-topbar-left">
+        <UiButton variant="ghost" size="sm" data-testid="cmp-back-btn" :disabled="busy" @click="goBack">
+          <ArrowLeft :size="15" aria-hidden="true" />
+          <span>{{ copy('返回', 'Back') }}</span>
+        </UiButton>
+        <div class="cmp-title-wrap">
+          <DenvAvatar
+            :id="channel?.id || 'channel'"
+            :name="activeChannelName"
+            :avatar="channel?.avatar_url || null"
+            kind="channel"
+            rounded="rounded"
+            :size="28"
+          />
+          <div class="cmp-title-text">
+            <h1>{{ copy('频道管理中心', 'Channel Management') }}</h1>
+            <span class="cmp-subtitle">{{ activeChannelName }}</span>
           </div>
-          <div class="cmm-head-actions">
-            <UiButton variant="ghost" size="xs" :disabled="loading || busy || !!editingGroup" :aria-label="copy('刷新', 'Refresh')" @click="loadAll">
-              <RefreshCw :size="13" :class="{ 'animate-spin': loading }" />
-            </UiButton>
-            <UiButton variant="ghost" size="xs" :aria-label="copy('关闭', 'Close')" :disabled="busy" @click="close">
-              <X :size="15" />
-            </UiButton>
-          </div>
-        </header>
+        </div>
+      </div>
+      <UiButton variant="outline" size="xs" :disabled="loading || busy || !!editingGroup" @click="loadAll">
+        <RefreshCw :size="13" :class="{ 'animate-spin': loading }" aria-hidden="true" />
+        <span>{{ copy('刷新', 'Refresh') }}</span>
+      </UiButton>
+    </header>
 
-        <nav class="cmm-tabs" role="tablist" :inert="busy">
-          <button type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'general' }" @click="activeTab = 'general'">
-            <Settings :size="13" /><span>{{ copy('概览与设置', 'General') }}</span>
-          </button>
-          <button v-if="isAdminOrOwner" type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'members' }" @click="activeTab = 'members'">
-            <Users :size="13" /><span>{{ copy('成员与审批', 'Members') }}</span>
-            <span v-if="pendingAdmissions.length" class="cmm-badge">{{ pendingAdmissions.length }}</span>
-          </button>
-          <button v-if="isAdminOrOwner" type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'groups' }" @click="activeTab = 'groups'">
-            <MessageSquare :size="13" /><span>{{ copy('群聊治理', 'Groups') }}</span>
-          </button>
-          <button v-if="isAdminOrOwner" type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'invites' }" @click="activeTab = 'invites'">
-            <Ticket :size="13" /><span>{{ copy('邀请与节点', 'Invites & Nodes') }}</span>
-          </button>
-          <button v-if="isAdminOrOwner" type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'permissions' }" data-testid="cmm-tab-permissions" @click="activeTab = 'permissions'">
-            <Settings :size="13" /><span>{{ copy('权限与策略', 'Permissions') }}</span>
-          </button>
-          <button type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'governance' }" @click="activeTab = 'governance'">
-            <Settings :size="13" /><span>{{ copy('封禁 / 审计 / 退出', 'Governance') }}</span>
-          </button>
-        </nav>
+    <!-- Mobile horizontal scrollable pill tabs -->
+    <nav class="cmp-mobile-tabs" role="tablist" :aria-label="copy('频道管理分区', 'Channel management sections')">
+      <button
+        v-for="item in allNavItems"
+        :key="item.key"
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === item.key"
+        class="cmp-mobile-pill"
+        :class="{ 'is-active': activeTab === item.key }"
+        @click="activeTab = item.key"
+      >
+        <component :is="item.icon" :size="13" aria-hidden="true" />
+        <span>{{ item.label }}</span>
+        <span v-if="item.badge" class="cmp-badge">{{ item.badge }}</span>
+      </button>
+    </nav>
 
-        <div class="cmm-body" :aria-busy="loading || busy">
-          <div v-if="error" class="cmm-alert cmm-alert--error" role="alert">{{ error }}</div>
-          <div v-else-if="notice" class="cmm-alert cmm-alert--ok" role="status">{{ notice }}</div>
+    <div class="cmp-body">
+      <!-- Desktop left sidebar navigation -->
+      <aside class="cmp-sidebar" :aria-label="copy('频道管理导航', 'Channel management navigation')">
+        <div v-for="group in navGroups" :key="group.title" class="cmp-nav-group">
+          <div class="cmp-nav-group-title">{{ group.title }}</div>
+          <button
+            v-for="item in group.items"
+            :key="item.key"
+            type="button"
+            class="cmp-nav-item"
+            :class="{ 'is-active': activeTab === item.key }"
+            :data-testid="`cmp-tab-${item.key}`"
+            @click="activeTab = item.key"
+          >
+            <component :is="item.icon" :size="14" aria-hidden="true" />
+            <span class="cmp-nav-label">{{ item.label }}</span>
+            <span v-if="item.badge" class="cmp-badge">{{ item.badge }}</span>
+          </button>
+        </div>
+      </aside>
 
-          <div v-if="!isAdminOrOwner" class="cmm-alert cmm-alert--muted">
-            {{ copy('当前身份非频道管理员，仅可查看基本信息。', 'You do not have channel admin permissions.') }}
+      <!-- Main content pane -->
+      <div class="cmp-content" :aria-busy="loading || busy">
+        <div class="cmp-content-inner" :class="{ 'is-wide': activeTab === 'permissions' }">
+          <div v-if="error" class="cmp-alert cmp-alert--error" role="alert">{{ error }}</div>
+          <div v-else-if="notice" class="cmp-alert cmp-alert--ok" role="status">{{ notice }}</div>
+
+          <div v-if="!isAdminOrOwner" class="cmp-alert cmp-alert--muted">
+            {{ copy('当前身份非频道管理员，仅可查看基本信息与管理自己的频道昵称/退出频道。', 'You are not a channel admin. Only basic info, channel nickname, and leaving are available.') }}
           </div>
 
           <!-- Tab 1: General -->
-          <section v-show="activeTab === 'general'" class="cmm-section" :inert="loading || busy || !channel">
-            <div class="cmm-field">
-              <label class="cmm-label">{{ copy('频道头像', 'Channel avatar') }}</label>
-              <DenvAvatar v-if="!isAdminOrOwner" :id="channel?.id || 'channel'" :name="channel?.name || channelName || 'Channel'"
-                :avatar="channel?.avatar_url || null" kind="channel" rounded="rounded" :size="48" />
-              <AvatarUrlEditor v-else
+          <section v-show="activeTab === 'general'" class="cmp-card" :inert="loading || busy || !channel">
+            <h2 class="cmp-card-title">{{ copy('概览与基础设置', 'Overview & Settings') }}</h2>
+            <div class="cmp-field">
+              <label class="cmp-label">{{ copy('频道头像', 'Channel avatar') }}</label>
+              <DenvAvatar
+                v-if="!isAdminOrOwner"
                 :id="channel?.id || 'channel'"
-                :name="channel?.name || channelName || 'Channel'"
+                :name="activeChannelName"
+                :avatar="channel?.avatar_url || null"
+                kind="channel"
+                rounded="rounded"
+                :size="56"
+              />
+              <AvatarUrlEditor
+                v-else
+                :id="channel?.id || 'channel'"
+                :name="activeChannelName"
                 :avatar-url="channel?.avatar_url || ''"
                 kind="channel"
                 rounded="rounded"
-                :size="48"
+                :size="56"
                 :busy="busy"
                 @save-url="setChannelAvatar"
                 @upload-file="setChannelAvatar"
               />
             </div>
-            <div class="cmm-field">
-              <label class="cmm-label">{{ copy('频道名称', 'Channel name') }}</label>
+            <div class="cmp-field">
+              <label class="cmp-label">{{ copy('频道名称', 'Channel name') }}</label>
               <UiInput v-model="nameDraft" :disabled="!isAdminOrOwner || busy" />
             </div>
-            <div class="cmm-field">
-              <label class="cmm-label">{{ copy('频道简介', 'Description') }}</label>
-              <UiTextarea v-model="descDraft" :rows="2" :disabled="!isAdminOrOwner || busy" />
+            <div class="cmp-field">
+              <label class="cmp-label">{{ copy('频道简介', 'Description') }}</label>
+              <UiTextarea v-model="descDraft" :rows="3" :disabled="!isAdminOrOwner || busy" />
             </div>
-            <div v-if="isAdminOrOwner" class="cmm-field">
-              <label class="cmm-label">{{ copy('加入策略', 'Join policy') }}</label>
+            <div v-if="isAdminOrOwner" class="cmp-field">
+              <label class="cmp-label">{{ copy('加入策略', 'Join policy') }}</label>
               <UiSelectField v-model="regPolicy" :disabled="!basePolicy || busy" :options="regPolicyOptions" />
             </div>
-            <div v-if="isAdminOrOwner" class="cmm-actions">
+            <div v-if="isAdminOrOwner" class="cmp-actions">
               <UiButton size="sm" :disabled="busy || !nameDraft.trim()" @click="saveGeneral">
                 {{ copy('保存设置', 'Save settings') }}
               </UiButton>
             </div>
 
-            <div v-if="isOwner && members.length > 1" class="cmm-danger-box">
-              <div class="cmm-label">{{ copy('转让频道所有权', 'Transfer ownership') }}</div>
-              <div class="cmm-row">
+            <div v-if="isOwner && members.length > 1" class="cmp-danger-box">
+              <div class="cmp-label">{{ copy('转让频道所有权', 'Transfer ownership') }}</div>
+              <div class="cmp-row">
                 <div style="flex: 1; min-width: 180px;">
                   <UiSelectField v-model="transferTargetId" :options="transferMemberOptions" />
                 </div>
@@ -560,82 +614,85 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
           </section>
 
           <!-- Tab 2: Members & Admissions -->
-          <section v-if="isAdminOrOwner && activeTab === 'members'" :inert="busy || loading" class="cmm-section">
-            <div v-if="pendingAdmissions.length" class="cmm-subcard">
-              <div class="cmm-label">{{ copy('待审批加入申请', 'Pending Admissions') }}</div>
-              <div v-for="adm in pendingAdmissions" :key="adm.id" class="cmm-list-row">
-                <div class="cmm-row-meta">
+          <section v-if="isAdminOrOwner && activeTab === 'members'" :inert="busy || loading" class="cmp-stack">
+            <div v-if="pendingAdmissions.length" class="cmp-card">
+              <h2 class="cmp-card-title">{{ copy('待审批加入申请', 'Pending Admissions') }} ({{ pendingAdmissions.length }})</h2>
+              <div v-for="adm in pendingAdmissions" :key="adm.id" class="cmp-list-row">
+                <div class="cmp-row-meta">
                   <strong>{{ adm.display_name || adm.handle || adm.user_id }}</strong>
-                  <span class="cmm-muted">{{ adm.email || adm.note || adm.requested_role }}</span>
+                  <span class="cmp-muted">{{ adm.email || adm.note || adm.requested_role }}</span>
                 </div>
-                <div class="cmm-row-actions">
+                <div class="cmp-row-actions">
                   <UiButton size="xs" @click="handleAdmission(adm.id, true)">{{ copy('批准', 'Approve') }}</UiButton>
                   <UiButton variant="outline" size="xs" @click="handleAdmission(adm.id, false)">{{ copy('拒绝', 'Reject') }}</UiButton>
                 </div>
               </div>
             </div>
 
-            <div v-for="m in members" :key="String(m.user_id)" class="cmm-list-row">
-              <div class="cmm-row-left">
-                <DenvAvatar
-                  :id="String(m.user_id)"
-                  :name="String(m.display_name || m.handle || m.user_id)"
-                  :avatar="m.avatar_url ? String(m.avatar_url) : null"
-                  kind="user"
-                  rounded="circle"
-                  :size="28"
-                />
-                <div class="cmm-row-meta">
-                  <strong>{{ m.display_name || m.handle || m.user_id }}</strong>
-                  <span class="cmm-muted">@{{ m.handle || m.user_id }}</span>
-                </div>
-              </div>
-              <div class="cmm-row-actions">
-                <div style="min-width: 112px;">
-                  <UiSelectField
-                    :model-value="m.base_role"
-                    :disabled="busy || m.base_role === 'owner' || m.user_id === workspace.selfUserId"
-                    :options="memberRoleSelectOptions"
-                    @update:model-value="(val: string) => changeMemberRole(m.user_id, val)"
+            <div class="cmp-card">
+              <h2 class="cmp-card-title">{{ copy('频道成员', 'Members') }} ({{ members.length }})</h2>
+              <div v-for="m in members" :key="String(m.user_id)" class="cmp-list-row">
+                <div class="cmp-row-left">
+                  <DenvAvatar
+                    :id="String(m.user_id)"
+                    :name="String(m.display_name || m.handle || m.user_id)"
+                    :avatar="m.avatar_url ? String(m.avatar_url) : null"
+                    kind="user"
+                    rounded="circle"
+                    :size="30"
                   />
+                  <div class="cmp-row-meta">
+                    <strong>{{ m.display_name || m.handle || m.user_id }}</strong>
+                    <span class="cmp-muted">@{{ m.handle || m.user_id }}</span>
+                  </div>
                 </div>
-                <UiButton
-                  v-if="m.base_role !== 'owner' && m.user_id !== workspace.selfUserId"
-                  variant="ghost"
-                  size="xs"
-                  :title="copy('强制下线所有设备', 'Kick devices')"
-                  @click="kickMemberDevices(String(m.user_id))"
-                >
-                  {{ copy('下线', 'Kick') }}
-                </UiButton>
+                <div class="cmp-row-actions">
+                  <div style="min-width: 112px;">
+                    <UiSelectField
+                      :model-value="m.base_role"
+                      :disabled="busy || m.base_role === 'owner' || m.user_id === workspace.selfUserId"
+                      :options="memberRoleSelectOptions"
+                      @update:model-value="(val: string) => changeMemberRole(m.user_id, val)"
+                    />
+                  </div>
+                  <UiButton
+                    v-if="m.base_role !== 'owner' && m.user_id !== workspace.selfUserId"
+                    variant="ghost"
+                    size="xs"
+                    :title="copy('强制下线所有设备', 'Kick devices')"
+                    @click="kickMemberDevices(String(m.user_id))"
+                  >
+                    {{ copy('下线', 'Kick') }}
+                  </UiButton>
+                </div>
               </div>
             </div>
           </section>
 
           <!-- Tab 3: Groups -->
-          <section v-else-if="isAdminOrOwner && activeTab === 'groups'" :inert="busy || loading" class="cmm-section">
-            <div v-if="groups.length === 0" class="cmm-muted">{{ copy('暂无群聊', 'No groups yet') }}</div>
-            <article v-for="g in groups" :key="g.id" :data-testid="`channel-group-${g.id}`" class="cmm-subcard">
-              <div class="cmm-list-row">
-                <div class="cmm-row-left">
+          <section v-else-if="isAdminOrOwner && activeTab === 'groups'" :inert="busy || loading" class="cmp-stack">
+            <div v-if="groups.length === 0" class="cmp-card cmp-muted">{{ copy('暂无群聊', 'No groups yet') }}</div>
+            <article v-for="g in groups" :key="g.id" class="cmp-card">
+              <div class="cmp-list-row">
+                <div class="cmp-row-left">
                   <DenvAvatar
                     :id="String(g.id)"
                     :name="String(g.title || 'Group')"
                     :avatar="g.avatar_url ? String(g.avatar_url) : null"
                     kind="channel"
                     rounded="rounded"
-                    :size="30"
+                    :size="32"
                   />
-                  <div class="cmm-row-meta">
+                  <div class="cmp-row-meta">
                     <strong>{{ g.title || g.id }}</strong>
-                    <span class="cmm-muted">
+                    <span class="cmp-muted">
                       {{ gVisibilityLabel(g.visibility) }}
-                      {{ g.archived ? ` · ${copy('已归档', 'archived')}` : '' }}
-                      {{ g.member_count != null ? ` · ${g.member_count} ${copy('人', 'members')}` : '' }}
+                      <template v-if="g.archived"> ({{ copy('已归档', 'archived') }})</template>
+                      <template v-if="g.member_count != null"> / {{ g.member_count }} {{ copy('人', 'members') }}</template>
                     </span>
                   </div>
                 </div>
-                <div class="cmm-row-actions">
+                <div class="cmp-row-actions">
                   <UiButton variant="outline" size="xs" :disabled="!!editingGroup || busy" @click="startEditGroup(g)">{{ copy('编辑', 'Edit') }}</UiButton>
                   <UiButton variant="outline" size="xs" :disabled="!!editingGroup || busy" @click="updateGroup(g, { archived: !g.archived })">
                     {{ g.archived ? copy('恢复', 'Restore') : copy('归档', 'Archive') }}
@@ -646,9 +703,9 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
                 </div>
               </div>
 
-              <div v-if="editingGroup?.id === g.id" class="cmm-inline-edit">
-                <div class="cmm-field">
-                  <label class="cmm-label">{{ copy('群聊头像', 'Group avatar') }}</label>
+              <div v-if="editingGroup?.id === g.id" class="cmp-inline-edit">
+                <div class="cmp-field">
+                  <label class="cmp-label">{{ copy('群聊头像', 'Group avatar') }}</label>
                   <AvatarUrlEditor
                     :id="String(g.id)"
                     :name="editingGroupTitle || String(g.title || 'Group')"
@@ -661,11 +718,11 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
                     @upload-file="(file) => setGroupAvatar(g, file)"
                   />
                 </div>
-                <div class="cmm-field">
-                  <label class="cmm-label">{{ copy('群聊名称', 'Group name') }}</label>
+                <div class="cmp-field">
+                  <label class="cmp-label">{{ copy('群聊名称', 'Group name') }}</label>
                   <UiInput v-model="editingGroupTitle" :placeholder="copy('群名称', 'Group title')" />
                 </div>
-                <div class="cmm-row-actions">
+                <div class="cmp-row-actions">
                   <UiButton size="xs" :disabled="busy || !editingGroupTitle.trim()" @click="saveGroupEdit(g.id)">{{ copy('保存名称', 'Save name') }}</UiButton>
                   <UiButton variant="ghost" size="xs" :disabled="busy" @click="editingGroup = null">{{ copy('完成', 'Done') }}</UiButton>
                 </div>
@@ -674,42 +731,44 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
           </section>
 
           <!-- Tab 4: Invites & Office Nodes -->
-          <section v-else-if="isAdminOrOwner && activeTab === 'invites'" :inert="busy || loading" class="cmm-section">
-            <div class="cmm-subcard">
-              <div class="cmm-row">
-                <span class="cmm-label">{{ copy('生成邀请码', 'Create invite') }}</span>
-                <div style="min-width: 120px;">
-                  <UiSelectField v-model="newInviteRole" :options="inviteRoleOptions" />
+          <section v-else-if="isAdminOrOwner && activeTab === 'invites'" :inert="busy || loading" class="cmp-stack">
+            <div class="cmp-card">
+              <div class="cmp-row-between">
+                <h2 class="cmp-card-title" style="margin:0">{{ copy('生成邀请码', 'Create Invite') }}</h2>
+                <div class="cmp-row">
+                  <div style="min-width: 120px;">
+                    <UiSelectField v-model="newInviteRole" :options="inviteRoleOptions" />
+                  </div>
+                  <UiButton size="xs" @click="createInvite">{{ copy('生成', 'Generate') }}</UiButton>
                 </div>
-                <UiButton size="xs" @click="createInvite">{{ copy('生成', 'Generate') }}</UiButton>
               </div>
-              <div v-for="inv in invites" :key="String(inv.id)" class="cmm-list-row">
-                <div class="cmm-row-meta">
-                  <code class="cmm-code">{{ inv.code || inv.token }}</code>
-                  <span class="cmm-muted">{{ inv.default_role || 'member' }}</span>
+              <div v-for="inv in invites" :key="String(inv.id)" class="cmp-list-row">
+                <div class="cmp-row-meta">
+                  <code class="cmp-code">{{ inv.code || inv.token }}</code>
+                  <span class="cmp-muted">{{ inv.default_role || 'member' }}</span>
                 </div>
-                <div class="cmm-row-actions">
+                <div class="cmp-row-actions">
                   <UiButton variant="ghost" size="xs" :disabled="inv.status !== 'active'" :aria-label="copy('复制邀请码', 'Copy invite')" @click="copyInvite(inv.code || inv.token)">
                     <Check v-if="copiedCode === String(inv.code || inv.token)" :size="12" />
                     <Copy v-else :size="12" />
                   </UiButton>
-                  <UiButton variant="ghost" size="xs" v-if="inv.status === 'active'" :aria-label="copy('撤销邀请码', 'Revoke invite')" @click="revokeInvite(inv.id)">
+                  <UiButton v-if="inv.status === 'active'" variant="ghost" size="xs" :aria-label="copy('撤销邀请码', 'Revoke invite')" @click="revokeInvite(inv.id)">
                     <Trash2 :size="12" />
                   </UiButton>
                 </div>
               </div>
             </div>
 
-            <div class="cmm-subcard">
-              <div class="cmm-row">
-                <Laptop :size="13" />
-                <span class="cmm-label">{{ copy('已绑定的 Office 桌面节点', 'Bound Office Nodes') }}</span>
+            <div class="cmp-card">
+              <div class="cmp-row">
+                <Laptop :size="14" aria-hidden="true" />
+                <h2 class="cmp-card-title" style="margin:0">{{ copy('已绑定的 Office 桌面节点', 'Bound Office Nodes') }}</h2>
               </div>
-              <div v-if="nodes.length === 0" class="cmm-muted">{{ copy('暂无绑定节点', 'No Office nodes bound') }}</div>
-              <div v-for="n in nodes" :key="String(n.node_id)" class="cmm-list-row">
-                <div class="cmm-row-meta">
+              <div v-if="nodes.length === 0" class="cmp-muted">{{ copy('暂无绑定节点', 'No Office nodes bound') }}</div>
+              <div v-for="n in nodes" :key="String(n.node_id)" class="cmp-list-row">
+                <div class="cmp-row-meta">
                   <strong>{{ n.node_name || n.host_label || n.node_id }}</strong>
-                  <span class="cmm-muted">{{ n.node_id }} {{ n.online ? copy('在线', 'online') : copy('离线', 'offline') }}</span>
+                  <span class="cmp-muted">{{ n.node_id }} {{ n.online ? copy('在线', 'online') : copy('离线', 'offline') }}</span>
                 </div>
                 <UiButton variant="ghost" size="xs" @click="revokeNode(String(n.node_id))">
                   {{ copy('撤销', 'Revoke') }}
@@ -718,227 +777,392 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
             </div>
           </section>
 
-          <!-- Tab 5: Unified Permissions & Policies -->
-          <section v-if="isAdminOrOwner && activeTab === 'permissions'" class="cmm-section" data-testid="cmm-permissions-panel">
+          <!-- Tab 5: Unified Permissions & Policies (full spacious width) -->
+          <section v-if="isAdminOrOwner && activeTab === 'permissions'" class="cmp-stack" data-testid="cmp-permissions-panel">
             <UnifiedPolicyPanel :locale="locale" />
           </section>
 
-          <!-- Tab 6: Governance (Channel Nickname, Kick/Ban, Audit, Leave/Dissolve, Policy Tracer) -->
-          <section v-show="activeTab === 'governance'" class="cmm-section">
+          <!-- Tab 6: Governance (Nickname, Kick/Ban, Audit, Leave/Dissolve, Policy Tracer) -->
+          <section v-show="activeTab === 'governance'" class="cmp-stack">
             <ChannelP1Controls
-              :channel-name="channel?.name || channelName || ''"
+              :channel-name="activeChannelName"
               :is-admin="isAdminOrOwner"
               :is-owner="isOwner"
               :members="members"
               @refresh="loadAll"
-              @left-or-deleted="close"
+              @left-or-deleted="goBack"
             />
           </section>
         </div>
       </div>
     </div>
-  </Teleport>
+  </section>
 </template>
 
 <style scoped>
-.cmm-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 980;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(0, 0, 0, 0.56);
-  backdrop-filter: blur(8px);
-  padding: 16px;
-}
-.cmm-dialog {
-  width: 100%;
-  max-width: 720px;
-  max-height: 86vh;
+.cmp-page {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--bg-primary);
   color: var(--text-primary);
-  border: 1px solid var(--border-default, var(--border-card));
-  border-radius: 12px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35);
   overflow: hidden;
 }
-.cmm-dialog--wide {
-  width: min(980px, 95vw) !important;
-  max-width: min(980px, 95vw) !important;
-}
 
-.cmm-head {
+.cmp-topbar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--border-card);
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-muted);
+  background: var(--surface-section);
 }
-.cmm-title-row {
+
+.cmp-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cmp-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cmp-title-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cmp-title-text h1 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cmp-subtitle {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cmp-mobile-tabs {
+  display: none;
+}
+
+.cmp-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.cmp-sidebar {
+  flex: none;
+  width: 216px;
+  padding: 14px 10px;
+  border-right: 1px solid var(--border-muted);
+  background: var(--surface-section);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cmp-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cmp-nav-group-title {
+  padding: 0 10px 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.cmp-nav-item {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-.cmm-title-row h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-}
-.cmm-sub {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-.cmm-head-actions {
-  display: flex;
-  gap: 4px;
-}
-.cmm-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--border-card);
-  overflow-x: auto;
-}
-.cmm-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-radius: 6px;
+  width: 100%;
+  padding: 8px 10px;
   border: 0;
+  border-radius: 8px;
   background: transparent;
   color: var(--text-secondary);
+  font: inherit;
   font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
   cursor: pointer;
-  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
 }
-.cmm-tab.is-active {
-  background: var(--surface-raised);
+
+.cmp-nav-item:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.cmp-nav-item.is-active {
+  background: var(--surface-selected);
   color: var(--text-primary);
   font-weight: 600;
 }
-.cmm-badge {
-  background: var(--accent-primary, #0d64f4);
-  color: #fff;
-  border-radius: 999px;
-  font-size: 10px;
+
+.cmp-nav-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmp-badge {
   padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent-primary) 18%, transparent);
+  color: var(--accent-primary);
 }
-.cmm-body {
-  flex: 1;
+
+.cmp-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
   overflow-y: auto;
+  padding: 20px 24px 40px;
+}
+
+.cmp-content-inner {
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cmp-content-inner.is-wide {
+  max-width: 1120px;
+}
+
+.cmp-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cmp-card {
+  border: 1px solid var(--border-card);
+  border-radius: 12px;
   padding: 16px 18px;
+  background: var(--surface-section);
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
-.cmm-section {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+
+.cmp-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-primary);
 }
-.cmm-field {
+
+.cmp-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.cmm-label {
+
+.cmp-label {
   font-size: 12px;
   font-weight: 600;
-  color: var(--text-primary);
+  color: var(--text-secondary);
 }
-.cmm-actions {
+
+.cmp-muted {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.cmp-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
 }
-.cmm-danger-box,
-.cmm-subcard {
-  border: 1px solid var(--border-default, var(--border-card));
-  background: var(--bg-secondary);
-  border-radius: 8px;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.cmm-row {
+
+.cmp-row {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
-.cmm-list-row {
+
+.cmp-row-between {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 6px 0;
-  border-bottom: 1px solid var(--border-card);
+  flex-wrap: wrap;
 }
-.cmm-list-row:last-child {
-  border-bottom: 0;
+
+.cmp-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-muted);
+  flex-wrap: wrap;
 }
-.cmm-row-left {
+
+.cmp-list-row:first-of-type {
+  border-top: 0;
+  padding-top: 2px;
+}
+
+.cmp-row-left {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
 }
-.cmm-row-meta {
+
+.cmp-row-meta {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  font-size: 13px;
+  gap: 2px;
 }
-.cmm-row-actions {
+
+.cmp-row-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
 }
-.cmm-inline-edit {
+
+.cmp-inline-edit {
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-muted);
+  background: var(--bg-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cmp-danger-box {
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--accent-danger) 35%, var(--border-muted));
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--border-card);
 }
-.cmm-muted {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-.cmm-code {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+
+.cmp-code {
+  font-family: var(--font-mono, ui-monospace, monospace);
   font-size: 12.5px;
+  color: var(--text-primary);
 }
-.cmm-alert {
-  padding: 8px 12px;
-  border-radius: 6px;
+
+.cmp-alert {
+  padding: 9px 12px;
+  border-radius: 9px;
   font-size: 12.5px;
+  border: 1px solid var(--border-muted);
 }
-.cmm-alert--error {
-  background: rgba(220, 38, 38, 0.12);
-  color: var(--accent-danger, #dc2626);
+
+.cmp-alert--error {
+  border-color: color-mix(in srgb, var(--accent-danger) 40%, transparent);
+  background: color-mix(in srgb, var(--accent-danger) 10%, transparent);
+  color: var(--text-error);
 }
-.cmm-alert--ok {
-  background: color-mix(in srgb, var(--accent-primary, #0d64f4) 12%, transparent);
-  color: var(--accent-primary, #0d64f4);
+
+.cmp-alert--ok {
+  border-color: color-mix(in srgb, var(--accent-primary) 35%, transparent);
+  background: color-mix(in srgb, var(--accent-primary) 10%, transparent);
+  color: var(--text-primary);
 }
-.cmm-row-meta {
-  overflow-wrap: anywhere;
-}
-@media (max-width: 540px) {
-  .cmm-list-row, .cmm-row, .cmm-row-actions {
-    flex-wrap: wrap;
-  }
-  .cmm-row-actions {
-    margin-inline-start: auto;
-  }
-}
-.cmm-alert--muted {
-  background: var(--surface-raised);
+
+.cmp-alert--muted {
   color: var(--text-secondary);
+  background: var(--surface-section);
+}
+
+@media (max-width: 768px) {
+  .cmp-topbar {
+    padding: 10px 12px;
+  }
+
+  .cmp-sidebar {
+    display: none;
+  }
+
+  .cmp-mobile-tabs {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    overflow-x: auto;
+    border-bottom: 1px solid var(--border-muted);
+    background: var(--surface-section);
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .cmp-mobile-pill {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border-card);
+    background: var(--bg-primary);
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .cmp-mobile-pill.is-active {
+    border-color: var(--accent-primary);
+    background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .cmp-content {
+    padding: 12px 12px 72px;
+  }
+
+  .cmp-card {
+    padding: 13px 14px;
+  }
 }
 </style>

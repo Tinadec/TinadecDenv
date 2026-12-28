@@ -10,6 +10,7 @@ import {
   LogOut,
   Plus,
   Settings,
+  Shield,
 } from '@lucide/vue'
 import { DenvAvatar } from '@denv/chat-kit'
 import { useShellLayout } from '../composables/useShellLayout'
@@ -63,6 +64,14 @@ async function openWorkView(kind: 'inbox' | 'work' | 'canvas' | 'automation'): P
   else if (kind === 'work') workspace.openWorkCenter()
   else if (kind === 'canvas') workspace.openCanvasView()
   else workspace.openAutomationView()
+}
+
+async function openChannelManage(): Promise<void> {
+  const entry = activeChannelEntry.value
+  if (!entry) return emit('open-join-channel')
+  if (!await workspace.enterWorkspace(entry.id) || workspace.activeSpaceId !== entry.id) return
+  shell.selectMobileTab('board')
+  workspace.openChannelManage()
 }
 
 async function selectChannelAndOpenMessages(spaceId: string): Promise<void> {
@@ -127,6 +136,16 @@ async function handleSignOut(): Promise<void> {
       <button type="button" class="mobile-me-row" @click="openWorkView('automation')">
         <Cpu :size="18" aria-hidden="true" />
         <span class="mobile-me-row-label">{{ copy('算力节点与自动化', 'Nodes & Automation') }}</span>
+        <ChevronRight :size="16" class="mobile-me-chevron" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        class="mobile-me-row"
+        data-testid="mobile-me-manage-channel-btn"
+        @click="openChannelManage"
+      >
+        <Shield :size="18" aria-hidden="true" />
+        <span class="mobile-me-row-label">{{ copy('频道管理与权限', 'Channel Management') }}</span>
         <ChevronRight :size="16" class="mobile-me-chevron" aria-hidden="true" />
       </button>
     </div>

@@ -162,7 +162,8 @@ import {
   loadSpaceCatalog,
 } from '../lib/workThreads'
 
-export type DenvMainView = 'chat' | 'board' | 'work' | 'canvas' | 'automation' | 'members' | 'home' | 'inbox'
+export type DenvMainView = 'chat' | 'board' | 'work' | 'canvas' | 'automation' | 'members' | 'manage' | 'home' | 'inbox'
+export type ChannelManageTabKey = 'general' | 'members' | 'groups' | 'invites' | 'permissions' | 'governance'
 export type TopicViewMode = 'closed' | DetailViewMode
 export type WorkItemDetailViewMode = 'closed' | DetailViewMode
 
@@ -374,6 +375,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const activeWorkItemId = ref<string | null>(null)
   const workItemViewMode = ref<WorkItemDetailViewMode>('closed')
   const workItemReturnView = ref<DenvMainView>('chat')
+  const manageReturnView = ref<DenvMainView>('chat')
+  const manageInitialTab = ref<ChannelManageTabKey>('general')
   const savedChatScrollTopByConv = ref<Record<string, number>>({})
   const localThreadReplies = ref<Record<string, MessageDto[]>>({})
   const topicTitles = ref<Record<string, string>>(loadTopicTitles())
@@ -2509,6 +2512,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     ])
   }
 
+  function openChannelManage(tab: ChannelManageTabKey = 'general'): void {
+    if (mainView.value !== 'manage') {
+      manageReturnView.value = mainView.value
+    }
+    manageInitialTab.value = tab
+    mainView.value = 'manage'
+  }
+
+  function closeChannelManage(): void {
+    const target = manageReturnView.value
+    mainView.value = target && target !== 'manage' ? target : 'chat'
+  }
+
   function openContactsHub(): void {
     if (activeSpaceId.value === 'home') {
       homeTab.value = 'directory'
@@ -4209,6 +4225,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openAutomationView,
     openWorkThreadInChat,
     openChannelMembers,
+    openChannelManage,
+    closeChannelManage,
+    manageInitialTab,
     openChannelBoard,
     openContactsHub,
     openActionInbox,

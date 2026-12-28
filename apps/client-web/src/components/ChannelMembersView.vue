@@ -29,7 +29,6 @@ import { readonly as channelReadOnly } from '../lib/perm'
 import { resolveMediaAssetUrl, type DirectoryMemberDto } from '../lib/realApi'
 import { currentBaseRole, setupStatus } from '../lib/sessionBoot'
 import { useWorkspaceStore } from '../stores/workspace'
-import ChannelManageModal from './ChannelManageModal.vue'
 
 const emit = defineEmits<{
   (event: 'open-invite'): void
@@ -75,7 +74,6 @@ const activeChannelAvatarUrl = computed(() => {
 
 const channelIconInputRef = ref<HTMLInputElement | null>(null)
 const uploadingChannelIcon = ref(false)
-const channelManageOpen = ref(false)
 
 let iconGeneration = 0
 let pickerGeneration = -1
@@ -353,7 +351,7 @@ onMounted(() => {
             size="sm"
             class="cmv-inline-btn"
             data-testid="cmv-manage-channel-btn"
-            @click="channelManageOpen = true"
+            @click="workspace.openChannelManage()"
           >
             <Settings :size="13" aria-hidden="true" />
             <span>{{ copy('频道管理', 'Manage') }}</span>
@@ -614,12 +612,6 @@ onMounted(() => {
         </button>
       </section>
     </div>
-
-    <ChannelManageModal
-      :open="channelManageOpen"
-      :channel-name="activeChannelName"
-      @close="channelManageOpen = false"
-    />
   </section>
 </template>
 
