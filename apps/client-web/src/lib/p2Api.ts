@@ -47,19 +47,25 @@ export function putChannelWelcomeConfig(body: { welcome_message: string; default
   return requestJson<ChannelWelcomeConfigDto>('/api/v1/admin/welcome-config', { method: 'PUT', body })
 }
 
-export interface PermissionExplainDto {
-  channel_id: string
-  user_id: string
-  base_role: string
-  role_tag_ids: string[]
-  banned: boolean
-  ban_reason: string
-  capabilities: Record<string, boolean>
-  summary: string
-}
+import type { PolicyDecision } from './policy'
 
-export function explainChannelPermissions() {
-  return requestJson<PermissionExplainDto>('/api/v1/channel/permissions/explain')
+export type { PolicyDecision }
+
+export function explainChannelPermissions(params: {
+  resource_kind?: string
+  resource_id?: string
+  action?: string
+  actor_user_id?: string
+} = {}) {
+  return requestJson<PolicyDecision>('/api/v1/permissions/explain', {
+    method: 'POST',
+    body: {
+      resource_kind: params.resource_kind || 'space',
+      resource_id: params.resource_id || '',
+      action: params.action || 'im.send_message',
+      ...(params.actor_user_id ? { actor_user_id: params.actor_user_id } : {}),
+    },
+  })
 }
 
 export interface TwoFAStatusDto {

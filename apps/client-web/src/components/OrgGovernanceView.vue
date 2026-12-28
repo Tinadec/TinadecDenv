@@ -479,6 +479,9 @@ function deptNameById(id: string): string {
       </div>
     </div>
 
+    <p class="org-muted" style="margin: 0 2px">
+      {{ copy('提示：频道角色、临时制裁、策略覆写、封禁审计与决策链排查现已统一收口至「频道管理 → 权限与策略」，本页保留部门树与组织委派视图。', 'Tip: channel roles, sanctions, policies, audits, and the permission tracer are unified inside Channel Management → Permissions. This view focuses on departments and delegation.') }}
+    </p>
     <UnifiedPolicyPanel :locale="props.locale" />
   </section>
 </template>

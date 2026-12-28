@@ -91,10 +91,16 @@ func TestP2EnterpriseAllDomains(t *testing.T) {
 	_ = json.Unmarshal(body, &bobAuth)
 	bobTok := bobAuth.AccessToken
 
-	// 1. Permission explain
-	code, body, _ = doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/channel/permissions/explain", ownerTok, nil, nil)
-	if code != http.StatusOK || !strings.Contains(string(body), `"can_dissolve":true`) {
-		t.Fatalf("perm explain %d: %s", code, string(body))
+	// 1. Unified permission explain (delegates to PolicyEngine with real trace[])
+	code, body, _ = doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/channel/permissions/explain?action=im.send_message", ownerTok, nil, nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"allowed":true`) || !strings.Contains(string(body), `"trace"`) {
+		t.Fatalf("perm explain GET %d: %s", code, string(body))
+	}
+	code, body, _ = doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/permissions/explain", ownerTok, nil, map[string]any{
+		"resource_kind": "space", "action": "im.send_message",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"allowed":true`) || !strings.Contains(string(body), `"matched_layer"`) {
+		t.Fatalf("perm explain POST %d: %s", code, string(body))
 	}
 
 	// 2. Welcome config

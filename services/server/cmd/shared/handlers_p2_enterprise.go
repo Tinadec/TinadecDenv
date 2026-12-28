@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"tinadec.dev/denv/server/internal/auth"
+	"tinadec.dev/denv/server/internal/perm"
 	"tinadec.dev/denv/server/internal/protocol"
 	"tinadec.dev/denv/server/internal/store"
 )
@@ -859,36 +860,50 @@ func registerP2EnterpriseRoutes(mux *http.ServeMux, s *Server) {
 		})
 	}))
 
-	// 3. Permission Explain
+	// 3. Permission Explain (delegates to the single authoritative PolicyEngine — zero duplicate logic)
 	mux.HandleFunc("GET /api/v1/channel/permissions/explain", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		ctx := r.Context()
-		mem, err := s.store.GetChannelMember(ctx, cctx.ChannelID, cctx.Principal.UserID)
+		q := r.URL.Query()
+		resKind := strings.TrimSpace(q.Get("resource_kind"))
+		if resKind == "" {
+			resKind = "space"
+		}
+		resID := strings.TrimSpace(q.Get("resource_id"))
+		if resID == "" {
+			resID = cctx.ChannelID
+		}
+		action := strings.TrimSpace(q.Get("action"))
+		if action == "" {
+			action = "im.send_message"
+		}
+		dec, err := s.permSvc.EvaluatePolicy(ctx, perm.PolicyRequest{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ResourceKind: resKind,
+			ResourceID:   resID,
+			Action:       action,
+		})
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		isAdmin := mem.BaseRole == protocol.BaseRoleOwner || mem.BaseRole == protocol.BaseRoleAdmin
-		isOwner := mem.BaseRole == protocol.BaseRoleOwner
-		banned, banReason := s.isUserBannedFromChannel(ctx, cctx.ChannelID, cctx.Principal.UserID)
+		mem, _ := s.store.GetChannelMember(ctx, cctx.ChannelID, cctx.Principal.UserID)
 		roleTags := mem.RoleTagIDs
 		if roleTags == nil {
 			roleTags = []string{}
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{
-			"channel_id":   cctx.ChannelID,
-			"user_id":      cctx.Principal.UserID,
-			"base_role":    mem.BaseRole,
-			"role_tag_ids": roleTags,
-			"banned":       banned,
-			"ban_reason":   banReason,
-			"capabilities": map[string]bool{
-				"can_send_messages": mem.BaseRole != protocol.BaseRoleGuest && !banned,
-				"can_manage_roles":  isAdmin,
-				"can_kick_ban":      isAdmin,
-				"can_view_audit":    isAdmin,
-				"can_dissolve":      isOwner,
-			},
-			"summary": fmt.Sprintf("base_role=%s, banned=%v, admin=%v", mem.BaseRole, banned, isAdmin),
+			"channel_id":    cctx.ChannelID,
+			"user_id":       cctx.Principal.UserID,
+			"base_role":     mem.BaseRole,
+			"role_tag_ids":  roleTags,
+			"allowed":       dec.Allowed,
+			"effect":        dec.Effect,
+			"reason_code":   dec.ReasonCode,
+			"matched_layer": dec.MatchedLayer,
+			"explanation":   dec.Explanation,
+			"trace":         dec.Trace,
+			"decision":      dec,
 		})
 	}))
 

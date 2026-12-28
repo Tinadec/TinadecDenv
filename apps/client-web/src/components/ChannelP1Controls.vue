@@ -2,12 +2,12 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Ban, History, LogOut, Search, ShieldCheck, Sparkles, Trash2, UserMinus, UserPen } from '@lucide/vue'
-import { UiButton, UiInput, UiTextarea } from '@denv/tinadec-ui/ui'
+import { UiButton, UiInput, UiSelectField, UiTextarea } from '@denv/tinadec-ui/ui'
 import {
   explainChannelPermissions,
   getChannelWelcomeConfig,
   putChannelWelcomeConfig,
-  type PermissionExplainDto,
+  type PolicyDecision,
 } from '../lib/p2Api'
 import {
   banChannelMember,
@@ -48,7 +48,23 @@ const banReason = ref('')
 const bans = ref<ChannelBanItem[]>([])
 const audits = ref<Array<{ id: string; action: string; actor_handle: string; resource_type: string; resource_id: string; status: string; created_at: number }>>([])
 const confirmDeleteName = ref('')
-const permExplain = ref<PermissionExplainDto | null>(null)
+const permExplain = ref<PolicyDecision | null>(null)
+const explainAction = ref('im.send_message')
+const explainResourceKind = ref('space')
+const explainResourceId = ref('')
+const explainActionOptions = computed(() => [
+  { value: 'im.send_message', label: copy('发送消息 (im.send_message)', 'Send message') },
+  { value: 'im.mention_everyone', label: copy('提及全体 (im.mention_everyone)', 'Mention @everyone') },
+  { value: 'manage_channel', label: copy('管理频道 (manage_channel)', 'Manage channel') },
+  { value: 'manage_members', label: copy('管理成员 (manage_members)', 'Manage members') },
+  { value: 'manage_roles', label: copy('管理角色 (manage_roles)', 'Manage roles') },
+  { value: 'agent.invoke', label: copy('调用 AI 伙伴 (agent.invoke)', 'Invoke AI agent') },
+])
+const explainKindOptions = computed(() => [
+  { value: 'space', label: copy('频道 (space)', 'Channel (space)') },
+  { value: 'conversation', label: copy('群聊 (conversation)', 'Group (conversation)') },
+  { value: 'project', label: copy('项目 (project)', 'Project') },
+])
 const welcomeMsg = ref('')
 const welcomeConvIds = ref('')
 
@@ -187,7 +203,11 @@ async function handleExplainPerms(): Promise<void> {
   busy.value = true
   error.value = ''
   try {
-    permExplain.value = await explainChannelPermissions()
+    permExplain.value = await explainChannelPermissions({
+      resource_kind: explainResourceKind.value,
+      resource_id: explainResourceId.value.trim(),
+      action: explainAction.value,
+    })
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -238,15 +258,29 @@ function fmtTime(ms: number): string {
       </div>
     </section>
 
-    <!-- Permission Explain -->
+    <!-- Permission Explain (powered by unified POST /api/v1/permissions/explain) -->
     <section class="cp1-card" data-testid="channel-perm-explain">
       <div class="cp1-row-between">
-        <div class="cp1-title"><ShieldCheck :size="13" aria-hidden="true" /> {{ copy('我的当前权限解释', 'Explain my permissions') }}</div>
-        <UiButton variant="outline" size="xs" :disabled="busy" @click="handleExplainPerms">{{ copy('一键检测', 'Explain') }}</UiButton>
+        <div class="cp1-title"><ShieldCheck :size="13" aria-hidden="true" /> {{ copy('权限决策链排查 (PolicyEngine)', 'Permission decision tracer') }}</div>
+        <UiButton variant="outline" size="xs" :disabled="busy" @click="handleExplainPerms">{{ copy('解释原因', 'Explain') }}</UiButton>
       </div>
-      <div v-if="permExplain" class="cp1-muted" style="line-height:1.5">
-        <div>{{ copy('基础角色', 'Role') }}: <strong>{{ permExplain.base_role }}</strong>, {{ copy('封禁状态', 'Banned') }}: <strong>{{ permExplain.banned ? copy('是', 'Yes') : copy('否', 'No') }}</strong></div>
-        <div>{{ permExplain.summary }}</div>
+      <div class="cp1-row">
+        <UiSelectField v-model="explainAction" :options="explainActionOptions" :aria-label="copy('测试动作', 'Action')" />
+        <UiSelectField v-model="explainResourceKind" :options="explainKindOptions" :aria-label="copy('资源类型', 'Resource kind')" />
+        <UiInput v-model="explainResourceId" :placeholder="copy('目标 ID（留空为当前频道）', 'Resource ID (optional)')" />
+      </div>
+      <div v-if="permExplain" class="cp1-muted" style="line-height:1.55">
+        <div>
+          <strong>{{ permExplain.allowed ? copy('允许 (ALLOW)', 'ALLOWED') : copy('拒绝 (DENY)', 'DENIED') }}</strong>
+          <span> — {{ copy('命中层', 'Layer') }}: <code>{{ permExplain.matched_layer }}</code></span>
+          <span v-if="permExplain.reason_code">, <code>{{ permExplain.reason_code }}</code></span>
+        </div>
+        <div v-if="permExplain.explanation">{{ permExplain.explanation }}</div>
+        <ul v-if="permExplain.trace?.length" style="margin:6px 0 0 16px;padding:0;font-size:11px;">
+          <li v-for="(step, idx) in permExplain.trace" :key="idx">
+            <code>{{ step.layer }}</code>: {{ step.matched ? copy('命中', 'matched') : copy('跳过', 'skip') }} — {{ step.detail }}
+          </li>
+        </ul>
       </div>
     </section>
 

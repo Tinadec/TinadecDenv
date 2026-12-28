@@ -17,6 +17,7 @@ import { DenvAvatar } from '@denv/chat-kit'
 import { UiButton, UiInput, UiSelectField, UiTextarea } from '@denv/tinadec-ui/ui'
 import AvatarUrlEditor from './settings/AvatarUrlEditor.vue'
 import ChannelP1Controls from './ChannelP1Controls.vue'
+import UnifiedPolicyPanel from './UnifiedPolicyPanel.vue'
 import type { ChannelDto } from '@denv/ui-core/generated/contracts.gen'
 import {
   createInvite as apiCreateInvite,
@@ -36,7 +37,7 @@ import { readonly as channelReadOnly } from '../lib/perm'
 import { currentBaseRole } from '../lib/sessionBoot'
 import { useWorkspaceStore } from '../stores/workspace'
 
-type TabKey = 'general' | 'members' | 'groups' | 'invites' | 'governance'
+type TabKey = 'general' | 'members' | 'groups' | 'invites' | 'permissions' | 'governance'
 
 const props = defineProps<{
   open: boolean
@@ -462,7 +463,7 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
       data-testid="channel-manage-modal"
       @click.self="close"
     >
-      <div class="cmm-dialog" role="dialog" aria-modal="true">
+      <div class="cmm-dialog" :class="{ 'cmm-dialog--wide': activeTab === 'permissions' }" role="dialog" aria-modal="true">
         <header class="cmm-head">
           <div class="cmm-title-row">
             <Settings :size="16" aria-hidden="true" />
@@ -492,6 +493,9 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
           </button>
           <button v-if="isAdminOrOwner" type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'invites' }" @click="activeTab = 'invites'">
             <Ticket :size="13" /><span>{{ copy('邀请与节点', 'Invites & Nodes') }}</span>
+          </button>
+          <button v-if="isAdminOrOwner" type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'permissions' }" data-testid="cmm-tab-permissions" @click="activeTab = 'permissions'">
+            <Settings :size="13" /><span>{{ copy('权限与策略', 'Permissions') }}</span>
           </button>
           <button type="button" class="cmm-tab" :class="{ 'is-active': activeTab === 'governance' }" @click="activeTab = 'governance'">
             <Settings :size="13" /><span>{{ copy('封禁 / 审计 / 退出', 'Governance') }}</span>
@@ -714,7 +718,12 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
             </div>
           </section>
 
-          <!-- Tab 5: Governance (Channel Nickname, Kick/Ban, Audit, Leave/Dissolve) -->
+          <!-- Tab 5: Unified Permissions & Policies -->
+          <section v-if="isAdminOrOwner && activeTab === 'permissions'" class="cmm-section" data-testid="cmm-permissions-panel">
+            <UnifiedPolicyPanel :locale="locale" />
+          </section>
+
+          <!-- Tab 6: Governance (Channel Nickname, Kick/Ban, Audit, Leave/Dissolve, Policy Tracer) -->
           <section v-show="activeTab === 'governance'" class="cmm-section">
             <ChannelP1Controls
               :channel-name="channel?.name || channelName || ''"
@@ -756,6 +765,11 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35);
   overflow: hidden;
 }
+.cmm-dialog--wide {
+  width: min(980px, 95vw) !important;
+  max-width: min(980px, 95vw) !important;
+}
+
 .cmm-head {
   display: flex;
   align-items: center;

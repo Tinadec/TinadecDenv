@@ -490,6 +490,13 @@ onBeforeUnmount(() => {
       </div>
     </Transition>
 
+    <!-- Architectural boundary clarity banner -->
+    <UiAlert data-testid="rbac-boundary-hint">
+      <div class="text-xs leading-relaxed">
+        <strong>职责边界提示：</strong>频道日常业务权限（成员角色、群内权限、临时制裁、资源策略、访问审查与决策链排查）已收口至 <strong>客户端内「频道管理 → 权限与策略 / 封禁与审计」</strong>；本管理台（<code>/admin/</code>）专注实例级部署运维（License、存储、备份、告警 Webhook、<code>/metrics</code>、RTC/邮件），此页仅保留供维护底层 <code>role_tags</code> 与历史矩阵。
+      </div>
+    </UiAlert>
+
     <!-- Card 1: Interactive Role × Permission Matrix -->
     <section class="settings-group-card" data-testid="rbac-matrix-card">
       <div class="settings-group-header">
