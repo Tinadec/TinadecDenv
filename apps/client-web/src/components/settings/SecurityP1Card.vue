@@ -214,8 +214,25 @@ onMounted(() => { void loadAll() })
     <p v-if="error" class="settings-error-inline" role="alert">{{ error }}</p>
     <p v-if="notice" class="settings-field-hint" role="status">{{ notice }}</p>
 
-    <!-- Card A: Local Password -->
-    <div v-if="!props.hidePassword" class="settings-card">
+    <!-- Card A: Local Password (or Official/Logto managed notice) -->
+    <div v-if="props.hidePassword" class="settings-card" data-testid="security-managed-sso-card">
+      <div class="settings-row">
+        <div>
+          <strong><ShieldCheck :size="14" style="display:inline;margin-right:6px" />{{ copy('密码与两步验证由官方账号中心托管', 'Password & MFA managed by Lincube Account') }}</strong>
+          <div class="settings-field-hint">{{ copy('当前实例使用官方账号统一登录；修改密码、绑定第三方登录或开启 MFA / Passkey 请前往账号中心。', 'This instance uses unified Lincube accounts. Manage password, linked sign-ins, and MFA / Passkey in the Account Center.') }}</div>
+        </div>
+        <a
+          href="https://auth.lincube.top/account"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="settings-pill"
+          style="text-decoration:none;white-space:nowrap;"
+        >
+          {{ copy('前往账号中心', 'Account Center') }}
+        </a>
+      </div>
+    </div>
+    <div v-else class="settings-card">
       <div class="settings-card-head">
         <div>
           <h3><Lock :size="14" style="display:inline;margin-right:6px" />{{ copy('修改本地密码', 'Change Password') }}</h3>

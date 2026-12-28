@@ -122,6 +122,13 @@ const roleBadgeLabel = computed(() =>
 const avatarLocked = computed(
   () => currentAvatarLocked.value || Boolean(setupStatus.value?.avatar_locked),
 )
+const hideLocalSecurity = computed(
+  () =>
+    setupStatus.value?.official_auth_mode === 'logto_only' ||
+    setupStatus.value?.official_auth_mode === 'github_only' ||
+    (Boolean(setupStatus.value?.official_auth_required) && !setupStatus.value?.allow_local_auth) ||
+    setupStatus.value?.allow_local_auth === false,
+)
 
 // Manual ChannelTicket issuance is only default-open when officialBaseUrl() or official mode is active;
 // in pure self-host local-auth mode it stays collapsed inside an advanced disclosure.
@@ -978,7 +985,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <SecurityP1Card v-if="signedIn" />
+    <SecurityP1Card v-if="signedIn" :hide-password="hideLocalSecurity" />
 
     <!-- Card 4: Link Previews & Desktop Native Shell Controls -->
     <div class="settings-card" data-testid="settings-desktop-privacy-card">

@@ -90,6 +90,14 @@ func validateProfileAvatarURL(raw string) (string, error) {
 	return "", NewHTTPError(http.StatusBadRequest, "validation_error", "unsupported avatar_url scheme", nil, nil)
 }
 
+func (s *Server) localSecurityDisabled(ctx context.Context) bool {
+	if !s.allowLocalAuth(ctx) {
+		return true
+	}
+	mode := strings.ToLower(strings.TrimSpace(s.officialAuthMode))
+	return s.mode == protocol.HostModeOfficialCloud && (mode == "logto_only" || mode == "github_only")
+}
+
 func (s *Server) authenticateMePrincipal(r *http.Request) (auth.Principal, string, error) {
 	tok, ok := extractBearerToken(r)
 	if !ok {

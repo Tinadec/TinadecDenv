@@ -1209,6 +1209,10 @@ func registerP2EnterpriseRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		if s.localSecurityDisabled(r.Context()) {
+			WriteProblem(w, http.StatusForbidden, "local_auth_disabled", "two-factor authentication is managed by the unified identity provider", GetRequestID(r.Context()), nil)
+			return
+		}
 		ctx := r.Context()
 		if err := s.ensureP2Schema(ctx); err != nil {
 			WriteProblemDetails(w, r, err)
@@ -1265,6 +1269,10 @@ func registerP2EnterpriseRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		if s.localSecurityDisabled(r.Context()) {
+			WriteProblem(w, http.StatusForbidden, "local_auth_disabled", "two-factor authentication is managed by the unified identity provider", GetRequestID(r.Context()), nil)
+			return
+		}
 		var req struct {
 			Code string `json:"code"`
 		}
@@ -1299,6 +1307,10 @@ func registerP2EnterpriseRoutes(mux *http.ServeMux, s *Server) {
 		p, _, err := s.authenticateMePrincipal(r)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
+			return
+		}
+		if s.localSecurityDisabled(r.Context()) {
+			WriteProblem(w, http.StatusForbidden, "local_auth_disabled", "two-factor authentication is managed by the unified identity provider", GetRequestID(r.Context()), nil)
 			return
 		}
 		var req struct {

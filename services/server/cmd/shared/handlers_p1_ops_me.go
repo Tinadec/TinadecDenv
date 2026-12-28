@@ -513,6 +513,10 @@ func registerP1OpsMeRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		if s.localSecurityDisabled(r.Context()) {
+			WriteProblem(w, http.StatusForbidden, "local_auth_disabled", "password changes are managed by the unified identity provider", GetRequestID(r.Context()), nil)
+			return
+		}
 		var req struct {
 			CurrentPassword    string `json:"current_password"`
 			NewPassword        string `json:"new_password"`
