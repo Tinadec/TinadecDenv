@@ -211,6 +211,7 @@ func BuildServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	imSvc.SetPolicyService(permSvc)
 
 	workSvc, err := work.NewService(work.ServiceConfig{
 		Store: cfg.Store,

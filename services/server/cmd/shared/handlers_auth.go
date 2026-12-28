@@ -259,8 +259,8 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 		if strings.TrimSpace(req.DeviceID) == "" {
 			req.DeviceID = "dev_web"
 		}
-		if strings.TrimSpace(req.DeviceName) == "" {
-			req.DeviceName = "Web Browser"
+		if strings.TrimSpace(req.DeviceName) == "" || strings.TrimSpace(req.DeviceName) == "Web Browser" || strings.TrimSpace(req.DeviceName) == "TinadecDenv Web" {
+			req.DeviceName = detectDeviceNameFromUA(r.UserAgent())
 		}
 		if req.ClientKind == "" {
 			req.ClientKind = protocol.ClientKindPwaWasm
@@ -350,7 +350,7 @@ func registerAuthRoutes(mux *http.ServeMux, s *Server) {
 			patch.DisplayName = &dn
 		}
 		if req.StatusText != nil {
-			st := *req.StatusText
+			st := strings.TrimSpace(*req.StatusText)
 			if utf8.RuneCountInString(st) > maxProfileStatusTextRunes {
 				WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "status_text exceeds 200 characters", nil, nil))
 				return

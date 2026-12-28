@@ -195,12 +195,13 @@ async function saveGuestVisibility(): Promise<void> {
 
       <div class="settings-row">
         <div class="settings-row-info">
-          <span class="settings-row-title">{{ t('settings.showPresence') }}</span>
+          <span class="settings-row-title">{{ t('settings.showPresence') }} <span class="settings-pill">{{ t('settings.comingSoonBadge') }}</span></span>
           <span class="settings-row-desc">{{ t('settings.showPresenceDesc') }}</span>
         </div>
         <div class="settings-row-control">
           <UiSwitch
             :model-value="prefs.showPresence"
+            :disabled="true"
             :aria-label="t('settings.showPresence')"
             data-testid="settings-show-presence"
             @update:model-value="updateToggle('showPresence', $event)"
@@ -210,12 +211,13 @@ async function saveGuestVisibility(): Promise<void> {
 
       <div class="settings-row">
         <div class="settings-row-info">
-          <span class="settings-row-title">{{ t('settings.sendReadReceipts') }}</span>
+          <span class="settings-row-title">{{ t('settings.sendReadReceipts') }} <span class="settings-pill">{{ t('settings.comingSoonBadge') }}</span></span>
           <span class="settings-row-desc">{{ t('settings.sendReadReceiptsDesc') }}</span>
         </div>
         <div class="settings-row-control">
           <UiSwitch
             :model-value="prefs.sendReadReceipts"
+            :disabled="true"
             :aria-label="t('settings.sendReadReceipts')"
             data-testid="settings-read-receipts"
             @update:model-value="updateToggle('sendReadReceipts', $event)"
@@ -225,7 +227,7 @@ async function saveGuestVisibility(): Promise<void> {
 
       <div class="settings-row">
         <div class="settings-row-info">
-          <span class="settings-row-title">{{ t('settings.dmPolicy') }}</span>
+          <span class="settings-row-title">{{ t('settings.dmPolicy') }} <span class="settings-pill">{{ t('settings.comingSoonBadge') }}</span></span>
           <span class="settings-row-desc">{{ t('settings.dmPolicyDesc') }}</span>
         </div>
         <div class="settings-row-control">
@@ -233,6 +235,7 @@ async function saveGuestVisibility(): Promise<void> {
             class="privacy-select"
             :value="prefs.dmPolicy"
             :options="dmPolicyOptions"
+            :disabled="true"
             :aria-label="t('settings.dmPolicy')"
             data-testid="settings-dm-policy"
             @change="updateDmPolicy"
@@ -246,13 +249,13 @@ async function saveGuestVisibility(): Promise<void> {
       <div class="settings-card-head">
         <div>
           <h3>{{ t('settings.agentApprovalTitle') }}</h3>
-          <p>{{ t('settings.agentApprovalDesc') }}</p>
+          <p>{{ t('settings.agentApprovalDesc') }} {{ copy('（服务端强制策略即将接入，当前为只读预览）', '(Server-side enforcement coming soon; preview only)') }}</p>
         </div>
       </div>
 
       <div class="settings-row">
         <div class="settings-row-info">
-          <span class="settings-row-title">{{ t('settings.highRiskToolPolicy') }}</span>
+          <span class="settings-row-title">{{ t('settings.highRiskToolPolicy') }} <span class="settings-pill">{{ t('settings.comingSoonBadge') }}</span></span>
           <span class="settings-row-desc">{{ t('settings.highRiskToolPolicyDesc') }}</span>
         </div>
         <div class="settings-row-control">
@@ -260,6 +263,7 @@ async function saveGuestVisibility(): Promise<void> {
             class="privacy-select"
             :value="prefs.highRiskToolPolicy"
             :options="highRiskPolicyOptions"
+            :disabled="true"
             :aria-label="t('settings.highRiskToolPolicy')"
             data-testid="settings-high-risk-policy"
             @change="updateHighRiskPolicy"
@@ -269,12 +273,13 @@ async function saveGuestVisibility(): Promise<void> {
 
       <div class="settings-row">
         <div class="settings-row-info">
-          <span class="settings-row-title">{{ t('settings.autoApproveReadOnly') }}</span>
+          <span class="settings-row-title">{{ t('settings.autoApproveReadOnly') }} <span class="settings-pill">{{ t('settings.comingSoonBadge') }}</span></span>
           <span class="settings-row-desc">{{ t('settings.autoApproveReadOnlyDesc') }}</span>
         </div>
         <div class="settings-row-control">
           <UiSwitch
             :model-value="prefs.autoApproveReadOnlyTools"
+            :disabled="true"
             :aria-label="t('settings.autoApproveReadOnly')"
             data-testid="settings-auto-approve-readonly"
             @update:model-value="updateToggle('autoApproveReadOnlyTools', $event)"

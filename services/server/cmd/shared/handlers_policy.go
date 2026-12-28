@@ -109,6 +109,21 @@ func registerPolicyRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "policy.resource.updated",
+			ResourceType: req.ResourceKind,
+			ResourceID:   req.ResourceID,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"resource_kind": req.ResourceKind,
+				"resource_id":   req.ResourceID,
+			},
+		})
 		WriteJSON(w, http.StatusOK, dto)
 	}))
 
@@ -201,6 +216,24 @@ func registerPolicyRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "member.sanction.created",
+			ResourceType: "member",
+			ResourceID:   dto.UserID,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"target_user_id": dto.UserID,
+				"sanction_kind":  dto.Kind,
+				"resource_kind":  dto.ScopeKind,
+				"resource_id":    dto.ScopeID,
+				"reason":         dto.Reason,
+			},
+		})
 		WriteJSON(w, http.StatusCreated, dto)
 	}))
 
@@ -210,6 +243,17 @@ func registerPolicyRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "member.sanction.revoked",
+			ResourceType: "member",
+			ResourceID:   r.PathValue("id"),
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+		})
 		WriteJSON(w, http.StatusOK, res)
 	}))
 

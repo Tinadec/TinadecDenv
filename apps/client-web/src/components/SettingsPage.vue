@@ -310,37 +310,22 @@ onBeforeUnmount(() => {
             data-testid="settings-developer-console-link"
           >
             <Cloud :size="15" aria-hidden="true" />
-            <span class="settings-admin-link-text">{{ t('settings.developerConsole') === 'settings.developerConsole' ? '开发者与部署控制台' : t('settings.developerConsole') }}</span>
+            <span class="settings-admin-link-text">{{ t('settings.developerConsole') }}</span>
             <ExternalLink :size="12" class="settings-admin-link-ext" aria-hidden="true" />
           </a>
-          <template v-if="isAdmin">
-            <a
-              v-if="adminConsoleHref === '/admin/'"
-              href="/admin/"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="settings-admin-link"
-              :title="adminConsoleHint"
-              data-testid="settings-admin-link"
-            >
-              <ShieldCheck :size="15" aria-hidden="true" />
-              <span class="settings-admin-link-text">{{ t('settings.adminConsole') }}</span>
-              <ExternalLink :size="12" class="settings-admin-link-ext" aria-hidden="true" />
-            </a>
-            <a
-              v-else
-              :href="adminConsoleHref"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="settings-admin-link"
-              :title="adminConsoleHint"
-              data-testid="settings-admin-link"
-            >
-              <ShieldCheck :size="15" aria-hidden="true" />
-              <span class="settings-admin-link-text">{{ t('settings.adminConsole') }}</span>
-              <ExternalLink :size="12" class="settings-admin-link-ext" aria-hidden="true" />
-            </a>
-          </template>
+          <a
+            v-if="isAdmin"
+            :href="adminConsoleHref"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="settings-admin-link"
+            :title="adminConsoleHint"
+            data-testid="settings-admin-link"
+          >
+            <ShieldCheck :size="15" aria-hidden="true" />
+            <span class="settings-admin-link-text">{{ t('settings.adminConsole') }}</span>
+            <ExternalLink :size="12" class="settings-admin-link-ext" aria-hidden="true" />
+          </a>
         </div>
       </nav>
 

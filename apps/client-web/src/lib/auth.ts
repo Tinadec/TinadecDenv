@@ -66,8 +66,23 @@ export async function logout(): Promise<void> {
     stopOfficeBridgeEvents()
     await stopOutboxAndPurgeScope(activeScope).catch(() => {})
     clearChannelRegistry()
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem('denv_user_profile_v1')
+        window.localStorage.removeItem('denv_user_avatar')
+        window.localStorage.removeItem('denv_presence_status_v1')
+      }
+    } catch {
+      // Ignore storage failures.
+    }
     session.clear()
     await adapter.stop().catch(() => {})
+    try {
+      const { useWorkspaceStore } = await import('../stores/workspace')
+      useWorkspaceStore().resetWorkspace()
+    } catch {
+      // Store may not be active in isolated unit tests.
+    }
     enterSignedOutGate()
   }
 }

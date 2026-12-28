@@ -900,16 +900,48 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "invite.created",
+			ResourceType: "invite",
+			ResourceID:   invID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata: map[string]any{
+				"invite_id":       invID,
+				"target_space_id": spaceID,
+				"target_role":     role,
+			},
+		})
 		WriteJSON(w, http.StatusCreated, dto)
 	}))
 
 	mux.HandleFunc("GET /api/v1/invites", s.authMW.authenticateChannel(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		ctx := r.Context()
+		if cctx.Member == nil || cctx.Member.BaseRole == protocol.BaseRoleGuest {
+			WriteProblem(w, http.StatusForbidden, "forbidden", "guests cannot list invites", GetRequestID(ctx), nil)
+			return
+		}
 		spaceFilter := strings.TrimSpace(r.URL.Query().Get("space_id"))
 		items, err := s.listSocialInvites(ctx, cctx.ChannelID, spaceFilter)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
 			return
+		}
+		isAdmin := cctx.Member.BaseRole == protocol.BaseRoleOwner || cctx.Member.BaseRole == protocol.BaseRoleAdmin
+		if !isAdmin {
+			filtered := make([]SocialInviteDTO, 0, len(items))
+			for _, it := range items {
+				if it.CreatedBy != cctx.Principal.UserID {
+					continue
+				}
+				it.Redemptions = nil
+				filtered = append(filtered, it)
+			}
+			items = filtered
 		}
 		WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 	}))
@@ -941,6 +973,20 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "invite.revoked",
+			ResourceType: "invite",
+			ResourceID:   invID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata: map[string]any{
+				"invite_id": invID,
+			},
+		})
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"revoked":    true,
 			"id":         invID,
@@ -1352,6 +1398,24 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 				"conversation": updated.shared(),
 			})
 		}
+		meta := map[string]any{
+			"conversation_id": convID,
+		}
+		if req.Archived != nil {
+			meta["archived"] = *req.Archived
+		}
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "conversation.updated",
+			ResourceType: "conversation",
+			ResourceID:   convID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata:     meta,
+		})
 		WriteJSON(w, http.StatusOK, updated)
 	}))
 
@@ -1501,6 +1565,7 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			return
 		}
 		pg := s.socialDB().IsPG()
+		whitelistUpdated := false
 		err := s.withSocialTx(ctx, func(tx socialQuerier) error {
 			// Serialize guest departures with visibility replacements, which lock
 			// the channel membership before the conversation in PostgreSQL.
@@ -1584,6 +1649,33 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 				}
 				return NewHTTPError(http.StatusNotFound, "not_found", "conversation member not found", nil, nil)
 			}
+			// Keep allowed_companion_ids_json in sync so removed companions/agents cannot still be @-triggered.
+			if kindFilter == "companion" || kindFilter == "agent" {
+				var rawAllowed string
+				if err := tx.QueryRowContext(ctx, `SELECT allowed_companion_ids_json FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID).Scan(&rawAllowed); err == nil {
+					var allowed []string
+					_ = json.Unmarshal([]byte(rawAllowed), &allowed)
+					next := make([]string, 0, len(allowed))
+					changed := false
+					for _, id := range allowed {
+						if id == memberID {
+							changed = true
+							continue
+						}
+						next = append(next, id)
+					}
+					if changed {
+						nextRaw, mErr := store.MarshalJSONString(next, "[]")
+						if mErr != nil {
+							return mErr
+						}
+						if _, uErr := tx.ExecContext(ctx, `UPDATE conversations SET allowed_companion_ids_json = ?, updated_at = ? WHERE id = ? AND channel_id = ?`, nextRaw, s.clock(), convID, cctx.ChannelID); uErr != nil {
+							return uErr
+						}
+						whitelistUpdated = true
+					}
+				}
+			}
 			return nil
 		})
 		if err != nil {
@@ -1595,6 +1687,29 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			removedUser = memberID
 		}
 		s.notifyConversationMembers(cctx.ChannelID, convID, removedUser)
+		if whitelistUpdated && s.hub != nil {
+			if updated, uErr := s.getConversationDetail(ctx, cctx.ChannelID, convID, cctx.Principal.UserID); uErr == nil {
+				s.hub.BroadcastConversationSignal(cctx.ChannelID, convID, "conversation.updated", map[string]any{
+					"conversation": updated.shared(),
+				})
+			}
+		}
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "conversation.member_removed",
+			ResourceType: "conversation",
+			ResourceID:   convID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata: map[string]any{
+				"conversation_id": convID,
+				"member_id":       memberID,
+				"member_kind":     kindFilter,
+			},
+		})
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"removed":         true,
 			"conversation_id": convID,
@@ -1995,6 +2110,7 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 
 		usersTable := sdb.UsersTable()
 		sessionsTable := sdb.SessionsTable()
+		var oldRoleStr string
 		err = s.withSocialTx(ctx, func(tx socialQuerier) error {
 			// Re-read authoritative base_role inside transaction to avoid concurrent last-owner race.
 			var curRoleStr string
@@ -2004,7 +2120,17 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 				}
 				return err
 			}
+			oldRoleStr = curRoleStr
 			curRole := protocol.BaseRole(curRoleStr)
+			if req.BaseRole != nil {
+				if !isValidBaseRole(*req.BaseRole) {
+					return NewHTTPError(http.StatusBadRequest, "validation_error", "invalid base_role", nil, nil)
+				}
+				// Block non-owners from escalating anyone (including self) to owner.
+				if *req.BaseRole == protocol.BaseRoleOwner && cctx.Member.BaseRole != protocol.BaseRoleOwner {
+					return NewHTTPError(http.StatusForbidden, "only_owner_can_grant_owner", "only the channel owner can grant owner role", nil, nil)
+				}
+			}
 			demotingOwner := curRole == protocol.BaseRoleOwner && req.BaseRole != nil && *req.BaseRole != protocol.BaseRoleOwner
 			disablingOwner := curRole == protocol.BaseRoleOwner && desiredState == "suspended"
 
@@ -2086,6 +2212,26 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		meta := map[string]any{
+			"target_user_id": targetID,
+			"old_role":       oldRoleStr,
+			"new_role":       string(dto.BaseRole),
+		}
+		if desiredState != "" {
+			meta["state"] = desiredState
+		}
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.member.updated",
+			ResourceType: "member",
+			ResourceID:   targetID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata:     meta,
+		})
 		WriteJSON(w, http.StatusOK, dto)
 	}))
 
@@ -2097,6 +2243,22 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			return
 		}
 		revoked, kicked := s.revokeAllSessionsAndKick(ctx, targetID, s.clock())
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.member.devices_kicked",
+			ResourceType: "member",
+			ResourceID:   targetID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata: map[string]any{
+				"target_user_id": targetID,
+				"revoked_count":  revoked,
+				"evicted_count":  kicked,
+			},
+		})
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"user_id":          targetID,
 			"revoked_sessions": revoked,
@@ -2111,7 +2273,7 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		})
 	}))
 
-	mux.HandleFunc("PUT /api/v1/admin/registration-policy", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, _ ChannelContext) {
+	mux.HandleFunc("PUT /api/v1/admin/registration-policy", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		var req struct {
 			Policy string `json:"policy"`
 		}
@@ -2129,6 +2291,20 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.registration_policy.updated",
+			ResourceType: "channel",
+			ResourceID:   cctx.ChannelID,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"policy_mode": pol,
+			},
+		})
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"policy":     pol,
 			"updated_at": nowMs,
@@ -2160,6 +2336,22 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.admission.approved",
+			ResourceType: "member",
+			ResourceID:   admID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata: map[string]any{
+				"admission_id": admID,
+				"target_role":  strings.TrimSpace(req.Role),
+				"reason":       strings.TrimSpace(req.Reason),
+			},
+		})
 		WriteJSON(w, http.StatusOK, adm)
 	}))
 
@@ -2177,6 +2369,21 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.admission.rejected",
+			ResourceType: "member",
+			ResourceID:   admID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata: map[string]any{
+				"admission_id": admID,
+				"reason":       strings.TrimSpace(req.Reason),
+			},
+		})
 		WriteJSON(w, http.StatusOK, adm)
 	}))
 
@@ -2266,20 +2473,52 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		}
 		_, _ = s.ensureDefaultSpace(ctx, cctx.ChannelID)
 		nowMs := s.clock()
-		res, err := db.ExecContext(ctx, `UPDATE spaces SET owner_user_id = ?, updated_at = ? WHERE id = ? AND channel_id = ?`,
-			newOwner, nowMs, spID, cctx.ChannelID)
-		if err != nil {
+		if spID == cctx.ChannelID {
+			if cctx.Member == nil || cctx.Member.BaseRole != protocol.BaseRoleOwner {
+				WriteProblem(w, http.StatusForbidden, "forbidden", "only the channel owner can transfer ownership of the default space", GetRequestID(ctx), nil)
+				return
+			}
+			if err := s.transferChannelOwnershipTx(ctx, r, cctx, newOwner); err != nil {
+				WriteProblemDetails(w, r, err)
+				return
+			}
+			dto, err := s.getSpaceDTO(ctx, cctx.ChannelID, spID)
+			if err != nil {
+				WriteProblemDetails(w, r, err)
+				return
+			}
+			WriteJSON(w, http.StatusOK, dto)
+			return
+		}
+		if err := s.withSocialTx(ctx, func(tx socialQuerier) error {
+			res, err := tx.ExecContext(ctx, `UPDATE spaces SET owner_user_id = ?, updated_at = ? WHERE id = ? AND channel_id = ?`,
+				newOwner, nowMs, spID, cctx.ChannelID)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return NewHTTPError(http.StatusNotFound, "not_found", "space not found", nil, nil)
+			}
+			return nil
+		}); err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			WriteProblem(w, http.StatusNotFound, "not_found", "space not found", GetRequestID(ctx), nil)
-			return
-		}
-		if spID == cctx.ChannelID {
-			_, _ = db.ExecContext(ctx, `UPDATE channels SET owner_user_id = ?, updated_at = ? WHERE id = ?`, newOwner, nowMs, cctx.ChannelID)
-			_, _ = db.ExecContext(ctx, `UPDATE channel_members SET base_role = 'owner', updated_at = ? WHERE channel_id = ? AND user_id = ?`, nowMs, cctx.ChannelID, newOwner)
-		}
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.space.transferred",
+			ResourceType: "space",
+			ResourceID:   spID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata: map[string]any{
+				"target_space_id": spID,
+				"new_owner_id":    newOwner,
+			},
+		})
 		dto, err := s.getSpaceDTO(ctx, cctx.ChannelID, spID)
 		if err != nil {
 			WriteProblemDetails(w, r, err)
@@ -2382,6 +2621,20 @@ func registerSocialAdminRoutes(mux *http.ServeMux, s *Server) {
 		if notifyDeleted != nil {
 			notifyDeleted(readers)
 		}
+		s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "conversation.deleted",
+			ResourceType: "conversation",
+			ResourceID:   convID,
+			Status:       "ok",
+			RequestID:    GetRequestID(ctx),
+			Metadata: map[string]any{
+				"conversation_id": convID,
+			},
+		})
 		WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "conversation_id": convID})
 	}))
 }
@@ -2448,17 +2701,18 @@ func (s *Server) canManageConversation(ctx context.Context, cctx ChannelContext,
 	if db == nil {
 		return false
 	}
-	var createdBy string
-	if err := db.QueryRowContext(ctx, `SELECT created_by FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID).Scan(&createdBy); err == nil {
-		if createdBy != "" && createdBy == cctx.Principal.UserID {
-			return true
-		}
-	}
 	var memberRole string
 	if err := db.QueryRowContext(ctx, `SELECT role FROM conversation_members WHERE conversation_id = ? AND member_kind = 'user' AND member_id = ?`, convID, cctx.Principal.UserID).Scan(&memberRole); err == nil {
 		mr := strings.ToLower(strings.TrimSpace(memberRole))
 		if mr == "owner" || mr == "admin" {
 			return true
+		}
+		// Only honor created_by if the creator is still an active member of this conversation.
+		var createdBy string
+		if cErr := db.QueryRowContext(ctx, `SELECT created_by FROM conversations WHERE id = ? AND channel_id = ?`, convID, cctx.ChannelID).Scan(&createdBy); cErr == nil {
+			if createdBy != "" && createdBy == cctx.Principal.UserID {
+				return true
+			}
 		}
 	}
 	return false

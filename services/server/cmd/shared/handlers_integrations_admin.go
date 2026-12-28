@@ -154,7 +154,7 @@ func registerIntegrationsAdminRoutes(mux *http.ServeMux, s *Server) {
 		WriteJSON(w, http.StatusOK, summary)
 	}))
 
-	mux.HandleFunc("PUT /api/v1/admin/integrations/oidc", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, _ ChannelContext) {
+	mux.HandleFunc("PUT /api/v1/admin/integrations/oidc", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		if s.gate != nil {
 			if err := s.gate.AllowWrite(r.Context()); err != nil {
 				WriteProblemDetails(w, r, err)
@@ -174,6 +174,21 @@ func registerIntegrationsAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.integration.oidc_updated",
+			ResourceType: "integration",
+			ResourceID:   "oidc",
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"enabled": req.Enabled,
+				"count":   len(req.Providers),
+			},
+		})
 		WriteJSON(w, http.StatusOK, updated)
 	}))
 
@@ -211,6 +226,26 @@ func registerIntegrationsAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		action := "admin.integration.connector_updated"
+		if req.Delete {
+			action = "admin.integration.connector_deleted"
+		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       action,
+			ResourceType: "integration",
+			ResourceID:   kind,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"connector_kind":  kind,
+				"conversation_id": req.ConversationID,
+				"enabled":         enabled,
+			},
+		})
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"binding":   binding,
 			"connector": kindSummary,
@@ -252,6 +287,24 @@ func registerIntegrationsAdminRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		action := "admin.integration.scm_updated"
+		if req.Delete {
+			action = "admin.integration.scm_deleted"
+		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       action,
+			ResourceType: "integration",
+			ResourceID:   req.Provider,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"scm_provider": req.Provider,
+			},
+		})
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"connection": conn,
 			"scm":        summary,

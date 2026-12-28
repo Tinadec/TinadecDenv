@@ -49,6 +49,7 @@ type Service struct {
 	store        store.Store
 	gate         license.LicenseGate
 	eval         *perm.Evaluator
+	policySvc    *perm.Service
 	loopGuard    *LoopGuard
 	dataDir      string
 	wiringMu     sync.RWMutex
@@ -910,6 +911,9 @@ func (s *Service) ListMessages(ctx context.Context, channelID, actorID, convID s
 	if !canRead {
 		return protocol.MessagesPageResponse{}, ErrForbidden
 	}
+	if err := s.enforceIMReadPolicy(ctx, cid, actorID, conv); err != nil {
+		return protocol.MessagesPageResponse{}, err
+	}
 	page, err := s.store.ListMessages(ctx, cid, convID, afterSeq, beforeSeq, limit)
 	if err == nil {
 		err = s.attachMessageDetails(ctx, cid, page.Items)
@@ -943,6 +947,9 @@ func (s *Service) ListMessagesAroundSeq(ctx context.Context, channelID, actorID,
 	}
 	if !canRead {
 		return protocol.MessagesPageResponse{}, ErrForbidden
+	}
+	if err := s.enforceIMReadPolicy(ctx, cid, actorID, conv); err != nil {
+		return protocol.MessagesPageResponse{}, err
 	}
 	page, err := s.store.ListMessagesAroundSeq(ctx, cid, convID, aroundSeq, limit)
 	if err == nil {
@@ -1044,6 +1051,9 @@ func (s *Service) SendMessage(
 		}
 		if !canWrite {
 			return protocol.MessageDto{}, false, ErrForbidden
+		}
+		if err := s.enforceIMSendPolicy(ctx, cid, actorID, conv, input.BodyText); err != nil {
+			return protocol.MessageDto{}, false, err
 		}
 	}
 
@@ -1545,6 +1555,21 @@ func (s *Service) SetMessagePin(ctx context.Context, channelID, actorID, msgID s
 	}
 	if !canRead {
 		return protocol.MessageDto{}, ErrForbidden
+	}
+	if err := s.enforceIMReadPolicy(ctx, cid, actorID, conv); err != nil {
+		return protocol.MessageDto{}, err
+	}
+	if conv.Kind == protocol.ConversationKindAnnouncement {
+		canWrite, wErr := s.eval.CanWriteConversation(ctx, cid, actorID, conv)
+		if wErr != nil {
+			return protocol.MessageDto{}, wErr
+		}
+		if !canWrite {
+			return protocol.MessageDto{}, ErrForbidden
+		}
+	}
+	if err := s.enforceIMSendPolicy(ctx, cid, actorID, conv, ""); err != nil {
+		return protocol.MessageDto{}, err
 	}
 
 	nextPayload := cloneRawMap(existing.PayloadJSON)
@@ -2163,6 +2188,9 @@ func (s *Service) UploadAttachment(
 	if err := s.authorizeAttachmentUploadScope(ctx, cid, actorID, scopeKind, scopeID); err != nil {
 		return protocol.AttachmentDto{}, err
 	}
+	if err := s.enforceIMAttachmentPolicy(ctx, cid, actorID, scopeKind, scopeID); err != nil {
+		return protocol.AttachmentDto{}, err
+	}
 
 	sum := sha256.Sum256(content)
 	shaHex := hex.EncodeToString(sum[:])
@@ -2378,6 +2406,9 @@ func (s *Service) CompleteChunkedUpload(
 		}
 	}
 	if err := s.authorizeAttachmentUploadScope(ctx, cid, actorID, scopeKind, scopeID); err != nil {
+		return protocol.AttachmentDto{}, err
+	}
+	if err := s.enforceIMAttachmentPolicy(ctx, cid, actorID, scopeKind, scopeID); err != nil {
 		return protocol.AttachmentDto{}, err
 	}
 

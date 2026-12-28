@@ -59,6 +59,7 @@ import {
   type RtcCallMode,
 } from '../lib/rtcClient'
 import { useUserProfile } from '../lib/userProfile'
+import { currentBaseRole } from '../lib/sessionBoot'
 import {
   serverUpdate,
   showTopBarIncompatibleHint,
@@ -335,7 +336,16 @@ onBeforeUnmount(() => {
 
 // Short enough to stay on one line at the narrowest stage width; the @ / and
 // Shift+Enter hints are discoverable from the composer itself.
+const isAnnouncementLockedForMe = computed(() => {
+  const conv = workspace.activeConversation
+  if (!conv || conv.kind !== 'announcement') return false
+  return currentBaseRole.value !== 'owner' && currentBaseRole.value !== 'admin'
+})
+
 const composerPlaceholder = computed(() => {
+  if (isAnnouncementLockedForMe.value) {
+    return isZh.value ? '仅管理员可在公告频道发言' : 'Only admins can post in announcement channels'
+  }
   if (composingTopic.value) return isZh.value ? '新话题的第一条消息' : 'Opening message for this topic'
   const title = workspace.activeConversation?.title?.trim()
   if (!title) return isZh.value ? '发消息' : 'Message'
@@ -1305,7 +1315,7 @@ function handleFocusTopicTitle(title: string): void {
                 variant="outline"
                 size="xs"
                 class="delivery-failed-btn"
-                :disabled="channelReadonly"
+                :disabled="channelReadonly || isAnnouncementLockedForMe"
                 data-testid="retry-failed-reply-btn"
                 @click="workspace.retryFailedMessage(item.messageId)"
               >
@@ -1770,7 +1780,7 @@ function handleFocusTopicTitle(title: string): void {
               :delivery-status-by-msg-id="deliveryStatusByMsgId"
               :can-edit="!readonly"
               :can-delete="!readonly"
-              :can-pin="!readonly"
+              :can-pin="!readonly && currentBaseRole !== 'guest' && !isAnnouncementLockedForMe"
               :can-react="!readonly"
               :can-create-task="!readonly"
               :can-retry="!channelReadonly"
@@ -1852,7 +1862,7 @@ function handleFocusTopicTitle(title: string): void {
                 variant="outline"
                 size="xs"
                 class="delivery-failed-btn"
-                :disabled="channelReadonly"
+                :disabled="channelReadonly || isAnnouncementLockedForMe"
                 data-testid="retry-failed-msg-btn"
                 @click="workspace.retryFailedMessage(item.messageId)"
               >
@@ -1918,7 +1928,7 @@ function handleFocusTopicTitle(title: string): void {
             ref="composerRef"
             v-model="draft"
             :placeholder="composerPlaceholder"
-            :disabled="channelReadonly"
+            :disabled="channelReadonly || isAnnouncementLockedForMe"
             :busy="dispatching"
             :send-on-enter="prefs.sendOnEnter"
             :locale="locale"

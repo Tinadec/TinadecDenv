@@ -135,6 +135,7 @@ export interface AdminConnectorBindingItem {
   enabled: boolean
   has_credentials?: boolean
   credentials_masked?: Record<string, string>
+  webhook_url?: string
   updated_at?: number
 }
 
@@ -156,6 +157,7 @@ export interface AdminScmConnectionItem {
   access_token_masked?: string
   has_webhook_secret?: boolean
   webhook_secret_masked?: string
+  webhook_url?: string
   sync_issues: boolean
   sync_prs: boolean
   updated_at?: number

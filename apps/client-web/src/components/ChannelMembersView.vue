@@ -401,6 +401,7 @@ onMounted(() => {
             <span>{{ copy('新建伙伴', 'New companion') }}</span>
           </UiButton>
           <UiButton
+            v-if="currentBaseRole !== 'guest'"
             variant="default"
             size="sm"
             class="cmv-inline-btn"

@@ -91,6 +91,21 @@ func registerPermRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "role.assigned",
+			ResourceType: "role",
+			ResourceID:   targetUserID,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"target_user_id": targetUserID,
+				"count":          len(req.RoleIDs),
+			},
+		})
 		roleIDs := req.RoleIDs
 		if roleIDs == nil {
 			roleIDs = []string{}
@@ -251,6 +266,17 @@ func registerPermRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "role.deleted",
+			ResourceType: "role",
+			ResourceID:   r.PathValue("id"),
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+		})
 		WriteJSON(w, http.StatusOK, res)
 	}))
 
@@ -327,6 +353,20 @@ func registerPermRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "rbac.matrix.updated",
+			ResourceType: "role",
+			ResourceID:   cctx.ChannelID,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"count": len(req.Roles),
+			},
+		})
 		if grants == nil {
 			grants = []protocol.PermissionGrantDto{}
 		}

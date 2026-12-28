@@ -178,8 +178,28 @@ function connectorPlatformHint(kind: string): string {
       return 'Telegram Bot Token 与群组 Chat ID 桥接。'
     case 'qq':
       return 'QQ 官方机器人 App ID / Secret 桥接。'
+    case 'wechat':
+      return '微信 / 公众号 / 客服通道回调桥接。'
     default:
       return '外部 IM 渠道消息桥接。'
+  }
+}
+
+function fullWebhookUrl(path?: string): string {
+  if (!path) return ''
+  if (/^https?:\/\//i.test(path)) return path
+  const base = typeof window !== 'undefined' ? window.location.origin : ''
+  return `${base}${path.startsWith('/') ? '' : '/'}${path}`
+}
+
+async function copyWebhookUrl(path?: string): Promise<void> {
+  const full = fullWebhookUrl(path)
+  if (!full) return
+  try {
+    await navigator.clipboard.writeText(full)
+    setStatus('回调 Webhook URL 已复制', null)
+  } catch {
+    setStatus(null, '复制失败，请手动复制回调 URL')
   }
 }
 
@@ -1005,7 +1025,15 @@ onBeforeUnmount(() => {
                           </div>
                         </td>
                         <td class="mono-code text-xs text-[var(--text-secondary)]">
-                          {{ b.external_channel_id }}
+                          <div>{{ b.external_channel_id }}</div>
+                          <div v-if="b.webhook_url" class="flex items-center gap-1 mt-1 text-[11px]">
+                            <code class="truncate max-w-[200px]" :title="fullWebhookUrl(b.webhook_url)">{{ b.webhook_url }}</code>
+                            <button
+                              type="button"
+                              class="underline hover:text-[var(--text-primary)]"
+                              @click="copyWebhookUrl(b.webhook_url)"
+                            >复制回调</button>
+                          </div>
                         </td>
                         <td>
                           <UiBadge variant="secondary">{{ b.sync_mode || 'bidirectional' }}</UiBadge>
@@ -1145,6 +1173,14 @@ onBeforeUnmount(() => {
                       <UiBadge variant="outline">
                         Webhook: {{ conn.has_webhook_secret ? (conn.webhook_secret_masked || '已加密') : '未配置' }}
                       </UiBadge>
+                    </div>
+                    <div v-if="conn.webhook_url" class="flex items-center gap-1 mt-1 text-[11px] mono-code text-[var(--text-secondary)]">
+                      <code class="truncate max-w-[240px]" :title="fullWebhookUrl(conn.webhook_url)">{{ conn.webhook_url }}</code>
+                      <button
+                        type="button"
+                        class="underline hover:text-[var(--text-primary)]"
+                        @click="copyWebhookUrl(conn.webhook_url)"
+                      >复制回调</button>
                     </div>
                   </td>
                   <td>

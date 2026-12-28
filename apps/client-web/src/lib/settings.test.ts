@@ -172,7 +172,7 @@ describe('SettingsPage & modular section UI architecture invariants', () => {
     expect(src).toContain('data-testid="settings-search"')
     expect(src).toContain('data-testid="settings-mobile-bar"')
     expect(src).toContain('data-testid="settings-admin-link"')
-    expect(src).toContain('href="/admin/"')
+    expect(src).toContain(':href="adminConsoleHref"')
     expect(src).toContain('v-if="isAdmin"')
   })
 

@@ -50,11 +50,14 @@ const filterResourceType = ref('all')
 
 const resourceTypeOptions = [
   { value: 'all', label: '全部资源类型' },
+  { value: 'channel', label: '频道设置 (channel)' },
+  { value: 'conversation', label: '群聊与会话 (conversation)' },
   { value: 'auth', label: '认证与会话 (auth)' },
+  { value: 'session_family', label: '会话族安全 (session_family)' },
   { value: 'member', label: '组织成员 (member)' },
   { value: 'role', label: '角色与权限 (role)' },
   { value: 'invite', label: '邀请管理 (invite)' },
-  { value: 'space', label: '空间与群组 (space)' },
+  { value: 'space', label: '空间 (space)' },
   { value: 'storage', label: '存储配置 (storage)' },
   { value: 'rtc', label: 'RTC 与 AI 纪要 (rtc)' },
   { value: 'integration', label: '企业集成 (integration)' },

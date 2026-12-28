@@ -11,7 +11,9 @@ const store = useAdminSessionStore()
 const activateMode = ref<'local_init' | 'official_bind' | 'offline_license'>('local_init')
 const channelId = ref('')
 const channelSecret = ref('')
-const officialUrl = ref('https://official.tinadec.dev')
+const officialUrl = ref(
+  (store.setupStatus as { official_url?: string } | null)?.official_url || 'https://denv.lincube.top',
+)
 const channelName = ref('')
 const channelDesc = ref('')
 const ownerToken = ref('')
@@ -389,7 +391,7 @@ async function handleActivate(): Promise<void> {
                 <span class="field-label">Official Hub URL</span>
                 <UiInput
                   v-model="officialUrl"
-                  placeholder="https://official.tinadec.dev"
+                  placeholder="https://denv.lincube.top"
                   :disabled="submitting"
                   data-testid="setup-official-url"
                 />

@@ -324,8 +324,22 @@ function handleTogglePin(conv: ConversationDto): void {
   void runMenuAction(() => workspace.togglePinConversation(conv.id), copy('未能保存置顶设置', 'Could not save pin'))
 }
 
-function handleToggleMute(conv: ConversationDto): void {
-  void runMenuAction(() => workspace.toggleMuteConversation(conv.id), copy('未能保存通知设置', 'Could not save notifications'))
+function handleSetNotifPref(conv: ConversationDto, pref: 'all' | 'mentions' | 'muted'): void {
+  void runMenuAction(() => workspace.setConversationNotificationPref(conv.id, pref), copy('未能保存通知设置', 'Could not save notifications'))
+}
+
+function nextNotifPref(conv: ConversationDto): 'all' | 'mentions' | 'muted' {
+  const cur = conv.muted ? 'muted' : (conv.notification_pref ?? 'all')
+  if (cur === 'all') return 'mentions'
+  if (cur === 'mentions') return 'muted'
+  return 'all'
+}
+
+function notifMenuLabel(conv: ConversationDto): string {
+  const cur = conv.muted ? 'muted' : (conv.notification_pref ?? 'all')
+  if (cur === 'all') return copy('通知：全部消息（切至仅@）', 'Notify: All (→ @mentions)')
+  if (cur === 'mentions') return copy('通知：仅@提及（切至静音）', 'Notify: @mentions (→ Mute)')
+  return copy('通知：已静音（切至全部）', 'Notify: Muted (→ All)')
 }
 
 function handleMarkRead(conv: ConversationDto): void {
@@ -859,6 +873,13 @@ onBeforeUnmount(() => {
                           :data-testid="`conv-muted-icon-${row.conv.id}`"
                           :aria-label="copy('已静音', 'Muted')"
                         />
+                        <Bell
+                          v-else-if="row.conv.notification_pref === 'mentions'"
+                          class="conv-muted-icon"
+                          :data-testid="`conv-mentions-icon-${row.conv.id}`"
+                          :title="copy('仅@提及提醒', '@mentions only')"
+                          :aria-label="copy('仅@提及提醒', '@mentions only')"
+                        />
                       </span>
                       <span v-if="row.time" class="conv-item-time">{{ row.time }}</span>
                     </div>
@@ -1089,11 +1110,11 @@ onBeforeUnmount(() => {
             role="menuitem"
             class="conv-menu-item"
             data-testid="conv-menu-mute"
-            @click="handleToggleMute(menuConv)"
+            @click="handleSetNotifPref(menuConv, nextNotifPref(menuConv))"
           >
-            <Bell v-if="menuConv.muted" :size="13" aria-hidden="true" />
-            <BellOff v-else :size="13" aria-hidden="true" />
-            <span>{{ menuConv.muted ? copy('取消静音', 'Unmute') : copy('静音通知', 'Mute') }}</span>
+            <BellOff v-if="menuConv.muted" :size="13" aria-hidden="true" />
+            <Bell v-else :size="13" aria-hidden="true" />
+            <span>{{ notifMenuLabel(menuConv) }}</span>
           </button>
 
           <button

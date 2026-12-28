@@ -33,7 +33,11 @@ function channelStyle(channelId: string): ChatStyle {
 }
 
 function hasOverride(channelId: string): boolean {
-  return workspace.styleOverrides[channelId] !== undefined
+  if (workspace.styleOverrides[channelId] !== undefined) return true
+  return (
+    workspace.channelKindOverrides[`${channelId}:dm`] !== undefined ||
+    workspace.channelKindOverrides[`${channelId}:group`] !== undefined
+  )
 }
 
 function setDmDefault(style: ChatStyle): void {
@@ -185,12 +189,13 @@ function setDetailViewMode(mode: DetailViewMode): void {
 
       <div class="settings-row">
         <div class="settings-row-info">
-          <span class="settings-row-title">{{ t('settings.groupConsecutive') }}</span>
+          <span class="settings-row-title">{{ t('settings.groupConsecutive') }} <span class="settings-pill">{{ t('settings.comingSoonBadge') }}</span></span>
           <span class="settings-row-desc">{{ t('settings.groupConsecutiveDesc') }}</span>
         </div>
         <div class="settings-row-control">
           <UiSwitch
             :model-value="prefs.groupConsecutiveMessages"
+            :disabled="true"
             :aria-label="t('settings.groupConsecutive')"
             data-testid="settings-group-consecutive"
             @update:model-value="updateToggle('groupConsecutiveMessages', $event)"

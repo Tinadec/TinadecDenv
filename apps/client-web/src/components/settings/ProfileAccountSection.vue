@@ -272,12 +272,17 @@ async function handleCroppedAvatarConfirm(blob: Blob, mimeType: string): Promise
     const uploadMime = prepared.file.type || mimeType
 
     if (!signedIn.value) {
-      const objUrl = URL.createObjectURL(uploadBlob)
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.onerror = () => reject(new Error(copy('读取图片失败', 'Failed to read image')))
+        reader.readAsDataURL(uploadBlob)
+      })
       avatarTab.value = 'upload'
-      updateProfile({ avatar: objUrl })
+      updateProfile({ avatar: dataUrl })
       workspace.applySelfProfileSync({
         id: effectiveUserId.value,
-        avatar_url: objUrl,
+        avatar_url: dataUrl,
       })
       avatarCropperOpen.value = false
       cropperInitialFile.value = null
@@ -411,6 +416,34 @@ const revokingSessionId = ref<string | null>(null)
 const revokingOthers = ref(false)
 const shortcutDraft = ref(desktopGlobalShortcut.value)
 
+function formatSessionDeviceLabel(item: AuthSessionDto): string {
+  const rawName = (item.device_name || '').trim()
+  const ua = ((item as unknown as { user_agent?: string }).user_agent || '').trim()
+  if (rawName && rawName !== 'TinadecDenv Web' && rawName !== 'Web Browser') return rawName
+  if (ua) {
+    const l = ua.toLowerCase()
+    const br = l.includes('edga') || l.includes('edgios') || l.includes('edg/')
+      ? 'Edge'
+      : (l.includes('crios') || l.includes('chrome/')) && !l.includes('opr/')
+        ? 'Chrome'
+        : l.includes('fxios') || l.includes('firefox/')
+          ? 'Firefox'
+          : l.includes('safari/') && !l.includes('chrome/')
+            ? 'Safari'
+            : l.includes('micromessenger')
+              ? 'WeChat'
+              : 'Browser'
+    if (l.includes('iphone')) return `iPhone · ${br}`
+    if (l.includes('ipad')) return `iPad · ${br}`
+    if (l.includes('android') && l.includes('mobile')) return `Android 手机 · ${br}`
+    if (l.includes('android')) return `Android 平板 · ${br}`
+    if (l.includes('windows nt')) return `Windows · ${br}`
+    if (l.includes('macintosh') || l.includes('mac os x')) return `macOS · ${br}`
+    if (l.includes('linux')) return `Linux · ${br}`
+  }
+  return rawName || item.client_kind || 'TinadecDenv Client'
+}
+
 async function loadSessions(): Promise<void> {
   if (!signedIn.value) {
     authSessions.value = []
@@ -431,6 +464,7 @@ async function loadSessions(): Promise<void> {
 
 async function handleRevokeSession(sid: string): Promise<void> {
   if (!sid || revokingSessionId.value) return
+  if (typeof window !== 'undefined' && !window.confirm(copy('确认吊销该设备会话？该设备将被立即退出登录。', 'Revoke this device session? It will be signed out immediately.'))) return
   revokingSessionId.value = sid
   sessionsError.value = ''
   try {
@@ -447,6 +481,7 @@ async function handleRevokeSession(sid: string): Promise<void> {
 
 async function handleRevokeOtherSessions(): Promise<void> {
   if (revokingOthers.value) return
+  if (typeof window !== 'undefined' && !window.confirm(copy('确认退出除当前设备外的所有其他设备？', 'Sign out all other devices except this one?'))) return
   revokingOthers.value = true
   sessionsError.value = ''
   try {
@@ -882,7 +917,7 @@ onMounted(() => {
           <Laptop :size="15" class="session-row-icon" aria-hidden="true" />
           <div class="session-row-meta">
             <div class="session-row-title-line">
-              <strong>{{ item.device_name || item.client_kind || 'TinadecDenv Client' }}</strong>
+              <strong>{{ formatSessionDeviceLabel(item) }}</strong>
               <span
                 v-if="item.is_current || item.current || (currentSessionId && item.id === currentSessionId)"
                 class="settings-pill settings-pill--ok"

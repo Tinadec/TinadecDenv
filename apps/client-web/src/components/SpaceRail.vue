@@ -198,7 +198,8 @@ const profile = computed(() => {
   const rawHandle = currentAuthUser.value?.handle || activeChannelEntry.value?.handle || id || 'user'
   const handle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`
   const roleLabel = formatRoleLabel(currentBaseRole.value || 'member', isZh.value)
-  const avatar = userProfile.value.avatar.trim() || null
+  const rawAvatar = userProfile.value.avatar.trim()
+  const avatar = rawAvatar ? resolveMediaAssetUrl(rawAvatar) : null
   const bio = userProfile.value.bio.trim()
   return { id, displayName, handle, roleLabel, avatar, bio }
 })
@@ -572,7 +573,7 @@ onBeforeUnmount(() => {
       >
         <div class="rail-ctx-header">{{ channelMenuSpace.name }}</div>
         <button
-          v-if="workspace.activeSpaceId !== channelMenuSpace.id || canChangeChannelIcon"
+          v-if="canChangeChannelIcon"
           type="button"
           role="menuitem"
           class="user-menu-row"
@@ -604,7 +605,7 @@ onBeforeUnmount(() => {
         >
           <span class="user-menu-row-left">
             <Settings class="ui-icon-sm" aria-hidden="true" />
-            <span>{{ copy('频道管理', 'Channel management') }}</span>
+            <span>{{ canChangeChannelIcon ? copy('频道管理', 'Channel management') : copy('频道详情', 'Channel info') }}</span>
           </span>
         </button>
         <button

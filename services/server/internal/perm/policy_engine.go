@@ -66,6 +66,9 @@ func (s *Service) EvaluatePolicy(ctx context.Context, req PolicyRequest) (Policy
 				blocked = isWriteAction(req.Action) || isMessageAction(req.Action)
 			case "readonly":
 				blocked = isWriteAction(req.Action)
+			case "slowmode":
+				// Slowmode is enforced as a cooldown in IM message send paths rather than a blanket deny.
+				blocked = false
 			}
 			if blocked {
 				dec.ReasonCode = "member_sanctioned_" + sanction.Kind

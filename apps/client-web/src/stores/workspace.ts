@@ -31,6 +31,7 @@ import {
   type ConversationStyleKind,
 } from '@denv/chat-kit/layout'
 import { clearChatDraft, clearChatDraftsByPrefix, listChatDraftKeysByPrefix } from '@denv/chat-kit/drafts'
+import { dispatchIncomingNotification } from '../lib/desktopNotifier'
 import type { ChatMentionCandidate } from '@denv/chat-kit/mentions'
 import type { DenvAvatarEntityKind } from '@denv/chat-kit/avatar'
 import {
@@ -563,10 +564,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     let raw: string | null = null
     if (isSelfSender(id)) {
       if (userProfile.value.avatar.trim()) raw = userProfile.value.avatar.trim()
-      else {
-        const custom = safeStorageGet(USER_AVATAR_STORAGE_KEY)
-        if (custom) raw = custom
-      }
     }
     if (!raw) {
       const comp = syncedCompanions.value.find((c) => c.companion_id === id)
@@ -583,10 +580,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function setPrincipalAvatar(id: string, avatar: string | null): void {
-    if (isSelfSender(id)) {
-      if (avatar) safeStorageSet(USER_AVATAR_STORAGE_KEY, avatar)
-      else safeStorageRemove(USER_AVATAR_STORAGE_KEY)
-    }
     if (avatar) {
       principalAvatars.value = { ...principalAvatars.value, [id]: avatar }
     } else {
@@ -3931,7 +3924,34 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       if (!isRecord(data.message) || typeof data.message.id !== 'string') return
       const message = data.message as unknown as MessageDto
-      applyIncomingMessageDto(message)
+      const applied = applyIncomingMessageDto(message)
+      if (applied && data.event_kind !== 'message.updated' && data.event_kind !== 'message.recalled' && !isSelfSender(message.sender_id)) {
+        const conv = conversations.value.find((c) => c.id === message.conversation_id)
+        const myHandle = (currentAuthUser.value?.handle || activeChannelEntry.value?.handle || '').trim().toLowerCase()
+        const bodyText = message.body_text || ''
+        const isMention = Boolean(
+          (myHandle && bodyText.toLowerCase().includes(`@${myHandle}`)) ||
+          /(^|\s)@(everyone|all)(\b|$)/i.test(bodyText),
+        )
+        const senderName = resolveAuthorProfile(message).name || message.sender_id
+        void dispatchIncomingNotification(
+          {
+            conversationId: message.conversation_id,
+            conversationTitle: conv?.title || '',
+            senderName,
+            bodyText,
+            isTopicReply: Boolean(message.thread_root_id),
+            isMention,
+            conversationPref: conv?.notification_pref,
+            muted: Boolean(conv?.muted),
+            isSelf: false,
+            isViewingActive: mainView.value === 'chat' && activeConvId.value === message.conversation_id,
+          },
+          () => {
+            selectConversation(message.conversation_id)
+          },
+        )
+      }
     }),
     onWireEvent('message.updated', (_op, data) => {
       if (!isRecord(data)) return

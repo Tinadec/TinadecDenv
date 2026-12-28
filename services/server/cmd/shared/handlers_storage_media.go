@@ -211,7 +211,7 @@ func registerStorageAndMediaRoutes(mux *http.ServeMux, s *Server) {
 		WriteJSON(w, http.StatusOK, s.blobStore.RedactedConfig())
 	}))
 
-	mux.HandleFunc("PUT /api/v1/admin/storage", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, _ ChannelContext) {
+	mux.HandleFunc("PUT /api/v1/admin/storage", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		if s.gate != nil {
 			if err := s.gate.AllowWrite(r.Context()); err != nil {
 				WriteProblemDetails(w, r, err)
@@ -228,6 +228,20 @@ func registerStorageAndMediaRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, mapBlobStoreHTTPError(err))
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.storage.updated",
+			ResourceType: "storage",
+			ResourceID:   cctx.ChannelID,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"backend": updated.Backend,
+			},
+		})
 		WriteJSON(w, http.StatusOK, updated)
 	}))
 
@@ -294,7 +308,7 @@ func registerStorageAndMediaRoutes(mux *http.ServeMux, s *Server) {
 		})
 	}))
 
-	mux.HandleFunc("PUT /api/v1/admin/link-unfurl", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, _ ChannelContext) {
+	mux.HandleFunc("PUT /api/v1/admin/link-unfurl", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		if s.gate != nil {
 			if err := s.gate.AllowWrite(r.Context()); err != nil {
 				WriteProblemDetails(w, r, err)
@@ -313,6 +327,20 @@ func registerStorageAndMediaRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.link_unfurl.updated",
+			ResourceType: "link_unfurl",
+			ResourceID:   cctx.ChannelID,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"enabled": enabled,
+			},
+		})
 		WriteJSON(w, http.StatusOK, map[string]any{
 			"enabled":    enabled,
 			"updated_at": updatedAt,

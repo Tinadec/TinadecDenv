@@ -46,7 +46,8 @@ const profile = computed(() => {
   const rawHandle = currentAuthUser.value?.handle || activeChannelEntry.value?.handle || id || 'user'
   const handle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`
   const roleLabel = formatRoleLabel(currentBaseRole.value || 'member', isZh.value)
-  const avatar = userProfile.value.avatar.trim() || null
+  const rawAvatar = userProfile.value.avatar.trim()
+  const avatar = rawAvatar ? resolveMediaAssetUrl(rawAvatar) : null
   const bio = userProfile.value.bio.trim()
   return { id, displayName, handle, roleLabel, avatar, bio }
 })
@@ -98,6 +99,7 @@ async function handleSignOut(): Promise<void> {
       <div class="mobile-me-identity">
         <strong class="mobile-me-name">{{ profile.displayName }}</strong>
         <span class="mobile-me-meta">{{ profile.handle }}</span>
+        <span v-if="profile.bio" class="mobile-me-meta">{{ profile.bio }}</span>
         <span class="mobile-me-role">{{ profile.roleLabel }}</span>
       </div>
     </div>

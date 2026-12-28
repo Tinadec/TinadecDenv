@@ -2,6 +2,7 @@ package shared
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -382,6 +383,20 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 				"channel": resp.Channel,
 			})
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "channel.updated",
+			ResourceType: "channel",
+			ResourceID:   cctx.ChannelID,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"target_channel_id": cctx.ChannelID,
+			},
+		})
 		WriteJSON(w, http.StatusOK, resp)
 	}))
 
@@ -398,34 +413,7 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			return
 		}
 		targetID := strings.TrimSpace(req.NewOwnerUserID)
-		if targetID == "" || targetID == cctx.Principal.UserID {
-			WriteProblem(w, http.StatusBadRequest, "validation_error", "a different target member user id is required", GetRequestID(r.Context()), nil)
-			return
-		}
-		targetMember, err := s.store.GetChannelMember(r.Context(), cctx.ChannelID, targetID)
-		if err != nil {
-			WriteProblem(w, http.StatusNotFound, "not_found", "target member not found in this channel", GetRequestID(r.Context()), nil)
-			return
-		}
-		if targetMember.BaseRole == protocol.BaseRoleGuest {
-			WriteProblem(w, http.StatusBadRequest, "validation_error", "cannot transfer ownership to a guest", GetRequestID(r.Context()), nil)
-			return
-		}
-		db := s.socialDB()
-		if db == nil {
-			WriteProblem(w, http.StatusNotImplemented, "not_implemented", "ownership transfer requires SQL store", GetRequestID(r.Context()), nil)
-			return
-		}
-		nowMs := s.clock()
-		if err := s.withSocialTx(r.Context(), func(tx socialQuerier) error {
-			if _, e := tx.ExecContext(r.Context(), `UPDATE channel_members SET base_role = 'owner', updated_at = ? WHERE channel_id = ? AND user_id = ?`, nowMs, cctx.ChannelID, targetID); e != nil {
-				return e
-			}
-			if _, e := tx.ExecContext(r.Context(), `UPDATE channel_members SET base_role = 'admin', updated_at = ? WHERE channel_id = ? AND user_id = ?`, nowMs, cctx.ChannelID, cctx.Principal.UserID); e != nil {
-				return e
-			}
-			return nil
-		}); err != nil {
+		if err := s.transferChannelOwnershipTx(r.Context(), r, cctx, targetID); err != nil {
 			WriteProblemDetails(w, r, err)
 			return
 		}
@@ -1097,4 +1085,73 @@ func parseChunkOffset(r *http.Request) (int64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// transferChannelOwnershipTx atomically transfers ownership of a channel (and its default space)
+// to an active non-guest member, demoting the previous owner to admin, broadcasting channel.updated,
+// and appending an audit log entry.
+func (s *Server) transferChannelOwnershipTx(ctx context.Context, r *http.Request, cctx ChannelContext, targetID string) error {
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" || targetID == cctx.Principal.UserID {
+		return NewHTTPError(http.StatusBadRequest, "validation_error", "a different target member user id is required", nil, nil)
+	}
+	targetMember, err := s.store.GetChannelMember(ctx, cctx.ChannelID, targetID)
+	if err != nil {
+		return NewHTTPError(http.StatusNotFound, "not_found", "target member not found in this channel", nil, err)
+	}
+	if targetMember.BaseRole == protocol.BaseRoleGuest {
+		return NewHTTPError(http.StatusBadRequest, "validation_error", "cannot transfer ownership to a guest", nil, nil)
+	}
+	sdb := s.socialDB()
+	if sdb == nil {
+		return NewHTTPError(http.StatusNotImplemented, "not_implemented", "ownership transfer requires SQL store", nil, nil)
+	}
+	var targetState string
+	if err := sdb.QueryRowContext(ctx, `SELECT COALESCE(state, 'active') FROM `+sdb.UsersTable()+` WHERE id = ?`, targetID).Scan(&targetState); err == nil {
+		if strings.EqualFold(strings.TrimSpace(targetState), "suspended") {
+			return NewHTTPError(http.StatusBadRequest, "validation_error", "cannot transfer ownership to a suspended member", nil, nil)
+		}
+	}
+	nowMs := s.clock()
+	if err := s.withSocialTx(ctx, func(tx socialQuerier) error {
+		if _, e := tx.ExecContext(ctx, `UPDATE channel_members SET base_role = 'owner', updated_at = ? WHERE channel_id = ? AND user_id = ?`, nowMs, cctx.ChannelID, targetID); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, `UPDATE channel_members SET base_role = 'admin', updated_at = ? WHERE channel_id = ? AND user_id = ?`, nowMs, cctx.ChannelID, cctx.Principal.UserID); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, `UPDATE channels SET owner_user_id = ?, updated_at = ? WHERE id = ?`, targetID, nowMs, cctx.ChannelID); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, `UPDATE spaces SET owner_user_id = ?, updated_at = ? WHERE id = ? AND channel_id = ?`, targetID, nowMs, cctx.ChannelID, cctx.ChannelID); e != nil {
+			return e
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if s.hub != nil {
+		if chResp, chErr := s.imSvc.GetChannel(ctx, cctx.ChannelID); chErr == nil {
+			s.hub.BroadcastConversationSignal(cctx.ChannelID, "", "channel.updated", map[string]any{
+				"channel": chResp.Channel,
+			})
+		}
+	}
+	s.appendSelfhostAudit(ctx, SelfhostAuditEntry{
+		ChannelID:    cctx.ChannelID,
+		ActorUserID:  cctx.Principal.UserID,
+		ActorHandle:  cctx.Principal.Handle,
+		ActorIP:      s.ClientIPString(r),
+		Action:       "channel.ownership_transferred",
+		ResourceType: "channel",
+		ResourceID:   cctx.ChannelID,
+		Status:       "ok",
+		RequestID:    GetRequestID(ctx),
+		Metadata: map[string]any{
+			"target_channel_id": cctx.ChannelID,
+			"previous_owner_id": cctx.Principal.UserID,
+			"new_owner_id":      targetID,
+		},
+	})
+	return nil
 }

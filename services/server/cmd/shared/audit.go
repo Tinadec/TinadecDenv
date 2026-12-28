@@ -74,6 +74,22 @@ var auditMetadataAllowlist = map[string]struct{}{
 	"schema_version":     {},
 	"app_version":        {},
 	"max_message_seq":    {},
+	"resource_kind":      {},
+	"resource_id":        {},
+	"conversation_id":    {},
+	"invite_id":          {},
+	"sanction_kind":      {},
+	"member_kind":        {},
+	"member_id":          {},
+	"backend":            {},
+	"sfu_provider":       {},
+	"connector_kind":     {},
+	"scm_provider":       {},
+	"state":              {},
+	"archived":           {},
+	"admission_id":       {},
+	"previous_owner_id":  {},
+	"new_owner_id":       {},
 }
 
 var (

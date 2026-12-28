@@ -614,7 +614,7 @@ func registerRtcNotesRoutes(mux *http.ServeMux, s *Server) {
 		WriteJSON(w, http.StatusOK, resp)
 	}))
 
-	mux.HandleFunc("PUT /api/v1/admin/rtc", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, _ ChannelContext) {
+	mux.HandleFunc("PUT /api/v1/admin/rtc", s.authMW.requireAdmin(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
 		svc := getSvc(w, r)
 		if svc == nil {
 			return
@@ -635,6 +635,20 @@ func registerRtcNotesRoutes(mux *http.ServeMux, s *Server) {
 			WriteProblemDetails(w, r, err)
 			return
 		}
+		s.appendSelfhostAudit(r.Context(), SelfhostAuditEntry{
+			ChannelID:    cctx.ChannelID,
+			ActorUserID:  cctx.Principal.UserID,
+			ActorHandle:  cctx.Principal.Handle,
+			ActorIP:      s.ClientIPString(r),
+			Action:       "admin.rtc.updated",
+			ResourceType: "rtc",
+			ResourceID:   cctx.ChannelID,
+			Status:       "ok",
+			RequestID:    GetRequestID(r.Context()),
+			Metadata: map[string]any{
+				"sfu_provider": string(resp.Provider),
+			},
+		})
 		WriteJSON(w, http.StatusOK, resp)
 	}))
 
