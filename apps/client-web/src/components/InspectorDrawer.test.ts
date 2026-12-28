@@ -358,6 +358,7 @@ const stubImports: Record<string, Record<string, unknown>> = {
     useWorkspaceStore: () => activeWorkspace,
   },
   './AgentPermPanel.vue': { default: stubComponent('AgentPermPanel') },
+  './GroupP1Controls.vue': { default: stubComponent('GroupP1Controls') },
   './settings/AvatarUrlEditor.vue': { default: AvatarUrlEditorStub },
   './SemanticCard.vue': { default: stubComponent('SemanticCard') },
   './AgentDispatchStatus.vue': { default: stubComponent('AgentDispatchStatus') },
