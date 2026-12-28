@@ -306,6 +306,29 @@ function saveGroupEdit(groupId: string): void {
   updateGroup(group, patch)
 }
 
+function setGroupAvatar(group: AdminConversationDto, value: File | string): void {
+  if (group.channel_id !== workspace.activeChannelId || !groups.value.includes(group)) return
+  void writeChange(async (current) => {
+    let url = ''
+    if (typeof value === 'string') {
+      const updated = await patchConversation(group.id, { avatar_url: value })
+      if (!current()) return ''
+      requireReceipt(updated.id === group.id && updated.channel_id === group.channel_id)
+      Object.assign(group, updated, { avatar_url: updated.avatar_url ?? '' })
+      workspace.applyConversationSignal(updated)
+      url = updated.avatar_url ?? ''
+    } else {
+      url = await workspace.uploadGroupAvatar(group.id, value, value.type)
+      if (!current()) return ''
+      group.avatar_url = url
+    }
+    if (editingGroup.value?.id === group.id) {
+      editingGroupAvatar.value = url
+    }
+    return url ? copy('群聊头像已更新', 'Group avatar updated') : copy('群聊头像已清除', 'Group avatar cleared')
+  })
+}
+
 function updateGroup(group: AdminConversationDto, patch: PatchConversationRequest): void {
   if (group.channel_id !== workspace.activeChannelId || !groups.value.includes(group)) return
   void writeChange(async (current) => {
@@ -481,19 +504,22 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
 
           <!-- Tab 1: General -->
           <section v-show="activeTab === 'general'" class="cmm-section" :inert="loading || busy || !channel">
-            <DenvAvatar v-if="!isAdminOrOwner" :id="channel?.id || 'channel'" :name="channel?.name || channelName || 'Channel'"
-              :avatar="channel?.avatar_url || null" kind="channel" rounded="rounded" :size="48" />
-            <AvatarUrlEditor v-else
-              :id="channel?.id || 'channel'"
-              :name="channel?.name || channelName || 'Channel'"
-              :avatar-url="channel?.avatar_url || ''"
-              kind="channel"
-              rounded="rounded"
-              :size="48"
-              :busy="busy"
-              @save-url="setChannelAvatar"
-              @upload-file="setChannelAvatar"
-            />
+            <div class="cmm-field">
+              <label class="cmm-label">{{ copy('频道头像', 'Channel avatar') }}</label>
+              <DenvAvatar v-if="!isAdminOrOwner" :id="channel?.id || 'channel'" :name="channel?.name || channelName || 'Channel'"
+                :avatar="channel?.avatar_url || null" kind="channel" rounded="rounded" :size="48" />
+              <AvatarUrlEditor v-else
+                :id="channel?.id || 'channel'"
+                :name="channel?.name || channelName || 'Channel'"
+                :avatar-url="channel?.avatar_url || ''"
+                kind="channel"
+                rounded="rounded"
+                :size="48"
+                :busy="busy"
+                @save-url="setChannelAvatar"
+                @upload-file="setChannelAvatar"
+              />
+            </div>
             <div class="cmm-field">
               <label class="cmm-label">{{ copy('频道名称', 'Channel name') }}</label>
               <UiInput v-model="nameDraft" :disabled="!isAdminOrOwner || busy" />
@@ -613,11 +639,27 @@ const pendingAdmissions = computed(() => admissions.value.filter((a) => a.status
               </div>
 
               <div v-if="editingGroup?.id === g.id" class="cmm-inline-edit">
-                <UiInput v-model="editingGroupTitle" :placeholder="copy('群名称', 'Group title')" />
-                <UiInput v-model="editingGroupAvatar" type="url" :placeholder="copy('群头像图片链接（https://...）', 'Group avatar URL')" />
+                <div class="cmm-field">
+                  <label class="cmm-label">{{ copy('群聊头像', 'Group avatar') }}</label>
+                  <AvatarUrlEditor
+                    :id="String(g.id)"
+                    :name="editingGroupTitle || String(g.title || 'Group')"
+                    :avatar-url="editingGroupAvatar"
+                    kind="channel"
+                    rounded="rounded"
+                    :size="40"
+                    :busy="busy"
+                    @save-url="(url) => setGroupAvatar(g, url)"
+                    @upload-file="(file) => setGroupAvatar(g, file)"
+                  />
+                </div>
+                <div class="cmm-field">
+                  <label class="cmm-label">{{ copy('群聊名称', 'Group name') }}</label>
+                  <UiInput v-model="editingGroupTitle" :placeholder="copy('群名称', 'Group title')" />
+                </div>
                 <div class="cmm-row-actions">
-                  <UiButton size="xs" :disabled="busy || !editingGroupTitle.trim()" @click="saveGroupEdit(g.id)">{{ copy('保存', 'Save') }}</UiButton>
-                  <UiButton variant="ghost" size="xs" :disabled="busy" @click="editingGroup = null">{{ copy('取消', 'Cancel') }}</UiButton>
+                  <UiButton size="xs" :disabled="busy || !editingGroupTitle.trim()" @click="saveGroupEdit(g.id)">{{ copy('保存名称', 'Save name') }}</UiButton>
+                  <UiButton variant="ghost" size="xs" :disabled="busy" @click="editingGroup = null">{{ copy('完成', 'Done') }}</UiButton>
                 </div>
               </div>
             </article>

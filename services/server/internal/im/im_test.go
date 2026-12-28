@@ -817,7 +817,7 @@ func TestHubService_FriendsDMsRegistryDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reset channel back to free tier for free_tier_no_storage test
+	// Reset channel back to free tier: <= 10 MiB relay uploads allowed, > 10 MiB rejected (413)
 	_, _ = hubStore.EntitleRegisteredChannel(ctx, regResp.Channel.ID, protocol.PlanTierFree, 10, 3, false, false, 7, nil, now)
 	cloudIM, err := im.NewService(im.ServiceConfig{
 		Store:   hubStore,
@@ -827,8 +827,9 @@ func TestHubService_FriendsDMsRegistryDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cloudIM.UploadAttachment(ctx, regResp.Channel.ID, "usr_a", protocol.AttachmentScopeKindConversation, "cnv_general", "doc.txt", "text/plain", []byte("hello"), nil); !errors.Is(err, im.ErrFreeTierNoStorage) {
-		t.Fatalf("expected ErrFreeTierNoStorage on official_cloud free tier, got %v", err)
+	oversized := make([]byte, im.FreeRelayMaxAttachmentBytes+1)
+	if _, err := cloudIM.UploadAttachment(ctx, regResp.Channel.ID, "usr_a", protocol.AttachmentScopeKindConversation, "cnv_general", "huge.bin", "application/octet-stream", oversized, nil); err == nil {
+		t.Fatal("expected official_cloud free tier attachment >10MiB to be rejected")
 	}
 }
 

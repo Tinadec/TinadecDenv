@@ -46,6 +46,9 @@ export interface SetupStatusDto {
   github_auth_enabled?: boolean
   avatar_locked?: boolean
   avatar_upload_enabled?: boolean
+  avatar_max_bytes?: number
+  attachment_max_bytes?: number
+  attachment_retention_days?: number
 }
 
 export interface SetupInitRequest {

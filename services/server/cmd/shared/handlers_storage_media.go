@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	maxAvatarUploadBytes  = 2 << 20 // 2 MiB
+	maxAvatarUploadBytes  = 200 << 10 // 200 KiB
 	maxAvatarDecodeDim    = 8192
 	maxAvatarDecodePixels = 32_000_000
 	maxAvatarOutputDim    = 512
@@ -141,6 +141,20 @@ func (s *Server) enrichAttachmentDTO(att protocol.AttachmentDto) protocol.Attach
 	att.MediaURL = &mediaURL
 	att.DownloadURL = &downloadURL
 	return att
+}
+
+func (s *Server) effectiveDefaultAttachmentMaxBytes(_ context.Context) int64 {
+	if s.mode == protocol.HostModeOfficialCloud {
+		return 10 << 20 // 10 MiB Free relay tier default
+	}
+	return 64 << 20 // 64 MiB selfhost default
+}
+
+func (s *Server) effectiveDefaultAttachmentRetentionDays(_ context.Context) int {
+	if s.mode == protocol.HostModeOfficialCloud {
+		return 7 // 7-day temporary relay retention for Free tier
+	}
+	return 0 // permanent retention on selfhost
 }
 
 func registerStorageAndMediaRoutes(mux *http.ServeMux, s *Server) {
@@ -328,10 +342,6 @@ func (s *Server) handleUploadMyAvatar(w http.ResponseWriter, r *http.Request) {
 		WriteProblemDetails(w, r, err)
 		return
 	}
-	if s.officialAuthRequired(r.Context()) {
-		WriteProblem(w, http.StatusForbidden, "avatar_managed_by_github", "Avatar is managed by GitHub and cannot be uploaded manually", GetRequestID(r.Context()), nil)
-		return
-	}
 	// Selfhost readonly license check applies to writes; official Free tier is explicitly EXEMPT for avatars!
 	if s.gate != nil {
 		if err := s.gate.AllowWrite(r.Context()); err != nil {
@@ -344,7 +354,7 @@ func (s *Server) handleUploadMyAvatar(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseMultipartForm(maxAvatarUploadBytes + 32*1024); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "avatar file exceeds 2 MiB limit", nil, err))
+			WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "avatar file exceeds 200 KiB limit", nil, err))
 			return
 		}
 		WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "multipart/form-data body is required", nil, err))
@@ -374,7 +384,7 @@ func (s *Server) handleUploadMyAvatar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(raw) > maxAvatarUploadBytes {
-		WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "avatar file exceeds 2 MiB limit", nil, nil))
+		WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "avatar file exceeds 200 KiB limit", nil, nil))
 		return
 	}
 
@@ -479,7 +489,7 @@ func (s *Server) handleUploadChannelAvatar(w http.ResponseWriter, r *http.Reques
 		if err := r.ParseMultipartForm(maxAvatarUploadBytes + 32*1024); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
-				WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "channel icon exceeds 2 MiB limit", nil, err))
+				WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "channel icon exceeds 200 KiB limit", nil, err))
 				return
 			}
 			WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "invalid multipart/form-data body", nil, err))
@@ -510,7 +520,7 @@ func (s *Server) handleUploadChannelAvatar(w http.ResponseWriter, r *http.Reques
 		if readErr != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(readErr, &maxErr) {
-				WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "channel icon exceeds 2 MiB limit", nil, readErr))
+				WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "channel icon exceeds 200 KiB limit", nil, readErr))
 				return
 			}
 			WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "failed to read channel icon body", nil, readErr))
@@ -522,7 +532,7 @@ func (s *Server) handleUploadChannelAvatar(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if len(raw) > maxAvatarUploadBytes {
-		WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "channel icon exceeds 2 MiB limit", nil, nil))
+		WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "channel icon exceeds 200 KiB limit", nil, nil))
 		return
 	}
 
@@ -773,7 +783,7 @@ func readImageUploadBody(w http.ResponseWriter, r *http.Request, label string) (
 		return nil, NewHTTPError(http.StatusBadRequest, "validation_error", label+" is empty", nil, nil)
 	}
 	if len(raw) > maxAvatarUploadBytes {
-		return nil, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", label+" exceeds 2 MiB limit", nil, nil)
+		return nil, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", label+" exceeds 200 KiB limit", nil, nil)
 	}
 	return raw, nil
 }
@@ -812,23 +822,38 @@ func sanitizeAndReencodeAvatar(raw []byte) (encoded []byte, contentType, ext str
 		format = decFormat
 	}
 
-	// 4. Resize proportionally to fit <= 512x512.
+	// 4. Resize proportionally to fit <= 512x512 and ensure re-encoded output stays <= 200 KiB.
 	resized := resizeImageMaxDim(img, maxAvatarOutputDim)
 	b := resized.Bounds()
 	width, height = b.Dx(), b.Dy()
 
-	// 5. Re-encode cleanly (strips all EXIF/XMP/IPTC metadata!).
+	// 5. Re-encode cleanly (strips all EXIF/XMP/IPTC metadata!), enforcing <= 200 KiB stored size.
 	var out bytes.Buffer
-	if format == "jpeg" {
-		if err := jpeg.Encode(&out, resized, &jpeg.Options{Quality: 88}); err != nil {
-			return nil, "", "", 0, 0, fmt.Errorf("encode avatar jpeg: %w", err)
+	if format != "jpeg" {
+		if err := png.Encode(&out, resized); err != nil {
+			return nil, "", "", 0, 0, fmt.Errorf("encode avatar png: %w", err)
 		}
-		return out.Bytes(), "image/jpeg", "jpg", width, height, nil
+		if out.Len() <= maxAvatarUploadBytes {
+			return out.Bytes(), "image/png", "png", width, height, nil
+		}
 	}
-	if err := png.Encode(&out, resized); err != nil {
-		return nil, "", "", 0, 0, fmt.Errorf("encode avatar png: %w", err)
+	for _, dim := range []int{maxAvatarOutputDim, 384, 256, 192} {
+		cand := resized
+		if dim < maxAvatarOutputDim {
+			cand = resizeImageMaxDim(img, dim)
+		}
+		cb := cand.Bounds()
+		for _, q := range []int{86, 74, 62, 50} {
+			out.Reset()
+			if err := jpeg.Encode(&out, cand, &jpeg.Options{Quality: q}); err != nil {
+				return nil, "", "", 0, 0, fmt.Errorf("encode avatar jpeg: %w", err)
+			}
+			if out.Len() <= maxAvatarUploadBytes {
+				return out.Bytes(), "image/jpeg", "jpg", cb.Dx(), cb.Dy(), nil
+			}
+		}
 	}
-	return out.Bytes(), "image/png", "png", width, height, nil
+	return nil, "", "", 0, 0, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "re-encoded avatar still exceeds 200 KiB limit", nil, nil)
 }
 
 // resizeImageMaxDim resizes src proportionally using bilinear interpolation if either dimension exceeds maxDim.

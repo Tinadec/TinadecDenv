@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { ImageUp, Link2, Trash2 } from '@lucide/vue'
 import { DenvAvatar } from '@denv/chat-kit'
 import { UiButton, UiInput } from '@denv/tinadec-ui/ui'
+import { AVATAR_MAX_BYTES, formatKiB, prepareAvatarFileForUpload } from '../../lib/avatarCompress'
 import { resolveMediaAssetUrl } from '../../lib/realApi'
 import { setupStatus } from '../../lib/sessionBoot'
 
@@ -39,9 +40,15 @@ const isZh = computed(() => String(locale.value).toLowerCase().startsWith('zh'))
 
 const urlDraft = ref(props.avatarUrl ?? '')
 const localError = ref('')
+const localNotice = ref('')
+const compressing = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 
 const uploadEnabled = computed(() => setupStatus.value?.avatar_upload_enabled !== false)
+const maxAvatarBytes = computed(() => setupStatus.value?.avatar_max_bytes ?? AVATAR_MAX_BYTES)
+const maxAvatarLabel = computed(() => formatKiB(maxAvatarBytes.value))
+const isWorking = computed(() => props.busy || compressing.value)
+
 const previewSrc = computed(() => {
   const candidate = urlDraft.value.trim()
   return candidate ? resolveMediaAssetUrl(candidate) : null
@@ -54,14 +61,16 @@ watch(
     if (id !== oldId || kind !== oldKind || draft === (oldUrl ?? '') || draft === (url ?? '')) {
       urlDraft.value = url ?? ''
       localError.value = ''
+      localNotice.value = ''
     }
   },
 )
 
 function handleSave(): void {
-  if (props.busy) return
+  if (isWorking.value) return
   const trimmed = urlDraft.value.trim()
   localError.value = ''
+  localNotice.value = ''
   if (trimmed !== '' && !/^https?:\/\/\S+$/i.test(trimmed) && !/^vector:/i.test(trimmed) && !trimmed.startsWith('/api/v1/media/avatars/')) {
     localError.value = isZh.value
       ? '请输入有效的 https:// 或 http:// 图片链接'
@@ -72,23 +81,43 @@ function handleSave(): void {
 }
 
 function handleClear(): void {
-  if (props.busy) return
+  if (isWorking.value) return
   urlDraft.value = ''
   localError.value = ''
+  localNotice.value = ''
   emit('save-url', '')
 }
 
 function triggerUpload(): void {
-  if (!uploadEnabled.value || props.busy) return
+  if (!uploadEnabled.value || isWorking.value) return
   fileInputRef.value?.click()
 }
 
-function onFileChange(event: Event): void {
+async function onFileChange(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement | null
   const file = input?.files?.[0]
   if (input) input.value = ''
-  if (!file || props.busy || !uploadEnabled.value) return
-  emit('upload-file', file)
+  if (!file || isWorking.value || !uploadEnabled.value) return
+
+  localError.value = ''
+  localNotice.value = ''
+  compressing.value = true
+  try {
+    const prepared = await prepareAvatarFileForUpload(file, {
+      maxBytes: maxAvatarBytes.value,
+      isZh: isZh.value,
+    })
+    if (prepared.compressed) {
+      localNotice.value = isZh.value
+        ? `已自动压缩：${formatKiB(prepared.originalBytes)} → ${formatKiB(prepared.finalBytes)}`
+        : `Auto-compressed: ${formatKiB(prepared.originalBytes)} → ${formatKiB(prepared.finalBytes)}`
+    }
+    emit('upload-file', prepared.file)
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    compressing.value = false
+  }
 }
 </script>
 
@@ -108,7 +137,7 @@ function onFileChange(event: Event): void {
           <UiInput
             v-model="urlDraft"
             type="url"
-            :disabled="busy"
+            :disabled="isWorking"
             :placeholder="isZh ? placeholderZh : placeholderEn"
             class="ave-input"
             @keydown.enter="handleSave"
@@ -117,7 +146,7 @@ function onFileChange(event: Event): void {
             type="button"
             variant="default"
             size="sm"
-            :disabled="busy"
+            :disabled="isWorking"
             @click="handleSave"
           >
             <Link2 :size="13" aria-hidden="true" />
@@ -128,7 +157,7 @@ function onFileChange(event: Event): void {
             type="button"
             variant="ghost"
             size="sm"
-            :disabled="busy"
+            :disabled="isWorking"
             :title="isZh ? '清除头像' : 'Clear avatar'"
             @click="handleClear"
           >
@@ -148,20 +177,26 @@ function onFileChange(event: Event): void {
             type="button"
             variant="outline"
             size="xs"
-            :disabled="!uploadEnabled || busy"
-            :title="uploadEnabled ? (isZh ? '上传本地图片' : 'Upload local image') : (isZh ? '官方云暂未开启文件存储' : 'File upload is unavailable on Official Cloud')"
+            :disabled="!uploadEnabled || isWorking"
+            :title="uploadEnabled ? (isZh ? `上传本地图片（≤ ${maxAvatarLabel}，超限自动压缩）` : `Upload local image (≤ ${maxAvatarLabel}, auto-compressed)`) : (isZh ? '当前服务器暂未开启头像上传' : 'Avatar upload is disabled on this server')"
             @click="triggerUpload"
           >
             <ImageUp :size="12" aria-hidden="true" />
-            <span>{{ isZh ? '上传图片' : 'Upload image' }}</span>
+            <span>{{ compressing ? (isZh ? '正在压缩…' : 'Compressing…') : (isZh ? '上传图片' : 'Upload image') }}</span>
           </UiButton>
-          <span v-if="!uploadEnabled" class="ave-hint">
-            {{ isZh ? '官方云暂不支持上传文件，请使用图片链接' : 'File upload unavailable on Official Cloud; use an image URL' }}
+          <span v-if="uploadEnabled" class="ave-hint">
+            {{ isZh ? `PNG / JPG / WebP / GIF · ≤ ${maxAvatarLabel}（超限自动压缩）` : `PNG / JPG / WebP / GIF · ≤ ${maxAvatarLabel} (auto-compress)` }}
+          </span>
+          <span v-else class="ave-hint">
+            {{ isZh ? '当前服务器暂未开启头像上传，请使用图片链接' : 'Avatar upload disabled on this server; use an image URL' }}
           </span>
         </div>
       </div>
     </div>
 
+    <p v-if="localNotice && !localError && !error" class="ave-notice" role="status">
+      {{ localNotice }}
+    </p>
     <p v-if="localError || error" class="ave-error" role="alert">
       {{ localError || error }}
     </p>
@@ -197,20 +232,23 @@ function onFileChange(event: Event): void {
 }
 .ave-upload-row {
   display: flex;
-  align-items: center;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
 .ave-hint {
   font-size: 11px;
-  line-height: 16px;
   color: var(--text-muted);
+}
+.ave-notice {
+  margin: 0;
+  font-size: 11px;
+  color: var(--accent, #2563eb);
 }
 .ave-error {
   margin: 0;
   font-size: 12px;
-  line-height: 18px;
-  color: #dc2626;
+  color: var(--danger, #dc2626);
 }
 .ave-sr-only {
   position: absolute;

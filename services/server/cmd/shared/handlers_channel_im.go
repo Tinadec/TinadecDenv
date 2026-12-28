@@ -59,8 +59,11 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			"official_auth_mode":     "",
 			"auth_methods":           []string{"official"},
 			"github_auth_enabled":    false,
-			"avatar_locked":          s.officialAuthRequired(ctx),
-			"avatar_upload_enabled":  true,
+			"avatar_locked":             s.officialAuthRequired(ctx),
+			"avatar_upload_enabled":     true,
+			"avatar_max_bytes":          maxAvatarUploadBytes,
+			"attachment_max_bytes":      s.effectiveDefaultAttachmentMaxBytes(ctx),
+			"attachment_retention_days": s.effectiveDefaultAttachmentRetentionDays(ctx),
 		})
 	})
 
@@ -859,11 +862,13 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 
 	// Attachments (JSON content_b64, multipart/form-data, and octet-stream / chunked)
 	mux.HandleFunc("POST /api/v1/attachments/upload", s.authMW.requireWriteGate(func(w http.ResponseWriter, r *http.Request, cctx ChannelContext) {
+		maxUploadBytes := int64(64 << 20)
+		limitLabel := "64 MiB"
 		if s.mode == protocol.HostModeOfficialCloud {
 			pol, pErr := s.effectivePolicy(r.Context(), cctx.ChannelID)
 			if pErr == nil && (pol.PlanTier == "" || pol.PlanTier == protocol.PlanTierFree) {
-				WriteProblemDetails(w, r, im.ErrFreeTierNoStorage)
-				return
+				maxUploadBytes = im.FreeRelayMaxAttachmentBytes
+				limitLabel = "10 MiB"
 			}
 		}
 
@@ -878,13 +883,18 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 				ContentB64 string                       `json:"content_b64"`
 				Sha256Hex  *string                      `json:"sha256_hex,omitempty"`
 			}
-			if err := decodeJSONBody(r, &req, 64<<20); err != nil {
+			jsonCap := maxUploadBytes*4/3 + 1024*1024
+			if err := decodeJSONBody(r, &req, jsonCap); err != nil {
 				WriteProblemDetails(w, r, err)
 				return
 			}
 			data, err := base64.StdEncoding.DecodeString(req.ContentB64)
 			if err != nil {
 				WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "invalid base64 content_b64", nil, err))
+				return
+			}
+			if int64(len(data)) > maxUploadBytes {
+				WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "attachment exceeds "+limitLabel+" limit", nil, nil))
 				return
 			}
 			att, err := s.imSvc.UploadAttachment(r.Context(), cctx.ChannelID, cctx.Principal.UserID, req.ScopeKind, req.ScopeID, req.FileName, req.MimeType, data, req.Sha256Hex)
@@ -895,11 +905,11 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 			WriteJSON(w, http.StatusCreated, s.enrichAttachmentDTO(att))
 
 		case strings.HasPrefix(ct, "multipart/form-data"):
-			r.Body = http.MaxBytesReader(w, r.Body, 64<<20+1024*1024)
-			if err := r.ParseMultipartForm(64 << 20); err != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+1024*1024)
+			if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
 				var maxErr *http.MaxBytesError
 				if errors.As(err, &maxErr) {
-					WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "attachment exceeds 64 MiB limit", nil, err))
+					WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "attachment exceeds "+limitLabel+" limit", nil, err))
 					return
 				}
 				WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "invalid multipart form", nil, err))
@@ -911,13 +921,13 @@ func registerChannelAndIMRoutes(mux *http.ServeMux, s *Server) {
 				return
 			}
 			defer f.Close()
-			data, err := io.ReadAll(io.LimitReader(f, 64<<20+1))
+			data, err := io.ReadAll(io.LimitReader(f, maxUploadBytes+1))
 			if err != nil {
 				WriteProblemDetails(w, r, NewHTTPError(http.StatusBadRequest, "validation_error", "failed to read uploaded file", nil, err))
 				return
 			}
-			if len(data) > 64<<20 {
-				WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "attachment exceeds 64 MiB limit", nil, nil))
+			if int64(len(data)) > maxUploadBytes {
+				WriteProblemDetails(w, r, NewHTTPError(http.StatusRequestEntityTooLarge, "payload_too_large", "attachment exceeds "+limitLabel+" limit", nil, nil))
 				return
 			}
 			fileName := strings.TrimSpace(r.FormValue("file_name"))

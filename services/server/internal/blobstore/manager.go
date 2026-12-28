@@ -66,7 +66,10 @@ func NewManager(ctx context.Context, mcfg ManagerConfig) (*Manager, error) {
 	if dataDir == "" {
 		dataDir = filepath.Join(".", "data")
 	}
-	defaultRoot := filepath.Join(dataDir, "blobs")
+	defaultRoot := strings.TrimSpace(os.Getenv("DENV_BLOB_ROOT_DIR"))
+	if defaultRoot == "" {
+		defaultRoot = filepath.Join(dataDir, "blobs")
+	}
 
 	aesKey, err := resolveManagerAESKey(ctx, mcfg)
 	if err != nil {

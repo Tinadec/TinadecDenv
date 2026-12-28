@@ -55,6 +55,7 @@ type Service struct {
 	blobStore    *blobstore.Manager
 	unfurler     *Unfurler
 	hooks        DomainHooks
+	msgObservers []func(context.Context, protocol.MessageDto)
 	companions   CompanionRouter
 	dispatchWake chan struct{}
 	broadcaster  Broadcaster
@@ -116,6 +117,15 @@ func (s *Service) SetHooks(h DomainHooks) {
 	}
 	s.wiringMu.Lock()
 	s.hooks = h
+	s.wiringMu.Unlock()
+}
+
+func (s *Service) AddMessageObserver(fn func(context.Context, protocol.MessageDto)) {
+	if fn == nil {
+		return
+	}
+	s.wiringMu.Lock()
+	s.msgObservers = append(s.msgObservers, fn)
 	s.wiringMu.Unlock()
 }
 
@@ -1301,6 +1311,16 @@ func (s *Service) SendMessage(
 		// Per-user mute / notification_pref filtering is enforced inside notify.Service.
 		hooks.OnMessageCreated(ctx, dto)
 	}
+	s.wiringMu.RLock()
+	observers := append([]func(context.Context, protocol.MessageDto){}, s.msgObservers...)
+	s.wiringMu.RUnlock()
+	if len(observers) > 0 {
+		msgCopy := dto
+		for _, obs := range observers {
+			fn := obs
+			go fn(context.WithoutCancel(ctx), msgCopy)
+		}
+	}
 
 	if len(dispatches) != 0 {
 		s.scheduleDispatches(ctx, dto.Dispatches)
@@ -2018,17 +2038,36 @@ func findRunesSubslice(haystack, needle []rune) int {
 
 // --- Attachments (Chunked Upload, SHA-256 Dedup, Free-Tier Rejection, Range Download) ---
 
-func (s *Service) checkAttachmentStorageAllowed(ctx context.Context, channelID string) error {
+const (
+	// FreeRelayMaxAttachmentBytes caps Official Cloud Free-tier temporary relay uploads (images & light files) to 10 MiB.
+	FreeRelayMaxAttachmentBytes int64 = 10 << 20
+	// FreeRelayRetentionDays is the retention window before temporary Free-tier relay blobs are swept.
+	FreeRelayRetentionDays = 7
+	// FreeRelayStoragePrefix separates 7-day temporary relay media from permanent attachments & avatars.
+	FreeRelayStoragePrefix = "relay-media/"
+)
+
+// checkAttachmentUploadPolicy allows Official Cloud Free-tier channels to upload images & light files
+// up to 10 MiB as 7-day temporary relay media, while paid & selfhost channels keep full persistent storage.
+func (s *Service) checkAttachmentUploadPolicy(ctx context.Context, channelID string, sizeBytes int64) (bool, error) {
 	if s.store.Mode() == protocol.HostModeOfficialCloud {
 		pol, err := s.effectivePolicyForChannel(ctx, channelID)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if pol.PlanTier == "" || pol.PlanTier == protocol.PlanTierFree {
-			return ErrFreeTierNoStorage
+			if sizeBytes > FreeRelayMaxAttachmentBytes {
+				return true, newIMError(
+					413,
+					"payload_too_large",
+					"free tier relay attachment exceeds 10 MiB limit",
+					nil,
+				)
+			}
+			return true, nil
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func validateAttachmentFileName(fileName string) (string, error) {
@@ -2110,7 +2149,8 @@ func (s *Service) UploadAttachment(
 	if err != nil {
 		return protocol.AttachmentDto{}, err
 	}
-	if err := s.checkAttachmentStorageAllowed(ctx, cid); err != nil {
+	isFreeRelay, err := s.checkAttachmentUploadPolicy(ctx, cid, int64(len(content)))
+	if err != nil {
 		return protocol.AttachmentDto{}, err
 	}
 	cleanName, err := validateAttachmentFileName(fileName)
@@ -2140,7 +2180,11 @@ func (s *Service) UploadAttachment(
 
 	var storageBackend, storageKey, externalURL string
 	if bs := s.getBlobStore(); bs != nil {
-		key := "attachments/" + shaHex[:2] + "/" + shaHex
+		prefix := "attachments/"
+		if isFreeRelay {
+			prefix = FreeRelayStoragePrefix
+		}
+		key := prefix + shaHex[:2] + "/" + shaHex
 		meta, err := bs.Put(ctx, key, mimeType, content)
 		if err != nil {
 			return protocol.AttachmentDto{}, err
@@ -2189,7 +2233,7 @@ func (s *Service) InitChunkedUpload(
 	if err != nil {
 		return store.AttachmentUploadRecord{}, err
 	}
-	if err := s.checkAttachmentStorageAllowed(ctx, cid); err != nil {
+	if _, err := s.checkAttachmentUploadPolicy(ctx, cid, totalSize); err != nil {
 		return store.AttachmentUploadRecord{}, err
 	}
 	cleanName, err := validateAttachmentFileName(fileName)
@@ -2249,7 +2293,7 @@ func (s *Service) UploadChunk(ctx context.Context, channelID, actorID, uploadID 
 	if err != nil {
 		return store.AttachmentUploadRecord{}, err
 	}
-	if err := s.checkAttachmentStorageAllowed(ctx, cid); err != nil {
+	if _, err := s.checkAttachmentUploadPolicy(ctx, cid, int64(len(chunk))); err != nil {
 		return store.AttachmentUploadRecord{}, err
 	}
 	unlock := s.lockUpload(uploadID)
@@ -2308,9 +2352,6 @@ func (s *Service) CompleteChunkedUpload(
 	if err != nil {
 		return protocol.AttachmentDto{}, err
 	}
-	if err := s.checkAttachmentStorageAllowed(ctx, cid); err != nil {
-		return protocol.AttachmentDto{}, err
-	}
 	unlock := s.lockUpload(uploadID)
 	defer unlock()
 	up, err := s.store.GetAttachmentUpload(ctx, cid, uploadID)
@@ -2358,13 +2399,21 @@ func (s *Service) CompleteChunkedUpload(
 		}
 	}
 
+	isFreeRelay, err := s.checkAttachmentUploadPolicy(ctx, cid, up.TotalSize)
+	if err != nil {
+		return protocol.AttachmentDto{}, err
+	}
 	var storageBackend, storageKey, externalURL string
 	if bs := s.getBlobStore(); bs != nil {
 		raw, rErr := os.ReadFile(up.TempPath)
 		if rErr != nil {
 			return protocol.AttachmentDto{}, rErr
 		}
-		key := "attachments/" + shaHex[:2] + "/" + shaHex
+		prefix := "attachments/"
+		if isFreeRelay {
+			prefix = FreeRelayStoragePrefix
+		}
+		key := prefix + shaHex[:2] + "/" + shaHex
 		meta, pErr := bs.Put(ctx, key, up.MimeType, raw)
 		if pErr != nil {
 			return protocol.AttachmentDto{}, pErr

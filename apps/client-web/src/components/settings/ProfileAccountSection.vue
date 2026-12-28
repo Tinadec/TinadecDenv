@@ -29,6 +29,7 @@ import {
   type DenvInkId,
 } from '@denv/chat-kit'
 import { issueChannelTicket, login, logout, reconnect } from '../../lib/auth'
+import { AVATAR_MAX_BYTES, prepareAvatarFileForUpload } from '../../lib/avatarCompress'
 import { activeChannelEntry } from '../../lib/channelRegistry'
 import { deviceId, isDesktopClient, officialBaseUrl, session } from '../../lib/client'
 import {
@@ -262,8 +263,16 @@ async function handleCroppedAvatarConfirm(blob: Blob, mimeType: string): Promise
   avatarUploading.value = true
   profileError.value = ''
   try {
+    const rawFile = new File([blob], 'avatar.webp', { type: mimeType || blob.type || 'image/webp' })
+    const maxBytes = setupStatus.value?.avatar_max_bytes && setupStatus.value.avatar_max_bytes > 0
+      ? setupStatus.value.avatar_max_bytes
+      : AVATAR_MAX_BYTES
+    const prepared = await prepareAvatarFileForUpload(rawFile, { maxBytes, isZh: isZh.value })
+    const uploadBlob: Blob = prepared.file
+    const uploadMime = prepared.file.type || mimeType
+
     if (!signedIn.value) {
-      const objUrl = URL.createObjectURL(blob)
+      const objUrl = URL.createObjectURL(uploadBlob)
       avatarTab.value = 'upload'
       updateProfile({ avatar: objUrl })
       workspace.applySelfProfileSync({
@@ -276,7 +285,7 @@ async function handleCroppedAvatarConfirm(blob: Blob, mimeType: string): Promise
       return
     }
 
-    const res = await uploadMyAvatar(blob, mimeType)
+    const res = await uploadMyAvatar(uploadBlob, uploadMime)
     const nextAvatar = res.avatar_url || res.user?.avatar_url || ''
     const nextDisplayName = res.user?.display_name || userProfile.value.displayName
     const nextStatus =
@@ -636,8 +645,8 @@ onMounted(() => {
           <span class="settings-field-hint">
             {{
               copy(
-                '支持裁剪 256×256 高清圆形头像（PNG/JPEG/WebP），服务端自动安全重编码并同步至全频道。',
-                'Crop a 256×256 circular avatar (PNG/JPEG/WebP). Safely re-encoded and synced across all channels.',
+                '支持裁剪 256×256 高清圆形头像（PNG/JPEG/WebP · ≤ 200 KB，超限自动压缩），服务端安全重编码并同步至全频道。',
+                'Crop a 256×256 circular avatar (PNG/JPEG/WebP · ≤ 200 KB, auto-compressed). Safely re-encoded and synced across all channels.',
               )
             }}
           </span>

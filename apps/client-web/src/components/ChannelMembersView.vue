@@ -17,6 +17,7 @@ import {
 } from '@lucide/vue'
 import { DenvAvatar } from '@denv/chat-kit'
 import { UiButton } from '@denv/tinadec-ui/ui'
+import { AVATAR_MAX_BYTES, prepareAvatarFileForUpload } from '../lib/avatarCompress'
 import { openBusinessCard } from '../lib/businessCard'
 import { activeChannelEntry, channelScope, resolveActiveAdminUrl } from '../lib/channelRegistry'
 import { session } from '../lib/client'
@@ -26,7 +27,7 @@ import {
 } from '../lib/officeBridge'
 import { readonly as channelReadOnly } from '../lib/perm'
 import { resolveMediaAssetUrl, type DirectoryMemberDto } from '../lib/realApi'
-import { currentBaseRole } from '../lib/sessionBoot'
+import { currentBaseRole, setupStatus } from '../lib/sessionBoot'
 import { useWorkspaceStore } from '../stores/workspace'
 import ChannelManageModal from './ChannelManageModal.vue'
 
@@ -99,7 +100,11 @@ async function handleChannelIconSelected(event: Event): Promise<void> {
   uploadingChannelIcon.value = true
   actionError.value = ''
   try {
-    await workspace.uploadActiveChannelIcon(file, file.type)
+    const maxBytes = setupStatus.value?.avatar_max_bytes && setupStatus.value.avatar_max_bytes > 0
+      ? setupStatus.value.avatar_max_bytes
+      : AVATAR_MAX_BYTES
+    const prepared = await prepareAvatarFileForUpload(file, { maxBytes, isZh: isZh.value })
+    await workspace.uploadActiveChannelIcon(prepared.file, prepared.file.type)
   } catch (err) {
     if (generation === iconGeneration) actionError.value = err instanceof Error ? err.message : copy('上传频道图标失败', 'Failed to upload channel icon')
   } finally {
@@ -311,7 +316,7 @@ onMounted(() => {
             :class="{ 'is-editable': isAdmin }"
             :disabled="!isAdmin || uploadingChannelIcon"
             data-testid="cmv-channel-icon-btn"
-            :title="isAdmin ? copy('点击更换频道图标', 'Click to change channel icon') : activeChannelName"
+            :title="isAdmin ? copy('点击更换频道头像（≤ 200 KB，超限自动压缩）', 'Click to change channel avatar (≤ 200 KB, auto-compressed)') : activeChannelName"
             @click="triggerChannelIconPicker"
           >
             <DenvAvatar

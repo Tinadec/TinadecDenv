@@ -308,22 +308,44 @@ func TestAvatarUploadSanitizeEXIFCacheCleanupAndFreeTierExempt(t *testing.T) {
 		t.Fatalf("expected PATCH profile traversal rejected 400, got %d", bpResp.StatusCode)
 	}
 
-	// 7. Official cloud Free tier: attachments rejected (403) BUT avatar upload EXEMPT (200)!
+	// 7. Official cloud Free tier: <= 10 MiB temporary relay attachment ALLOWED (200/201), avatar <= 200 KiB ALLOWED (200), avatar > 200 KiB REJECTED (413)!
 	_, tsOfficial, freeToken, freeChID, _ := buildTestSelfhostForBlobIM(t, protocol.HostModeOfficialCloud)
-	attReq, _ := http.NewRequest(http.MethodPost, tsOfficial.URL+"/api/v1/attachments/upload", strings.NewReader(`{"file_name":"a.txt","mime_type":"text/plain","scope_kind":"conversation","scope_id":"cnv_1","content_b64":"aGk="}`))
+	freeConvReq, _ := http.NewRequest(http.MethodGet, tsOfficial.URL+"/api/v1/conversations", nil)
+	freeConvReq.Header.Set("Authorization", "Bearer "+freeToken)
+	freeConvReq.Header.Set("X-Channel-Id", freeChID)
+	freeConvResp, _ := http.DefaultClient.Do(freeConvReq)
+	var freeConvList struct {
+		Items []struct{ ID string `json:"id"` } `json:"items"`
+	}
+	_ = json.NewDecoder(freeConvResp.Body).Decode(&freeConvList)
+	_ = freeConvResp.Body.Close()
+	freeConvID := "cnv_1"
+	if len(freeConvList.Items) > 0 {
+		freeConvID = freeConvList.Items[0].ID
+	}
+
+	attReq, _ := http.NewRequest(http.MethodPost, tsOfficial.URL+"/api/v1/attachments/upload", strings.NewReader(`{"file_name":"a.txt","mime_type":"text/plain","scope_kind":"conversation","scope_id":"`+freeConvID+`","content_b64":"aGk="}`))
 	attReq.Header.Set("Authorization", "Bearer "+freeToken)
 	attReq.Header.Set("X-Channel-Id", freeChID)
 	attReq.Header.Set("Content-Type", "application/json")
 	attResp, _ := http.DefaultClient.Do(attReq)
 	_ = attResp.Body.Close()
-	if attResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected official Free attachment upload 403, got %d", attResp.StatusCode)
+	if attResp.StatusCode != http.StatusOK && attResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected official Free <=10MiB relay attachment upload 200/201, got %d", attResp.StatusCode)
 	}
 
 	freeAvResp := uploadAvatarMultipart(t, tsOfficial.URL, freeToken, "free.png", makeTestPNG(64, 64))
 	_ = freeAvResp.Body.Close()
 	if freeAvResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected official Free avatar upload EXEMPT (200), got %d", freeAvResp.StatusCode)
+		t.Fatalf("expected official Free avatar upload <=200KiB (200), got %d", freeAvResp.StatusCode)
+	}
+
+	// Avatar > 200 KiB must be rejected with 413 payload_too_large
+	oversizedAvatar := make([]byte, 205*1024)
+	overAvResp := uploadAvatarMultipart(t, tsOfficial.URL, freeToken, "huge.png", oversizedAvatar)
+	_ = overAvResp.Body.Close()
+	if overAvResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected avatar >200KiB rejected 413, got %d", overAvResp.StatusCode)
 	}
 }
 
