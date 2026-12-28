@@ -281,7 +281,7 @@ describe('chrome UI contract invariants', () => {
     expect(inspectorSrc).toContain('is-collapsed')
 
     const settingsSrc = readFileSync(path.join(componentsDir, 'SettingsPage.vue'), 'utf8')
-    expect(settingsSrc).toContain('href="/admin/"')
+    expect(settingsSrc).toContain(':href="adminConsoleHref"')
   })
 
   it('#317: selfhost-admin console.css enforces non-shrinking UiSelectField rules', () => {

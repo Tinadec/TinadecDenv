@@ -702,8 +702,8 @@ onMounted(() => {
           <span class="settings-field-hint">
             {{
               copy(
-                '支持裁剪 256×256 高清圆形头像（PNG/JPEG/WebP · ≤ 200 KB，超限自动压缩），服务端安全重编码并同步至全频道。',
-                'Crop a 256×256 circular avatar (PNG/JPEG/WebP · ≤ 200 KB, auto-compressed). Safely re-encoded and synced across all channels.',
+                '支持裁剪 256×256 高清圆形头像（PNG/JPEG/WebP，≤ 200 KB，超限自动压缩），服务端安全重编码并同步至全频道。',
+                'Crop a 256×256 circular avatar (PNG/JPEG/WebP, ≤ 200 KB, auto-compressed). Safely re-encoded and synced across all channels.',
               )
             }}
           </span>

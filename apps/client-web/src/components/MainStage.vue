@@ -1379,8 +1379,8 @@ function handleFocusTopicTitle(title: string): void {
                 @click="shell.rightCollapsed.value = !shell.rightCollapsed.value"
               >
                 <span>{{ workspace.activeConversation.kind === 'announcement' ? (isZh ? '公告群' : 'Announcement') : (workspace.activeConversation.visibility === 'private' ? (isZh ? '私密群' : 'Private') : (isZh ? '公开群' : 'Public')) }}</span>
-                <span v-if="workspace.activeConversation.members?.length">· {{ workspace.activeConversation.members.length }} {{ isZh ? '人' : 'members' }}</span>
-                <span v-if="workspace.activeConversation.topic" class="truncate">· {{ workspace.activeConversation.topic }}</span>
+                <span v-if="workspace.activeConversation.members?.length">{{ workspace.activeConversation.members.length }} {{ isZh ? '人' : 'members' }}</span>
+                <span v-if="workspace.activeConversation.topic" class="truncate">{{ workspace.activeConversation.topic }}</span>
               </span>
             </div>
           </div>
