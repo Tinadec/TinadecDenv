@@ -1,17 +1,20 @@
 package officebridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -382,6 +385,11 @@ func (s *Service) publishSSETagged(spaceID, conversationID, dispatchID, eventNam
 		if _, ok := sub.allowedSpaces[spaceID]; !ok {
 			continue
 		}
+		// Instantiate lazily after appending to replay. The replay buffer
+		// keeps the typed data, never a second full copy of large payloads.
+		if ev.frame == nil {
+			ev.frame = new(liveSSEFrame)
+		}
 		select {
 		case sub.ch <- ev:
 			sub.droppedDeltas = 0
@@ -403,16 +411,60 @@ func (s *Service) publishSSETagged(spaceID, conversationID, dispatchID, eventNam
 	s.subMu.Unlock()
 }
 
+type sseTags struct {
+	SpaceID  string `json:"space_id"`
+	EventID  string `json:"event_id"`
+	Sequence int64  `json:"sequence"`
+	TS       int64  `json:"ts"`
+}
+
 // MarshalSSEEventData encodes ev.Data as a JSON object guaranteed to carry authoritative
 // space_id, event_id, sequence, ts, and (when present) conversation_id and dispatch_id.
 func MarshalSSEEventData(ev SSEEvent) ([]byte, error) {
-	raw, err := json.Marshal(ev.Data)
-	if err != nil {
-		return nil, err
-	}
+	// Ordinary tokens already have typed payloads. Tag a value copy and encode
+	// it directly instead of converting every token to a map and back.
+	tags := sseTags{ev.SpaceID, ev.EventID, ev.Sequence, ev.TS}
 	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		obj = map[string]any{"payload": ev.Data}
+	switch p := ev.Data.(type) {
+	case ChatDeltaPayload:
+		if ev.ConversationID != "" {
+			p.ConversationID = ev.ConversationID
+		}
+		if ev.DispatchID != "" {
+			p.DispatchID = ev.DispatchID
+		}
+		return json.Marshal(struct {
+			ChatDeltaPayload
+			sseTags
+		}{p, tags})
+	case protocol.SessionDeltaPayload:
+		if ev.DispatchID != "" {
+			p.DispatchID = ev.DispatchID
+		}
+		return json.Marshal(struct {
+			protocol.SessionDeltaPayload
+			sseTags
+			ConversationID string `json:"conversation_id,omitempty"`
+		}{p, tags, ev.ConversationID})
+	case map[string]any:
+		if p == nil {
+			obj = map[string]any{"payload": nil}
+		} else {
+			obj = make(map[string]any, len(p)+6)
+			for k, v := range p {
+				obj[k] = v
+			}
+		}
+	default:
+		raw, err := json.Marshal(ev.Data)
+		if err != nil {
+			return nil, err
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber() // Preserve integer offsets beyond the float64 exact range.
+		if err := decoder.Decode(&obj); err != nil || obj == nil {
+			obj = map[string]any{"payload": json.RawMessage(raw)}
+		}
 	}
 	obj["space_id"] = ev.SpaceID
 	obj["event_id"] = ev.EventID
@@ -425,6 +477,47 @@ func MarshalSSEEventData(ev SSEEvent) ([]byte, error) {
 		obj["dispatch_id"] = ev.DispatchID
 	}
 	return json.Marshal(obj)
+}
+
+type liveSSEFrame struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// WriteSSEEvent writes one complete frame. Encoding happens off the publication
+// lock and is shared by live readers; transport errors stay local to each writer.
+func WriteSSEEvent(w io.Writer, ev SSEEvent) error {
+	frame := ev.frame
+	if frame == nil {
+		frame = new(liveSSEFrame)
+	}
+	frame.once.Do(func() {
+		payload, err := MarshalSSEEventData(ev)
+		if err != nil {
+			frame.err = err
+			return
+		}
+		out := make([]byte, 0, len(payload)+len(ev.EventID)+len(ev.Event)+24)
+		if ev.EventID != "" {
+			out = append(out, "id: "...)
+			out = append(out, ev.EventID...)
+			out = append(out, '\n')
+		}
+		out = append(out, "event: "...)
+		out = append(out, ev.Event...)
+		out = append(out, "\ndata: "...)
+		out = append(out, payload...)
+		frame.data = append(out, '\n', '\n')
+	})
+	if frame.err != nil {
+		return frame.err
+	}
+	n, err := w.Write(frame.data)
+	if err == nil && n != len(frame.data) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 // --- Plain-Text Sanitization, Strict Field Caps & Safe Workspace Path Validation ---

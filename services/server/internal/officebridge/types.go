@@ -643,7 +643,10 @@ type RecruitmentDecisionResultPayload struct {
 
 // --- Live Client SSE Event ---
 
+// SSEEvent and its data are immutable once published. Only concurrent live
+// readers of the same publication share the encoded frame.
 type SSEEvent struct {
+	frame          *liveSSEFrame
 	EventID        string `json:"event_id"`
 	Sequence       int64  `json:"sequence"`
 	Event          string `json:"event"`

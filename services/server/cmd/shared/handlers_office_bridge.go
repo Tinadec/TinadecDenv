@@ -921,14 +921,8 @@ func registerOfficeBridgeRoutes(mux *http.ServeMux, s *Server) {
 				if !open {
 					return
 				}
-				raw, mErr := officebridge.MarshalSSEEventData(ev)
-				if mErr != nil {
-					continue
-				}
-				if ev.EventID != "" {
-					_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.EventID, ev.Event, raw)
-				} else {
-					_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, raw)
+				if err := officebridge.WriteSSEEvent(w, ev); err != nil {
+					return
 				}
 				flusher.Flush()
 			}
