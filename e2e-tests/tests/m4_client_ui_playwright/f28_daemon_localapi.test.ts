@@ -1,15 +1,9 @@
+import { runNative } from './_current_client.ts';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
-import { assertProblemDetails, HttpTestClient } from '../../src/helpers/http.ts';
-import {
-  allocateEphemeralPort,
-  spawnManaged,
-  waitForHttpReady,
-} from '../../src/helpers/process.ts';
+import { assertProblemDetails } from '../../src/helpers/http.ts';
 import {
   defineE2ETest,
-  MissingLiveCapabilityError,
   type TestRegistry,
 } from '../../src/types.ts';
 import {
@@ -214,115 +208,18 @@ export function registerTests(registry: TestRegistry): void {
       id: 'E2E-M4-F28-T1-005',
       featureId: 28,
       tier: 1,
-      name: 'denv-clientd NativeAOT build script plan and binary smoke check',
-      tags: ['daemon', 'aot', 'build'],
+      name: 'The native Go client builds and starts its desktop and mobile command line',
+      tags: ['mygo', 'go', 'build'],
       requires: ['build_artifacts'],
+      timeoutMs: 360_000,
       async run(ctx) {
-        const buildScript = path.join(ctx.config.repoRoot, 'scripts', 'build-daemon.mjs');
-        assert(fs.existsSync(buildScript), 'scripts/build-daemon.mjs must exist');
-        const proc = Bun.spawn(['bun', buildScript, '--dry-run'], {
-          cwd: ctx.config.repoRoot,
-          stdout: 'pipe',
-          stderr: 'pipe',
-        });
-        const [stdout, stderr, code] = await Promise.all([
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-          proc.exited,
-        ]);
-        assertEqual(code, 0, `build-daemon --dry-run failed: ${stderr || stdout}`);
-        assert(stdout.includes('-p:PublishAot=true'), 'build-daemon must pass -p:PublishAot=true');
-
-        if (ctx.mode === 'live') {
-          if (!ctx.config.daemonBin || !fs.existsSync(ctx.config.daemonBin)) {
-            throw new MissingLiveCapabilityError('build_artifacts', 'denv-clientd binary not built yet');
-          }
-
-          const helpProc = Bun.spawn([ctx.config.daemonBin, '--help'], {
-            cwd: ctx.tempDir,
-            stdout: 'pipe',
-            stderr: 'pipe',
-          });
-          const [helpOut, helpErr, helpCode] = await Promise.all([
-            new Response(helpProc.stdout).text(),
-            new Response(helpProc.stderr).text(),
-            helpProc.exited,
-          ]);
-          assertEqual(helpCode, 0, `denv-clientd --help failed: ${helpErr || helpOut}`);
-          assert(helpOut.includes('Usage: denv-clientd'), `denv-clientd --help missing Usage line: ${helpOut}`);
-          assert(helpOut.includes('--core-url'), `denv-clientd --help missing --core-url: ${helpOut}`);
-
-          for (const badArgs of [['--unknown-flag'], ['--core-url', 'ftp://bad']]) {
-            const badProc = Bun.spawn([ctx.config.daemonBin, ...badArgs], {
-              cwd: ctx.tempDir,
-              stdout: 'pipe',
-              stderr: 'pipe',
-            });
-            const [badOut, badErr, badCode] = await Promise.all([
-              new Response(badProc.stdout).text(),
-              new Response(badProc.stderr).text(),
-              badProc.exited,
-            ]);
-            assertEqual(
-              badCode,
-              2,
-              `denv-clientd ${badArgs.join(' ')} must exit 2, got ${badCode} (${badErr || badOut})`,
-            );
-          }
-
-          const port = await allocateEphemeralPort();
-          const token = `smoke_tok_${crypto.randomBytes(8).toString('hex')}`;
-          const dataDir = path.join(ctx.tempDir, 'smoke_data');
-          const inboxDir = path.join(ctx.tempDir, 'smoke_inbox');
-          const discDir = path.join(ctx.tempDir, 'smoke_disc');
-          fs.mkdirSync(dataDir, { recursive: true });
-          fs.mkdirSync(inboxDir, { recursive: true });
-          fs.mkdirSync(discDir, { recursive: true });
-
-          const daemonProc = spawnManaged({
-            cmd: [
-              ctx.config.daemonBin,
-              '--headless',
-              '--port',
-              String(port),
-              '--data-dir',
-              dataDir,
-              '--inbox-dir',
-              inboxDir,
-              '--discovery-dir',
-              discDir,
-              '--token',
-              token,
-            ],
-            cwd: ctx.tempDir,
-            sanitizeDotnet: true,
-          });
-          ctx.onCleanup(() => daemonProc.killTree());
-
-          const baseUrl = `http://127.0.0.1:${port}`;
-          await waitForHttpReady(`${baseUrl}/local/v1/health`, { timeoutMs: 15_000, expectedStatuses: [200, 401] });
-
-          const authed = new HttpTestClient(baseUrl).withBearer(token);
-          const unauthed = new HttpTestClient(baseUrl);
-
-          const health = await authed.request<{ status: string; port: number; pid: number }>(
-            'GET',
-            '/local/v1/health',
-          );
-          assertEqual(health.status, 200, 'denv-clientd /local/v1/health failed');
-          assertEqual(health.body.status, 'ok', 'denv-clientd health status must be ok');
-          assertEqual(health.body.port, port, 'denv-clientd health port mismatch');
-          assert(health.body.pid > 0, 'denv-clientd health pid must be positive');
-
-          const officeStatus = await authed.request('GET', '/local/v1/office/status');
-          assertEqual(officeStatus.status, 200, 'denv-clientd /local/v1/office/status failed');
-
-          const unauthHealth = await unauthed.request('GET', '/local/v1/health');
-          assertEqual(unauthHealth.status, 401, 'Unauthenticated /local/v1/health must return 401');
-
-          const authFile = path.join(dataDir, 'local-api.json');
-          assert(fs.existsSync(authFile), 'denv-clientd must write local-api.json in data-dir');
-        }
+        const exe = path.resolve(ctx.tempDir, process.platform === 'win32' ? 'denv-mygo.exe' : 'denv-mygo');
+        await runNative(ctx, ['go', 'build', '-mod=readonly', '-o', exe, '.']);
+        const info = await runNative(ctx, ['go', 'version', '-m', exe]);
+        assert(info.includes('tinadec.dev/denv/client-mygo'), 'Unexpected binary module');
+        assert(info.includes('CGO_ENABLED=0'), 'Unexpected CGO build');
+        const usage = await runNative(ctx, [exe, '-h']);
+        assert(usage.includes('-mobile') && usage.includes('-official-url'), 'Expected mobile and Official flags');
       },
     }),
   );

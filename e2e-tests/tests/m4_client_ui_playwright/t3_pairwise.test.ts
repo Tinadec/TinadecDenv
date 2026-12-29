@@ -1,3 +1,5 @@
+import { generatedGoContracts } from './_current_client.ts';
+import { ApiRoute, CoreBridgeConstants, IdPrefix, WireOp } from '../../../packages/ui-core/src/generated/contracts.gen.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -470,32 +472,23 @@ export function registerTests(registry: TestRegistry): void {
       id: 'E2E-M4-T3-008',
       featureId: 32,
       tier: 3,
-      name: 'Pairwise (#32+#1): contracts.gen.ts IdPrefix/WireOp/ApiRoute parity with Contracts.g.cs + NL permission Diff commit',
+      name: 'Pairwise (#32+#1): contracts.gen.ts IdPrefix/WireOp/ApiRoute parity with Go SDK and server + NL permission Diff commit',
       tags: ['pairwise', 'contracts', 'ui', 'permissions', 'playwright'],
       requires: ['playwright', 'build_artifacts'],
       timeoutMs: 60_000,
       async run(ctx) {
-        const tsContractsPath = path.join(
-          ctx.config.repoRoot,
-          'packages',
-          'ui-core',
-          'src',
-          'generated',
-          'contracts.gen.ts',
-        );
-        const csContractsPath = path.join(
-          ctx.config.repoRoot,
-          'services',
-          'client-core',
-          'TinadecDenv.Contracts',
-          'Generated',
-          'Contracts.g.cs',
-        );
-        assert(fs.existsSync(tsContractsPath) && fs.existsSync(csContractsPath), 'Generated contracts missing');
-        const tsText = fs.readFileSync(tsContractsPath, 'utf8');
-        const csText = fs.readFileSync(csContractsPath, 'utf8');
-        for (const sym of ['CoreApprovalDecision', 'LocalTodayInbox', 'exec.approval_requested', 'tinadec.discovery/v1']) {
-          assert(tsText.includes(sym) && csText.includes(sym), `Contract parity missing symbol '${sym}'`);
+        for (const go of generatedGoContracts(ctx.config.repoRoot)) {
+          for (const [name, value] of Object.entries({
+            IdPrefixMessage: IdPrefix.Message,
+            WireOpIMSend: WireOp.ImSend,
+            WireOpExecApprovalRequested: WireOp.ExecApprovalRequested,
+            ApiRouteCoreApprovalDecision: ApiRoute.CoreApprovalDecision,
+            ApiRouteLocalTodayInbox: ApiRoute.LocalTodayInbox,
+            CoreBridgeConstantsDiscoverySchema: CoreBridgeConstants.DiscoverySchema,
+          })) {
+            const constant = go.match(new RegExp('^\\s*' + name + '\\s+string\\s*=\\s*"([^"]+)"', 'm'));
+            assertEqual(constant?.[1], value, name + ' must match the generated Go contract');
+          }
         }
 
         const pwa = await resolvePwaUiTarget(ctx);

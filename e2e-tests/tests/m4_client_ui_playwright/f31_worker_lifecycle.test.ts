@@ -1,5 +1,4 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { workerAssets } from './_current_client.ts';
 import { defineE2ETest, type TestRegistry } from '../../src/types.ts';
 import {
   ChannelId, FrameType, decodeFrame, decodeJsonPayload, encodeFrame, encodeJsonFrame,
@@ -19,13 +18,7 @@ export function registerTests(registry: TestRegistry): void {
     timeoutMs: 60_000,
     async run(ctx) {
       requireMock(ctx.mode === 'mock', ctx, 'Uses a loopback WebSocket gateway');
-      const dir = path.join(ctx.config.repoRoot, 'services/server/internal/webui/dist/assets');
-      const assets = new Map<string, Bun.BunFile>();
-      for (const kind of ['sharedWorker', 'dedicatedWorker']) {
-        const file = fs.readdirSync(dir).find((item) => item.startsWith(kind + '-') && item.endsWith('.js'));
-        if (!file) throw new Error('Run bun run build:web before the worker tests');
-        assets.set('/' + kind + '.js', Bun.file(path.join(dir, file)));
-      }
+      const assets = workerAssets(ctx.config.repoRoot);
       let handshakes = 0;
       const server = Bun.serve({
         hostname: '127.0.0.1',
