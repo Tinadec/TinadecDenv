@@ -15,7 +15,6 @@
   <a href="#license"><img alt="License" src="https://img.shields.io/badge/License-Apache--2.0%20%2B%20Additional%20Terms-blue"></a>
   <img alt="Go" src="https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white">
   <img alt="Vue" src="https://img.shields.io/badge/Vue-3.6-4FC08D?logo=vuedotjs&logoColor=white">
-  <img alt=".NET" src="https://img.shields.io/badge/.NET-11%20WASM%20%2F%20AOT-512BD4?logo=dotnet">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS%20%C2%B7%20Web%20PWA-2ea44f">
 </p>
 
@@ -46,7 +45,7 @@ Your chat history, workspace data, and local code stay solely on your own server
 - **Human + AI collaboration & real-time IM** — channels, group chats, foldable sub-threads, `@mentions`, presence, binary WebSocket fast-path, WebRTC audio/video & screen sharing, and push notifications.
 - **Project management & SCM integration** — work items, Kanban / Table / Gantt views, task dispatch to local or remote AI agents, and pluggable adapters for GitHub, CNB, Gitee, and GitLab.
 - **Multiplayer spatial canvas** — infinite canvas powered by CRDT sync for diagrams, cards, and collaborative visual planning.
-- **Unified node bus & cross-device connectivity** — bridges desktop workspaces (`TinadecOffice`), headless/CLI worker nodes (`TinadecTerminal`), and local daemon (`denv-clientd`), with built-in Tailscale (`tsnet`), Cloudflare Tunnel, and P2P direct connectivity.
+- **Unified node bus & cross-device connectivity** — bridges desktop workspaces (`TinadecOffice`) and headless/CLI worker nodes (`TinadecTerminal`), with built-in Tailscale (`tsnet`), Cloudflare Tunnel, and P2P direct connectivity.
 - **Zero-seat-cap self-hosting & governance** — visual registration policies, RBAC role tags, audit logs, one-click pairing codes, live SSE heartbeats, and per-node / per-companion routing toggles in `selfhost-admin`.
 
 ## Screenshots
@@ -100,7 +99,7 @@ TinadecDenv separates client surfaces, the self-hosted collaboration server, and
 ```mermaid
 flowchart LR
   subgraph Clients["Client Surfaces"]
-    Web["client-web (Vue 3 + WASM Worker)"]
+    Web["client-web (Vue 3 + TypeScript Worker)"]
     MyGo["client-mygo (Go Native Desktop/Mobile)"]
     Admin["selfhost-admin (Admin Console)"]
   end
@@ -115,7 +114,6 @@ flowchart LR
   subgraph Nodes["Paired Execution Nodes (Zero Cloud LLM)"]
     Office["TinadecOffice (Desktop Workspaces)"]
     Term["TinadecTerminal (CLI / Headless Nodes)"]
-    Daemon["denv-clientd (.NET NativeAOT)"]
   end
 
   Clients <-->|"HTTPS / WSS"| API
@@ -129,13 +127,13 @@ flowchart LR
 
 ```bash
 cp deploy/.env.selfhost.example deploy/.env.selfhost
-docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.selfhost up -d
+docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.selfhost up -d --build
 ```
 
 To expose the instance via Cloudflare Tunnel, set `CLOUDFLARE_TUNNEL_TOKEN` in `deploy/.env.selfhost` and enable the `cloudflare` profile:
 
 ```bash
-docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.selfhost --profile cloudflare up -d
+docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.selfhost --profile cloudflare up -d --build
 ```
 
 ### Option 2: One-click static frontend (`client-web`)
@@ -144,9 +142,9 @@ docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.self
 
 | Platform | Config File | Build Command | Output Directory |
 |------|------|------|------|
-| **Vercel** | [`vercel.json`](vercel.json) | `bun run build:web:standalone` | `services/server/internal/webui/dist` |
-| **Netlify** | [`netlify.toml`](netlify.toml) | `bun install --frozen-lockfile && bun run build:web:standalone` | `services/server/internal/webui/dist` |
-| **Tencent EdgeOne Pages** | [`edgeone.json`](edgeone.json) | `bun run build:web:standalone` | `services/server/internal/webui/dist` |
+| **Vercel** | [`vercel.json`](vercel.json) | `bun run build:web` | `services/server/internal/webui/dist` |
+| **Netlify** | [`netlify.toml`](netlify.toml) | `bun install --frozen-lockfile && bun run build:web` | `services/server/internal/webui/dist` |
+| **Tencent EdgeOne Pages** | [`edgeone.json`](edgeone.json) | `bun run build:web` | `services/server/internal/webui/dist` |
 
 ### Option 3: Build from source
 
@@ -156,15 +154,14 @@ docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.self
 |------|------|------|
 | [Bun](https://bun.sh/) | `>= 1.2` | Workspace package manager and script runner |
 | [Go](https://go.dev/) | `>= 1.27.4` | `denv-selfhost` server and `client-mygo` native client |
-| Node.js | `22.12+` | WebAssembly worker bundling |
-| Python 3 | any | Required by the .NET WebAssembly build toolchain (`build:web:standalone` provisions .NET 11 + `wasm-tools` in a user-local directory) |
+| Node.js | `22.12+` | Vite and TypeScript tooling |
 
 **Install & build**
 
 ```bash
 bun install                                 # install JS/TS workspaces
 bun run check:contracts                     # verify shared protobuf/REST/TS contracts
-bun run build:web:standalone                # build WasmWorker + Web PWA
+bun run build:web                           # bundle the PWA and TypeScript workers
 bun run build:admin                         # build selfhost-admin console
 bun scripts/build-server.mjs --target selfhost  # compile denv-selfhost binary
 ```
@@ -186,7 +183,6 @@ bun run test:contracts   # contract & script tests
 bun run typecheck:web    # vue-tsc check for client-web
 bun run typecheck:admin  # vue-tsc check for selfhost-admin
 bun run test:web         # vitest suite for client-web
-bun run build:daemon     # build denv-clientd (.NET NativeAOT)
 bun run build:all        # build all artifacts
 cd services/server && go test ./...   # Go server tests
 ```
@@ -203,14 +199,14 @@ TinadecDenv/
 │   └── selfhost-admin/       # Self-hosted instance administration console
 ├── packages/
 │   ├── contracts/            # Shared Protocol Buffers, REST routes, and TypeScript schemas
+│   ├── denv-go/              # Go SDK for MyGo
 │   ├── chat-kit/             # Messaging, thread, and DS Bot avatar UI components
 │   ├── spatial-canvas/       # Multiplayer CRDT spatial canvas engine
 │   ├── tinadec-ui/           # Shared Tinadec design system primitives
 │   ├── denv-theme/           # CSS tokens and theme stylesheets
 │   └── ui-core/              # Core client state & transport helpers
 ├── services/
-│   ├── server/               # Go self-hosted server (cmd/denv-selfhost)
-│   └── client-core/          # .NET NativeAOT daemon (denv-clientd) & WasmWorker
+│   └── server/               # Go self-hosted server (cmd/denv-selfhost)
 ├── deploy/                   # Docker Compose, .env example, and static host guide
 ├── scripts/                  # Contract codegen, build, and packaging scripts
 └── e2e-tests/                # Compliance, protocol, and Playwright E2E suites

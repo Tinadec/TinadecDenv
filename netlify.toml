@@ -1,5 +1,5 @@
 [build]
-  command = "bun install --frozen-lockfile && bun run build:web:standalone"
+  command = "bun install --frozen-lockfile && bun run build:web"
   publish = "services/server/internal/webui/dist"
 
 [build.environment]
