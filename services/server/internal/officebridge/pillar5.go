@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -204,32 +205,15 @@ func (s *Service) SubscribeEventsForSpacesWithOptions(opts SSESubscribeOptions) 
 	s.subMu.Lock()
 	s.nextSubID++
 	id := s.nextSubID
+	replay := s.replaySSELocked(allowed, replaySpace, afterSeq)
 	sub := &sseSubscriber{
 		id:            id,
 		userID:        strings.TrimSpace(opts.UserID),
 		sessionID:     strings.TrimSpace(opts.SessionID),
 		allowedSpaces: allowed,
-		ch:            make(chan SSEEvent, bufSize),
-	}
-
-	// Collect bounded replay events strictly scoped to allowedSpaces!
-	var replay []SSEEvent
-	if afterSeq > 0 {
-		for sid := range allowed {
-			if replaySpace != "" && replaySpace != sid {
-				continue
-			}
-			buf := s.spaceReplay[sid]
-			for _, ev := range buf {
-				if ev.Sequence > afterSeq {
-					replay = append(replay, ev)
-				}
-			}
-		}
-	}
-	// If replay exceeds subscriber buffer, keep only the newest bufSize events so subscribe never blocks.
-	if len(replay) > bufSize {
-		replay = replay[len(replay)-bufSize:]
+		// Backfill must not use up the live reserve before the HTTP writer
+		// even gets its channel. Both limits remain independent of space count.
+		ch: make(chan SSEEvent, bufSize+len(replay)),
 	}
 	for _, ev := range replay {
 		sub.ch <- ev
@@ -248,10 +232,65 @@ func (s *Service) SubscribeEventsForSpacesWithOptions(opts SSESubscribeOptions) 
 	return sub.ch, cancel
 }
 
+// replaySSELocked returns at most one history window. The normal, space-bound
+// cursor reads directly from the ordered history while subMu protects it.
+func (s *Service) replaySSELocked(allowed map[string]struct{}, space string, after int64) []SSEEvent {
+	if after <= 0 {
+		return nil
+	}
+	limit := s.cfg.SSEReplayBufferSize
+	if limit <= 0 {
+		limit = DefaultSSEReplayBufferSize
+	}
+	history := func(id string) []SSEEvent {
+		events := s.spaceReplay[id]
+		start := sort.Search(len(events), func(i int) bool { return events[i].Sequence > after })
+		if len(events)-start > limit {
+			start = len(events) - limit
+		}
+		return events[start:]
+	}
+	if space != "" {
+		if _, ok := allowed[space]; !ok {
+			return nil
+		}
+		return history(space)
+	}
+	// Legacy numeric cursors can span spaces. Bound temporary storage as
+	// well as the final channel, and never include an unverified space.
+	spaces := make([]string, 0, len(allowed))
+	for id := range allowed {
+		spaces = append(spaces, id)
+	}
+	sort.Strings(spaces)
+	var replay []SSEEvent
+	for _, id := range spaces {
+		rows := history(id)
+		room := limit - len(replay)
+		if len(rows) > room {
+			rows = rows[len(rows)-room:]
+		}
+		replay = append(replay, rows...)
+		if len(replay) == limit {
+			break
+		}
+	}
+	return replay
+}
+
 func (sub *sseSubscriber) closeLocked() {
 	if !sub.closed {
 		sub.closed = true
 		close(sub.ch)
+	}
+}
+
+// Closing a buffered channel alone still delivers its entire backlog.
+// Explicit eviction must discard queued history and live events as well.
+// A normal slow-reader disconnect can still drain its ordered prefix.
+func (sub *sseSubscriber) evictLocked() {
+	sub.closeLocked()
+	for range sub.ch {
 	}
 }
 
@@ -275,7 +314,7 @@ func (s *Service) EvictSSESession(sessionID string) int {
 	for id, sub := range s.subscribers {
 		if sub.sessionID == sessionID {
 			delete(s.subscribers, id)
-			sub.closeLocked()
+			sub.evictLocked()
 			evicted++
 		}
 	}
@@ -303,7 +342,7 @@ func (s *Service) EvictSSEUser(userID string) int {
 	for id, sub := range s.subscribers {
 		if sub.userID == userID {
 			delete(s.subscribers, id)
-			sub.closeLocked()
+			sub.evictLocked()
 			evicted++
 		}
 	}
@@ -374,6 +413,8 @@ func (s *Service) publishSSETagged(spaceID, conversationID, dispatchID, eventNam
 
 	buf := append(s.spaceReplay[spaceID], ev)
 	if len(buf) > replayCap {
+		// A front slice alone retains evicted payloads in the backing array.
+		clear(buf[:len(buf)-replayCap])
 		buf = buf[len(buf)-replayCap:]
 	}
 	s.spaceReplay[spaceID] = buf
