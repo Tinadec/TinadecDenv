@@ -232,6 +232,17 @@ onMounted(() => {
       </UiButton>
     </div>
 
+    <div class="settings-notice" role="note" data-testid="im-apps-boundary-notice">
+      <strong>{{ isZh ? '定位与安全说明：' : 'Scope & Security:' }}</strong>
+      <span>
+        {{
+          isZh
+            ? '此处为团队/云端中枢通道（支持多人 @伙伴、审批卡、24h 离线队列与深链），服务端需处理频道明文消息（与 denv-relayd v2 端到端密文盲转发相互独立）。个人微信 iLink 扫码及零云端私有直连请改用 Office 本机面板；同一 Bot Token 请勿同时填入 Denv 与 Office 本机，以免抢消息或双倍回复。'
+            : 'Denv Connectors handle team @companion, approvals, 24h offline queue, and deep links; the server processes plaintext channel messages (separate from blind-forwarding denv-relayd v2). Use Office local mode for personal WeChat iLink or private BYO tokens. Do NOT enter the same Bot Token in both Denv and Office.'
+        }}
+      </span>
+    </div>
+
     <div class="settings-card-grid">
       <article v-for="item in catalog" :key="item.id" class="settings-card" :data-testid="`im-app-card-${item.id}`">
         <header class="settings-card-head">
@@ -380,6 +391,15 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.settings-notice {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(127, 127, 127, 0.08);
+  margin-bottom: 12px;
+}
 .settings-card-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
