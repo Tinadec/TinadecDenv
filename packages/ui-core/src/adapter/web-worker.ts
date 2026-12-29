@@ -46,6 +46,7 @@ export interface WebWorkerAdapterOptions {
 interface PendingCommand {
   resolve: (value: unknown) => void
   reject: (reason: Error) => void
+  timeout: ReturnType<typeof setTimeout>
 }
 
 interface WorkerCommandResponse {
@@ -92,7 +93,6 @@ function createDedicatedEndpoint(): WorkerEndpoint {
 function createSharedEndpoint(): WorkerEndpoint {
   const shared = new SharedWorker(new URL('../worker/sharedWorker.ts', import.meta.url), {
     type: 'module',
-    name: 'tinadec-denv-realtime-v1',
   })
   const port = shared.port
   port.start()
@@ -129,8 +129,6 @@ export function createWebWorkerAdapter(options: WebWorkerAdapterOptions = {}): I
   const errorLog: Array<{ code: string; message: string }> = []
 
   let endpoint: WorkerEndpoint | null = null
-  let isShared = false
-  let currentChannelId = ''
   let currentStatus: AdapterStatus = 'idle'
   let requestCounter = 0
   let activeConfigKey: string | null = null
@@ -143,22 +141,16 @@ export function createWebWorkerAdapter(options: WebWorkerAdapterOptions = {}): I
       cleanupWakeListeners = null
     }
     if (endpoint) {
-      if (isShared && currentChannelId) {
-        try {
-          endpoint.postMessage({ type: 'disconnect', channel_id: currentChannelId })
-        } catch {
-          // Ignore disconnect errors on teardown
-        }
-      }
       endpoint.onmessage = null
       endpoint.onerror = null
       endpoint.close()
       endpoint = null
-      isShared = false
     }
     activeConfigKey = null
-    currentChannelId = ''
-    for (const waiter of pending.values()) waiter.reject(new Error(reason))
+    for (const waiter of pending.values()) {
+      clearTimeout(waiter.timeout)
+      waiter.reject(new Error(reason))
+    }
     pending.clear()
   }
 
@@ -189,6 +181,7 @@ export function createWebWorkerAdapter(options: WebWorkerAdapterOptions = {}): I
   }
 
   function recordError(code: string, message: string): void {
+    if (errorLog.length >= 100) errorLog.shift()
     errorLog.push({ code, message })
   }
 
@@ -202,6 +195,7 @@ export function createWebWorkerAdapter(options: WebWorkerAdapterOptions = {}): I
       if (requestId) {
         const waiter = pending.get(requestId)
         if (waiter) {
+          clearTimeout(waiter.timeout)
           pending.delete(requestId)
           if (event.ok) waiter.resolve(event.data)
           else waiter.reject(new Error(event.error?.message ?? `Worker command ${event.op} failed`))
@@ -233,7 +227,11 @@ export function createWebWorkerAdapter(options: WebWorkerAdapterOptions = {}): I
     }
     return new Promise<unknown>((resolve, reject) => {
       endpoint!.postMessage(envelope)
-      pending.set(requestId, { resolve, reject })
+      const timeout = setTimeout(() => {
+        pending.delete(requestId)
+        reject(new Error(`Worker command ${cmd.op} timed out`))
+      }, 30_000)
+      pending.set(requestId, { resolve, reject, timeout })
     })
   }
 
@@ -248,9 +246,18 @@ export function createWebWorkerAdapter(options: WebWorkerAdapterOptions = {}): I
         }
       }
     }
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (!event.persisted && endpoint === target) {
+        generation++
+        teardown('Page closed')
+        setStatus('idle')
+      }
+    }
+    window.addEventListener('pagehide', onPageHide)
     window.addEventListener('online', wake)
     document.addEventListener('visibilitychange', wake)
     cleanupWakeListeners = () => {
+      window.removeEventListener('pagehide', onPageHide)
       window.removeEventListener('online', wake)
       document.removeEventListener('visibilitychange', wake)
     }
@@ -279,14 +286,11 @@ export function createWebWorkerAdapter(options: WebWorkerAdapterOptions = {}): I
         if (canShare) {
           try {
             endpoint = createSharedEndpoint()
-            isShared = true
           } catch {
             endpoint = createDedicatedEndpoint()
-            isShared = false
           }
         } else {
           endpoint = createDedicatedEndpoint()
-          isShared = false
         }
       } catch (err) {
         if (current !== generation) return
@@ -296,7 +300,6 @@ export function createWebWorkerAdapter(options: WebWorkerAdapterOptions = {}): I
       }
 
       activeConfigKey = nextKey
-      currentChannelId = config.channelId
       endpoint.onmessage = (message: MessageEvent) => {
         if (current === generation) handleMessage(message.data as AdapterEvent)
       }

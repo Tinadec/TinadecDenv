@@ -8,6 +8,7 @@ import {
   type CachedConversation,
   type CachedMessage,
   createIdbCacheStore,
+  createMemoryCacheStore,
   type OutboxEntry,
   type P2pPartMeta,
   type WorkerCacheStore,
@@ -23,11 +24,11 @@ import {
 export interface WorkerWebSocketLike {
   binaryType: string
   readonly readyState: number
-  onopen: ((ev: unknown) => void) | null
-  onmessage: ((ev: { data: unknown }) => void) | null
-  onclose: ((ev: { code?: number; reason?: string }) => void) | null
-  onerror: ((ev: unknown) => void) | null
-  send(data: Uint8Array | ArrayBuffer): void
+  onopen: ((ev: Event) => void) | null
+  onmessage: ((ev: MessageEvent) => void) | null
+  onclose: ((ev: CloseEvent) => void) | null
+  onerror: ((ev: Event) => void) | null
+  send(data: Uint8Array<ArrayBuffer> | ArrayBuffer): void
   close(code?: number, reason?: string): void
 }
 
@@ -49,11 +50,34 @@ interface ChannelSession {
   authFailed: boolean
   stopped: boolean
   backoffMs: number
+  pendingSends: Map<number, { localId: string; conversationId: string }>
   pingTimer: ReturnType<typeof setInterval> | null
+  deadline: ReturnType<typeof setTimeout> | null
   reconnectTimer: ReturnType<typeof setTimeout> | null
 }
 
 const WS_OPEN = 1
+// services/server/internal/gateway/errors.go
+const WS_UNAUTHORIZED = 4003
+
+function isHomeChannel(channelId: string): boolean {
+  return ['official_home', 'home', 'chn_default'].includes(channelId.toLowerCase())
+}
+
+function outboxKey(channel: string, conversation: string, clientMessage: string) {
+  return JSON.stringify([channel, conversation, clientMessage])
+}
+
+function clearDeadline(st: ChannelSession) {
+  if (st.deadline !== null) clearTimeout(st.deadline)
+  st.deadline = null
+}
+
+function clearHeartbeat(st: ChannelSession) {
+  clearDeadline(st)
+  if (st.pingTimer !== null) clearInterval(st.pingTimer)
+  st.pingTimer = null
+}
 
 export function buildChannelWsUrl(rawUrl: string, channelId: string): string {
   if (!rawUrl) return ''
@@ -66,8 +90,7 @@ export function buildChannelWsUrl(rawUrl: string, channelId: string): string {
       u.pathname = `${trimmedPath}/ws/v1`
     }
     const cid = channelId.trim()
-    const low = cid.toLowerCase()
-    if (cid && low !== 'official_home' && low !== 'home' && low !== 'chn_default') {
+    if (cid && !isHomeChannel(cid)) {
       u.searchParams.set('channel_id', cid)
     }
     return u.toString()
@@ -100,7 +123,7 @@ function toBytes(data: unknown): Promise<Uint8Array | null> {
 
 export function createWorkerEngine(options: WorkerEngineOptions) {
   const emit = options.emit
-  const store = options.store ?? createIdbCacheStore()
+  let store = options.store ?? createMemoryCacheStore()
   const makeWs =
     options.createWebSocket ??
     ((url: string): WorkerWebSocketLike => {
@@ -113,6 +136,7 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
 
   const sessions = new Map<string, ChannelSession>()
   let userId = ''
+  let defaultChannelId = 'chn_default'
   let deviceId = `dev_${Date.now()}`
   let reqSeq = 1
 
@@ -121,10 +145,7 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
     if (!st) return
     st.stopped = true
     st.connected = false
-    if (st.pingTimer) {
-      clearInterval(st.pingTimer)
-      st.pingTimer = null
-    }
+    clearHeartbeat(st)
     if (st.reconnectTimer) {
       clearTimeout(st.reconnectTimer)
       st.reconnectTimer = null
@@ -157,32 +178,32 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
     return true
   }
 
+  async function sendEntry(st: ChannelSession, entry: OutboxEntry): Promise<boolean> {
+    if (!st.connected || st.stopped) return false
+    const reqId = ++reqSeq
+    const sent = sendJsonOverSession(st, WireChannel.Im, 'im.send', {
+      channel_id: entry.channel_id,
+      conversation_id: entry.conversation_id,
+      client_msg_id: entry.client_msg_id,
+      kind: entry.kind,
+      body: entry.body_text,
+      body_text: entry.body_text,
+    }, { flags: WireFlag.ExpectAck, reqId })
+    if (!sent) return false
+    st.pendingSends.set(reqId, { localId: entry.local_id, conversationId: entry.conversation_id })
+    await store.putOutbox({ ...entry, attempts: entry.attempts + 1, state: 'sending', updated_at: Date.now() })
+    return true
+  }
+
   async function replayPendingOutbox(channelId: string): Promise<number> {
     const st = sessions.get(channelId)
-    if (!st || !st.connected || !st.ws || st.ws.readyState !== WS_OPEN) return 0
+    if (!st?.connected || st.ws?.readyState !== WS_OPEN) return 0
+    const socket = st.ws
     const rows = await store.listOutbox(channelId)
     let replayed = 0
     for (const entry of rows) {
       if (entry.state === 'acked') continue
-      const sent = sendJsonOverSession(
-        st,
-        WireChannel.Im,
-        'im.send',
-        {
-          channel_id: entry.channel_id,
-          conversation_id: entry.conversation_id,
-          client_msg_id: entry.client_msg_id,
-          kind: entry.kind,
-          body: entry.body_text,
-          body_text: entry.body_text,
-        },
-        { flags: WireFlag.ExpectAck },
-      )
-      if (!sent) break
-      entry.attempts += 1
-      entry.state = 'sending'
-      entry.updated_at = Date.now()
-      await store.putOutbox(entry)
+      if (st.ws !== socket || !await sendEntry(st, entry)) break
       replayed += 1
     }
     return replayed
@@ -199,14 +220,6 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
     stopSession(channelId)
     if (!wsUrl || !cfg.token) return
 
-    await store.upsertEndpoint({
-      channel_id: channelId,
-      ws_url: wsUrl,
-      endpoint_url: wsUrl,
-      token: cfg.token,
-      updated_at: Date.now(),
-    })
-
     const st: ChannelSession = {
       channelId,
       wsUrl,
@@ -217,10 +230,24 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
       authFailed: false,
       stopped: false,
       backoffMs: 1000,
+      pendingSends: new Map(),
       pingTimer: null,
+      deadline: null,
       reconnectTimer: null,
     }
     sessions.set(channelId, st)
+    // Dial independently of disk I/O. Don't persist query strings (e.g. a WS ticket).
+    const publicUrl = wsUrl.split(/[?#]/, 1)[0]
+    void store.upsertEndpoint({
+      channel_id: channelId, ws_url: publicUrl, endpoint_url: publicUrl, updated_at: Date.now(),
+    }).catch(() => emit({ type: 'worker.error', channel_id: channelId, code: 'endpoint_cache_failed' }))
+
+    const retry = () => {
+      if (st.stopped || st.authFailed || st.reconnectTimer !== null) return
+      const delay = st.backoffMs + Math.floor(Math.random() * 250)
+      st.backoffMs = Math.min(maxBackoffMs, st.backoffMs * 2)
+      st.reconnectTimer = setTimeout(connect, delay)
+    }
 
     const connect = () => {
       if (st.stopped || st.authFailed) return
@@ -234,13 +261,43 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
         ws.binaryType = 'arraybuffer'
       } catch (err) {
         emit({ type: 'worker.error', channel_id: channelId, code: 'ws_dial_failed', message: String(err) })
+        retry()
         return
       }
       st.ws = ws
+      let helloId: number | undefined
+      let pingId: number | undefined
+      const authFailed = (code: string, message: string, payload?: unknown) => {
+        if (st.authFailed) return
+        st.authFailed = true
+        st.connected = false
+        emit({ type: 'ws.auth_error', channel_id: channelId, occurred_at: Date.now(), code, message, payload })
+      }
+      const disconnected = (message: string) => {
+        if (st.ws !== ws || st.stopped) return
+        st.ws = null
+        st.pendingSends.clear()
+        st.connected = false
+        clearHeartbeat(st)
+        emit({ type: 'ws.disconnected', channel_id: channelId, occurred_at: Date.now(), message })
+        retry()
+      }
+      const terminate = (reason: string) => {
+        if (st.ws !== ws) return
+        disconnected(reason)
+        try { ws.close(4000, reason) } catch { /* already closed */ }
+      }
+      const deadline = (ms: number, reason: string) => {
+        clearDeadline(st)
+        st.deadline = setTimeout(() => terminate(reason), ms)
+      }
+      deadline(2 * WireProtocol.AuthTimeoutMs, 'connection timeout')
 
       ws.onopen = () => {
         if (st.ws !== ws || st.stopped) return
         try {
+          helloId = ++reqSeq
+          deadline(WireProtocol.AuthTimeoutMs, 'hello timeout')
           sendJsonOverSession(
             st,
             WireChannel.Ctrl,
@@ -253,17 +310,18 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
               subscriptions: [],
               exec_cursor: 0,
             },
-            { flags: WireFlag.ExpectAck },
+            { flags: WireFlag.ExpectAck, reqId: helloId },
           )
         } catch (err) {
           emit({ type: 'worker.error', channel_id: channelId, code: 'ws_hello_failed', message: String(err) })
+          terminate('hello failed')
         }
       }
 
       ws.onmessage = async (ev) => {
         if (st.ws !== ws || st.stopped) return
         const bytes = await toBytes(ev.data)
-        if (!bytes) return
+        if (!bytes || st.ws !== ws || st.stopped) return
 
         let frame
         try {
@@ -276,96 +334,98 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
 
         if (frame.frameType === WireFrameKind.Ping) {
           if (ws.readyState === WS_OPEN) {
-            ws.send(encodeWireControlFrame(WireFrameKind.Pong, frame.reqId))
+            try { ws.send(encodeWireControlFrame(WireFrameKind.Pong, frame.reqId)) } catch { terminate('pong failed') }
           }
           return
         }
-        if (frame.frameType === WireFrameKind.Pong) return
+        if (frame.frameType === WireFrameKind.Pong) {
+          if (frame.reqId === pingId && frame.channelId === WireChannel.Ctrl) {
+            pingId = undefined
+            clearDeadline(st)
+          }
+          return
+        }
 
         const env = decodeWireEnvelope(frame)
         if (!env) return
 
-        if (env.op === 'ctrl.hello_ok') {
-          st.connected = true
-          st.backoffMs = 1000
-          if (!st.pingTimer) {
-            st.pingTimer = setInterval(() => {
-              if (st.ws && st.ws.readyState === WS_OPEN) {
-                try {
-                  st.ws.send(encodeWireControlFrame(WireFrameKind.Ping, ++reqSeq))
-                } catch {
-                  // onclose drives reconnect
-                }
-              }
-            }, pingIntervalMs)
-          }
-          emit({ type: 'ws.hello_ok', channel_id: channelId, occurred_at: Date.now(), payload: env.data })
-          emit({ type: 'channel.wire_event', channel_id: channelId, payload: env })
-          void replayPendingOutbox(channelId)
-          return
-        }
-
-        if (env.op === 'ctrl.error' && (frame.flags & WireFlag.Error) !== 0) {
-          const d = env.data && typeof env.data === 'object' ? (env.data as Record<string, unknown>) : {}
-          const status = Number(d.status ?? 0)
-          const code = String(d.code ?? '')
-          if (status === 401 || status === 403 || code === 'unauthorized' || code === 'forbidden') {
-            st.authFailed = true
-            st.connected = false
-            emit({
-              type: 'ws.auth_error',
-              channel_id: channelId,
-              occurred_at: Date.now(),
-              code: code || 'unauthorized',
-              message: String(d.message ?? 'authentication required'),
-              payload: env.data,
-            })
+        // Only the ACK for our current hello determines authentication. A later
+        // forbidden operation (e.g. focus on a private group) does not expire a login.
+        if (!st.connected) {
+          if (frame.channelId !== WireChannel.Ctrl || frame.frameType !== WireFrameKind.Ack ||
+              frame.reqId !== helloId) return
+          const data = env.data && typeof env.data === 'object' ? env.data as Record<string, unknown> : {}
+          if ((frame.flags & WireFlag.Error) !== 0 || env.op !== 'ctrl.hello_ok') {
+            if (data.status === 401 || data.status === 403 || data.code === 'unauthorized' || data.code === 'forbidden') {
+              authFailed(String(data.code ?? 'unauthorized'), String(data.message ?? 'authentication required'), data)
+            }
+            terminate('hello rejected')
             return
           }
-        }
-
-        if (env.op === 'im.event' && env.data && typeof env.data === 'object') {
-          const d = env.data as Record<string, unknown>
-          const msg = d.message && typeof d.message === 'object' ? (d.message as CachedMessage) : null
-          if (msg?.id && msg.conversation_id) {
-            await store.upsertMessages(channelId, [msg])
-            if (typeof msg.seq === 'number') {
-              await store.setCursor(channelId, msg.conversation_id, msg.seq)
-            }
-            if (msg.client_msg_id) {
-              const outboxRows = await store.listOutbox(channelId)
-              for (const row of outboxRows) {
-                if (row.client_msg_id === msg.client_msg_id) {
-                  await store.deleteOutbox(row.local_id)
-                }
-              }
-            }
+          const user = data.user as { id?: string } | undefined
+          if ((userId && user?.id && user.id !== userId) ||
+              (data.channel_id && !isHomeChannel(channelId) && data.channel_id !== channelId)) {
+            authFailed('identity_mismatch', 'Unexpected WebSocket session')
+            terminate('identity mismatch')
+            return
           }
+          clearDeadline(st)
+          st.connected = true
+          st.backoffMs = 1000
+          st.pingTimer = setInterval(() => {
+            if (ws.readyState !== WS_OPEN) return terminate('socket unavailable')
+            if (pingId !== undefined) return
+            try {
+              pingId = ++reqSeq
+              ws.send(encodeWireControlFrame(WireFrameKind.Ping, pingId))
+              deadline(WireProtocol.PongTimeoutMs, 'pong timeout')
+            } catch { terminate('ping failed') }
+          }, pingIntervalMs)
+          emit({ type: 'ws.hello_ok', channel_id: channelId, occurred_at: Date.now(), payload: env.data })
+          emit({ type: 'channel.wire_event', channel_id: channelId, payload: env })
+          void replayPendingOutbox(channelId).catch(() => {
+            emit({ type: 'worker.error', channel_id: channelId, code: 'outbox_replay_failed' })
+          })
+          return
         }
+        if (env.op === 'ctrl.hello_ok') return
 
+        // Posting in wire order must never wait on storage. An echo and the
+        // corresponding send ACK can arrive in either order, or only a dedup ACK.
+        const cache = store
         emit({ type: 'channel.wire_event', channel_id: channelId, payload: env })
+        if (frame.channelId !== WireChannel.Im) return
+        const data = env.data && typeof env.data === 'object' ? env.data as Record<string, unknown> : {}
+        try {
+          if (frame.frameType === WireFrameKind.Ack) {
+            const pending = st.pendingSends.get(frame.reqId)
+            if (!pending) return
+            if ((frame.flags & WireFlag.Error) !== 0) {
+              st.pendingSends.delete(frame.reqId)
+            } else if (env.op === 'im.send' && data.message_id && data.conversation_id === pending.conversationId) {
+              st.pendingSends.delete(frame.reqId)
+              await cache.deleteOutbox(pending.localId)
+            }
+            return
+          }
+          if (env.op !== 'im.event') return
+          const msg = data.message as CachedMessage | undefined
+          if (!msg?.id || !msg.conversation_id) return
+          const localId = userId && msg.sender_kind === 'user' && msg.sender_id === userId && msg.client_msg_id
+            ? outboxKey(channelId, msg.conversation_id, msg.client_msg_id) : undefined
+          await cache.applyMessage(channelId, msg, localId)
+        } catch {
+          if (st.ws === ws) emit({ type: 'worker.error', channel_id: channelId, code: 'message_cache_failed' })
+        }
       }
 
       ws.onclose = (ev) => {
-        st.connected = false
-        if (st.pingTimer) {
-          clearInterval(st.pingTimer)
-          st.pingTimer = null
+        if (st.ws !== ws || st.stopped) return
+        // The gateway can close before its error ACK has been flushed.
+        if (ev.code === WS_UNAUTHORIZED && ev.reason !== 'auth unavailable') {
+          authFailed('unauthorized', 'authentication required')
         }
-        if (st.ws === ws) st.ws = null
-        if (st.stopped) return
-        emit({
-          type: 'ws.disconnected',
-          channel_id: channelId,
-          occurred_at: Date.now(),
-          message: ev?.reason || `ws closed (${ev?.code || 1000})`,
-        })
-        if (!st.authFailed) {
-          const jitter = Math.floor(Math.random() * 250)
-          const delay = st.backoffMs + jitter
-          st.backoffMs = Math.min(maxBackoffMs, st.backoffMs * 2)
-          st.reconnectTimer = setTimeout(connect, delay)
-        }
+        disconnected(ev.reason || `ws closed (${ev.code || 1000})`)
       }
 
       ws.onerror = () => {
@@ -377,13 +437,12 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
   }
 
   function resolveSession(channelId?: string): ChannelSession | undefined {
-    if (channelId && sessions.has(channelId)) return sessions.get(channelId)
-    return sessions.values().next().value
+    return sessions.get(channelId ?? defaultChannelId)
   }
 
   async function dispatchCommand(msg: Record<string, unknown>): Promise<{ ok: boolean; op: string; data?: unknown; error?: { code: string; message: string } }> {
     const op = String(msg.op ?? '')
-    const chId = String(msg.channel_id ?? (msg.data as Record<string, unknown> | undefined)?.channel_id ?? 'chn_default')
+    const chId = String(msg.channel_id ?? (msg.data as Record<string, unknown> | undefined)?.channel_id ?? defaultChannelId)
     const data = (msg.data && typeof msg.data === 'object' ? msg.data : {}) as Record<string, unknown>
 
     switch (op) {
@@ -416,7 +475,7 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
       }
       case 'channel.send_wire_frame': {
         const st = resolveSession(chId)
-        if (!st || !st.ws || st.ws.readyState !== WS_OPEN) {
+        if (!st || !st.connected || !st.ws || st.ws.readyState !== WS_OPEN) {
           return { ok: false, op, error: { code: 'ws_disconnected', message: 'WebSocket is not open' } }
         }
         sendJsonOverSession(
@@ -437,10 +496,11 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
         const forceOffline = Boolean(data.force_offline ?? data.forceOffline)
         const now = Date.now()
         const clientMsgId = String(payload.client_msg_id ?? `cmsg_${now}_${++reqSeq}`)
+        const conversationId = String(payload.conversation_id ?? 'cnv_general')
         const entry: OutboxEntry = {
-          local_id: `${chId}:${clientMsgId}`,
+          local_id: outboxKey(chId, conversationId, clientMsgId),
           channel_id: chId,
-          conversation_id: String(payload.conversation_id ?? 'cnv_general'),
+          conversation_id: conversationId,
           client_msg_id: clientMsgId,
           kind: String(payload.kind ?? 'text'),
           body_text: String(payload.body_text ?? payload.body ?? ''),
@@ -451,29 +511,7 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
         }
         await store.putOutbox(entry)
         const st = resolveSession(chId)
-        let sent = false
-        if (!forceOffline && st && st.connected && st.ws && st.ws.readyState === WS_OPEN) {
-          sent = sendJsonOverSession(
-            st,
-            WireChannel.Im,
-            'im.send',
-            {
-              channel_id: entry.channel_id,
-              conversation_id: entry.conversation_id,
-              client_msg_id: entry.client_msg_id,
-              kind: entry.kind,
-              body: entry.body_text,
-              body_text: entry.body_text,
-            },
-            { flags: WireFlag.ExpectAck },
-          )
-          if (sent) {
-            entry.attempts = 1
-            entry.state = 'sending'
-            entry.updated_at = Date.now()
-            await store.putOutbox(entry)
-          }
-        }
+        const sent = !forceOffline && st ? await sendEntry(st, entry) : false
         return { ok: true, op, data: { local_id: entry.local_id, queued: !sent, sent } }
       }
       case 'im.apply_gap_fill': {
@@ -575,17 +613,23 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
     }
   }
 
-  async function handleMessage(msg: unknown): Promise<void> {
+  async function handleMessage(msg: unknown, reply = emit): Promise<void> {
     if (!msg || typeof msg !== 'object') return
     const rec = msg as Record<string, unknown>
     const requestId = (rec.request_id ?? rec.requestId) as string | undefined
 
     if (rec.type === 'init') {
+      for (const id of sessions.keys()) stopSession(id)
       userId = String(rec.user_id ?? rec.userId ?? '')
       deviceId = String(rec.device_id ?? rec.deviceId ?? deviceId)
       const channelId = String(rec.channel_id ?? rec.channelId ?? 'chn_default')
       const wsUrl = String(rec.wsUrl ?? rec.ws_url ?? rec.endpoint_url ?? rec.endpointUrl ?? '')
       const token = String(rec.token ?? '')
+      defaultChannelId = channelId
+      if (!options.store) {
+        store.close?.()
+        store = createIdbCacheStore(userId, String(rec.base_url || wsUrl), channelId)
+      }
       if (wsUrl && token) {
         await startSession({ channelId, wsUrl, token, deviceId })
       }
@@ -598,16 +642,16 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
     }
 
     if (rec.type === 'reconnect_all') {
-      for (const st of sessions.values()) {
-        if (!st.connected && !st.authFailed && !st.stopped) {
-          void startSession({ channelId: st.channelId, wsUrl: st.wsUrl, token: st.token, deviceId: st.deviceId })
+      for (const st of [...sessions.values()]) {
+        if (!st.ws && !st.authFailed && !st.stopped) {
+          await startSession({ channelId: st.channelId, wsUrl: st.wsUrl, token: st.token, deviceId: st.deviceId })
         }
       }
       return
     }
 
     if (rec.type === 'disconnect') {
-      stopSession(String(rec.channel_id ?? 'chn_default'))
+      stopSession(String(rec.channel_id ?? defaultChannelId))
       return
     }
 
@@ -616,7 +660,7 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
       if (!bytes) return
       try {
         const frame = decodeWireFrame(bytes)
-        emit({ type: 'worker.decoded_frame', ok: true, frame, envelope: decodeWireEnvelope(frame) })
+        reply({ type: 'worker.decoded_frame', ok: true, frame, envelope: decodeWireEnvelope(frame) })
       } catch (err) {
         const code = err instanceof WireDecodeError ? err.code : 'decode_failed'
         emit({ type: 'worker.error', code, message: String(err) })
@@ -625,15 +669,20 @@ export function createWorkerEngine(options: WorkerEngineOptions) {
     }
 
     if (typeof rec.op === 'string') {
-      const res = await dispatchCommand(rec)
-      if (requestId) {
-        emit({ type: 'worker.command_response', request_id: requestId, ...res })
+      try {
+        const res = await dispatchCommand(rec)
+        if (requestId) reply({ type: 'worker.command_response', request_id: requestId, ...res })
+      } catch (err) {
+        if (!requestId) throw err
+        reply({ type: 'worker.command_response', request_id: requestId, op: rec.op, ok: false,
+          error: { code: 'worker_command_failed', message: String(err) } })
       }
     }
   }
 
   function shutdown(): void {
     for (const id of [...sessions.keys()]) stopSession(id)
+    store.close?.()
   }
 
   return { handleMessage, dispatchCommand, shutdown, startSession, stopSession, replayPendingOutbox }
