@@ -1618,6 +1618,10 @@ func (s *Service) handleChatComplete(ctx context.Context, nc *nodeConn, p ChatCo
 		return
 	}
 
+	// The authenticated completion is already ours. A simultaneous node
+	// disconnect must not cancel the write or leave the read loop stuck.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	finalText := strings.TrimSpace(p.Text)
 	if finalText == "" {
 		finalText = strings.TrimSpace(disp.accumulated.String())
@@ -1661,7 +1665,9 @@ func (s *Service) handleChatComplete(ctx context.Context, nc *nodeConn, p ChatCo
 
 	var persistedMsg *protocol.MessageDto
 	var persistedMsgID string
-	if s.cfg.AppStore != nil && convID != "" && (finalText != "" || len(workSessions) > 0 || len(recruitmentEvents) > 0 || len(toolTrace) > 0 || len(diffApprovals) > 0) {
+	var newlyCreated bool
+	needsMessage := finalText != "" || len(workSessions) > 0 || len(recruitmentEvents) > 0 || len(toolTrace) > 0 || len(diffApprovals) > 0
+	if s.cfg.AppStore != nil && convID != "" && needsMessage {
 		nowMs := nowMsComplete
 		payloadMap := map[string]json.RawMessage{}
 		if rawText, err := json.Marshal(finalText); err == nil {
@@ -1742,6 +1748,7 @@ func (s *Service) handleChatComplete(ctx context.Context, nc *nodeConn, p ChatCo
 			}, nil)
 			if err == nil {
 				persistedMsgID = msgDto.ID
+				newlyCreated = !dedup
 				dtoCopy := msgDto
 				persistedMsg = &dtoCopy
 				if !dedup && s.cfg.Broadcaster != nil {
@@ -1756,6 +1763,16 @@ func (s *Service) handleChatComplete(ctx context.Context, nc *nodeConn, p ChatCo
 				}
 			}
 		}
+	}
+
+	if needsMessage && persistedMsgID == "" {
+		const code = "reply_persistence_failed"
+		s.recordStatus(disp, protocol.AgentDispatchStatusFailed, code)
+		s.publishSSETagged(spaceID, convID, disp.dispatchID, "office.chat_error", ChatErrorPayload{
+			DispatchID: disp.dispatchID, ConversationID: convID, TopicID: topicID, CompanionID: companionID,
+			Code: code, Message: "The reply could not be saved to this conversation.",
+		})
+		return
 	}
 
 	// Track all recruitment events from this completed reply so later approve/reject/undo updates persist back.
@@ -1779,12 +1796,8 @@ func (s *Service) handleChatComplete(ctx context.Context, nc *nodeConn, p ChatCo
 		s.recMu.Unlock()
 	}
 
-	if persistedMsgID == "" && finalText != "" {
-		s.recordStatus(disp, protocol.AgentDispatchStatusFailed, "reply_persistence_failed")
-	} else {
-		s.recordStatus(disp, protocol.AgentDispatchStatusCompleted, "")
-	}
-	if persistedMsg != nil {
+	s.recordStatus(disp, protocol.AgentDispatchStatusCompleted, "")
+	if newlyCreated && persistedMsg != nil {
 		if hook := s.getMessagePersistedHook(); hook != nil {
 			hook(ctx, *persistedMsg)
 		}
