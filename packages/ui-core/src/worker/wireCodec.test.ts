@@ -40,6 +40,13 @@ function fromB64(b64 = ''): Uint8Array {
 describe('TS wireCodec cross-language golden vectors', () => {
   const fx = JSON.parse(readFileSync(vectorsPath, 'utf8')) as VectorsFile
 
+  it('reads uncompressed payloads in place and enforces the reserved header like the Go SDK', () => {
+    const raw = encodeWireFrame({ channelId: 1, frameType: 1, payload: new Uint8Array([1, 2]) })
+    expect(decodeWireFrame(raw).payload.buffer).toBe(raw.buffer)
+    raw[7] = 1
+    expect(() => decodeWireFrame(raw)).toThrowError(/reserved/)
+  })
+
   it('decodes every valid Go-generated frame including real Zstd payloads', () => {
     expect(fx.version).toBe(1)
     for (const tc of fx.valid) {

@@ -1,14 +1,11 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { serveWorkers } from './_current_client.ts';
 import {
   defineE2ETest,
-  MissingLiveCapabilityError,
   type TestRegistry,
 } from '../../src/types.ts';
 import {
   assert,
   assertEqual,
-  inspectBuiltDotnetFramework,
   requireMock,
   resolvePwaUiTarget,
   resolveWasmWorkerTarget,
@@ -173,72 +170,37 @@ export function registerTests(registry: TestRegistry): void {
       id: 'E2E-M4-F31-T1-005',
       featureId: 31,
       tier: 1,
-      name: 'WASM Worker refuses local TinadecCore spawn (delegates to desktop worker) and verifies built _framework bundle',
-      tags: ['wasm', 'core-delegation', 'aot', 'playwright'],
+      name: 'Production web worker refuses local TinadecCore spawn and stays responsive',
+      tags: ['worker', 'core-delegation', 'playwright'],
       requires: ['playwright', 'build_artifacts'],
-      timeoutMs: 90_000,
+      timeoutMs: 60_000,
       async run(ctx) {
-        const bootstrapScript = path.join(ctx.config.repoRoot, 'scripts', 'bootstrap-dotnet-wasm.mjs');
-        assert(fs.existsSync(bootstrapScript), 'scripts/bootstrap-dotnet-wasm.mjs must exist');
-
-        if (ctx.mode === 'live') {
-          const inspection = inspectBuiltDotnetFramework(ctx.config.repoRoot);
-          if (!inspection.ok) {
-            throw new MissingLiveCapabilityError('build_artifacts', inspection.reason);
-          }
-          assertEqual(
-            inspection.mainAssemblyName,
-            'TinadecDenv.WasmWorker',
-            'Built .NET 11 dotnet.js mainAssemblyName mismatch',
-          );
-        }
-
-        const pwa = await resolveWasmWorkerTarget(ctx);
-        const delegated = await runPlaywrightScript<{ ready: boolean; ok: boolean; error_code: string; delegated_to: string }>(ctx, {
-          mode: 'browser',
-          url: pwa.url,
-          timeoutMs: 60_000,
+        const { url } = serveWorkers(ctx);
+        const result = await runPlaywrightScript<{ code: string; ok: boolean; channel: string }>(ctx, {
+          mode: 'browser', url, timeoutMs: 45_000,
           script: `
             return await page.evaluate(() => new Promise((resolve, reject) => {
-              const w = new Worker('/_framework/denv-wasm-worker.mjs', { type: 'module' });
-              let ready = false;
-              w.onerror = (err) => {
-                w.terminate();
-                reject(new Error('Worker error: ' + (err.message || String(err))));
-              };
-              w.onmessage = (ev) => {
-                const msg = ev.data || {};
-                if (msg.type === 'worker.ready') {
-                  ready = true;
-                  w.postMessage({ type: 'spawn_core' });
-                } else if (msg.type === 'core.delegated') {
-                  w.terminate();
-                  resolve({
-                    ready,
-                    ok: msg.ok,
-                    error_code: msg.error_code,
-                    delegated_to: msg.delegated_to,
-                  });
-                } else if (msg.type === 'worker.error') {
-                  w.terminate();
-                  reject(new Error('Unexpected worker.error: ' + JSON.stringify(msg)));
+              const worker = new Worker('/dedicatedWorker.js', { type: 'module' });
+              worker.onerror = (e) => reject(new Error(e.message));
+              let code = '';
+              worker.onmessage = ({ data }) => {
+                if (data.type === 'worker.ready') {
+                  worker.postMessage({ op: 'spawn_core', request_id: 'spawn' });
+                } else if (data.type === 'worker.command_response' && data.request_id === 'spawn') {
+                  if (data.ok) return reject(new Error('Unexpected local process spawn'));
+                  code = data.error.code;
+                  worker.postMessage({ op: 'channel.status', request_id: 'status' });
+                } else if (data.type === 'worker.command_response' && data.request_id === 'status') {
+                  resolve({ code, ok: data.ok, channel: data.data.channel_id });
+                  worker.terminate();
                 }
               };
-              w.postMessage({
-                type: 'init',
-                user_id: 'usr_e2e',
-                device_id: 'dev_e2e',
-                channel_id: 'chn_e2e',
-                wsUrl: '',
-                token: 'valid',
-              });
+              worker.postMessage({ type: 'init', user_id: 'usr_web', channel_id: 'chn_web', device_id: 'dev_web' });
             }));
           `,
         });
-        assertEqual(delegated.ready, true, 'WASM worker must emit worker.ready');
-        assertEqual(delegated.ok, false, 'WASM worker must refuse local TinadecCore spawn');
-        assertEqual(delegated.error_code, 'wasm_worker_cannot_spawn_core', 'Expected wasm_worker_cannot_spawn_core');
-        assertEqual(delegated.delegated_to, 'desktop_worker', 'Must delegate execution to desktop_worker');
+        assertEqual(result.code, 'unsupported_op', 'Web client must reject local process requests');
+        assert(result.ok && result.channel === 'chn_web', 'The worker must still handle requests after rejection');
       },
     }),
   );

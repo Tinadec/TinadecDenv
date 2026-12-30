@@ -12,6 +12,7 @@ export type WireDecodeErrorCode =
   | 'unsupported_version'
   | 'invalid_channel'
   | 'invalid_frame_type'
+  | 'invalid_reserved'
   | 'payload_too_large'
   | 'truncated'
   | 'trailing_bytes'
@@ -178,6 +179,7 @@ export function decodeWireFrame(raw: Uint8Array): DecodedWireFrame {
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
   const flags = view.getUint16(4, false)
   const reserved = view.getUint16(6, false)
+  if (reserved !== 0) throw new WireDecodeError('invalid_reserved', 'Non-zero reserved wire header')
   const reqId = view.getUint32(8, false)
   const payloadLen = view.getUint32(12, false)
 
@@ -196,7 +198,7 @@ export function decodeWireFrame(raw: Uint8Array): DecodedWireFrame {
   const payload =
     (flags & WireFlag.CompressedZstd) !== 0
       ? decompressZstdBounded(wirePayload, WireProtocol.MaxPayloadBytes)
-      : wirePayload.slice()
+      : wirePayload
 
   return { channelId, frameType, flags, reserved, reqId, payload }
 }

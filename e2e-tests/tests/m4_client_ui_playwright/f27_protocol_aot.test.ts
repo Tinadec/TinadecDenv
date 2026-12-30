@@ -1,18 +1,15 @@
+import { generatedGoContracts, runNative, serveWorkers } from './_current_client.ts';
+import { type CtrlHelloPayload } from '../../../packages/ui-core/src/generated/contracts.gen.ts';
+import { encodeWireJsonFrame } from '../../../packages/ui-core/src/worker/wireCodec.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { assertProblemDetails, HttpTestClient } from '../../src/helpers/http.ts';
-import {
-  allocateEphemeralPort,
-  spawnManaged,
-  waitForHttpReady,
-} from '../../src/helpers/process.ts';
+import { assertProblemDetails } from '../../src/helpers/http.ts';
 import {
   ChannelId,
   decodeFrame,
   decodeJsonPayload,
   encodeFrame,
-  encodeJsonFrame,
   FrameFlags,
   FrameType,
   MAX_PAYLOAD_BYTES,
@@ -28,6 +25,7 @@ import {
   bootstrapLiveSelfhost,
   requireMock,
   resolveDaemonTarget,
+  runPlaywrightScript,
   sanitizeP2pFileName,
 } from './_mock_harness.ts';
 
@@ -38,78 +36,19 @@ export function registerTests(registry: TestRegistry): void {
       id: 'E2E-M4-F27-T1-001',
       featureId: 27,
       tier: 1,
-      name: 'Directory.Build.props enforces AOT/trim/zero-reflection and built NativeAOT daemon runs standalone',
-      tags: ['protocol', 'aot', 'dotnet', 'build'],
+      name: 'Native MyGo client resolves the Go SDK, storage and UI without CGO or module edits',
+      tags: ['protocol', 'mygo', 'go', 'build'],
       requires: ['build_artifacts'],
-      timeoutMs: 90_000,
+      timeoutMs: 360_000,
       async run(ctx) {
-        const propsPath = path.join(ctx.config.repoRoot, 'services', 'client-core', 'Directory.Build.props');
-        if (!fs.existsSync(propsPath)) {
-          if (ctx.mode === 'live') {
-            throw new MissingLiveCapabilityError('build_artifacts', 'services/client-core/Directory.Build.props missing');
-          }
-          throw new Error(`Missing ${propsPath}`);
+        const deps = await runNative(ctx, ['go', 'list', '-mod=readonly', '-deps', '-f',
+          '{{.ImportPath}}{{if .CgoFiles}} [cgo]{{end}}', '.']);
+        const packages = new Set(deps.split(/\r?\n/));
+        for (const dependency of ['tinadec.dev/denv/go-sdk/sdk', 'tinadec.dev/denv/go-sdk/core',
+          'tinadec.dev/denv/go-sdk/protocol', 'github.com/egoist/mygo']) {
+          assert(packages.has(dependency), 'Missing native dependency ' + dependency);
         }
-        const props = fs.readFileSync(propsPath, 'utf8');
-        for (const tag of [
-          '<TreatWarningsAsErrors>true</TreatWarningsAsErrors>',
-          '<IsAotCompatible>true</IsAotCompatible>',
-          '<EnableTrimAnalyzer>true</EnableTrimAnalyzer>',
-          '<JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>',
-        ]) {
-          assert(props.includes(tag), `Directory.Build.props missing required setting: ${tag}`);
-        }
-
-        if (ctx.mode === 'live') {
-          if (!ctx.config.daemonBin || !fs.existsSync(ctx.config.daemonBin)) {
-            throw new MissingLiveCapabilityError('build_artifacts', 'denv-clientd binary not built yet');
-          }
-          const stat = fs.statSync(ctx.config.daemonBin);
-          assert(stat.size > 1_000_000, `Expected NativeAOT denv-clientd > 1 MiB, got ${stat.size}`);
-          const runtimeConfigPath = path.join(path.dirname(ctx.config.daemonBin), 'denv-clientd.runtimeconfig.json');
-          assert(!fs.existsSync(runtimeConfigPath), 'NativeAOT binary must not require runtimeconfig.json');
-
-          const port = await allocateEphemeralPort();
-          const token = `aot_tok_${crypto.randomBytes(8).toString('hex')}`;
-          const dataDir = path.join(ctx.tempDir, 'data');
-          const inboxDir = path.join(ctx.tempDir, 'inbox');
-          const discDir = path.join(ctx.tempDir, 'disc');
-          fs.mkdirSync(dataDir, { recursive: true });
-          fs.mkdirSync(inboxDir, { recursive: true });
-          fs.mkdirSync(discDir, { recursive: true });
-
-          const proc = spawnManaged({
-            cmd: [
-              ctx.config.daemonBin,
-              '--headless',
-              '--port',
-              String(port),
-              '--data-dir',
-              dataDir,
-              '--inbox-dir',
-              inboxDir,
-              '--discovery-dir',
-              discDir,
-              '--token',
-              token,
-            ],
-            cwd: ctx.tempDir,
-            sanitizeDotnet: true,
-          });
-          ctx.onCleanup(() => proc.killTree());
-
-          const baseUrl = `http://127.0.0.1:${port}`;
-          await waitForHttpReady(`${baseUrl}/local/v1/health`, { timeoutMs: 15_000, expectedStatuses: [200, 401] });
-          const client = new HttpTestClient(baseUrl).withBearer(token);
-          const health = await client.request<{ status: string; port: number; channels_count: number }>(
-            'GET',
-            '/local/v1/health',
-          );
-          assertEqual(health.status, 200, 'NativeAOT /local/v1/health failed');
-          assertEqual(health.body.status, 'ok', 'NativeAOT health status must be ok');
-          assertEqual(health.body.port, port, 'NativeAOT health port mismatch');
-          assertEqual(typeof health.body.channels_count, 'number', 'channels_count must use snake_case AOT JSON');
-        }
+        assert(!deps.includes(' [cgo]'), 'Native release must build without cgo');
       },
     }),
   );
@@ -119,71 +58,35 @@ export function registerTests(registry: TestRegistry): void {
       id: 'E2E-M4-F27-T1-002',
       featureId: 27,
       tier: 1,
-      name: 'Contracts.g.cs and ProtocolJsonContext enforce SnakeCaseLower source-gen serialization',
-      tags: ['protocol', 'contracts', 'json', 'aot'],
+      name: 'Web, Go SDK and server agree on snake_case wire contracts and subscription cursors',
+      tags: ['protocol', 'contracts', 'json', 'go'],
       requires: ['build_artifacts'],
       async run(ctx) {
-        const contractsCs = path.join(
-          ctx.config.repoRoot,
-          'services',
-          'client-core',
-          'TinadecDenv.Contracts',
-          'Generated',
-          'Contracts.g.cs',
-        );
-        const protoCtxCs = path.join(
-          ctx.config.repoRoot,
-          'services',
-          'client-core',
-          'TinadecDenv.Protocol',
-          'ProtocolJsonContext.cs',
-        );
-        if (!fs.existsSync(contractsCs) || !fs.existsSync(protoCtxCs)) {
-          if (ctx.mode === 'live') {
-            throw new MissingLiveCapabilityError('build_artifacts', 'Generated C# contracts missing');
+        const root = ctx.config.repoRoot;
+        const ts = fs.readFileSync(path.join(root, 'packages/ui-core/src/generated/contracts.gen.ts'), 'utf8');
+        const go = generatedGoContracts(root);
+        for (const name of ['CtrlHelloPayload', 'ConversationSyncCursor', 'ImSendPayload']) {
+          const dto = ts.match(new RegExp('export interface ' + name + ' \\{([^}]+)\\}'))?.[1] ?? '';
+          const fields = [...dto.matchAll(/^\s+([a-z_0-9]+\??):/gm)].map((m) => m[1]!).sort();
+          assert(fields.length >= 2, 'Missing snake_case fields on ' + name);
+          for (const source of go) {
+            const struct = source.match(new RegExp('type ' + name + ' struct \\{([^}]+)\\}'))?.[1] ?? '';
+            const tags = [...struct.matchAll(/json:"([a-z_0-9]+)(,omitempty)?"/g)]
+              .map((m) => m[1]! + (m[2] ? '?' : '')).sort();
+            assertEqual(tags.join(','), fields.join(','), name + ' fields and optionality');
           }
-          throw new Error('Missing C# contract files');
         }
-        const contractsContent = fs.readFileSync(contractsCs, 'utf8');
-        const protoContent = fs.readFileSync(protoCtxCs, 'utf8');
-        assert(
-          contractsContent.includes('JsonKnownNamingPolicy.SnakeCaseLower'),
-          'DenvJsonContext must configure SnakeCaseLower',
-        );
-        assert(
-          contractsContent.includes('JsonSerializerContext'),
-          'DenvJsonContext must inherit JsonSerializerContext',
-        );
-        assert(
-          protoContent.includes('JsonKnownNamingPolicy.SnakeCaseLower') &&
-            protoContent.includes('JsonIgnoreCondition.WhenWritingNull'),
-          'ProtocolJsonContext must configure SnakeCaseLower + WhenWritingNull',
-        );
-
-        // Verify TS contracts parity on CtrlHelloPayload / ImSendPayload snake_case fields
-        const ctrlHelloSample = {
-          token: 'jwt_sample',
-          device_id: 'dev_01JDEV0001',
-          device_name: 'win-box',
-          client_kind: 'desktop_aot',
-          after_seq: 12,
-          exec_cursor: 4,
+        const hello: CtrlHelloPayload = {
+          token: 'test', client_kind: 'web', device_id: 'dev_a', device_role: 'viewer',
+          subscriptions: [{ conversation_id: 'cnv_general', after_seq: 12 }], exec_cursor: 4,
         };
-        const encoded = encodeFrame({
-          channelId: ChannelId.CTRL,
-          frameType: FrameType.JSON_EVENT,
-          flags: FrameFlags.EXPECT_ACK,
-          reqId: 1,
-          payload: new TextEncoder().encode(JSON.stringify({ op: 'ctrl.hello', data: ctrlHelloSample })),
-        });
-        const decoded = decodeFrame(encoded);
-        const roundTrip = JSON.parse(new TextDecoder().decode(decoded.frame.payload)) as {
-          op: string;
-          data: Record<string, unknown>;
-        };
-        assertEqual(roundTrip.op, 'ctrl.hello', 'ctrl.hello op mismatch');
-        assertEqual(roundTrip.data.after_seq, 12, 'after_seq mismatch');
-        assertEqual(roundTrip.data.exec_cursor, 4, 'exec_cursor mismatch');
+        const bytes = encodeWireJsonFrame(ChannelId.CTRL, 'ctrl.hello', hello, { reqId: 112 });
+        const { frame } = decodeFrame(bytes);
+        const payload = decodeJsonPayload<{ op: string; data: CtrlHelloPayload }>(frame);
+        assertEqual(payload.op, 'ctrl.hello', 'wire op');
+        assertEqual(frame.reqId, 112, 'wire request id');
+        assertEqual(payload.data.subscriptions[0]?.after_seq, 12, 'subscription after_seq');
+        assertEqual(payload.data.exec_cursor, 4, 'exec cursor');
       },
     }),
   );
@@ -359,38 +262,33 @@ export function registerTests(registry: TestRegistry): void {
       id: 'E2E-M4-F27-T2-001',
       featureId: 27,
       tier: 2,
-      name: 'Static AOT gate: zero forbidden runtime reflection or EF Core in client-core C# sources',
-      tags: ['protocol', 'aot', 'static-gate', 'negative'],
-      requires: ['build_artifacts'],
+      name: 'Both production web workers boot from Vite assets without a .NET runtime',
+      tags: ['protocol', 'worker', 'playwright', 'negative'],
+      requires: ['build_artifacts', 'playwright'],
+      timeoutMs: 60_000,
       async run(ctx) {
-        const clientCoreDir = path.join(ctx.config.repoRoot, 'services', 'client-core');
-        if (!fs.existsSync(clientCoreDir)) {
-          throw new MissingLiveCapabilityError('build_artifacts', 'services/client-core missing');
-        }
-        const forbidden = [
-          'System.Reflection.Emit',
-          'Activator.CreateInstance',
-          'Assembly.Load',
-          'Microsoft.EntityFrameworkCore',
-        ];
-        const scanDir = (dir: string): string[] => {
-          const files: string[] = [];
-          for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (ent.name === 'bin' || ent.name === 'obj' || ent.name === 'TinadecDenv.Tests') continue;
-            const full = path.join(dir, ent.name);
-            if (ent.isDirectory()) files.push(...scanDir(full));
-            else if (ent.name.endsWith('.cs')) files.push(full);
-          }
-          return files;
-        };
-        const csFiles = scanDir(clientCoreDir);
-        assert(csFiles.length > 0, 'Expected C# source files in client-core');
-        for (const f of csFiles) {
-          const text = fs.readFileSync(f, 'utf8');
-          for (const tok of forbidden) {
-            assert(!text.includes(tok), `Forbidden AOT reflection/ORM token '${tok}' found in ${f}`);
-          }
-        }
+        const { url, requests } = serveWorkers(ctx);
+        const modes = await runPlaywrightScript<string[]>(ctx, {
+          mode: 'browser', url, timeoutMs: 45_000,
+          script: `
+            return await page.evaluate(() => Promise.all([false, true].map((shared) =>
+              new Promise((resolve, reject) => {
+                const worker = shared ? new SharedWorker('/sharedWorker.js', { type: 'module' })
+                  : new Worker('/dedicatedWorker.js', { type: 'module' });
+                const port = shared ? worker.port : worker;
+                worker.onerror = (e) => reject(new Error(e.message));
+                port.onmessage = ({ data }) => {
+                  if (data.type !== 'worker.ready') return;
+                  resolve(data.payload.mode);
+                  if (shared) port.close(); else worker.terminate();
+                };
+                port.postMessage({ type: 'init', user_id: 'usr_web', device_id: 'dev_web', channel_id: 'chn_web' });
+              })
+            )));
+          `,
+        });
+        assertEqual(modes.join(','), 'ts_worker,ts_worker', 'Both workers must report ready');
+        assert(!requests.some((p) => p.startsWith('/_framework/') || p.endsWith('.wasm')), 'Unexpected runtime fetch');
       },
     }),
   );
@@ -435,278 +333,16 @@ export function registerTests(registry: TestRegistry): void {
       id: 'E2E-M4-F27-T2-003',
       featureId: 27,
       tier: 2,
-      name: 'SeqGapSyncEngine out-of-order buffer cap (1024) enforced cleanly without unbounded growth',
-      tags: ['protocol', 'seq', 'boundary'],
+      name: 'Native DM sync recovers history beyond the cache while protecting cursors and live messages',
+      tags: ['protocol', 'seq', 'sync', 'boundary', 'mygo'],
       requires: ['build_artifacts'],
-      timeoutMs: 120_000,
+      timeoutMs: 360_000,
       async run(ctx) {
-        const syncCs = path.join(
-          ctx.config.repoRoot,
-          'services',
-          'client-core',
-          'TinadecDenv.Protocol',
-          'Sync',
-          'SeqGapSyncEngine.cs',
-        );
-        if (!fs.existsSync(syncCs)) {
-          throw new MissingLiveCapabilityError('build_artifacts', 'SeqGapSyncEngine.cs missing');
-        }
-        const src = fs.readFileSync(syncCs, 'utf8');
-        assert(
-          src.includes('DefaultMaxBufferedPerConversation = 1024'),
-          'SeqGapSyncEngine must cap out-of-order buffer at 1024',
-        );
-        assert(src.includes('BufferedOverflow'), 'SeqGapSyncEngine must return BufferedOverflow when cap exceeded');
-
-        if (ctx.mode === 'live') {
-          if (!ctx.config.daemonBin || !fs.existsSync(ctx.config.daemonBin)) {
-            throw new MissingLiveCapabilityError('build_artifacts', 'denv-clientd binary not built yet');
-          }
-
-          const makeImEventFrame = (seq: number): Uint8Array =>
-            encodeJsonFrame(
-              ChannelId.IM,
-              'im.event',
-              {
-                event_kind: 'message.created',
-                channel_id: 'chn_bva',
-                conversation_id: 'cnv_bva',
-                seq,
-                message: {
-                  id: `msg_bva_${seq}`,
-                  channel_id: 'chn_bva',
-                  conversation_id: 'cnv_bva',
-                  seq,
-                  sender_kind: 'user',
-                  sender_id: 'usr_1',
-                  client_msg_id: `cmsg_bva_${seq}`,
-                  kind: 'text',
-                  body_text: `bva-${seq}`,
-                  payload_json: {},
-                  created_at: 1_700_000_000_000 + seq,
-                },
-              },
-              { frameType: FrameType.JSON_EVENT, flags: FrameFlags.NONE, reqId: 0 },
-            );
-
-          let gapFillRequests = 0;
-          let activeWs: { send(data: Uint8Array): number } | undefined;
-          let wsAuthedResolve: (() => void) | undefined;
-          const wsAuthedPromise = new Promise<void>((resolve) => {
-            wsAuthedResolve = resolve;
-          });
-
-          const upstream = Bun.serve({
-            port: 0,
-            hostname: '127.0.0.1',
-            fetch(req, srv) {
-              const u = new URL(req.url);
-              if (u.pathname === '/ws/v1') {
-                if (srv.upgrade(req)) return undefined;
-                return new Response('upgrade failed', { status: 400 });
-              }
-              if (req.method === 'GET' && u.pathname.includes('/messages')) {
-                gapFillRequests += 1;
-                return new Response(JSON.stringify({ items: [], has_more: false }), {
-                  status: 200,
-                  headers: { 'Content-Type': 'application/json' },
-                });
-              }
-              return new Response('not found', { status: 404 });
-            },
-            websocket: {
-              open(ws) {
-                activeWs = ws;
-              },
-              message(ws, raw) {
-                const bytes =
-                  typeof raw === 'string'
-                    ? new TextEncoder().encode(raw)
-                    : new Uint8Array(raw);
-                try {
-                  const { frame } = decodeFrame(bytes);
-                  if (frame.channelId === ChannelId.CTRL && frame.frameType === FrameType.JSON_EVENT) {
-                    const env = decodeJsonPayload<{ op: string }>(frame);
-                    if (env.op === 'ctrl.hello') {
-                      const helloOkPayload = new TextEncoder().encode(
-                        JSON.stringify({
-                          user: {
-                            id: 'usr_self',
-                            handle: 'self',
-                            display_name: 'Self',
-                            avatar_url: 'https://example.invalid/avatar.png',
-                          },
-                          channel_id: 'chn_bva',
-                          effective_role: 'member',
-                          effective_device_role: 'worker',
-                          quota_state: {
-                            channel_id: 'chn_bva',
-                            state: 'active',
-                            source: 'free_default',
-                            plan_tier: 'free',
-                            singleton_lock: true,
-                            max_members: 10,
-                            max_worker_devices: 3,
-                            current_members: 1,
-                            current_workers: 1,
-                            relay_enabled: false,
-                            allow_local_auth: false,
-                          },
-                          server_time: Date.now(),
-                          gaps: [],
-                          pending_exec_events: 0,
-                        }),
-                      );
-                      ws.send(
-                        encodeFrame({
-                          channelId: ChannelId.CTRL,
-                          frameType: FrameType.ACK,
-                          flags: FrameFlags.NONE,
-                          reqId: frame.reqId,
-                          payload: helloOkPayload,
-                        }),
-                      );
-                      // Push 1025 out-of-order frames (seq=2..1026):
-                      // 2..1025 fill the 1024-slot buffer; 1026 must hit BufferedOverflow and be dropped.
-                      for (let s = 2; s <= 1026; s++) {
-                        ws.send(makeImEventFrame(s));
-                      }
-                      wsAuthedResolve?.();
-                    }
-                  }
-                } catch {
-                  // ignore test frame parse errors
-                }
-              },
-            },
-          });
-          let upstreamStopped = false;
-          ctx.onCleanup(() => {
-            if (!upstreamStopped) upstream.stop(true);
-          });
-
-          const port = await allocateEphemeralPort();
-          const token = `bva_tok_${crypto.randomBytes(8).toString('hex')}`;
-          const dataDir = path.join(ctx.tempDir, 'bva_data');
-          const inboxDir = path.join(ctx.tempDir, 'bva_inbox');
-          const discDir = path.join(ctx.tempDir, 'bva_disc');
-          fs.mkdirSync(dataDir, { recursive: true });
-          fs.mkdirSync(inboxDir, { recursive: true });
-          fs.mkdirSync(discDir, { recursive: true });
-
-          const proc = spawnManaged({
-            cmd: [
-              ctx.config.daemonBin,
-              '--headless',
-              '--port',
-              String(port),
-              '--data-dir',
-              dataDir,
-              '--inbox-dir',
-              inboxDir,
-              '--discovery-dir',
-              discDir,
-              '--token',
-              token,
-            ],
-            cwd: ctx.tempDir,
-            sanitizeDotnet: true,
-          });
-          ctx.onCleanup(() => proc.killTree());
-
-          const baseUrl = `http://127.0.0.1:${port}`;
-          await waitForHttpReady(`${baseUrl}/local/v1/health`, { timeoutMs: 15_000, expectedStatuses: [200, 401] });
-
-          let seq1025AppliedResolve: (() => void) | undefined;
-          const seq1025AppliedPromise = new Promise<void>((resolve) => {
-            seq1025AppliedResolve = resolve;
-          });
-          const localWs = new WebSocket(`ws://127.0.0.1:${port}/local/ws?token=${encodeURIComponent(token)}`);
-          ctx.onCleanup(() => localWs.close());
-          await new Promise<void>((resolve, reject) => {
-            localWs.onopen = () => resolve();
-            localWs.onerror = (e) => reject(new Error(`LocalWs failed: ${String(e)}`));
-          });
-          localWs.onmessage = (ev) => {
-            try {
-              const evt = JSON.parse(String(ev.data)) as {
-                event_type?: string;
-                payload?: { op?: string; data?: { seq?: number } };
-              };
-              if (
-                evt.event_type === 'channel.wire_event' &&
-                evt.payload?.op === 'im.event' &&
-                evt.payload?.data?.seq === 1025
-              ) {
-                seq1025AppliedResolve?.();
-              }
-            } catch {
-              // ignore
-            }
-          };
-
-          const client = new HttpTestClient(baseUrl).withBearer(token);
-          const reg = await client.request('PUT', '/local/v1/channels/chn_bva/endpoint', {
-            body: {
-              channel_id: 'chn_bva',
-              kind: 'selfhost',
-              endpoint_url: `http://127.0.0.1:${upstream.port}`,
-              channel_ticket_jwt: 'jwt_bva_test',
-            },
-          });
-          assertEqual(reg.status, 200, 'Register chn_bva endpoint failed');
-
-          await Promise.race([
-            wsAuthedPromise,
-            new Promise<never>((_, rej) => setTimeout(() => rej(new Error('ctrl.hello timeout on fake upstream')), 10_000)),
-          ]);
-          // Wait for daemon to finish processing seq=2..1026 + gap-fill HTTP burst before sending seq=1
-          const gapWaitStart = Date.now();
-          while (gapFillRequests === 0 && Date.now() - gapWaitStart < 5_000) {
-            await Bun.sleep(50);
-          }
-          let lastGapCount = gapFillRequests;
-          let lastGapChangeAt = Date.now();
-          while (Date.now() - gapWaitStart < 25_000) {
-            await Bun.sleep(100);
-            if (gapFillRequests !== lastGapCount) {
-              lastGapCount = gapFillRequests;
-              lastGapChangeAt = Date.now();
-            } else if (Date.now() - lastGapChangeAt >= 350) {
-              break;
-            }
-          }
-
-          assert(activeWs !== undefined, 'Fake upstream WS must be connected');
-          activeWs!.send(makeImEventFrame(1));
-
-          await Promise.race([
-            seq1025AppliedPromise,
-            new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Timed out waiting for seq=1025 apply')), 60_000)),
-          ]);
-
-          upstream.stop(true);
-          upstreamStopped = true;
-
-          const tailPage = await client.request<{ items: Array<{ seq: number }> }>(
-            'GET',
-            '/api/v1/channels/chn_bva/conversations/cnv_bva/messages',
-            { query: { after_seq: 1000 } },
-          );
-          assertEqual(tailPage.status, 200, 'Offline SQLite cache fallback read failed');
-          assertEqual(tailPage.headers.get('x-denv-cache'), 'offline', 'Expected X-Denv-Cache: offline');
-          assertEqual(tailPage.body.items.length, 25, 'Expected seq 1001..1025 (25 items) in SQLite cache');
-          assertEqual(tailPage.body.items[0]?.seq, 1001, 'Expected first tail item seq=1001');
-          assertEqual(tailPage.body.items[24]?.seq, 1025, 'Expected max buffered item seq=1025');
-
-          const overflowPage = await client.request<{ items: Array<{ seq: number }> }>(
-            'GET',
-            '/api/v1/channels/chn_bva/conversations/cnv_bva/messages',
-            { query: { after_seq: 1025 } },
-          );
-          assertEqual(overflowPage.status, 200, 'Overflow verification read failed');
-          assertEqual(overflowPage.body.items.length, 0, 'seq=1026 must have been dropped by 1024-entry cap');
-        }
+        // Exercise the real paginated recovery loop with its HTTP test server and 400-message cache.
+        const cases = ['TestDMGapBeyondCache', 'TestDMGapInvalidPageAndManualRead', 'TestDMGapLatePage'];
+        const result = await runNative(ctx, ['go', 'test', '-mod=readonly', '-count=1', '-v',
+          '-run', '^(' + cases.join('|') + ')$', './internal/app']);
+        for (const name of cases) assert(result.includes('--- PASS: ' + name + ' ('), 'Did not exercise ' + name);
       },
     }),
   );

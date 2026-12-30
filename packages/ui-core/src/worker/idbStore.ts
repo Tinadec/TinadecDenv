@@ -3,7 +3,6 @@ export interface CachedEndpoint {
   kind?: string
   endpoint_url?: string
   ws_url?: string
-  token?: string
   updated_at?: number
 }
 
@@ -49,11 +48,13 @@ export interface P2pPartMeta {
 }
 
 export interface WorkerCacheStore {
+  close?(): void
   upsertEndpoint(row: CachedEndpoint): Promise<void>
   listEndpoints(): Promise<CachedEndpoint[]>
   upsertConversations(channelId: string, items: CachedConversation[]): Promise<void>
   listConversations(channelId: string): Promise<CachedConversation[]>
   upsertMessages(channelId: string, items: CachedMessage[]): Promise<void>
+  applyMessage(channelId: string, message: CachedMessage, acknowledgedId?: string): Promise<void>
   listMessages(channelId: string, conversationId: string, limit?: number): Promise<CachedMessage[]>
   getCursor(channelId: string, conversationId: string): Promise<number>
   setCursor(channelId: string, conversationId: string, seq: number): Promise<void>
@@ -106,6 +107,11 @@ export function createMemoryCacheStore(): WorkerCacheStore {
         if (!item?.id) continue
         messages.set(`${channelId}\0${item.id}`, { ...item, channel_id: channelId })
       }
+    },
+    async applyMessage(channelId, message, acknowledgedId) {
+      await this.upsertMessages(channelId, [message])
+      if (typeof message.seq === 'number') await this.setCursor(channelId, message.conversation_id, message.seq)
+      if (acknowledgedId) await this.deleteOutbox(acknowledgedId)
     },
     async listMessages(channelId, conversationId, limit = 100) {
       const list = [...messages.values()]
@@ -170,7 +176,6 @@ export function createMemoryCacheStore(): WorkerCacheStore {
   }
 }
 
-const IDB_DB_NAME = 'tinadec_denv_cache_v1'
 const IDB_DB_VERSION = 1
 
 function reqPromise<T>(req: IDBRequest<T>): Promise<T> {
@@ -188,8 +193,34 @@ function txDone(tx: IDBTransaction): Promise<void> {
   })
 }
 
-export function createIdbCacheStore(): WorkerCacheStore {
-  if (typeof indexedDB === 'undefined') return createMemoryCacheStore()
+function messageRow(channelId: string, message: CachedMessage) {
+  return {
+    channel_id: channelId, conversation_id: message.conversation_id, id: message.id,
+    seq: typeof message.seq === 'number' ? message.seq : -1,
+    created_at: message.created_at ?? 0,
+    message: { ...message, channel_id: channelId },
+  }
+}
+
+function advanceCursor(tx: IDBTransaction, channelId: string, conversationId: string, seq: number) {
+  const key = JSON.stringify([channelId, conversationId])
+  const cursors = tx.objectStore('sync_cursors')
+  const previous = cursors.get(key)
+  previous.onsuccess = () => {
+    if (seq > (previous.result?.seq ?? 0)) {
+      cursors.put({ key, channel_id: channelId, conversation_id: conversationId, seq })
+    }
+  }
+}
+
+export function createIdbCacheStore(userId: string, endpoint: string, channelId: string): WorkerCacheStore {
+  // The old origin-wide database has no reliable owner for pending messages.
+  // Keep it intact, but never replay it under a newly authenticated account.
+  if (typeof indexedDB === 'undefined' || !userId || !channelId) return createMemoryCacheStore()
+  let server: URL
+  try { server = new URL(endpoint) } catch { return createMemoryCacheStore() }
+  const scope = [server.origin, server.pathname, userId, channelId]
+  const databaseName = 'tinadec_denv_cache_v2:' + JSON.stringify(scope)
 
   let dbPromise: Promise<IDBDatabase> | null = null
   const fallback = createMemoryCacheStore()
@@ -200,17 +231,17 @@ export function createIdbCacheStore(): WorkerCacheStore {
     if (dbPromise) return dbPromise
     dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
       try {
-        const req = indexedDB.open(IDB_DB_NAME, IDB_DB_VERSION)
+        const req = indexedDB.open(databaseName, IDB_DB_VERSION)
         req.onupgradeneeded = () => {
           const db = req.result
           if (!db.objectStoreNames.contains('endpoints')) db.createObjectStore('endpoints', { keyPath: 'channel_id' })
           if (!db.objectStoreNames.contains('conversations')) {
-            const s = db.createObjectStore('conversations', { keyPath: 'id' })
+            const s = db.createObjectStore('conversations', { keyPath: ['channel_id', 'id'] })
             s.createIndex('by_channel', 'channel_id', { unique: false })
           }
           if (!db.objectStoreNames.contains('messages')) {
-            const s = db.createObjectStore('messages', { keyPath: 'id' })
-            s.createIndex('by_channel_conv', ['channel_id', 'conversation_id'], { unique: false })
+            const s = db.createObjectStore('messages', { keyPath: ['channel_id', 'id'] })
+            s.createIndex('by_sequence', ['channel_id', 'conversation_id', 'seq', 'created_at'])
           }
           if (!db.objectStoreNames.contains('sync_cursors')) {
             const s = db.createObjectStore('sync_cursors', { keyPath: 'key' })
@@ -243,15 +274,18 @@ export function createIdbCacheStore(): WorkerCacheStore {
   }
 
   const withDb = async <T>(fn: (db: IDBDatabase) => Promise<T>, fb: () => Promise<T>): Promise<T> => {
-    try {
-      const db = await openDb()
-      return await fn(db)
-    } catch {
-      return await fb()
-    }
+    // Only fall back when storage is unavailable. Once open, report a failed
+    // transaction to its caller instead of silently splitting state across stores.
+    const db = await openDb().catch(() => null)
+    return db ? fn(db) : fb()
   }
 
   return {
+    close() {
+      degraded = true
+      void dbPromise?.then((db) => db.close(), () => {})
+    },
+
     upsertEndpoint: (row) => withDb(async (db) => {
       const tx = db.transaction('endpoints', 'readwrite')
       tx.objectStore('endpoints').put({ ...row, updated_at: row.updated_at ?? Date.now() })
@@ -279,36 +313,46 @@ export function createIdbCacheStore(): WorkerCacheStore {
     upsertMessages: (channelId, items) => withDb(async (db) => {
       const tx = db.transaction('messages', 'readwrite')
       const store = tx.objectStore('messages')
-      for (const item of items) if (item?.id) store.put({ ...item, channel_id: channelId })
+      for (const item of items) if (item?.id) store.put(messageRow(channelId, item))
       await txDone(tx)
     }, () => fallback.upsertMessages(channelId, items)),
 
+    applyMessage: (channelId, message, acknowledgedId) => withDb(async (db) => {
+      const stores = ['messages', 'sync_cursors']
+      if (acknowledgedId) stores.push('outbox')
+      const tx = db.transaction(stores, 'readwrite')
+      tx.objectStore('messages').put(messageRow(channelId, message))
+      if (typeof message.seq === 'number') advanceCursor(tx, channelId, message.conversation_id, message.seq)
+      if (acknowledgedId) tx.objectStore('outbox').delete(acknowledgedId)
+      await txDone(tx)
+    }, () => fallback.applyMessage(channelId, message, acknowledgedId)),
+
     listMessages: (channelId, conversationId, limit = 100) => withDb(async (db) => {
       const tx = db.transaction('messages', 'readonly')
-      const rows = (await reqPromise(tx.objectStore('messages').index('by_channel_conv').getAll([channelId, conversationId]))) as CachedMessage[]
-      rows.sort((a, b) => {
-        const sa = typeof a.seq === 'number' ? a.seq : -1
-        const sb = typeof b.seq === 'number' ? b.seq : -1
-        if (sa !== sb) return sa - sb
-        return (a.created_at ?? 0) - (b.created_at ?? 0)
-      })
-      return limit > 0 && rows.length > limit ? rows.slice(rows.length - limit) : rows
+      const index = tx.objectStore('messages').index('by_sequence')
+      // An array sorts after any numeric sequence. Walk only the requested tail.
+      const range = IDBKeyRange.bound([channelId, conversationId], [channelId, conversationId, []])
+      const rows: CachedMessage[] = []
+      const request = index.openCursor(range, 'prev')
+      request.onsuccess = () => {
+        const cursor = request.result
+        if (!cursor) return
+        rows.push(cursor.value.message)
+        if (limit <= 0 || rows.length < limit) cursor.continue()
+      }
+      await txDone(tx)
+      return rows.reverse()
     }, () => fallback.listMessages(channelId, conversationId, limit)),
 
     getCursor: (channelId, conversationId) => withDb(async (db) => {
       const tx = db.transaction('sync_cursors', 'readonly')
-      const row = (await reqPromise(tx.objectStore('sync_cursors').get(`${channelId}:${conversationId}`))) as { seq?: number } | undefined
+      const row = await reqPromise(tx.objectStore('sync_cursors').get(JSON.stringify([channelId, conversationId])))
       return typeof row?.seq === 'number' ? row.seq : 0
     }, () => fallback.getCursor(channelId, conversationId)),
 
     setCursor: (channelId, conversationId, seq) => withDb(async (db) => {
-      const key = `${channelId}:${conversationId}`
       const tx = db.transaction('sync_cursors', 'readwrite')
-      const store = tx.objectStore('sync_cursors')
-      const prev = (await reqPromise(store.get(key))) as { seq?: number } | undefined
-      if (seq > (prev?.seq ?? 0)) {
-        store.put({ key, channel_id: channelId, conversation_id: conversationId, seq })
-      }
+      advanceCursor(tx, channelId, conversationId, seq)
       await txDone(tx)
     }, () => fallback.setCursor(channelId, conversationId, seq)),
 

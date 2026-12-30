@@ -1,6 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "allowImportingTsExtensions": true,
     "types": ["vite/client", "node"],
     "paths": {
       "@/*": ["./src/*"]
@@ -10,6 +11,7 @@
     "src/**/*.ts",
     "src/**/*.vue",
     "vite.config.ts",
+    "../../packages/ui-core/src/worker/*.ts",
     "../../packages/tinadec-ui/src/types/windowBridge.d.ts"
   ]
 }
