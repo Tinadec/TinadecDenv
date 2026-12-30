@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -901,7 +902,9 @@ func registerOfficeBridgeRoutes(mux *http.ServeMux, s *Server) {
 		})
 		defer cancel()
 
-		_, _ = fmt.Fprintf(w, ": connected\n\n")
+		if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
+			return
+		}
 		flusher.Flush()
 
 		ticker := time.NewTicker(15 * time.Second)
@@ -915,20 +918,16 @@ func registerOfficeBridgeRoutes(mux *http.ServeMux, s *Server) {
 				if err := svc.ValidateActiveSession(r.Context(), userID, sessionID, sessionVersion); err != nil {
 					return
 				}
-				_, _ = fmt.Fprintf(w, ": heartbeat\n\n")
+				if _, err := io.WriteString(w, ": heartbeat\n\n"); err != nil {
+					return
+				}
 				flusher.Flush()
 			case ev, open := <-ch:
 				if !open {
 					return
 				}
-				raw, mErr := officebridge.MarshalSSEEventData(ev)
-				if mErr != nil {
-					continue
-				}
-				if ev.EventID != "" {
-					_, _ = fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", ev.EventID, ev.Event, raw)
-				} else {
-					_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, raw)
+				if err := officebridge.WriteSSEEvent(w, ev); err != nil {
+					return
 				}
 				flusher.Flush()
 			}

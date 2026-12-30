@@ -1,17 +1,21 @@
 package officebridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -201,32 +205,15 @@ func (s *Service) SubscribeEventsForSpacesWithOptions(opts SSESubscribeOptions) 
 	s.subMu.Lock()
 	s.nextSubID++
 	id := s.nextSubID
+	replay := s.replaySSELocked(allowed, replaySpace, afterSeq)
 	sub := &sseSubscriber{
 		id:            id,
 		userID:        strings.TrimSpace(opts.UserID),
 		sessionID:     strings.TrimSpace(opts.SessionID),
 		allowedSpaces: allowed,
-		ch:            make(chan SSEEvent, bufSize),
-	}
-
-	// Collect bounded replay events strictly scoped to allowedSpaces!
-	var replay []SSEEvent
-	if afterSeq > 0 {
-		for sid := range allowed {
-			if replaySpace != "" && replaySpace != sid {
-				continue
-			}
-			buf := s.spaceReplay[sid]
-			for _, ev := range buf {
-				if ev.Sequence > afterSeq {
-					replay = append(replay, ev)
-				}
-			}
-		}
-	}
-	// If replay exceeds subscriber buffer, keep only the newest bufSize events so subscribe never blocks.
-	if len(replay) > bufSize {
-		replay = replay[len(replay)-bufSize:]
+		// Backfill must not use up the live reserve before the HTTP writer
+		// even gets its channel. Both limits remain independent of space count.
+		ch: make(chan SSEEvent, bufSize+len(replay)),
 	}
 	for _, ev := range replay {
 		sub.ch <- ev
@@ -245,10 +232,65 @@ func (s *Service) SubscribeEventsForSpacesWithOptions(opts SSESubscribeOptions) 
 	return sub.ch, cancel
 }
 
+// replaySSELocked returns at most one history window. The normal, space-bound
+// cursor reads directly from the ordered history while subMu protects it.
+func (s *Service) replaySSELocked(allowed map[string]struct{}, space string, after int64) []SSEEvent {
+	if after <= 0 {
+		return nil
+	}
+	limit := s.cfg.SSEReplayBufferSize
+	if limit <= 0 {
+		limit = DefaultSSEReplayBufferSize
+	}
+	history := func(id string) []SSEEvent {
+		events := s.spaceReplay[id]
+		start := sort.Search(len(events), func(i int) bool { return events[i].Sequence > after })
+		if len(events)-start > limit {
+			start = len(events) - limit
+		}
+		return events[start:]
+	}
+	if space != "" {
+		if _, ok := allowed[space]; !ok {
+			return nil
+		}
+		return history(space)
+	}
+	// Legacy numeric cursors can span spaces. Bound temporary storage as
+	// well as the final channel, and never include an unverified space.
+	spaces := make([]string, 0, len(allowed))
+	for id := range allowed {
+		spaces = append(spaces, id)
+	}
+	sort.Strings(spaces)
+	var replay []SSEEvent
+	for _, id := range spaces {
+		rows := history(id)
+		room := limit - len(replay)
+		if len(rows) > room {
+			rows = rows[len(rows)-room:]
+		}
+		replay = append(replay, rows...)
+		if len(replay) == limit {
+			break
+		}
+	}
+	return replay
+}
+
 func (sub *sseSubscriber) closeLocked() {
 	if !sub.closed {
 		sub.closed = true
 		close(sub.ch)
+	}
+}
+
+// Closing a buffered channel alone still delivers its entire backlog.
+// Explicit eviction must discard queued history and live events as well.
+// A normal slow-reader disconnect can still drain its ordered prefix.
+func (sub *sseSubscriber) evictLocked() {
+	sub.closeLocked()
+	for range sub.ch {
 	}
 }
 
@@ -272,7 +314,7 @@ func (s *Service) EvictSSESession(sessionID string) int {
 	for id, sub := range s.subscribers {
 		if sub.sessionID == sessionID {
 			delete(s.subscribers, id)
-			sub.closeLocked()
+			sub.evictLocked()
 			evicted++
 		}
 	}
@@ -300,7 +342,7 @@ func (s *Service) EvictSSEUser(userID string) int {
 	for id, sub := range s.subscribers {
 		if sub.userID == userID {
 			delete(s.subscribers, id)
-			sub.closeLocked()
+			sub.evictLocked()
 			evicted++
 		}
 	}
@@ -371,6 +413,8 @@ func (s *Service) publishSSETagged(spaceID, conversationID, dispatchID, eventNam
 
 	buf := append(s.spaceReplay[spaceID], ev)
 	if len(buf) > replayCap {
+		// A front slice alone retains evicted payloads in the backing array.
+		clear(buf[:len(buf)-replayCap])
 		buf = buf[len(buf)-replayCap:]
 	}
 	s.spaceReplay[spaceID] = buf
@@ -381,6 +425,11 @@ func (s *Service) publishSSETagged(spaceID, conversationID, dispatchID, eventNam
 		}
 		if _, ok := sub.allowedSpaces[spaceID]; !ok {
 			continue
+		}
+		// Instantiate lazily after appending to replay. The replay buffer
+		// keeps the typed data, never a second full copy of large payloads.
+		if ev.frame == nil {
+			ev.frame = new(liveSSEFrame)
 		}
 		select {
 		case sub.ch <- ev:
@@ -403,16 +452,60 @@ func (s *Service) publishSSETagged(spaceID, conversationID, dispatchID, eventNam
 	s.subMu.Unlock()
 }
 
+type sseTags struct {
+	SpaceID  string `json:"space_id"`
+	EventID  string `json:"event_id"`
+	Sequence int64  `json:"sequence"`
+	TS       int64  `json:"ts"`
+}
+
 // MarshalSSEEventData encodes ev.Data as a JSON object guaranteed to carry authoritative
 // space_id, event_id, sequence, ts, and (when present) conversation_id and dispatch_id.
 func MarshalSSEEventData(ev SSEEvent) ([]byte, error) {
-	raw, err := json.Marshal(ev.Data)
-	if err != nil {
-		return nil, err
-	}
+	// Ordinary tokens already have typed payloads. Tag a value copy and encode
+	// it directly instead of converting every token to a map and back.
+	tags := sseTags{ev.SpaceID, ev.EventID, ev.Sequence, ev.TS}
 	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		obj = map[string]any{"payload": ev.Data}
+	switch p := ev.Data.(type) {
+	case ChatDeltaPayload:
+		if ev.ConversationID != "" {
+			p.ConversationID = ev.ConversationID
+		}
+		if ev.DispatchID != "" {
+			p.DispatchID = ev.DispatchID
+		}
+		return json.Marshal(struct {
+			ChatDeltaPayload
+			sseTags
+		}{p, tags})
+	case protocol.SessionDeltaPayload:
+		if ev.DispatchID != "" {
+			p.DispatchID = ev.DispatchID
+		}
+		return json.Marshal(struct {
+			protocol.SessionDeltaPayload
+			sseTags
+			ConversationID string `json:"conversation_id,omitempty"`
+		}{p, tags, ev.ConversationID})
+	case map[string]any:
+		if p == nil {
+			obj = map[string]any{"payload": nil}
+		} else {
+			obj = make(map[string]any, len(p)+6)
+			for k, v := range p {
+				obj[k] = v
+			}
+		}
+	default:
+		raw, err := json.Marshal(ev.Data)
+		if err != nil {
+			return nil, err
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber() // Preserve integer offsets beyond the float64 exact range.
+		if err := decoder.Decode(&obj); err != nil || obj == nil {
+			obj = map[string]any{"payload": json.RawMessage(raw)}
+		}
 	}
 	obj["space_id"] = ev.SpaceID
 	obj["event_id"] = ev.EventID
@@ -425,6 +518,47 @@ func MarshalSSEEventData(ev SSEEvent) ([]byte, error) {
 		obj["dispatch_id"] = ev.DispatchID
 	}
 	return json.Marshal(obj)
+}
+
+type liveSSEFrame struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// WriteSSEEvent writes one complete frame. Encoding happens off the publication
+// lock and is shared by live readers; transport errors stay local to each writer.
+func WriteSSEEvent(w io.Writer, ev SSEEvent) error {
+	frame := ev.frame
+	if frame == nil {
+		frame = new(liveSSEFrame)
+	}
+	frame.once.Do(func() {
+		payload, err := MarshalSSEEventData(ev)
+		if err != nil {
+			frame.err = err
+			return
+		}
+		out := make([]byte, 0, len(payload)+len(ev.EventID)+len(ev.Event)+24)
+		if ev.EventID != "" {
+			out = append(out, "id: "...)
+			out = append(out, ev.EventID...)
+			out = append(out, '\n')
+		}
+		out = append(out, "event: "...)
+		out = append(out, ev.Event...)
+		out = append(out, "\ndata: "...)
+		out = append(out, payload...)
+		frame.data = append(out, '\n', '\n')
+	})
+	if frame.err != nil {
+		return frame.err
+	}
+	n, err := w.Write(frame.data)
+	if err == nil && n != len(frame.data) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 // --- Plain-Text Sanitization, Strict Field Caps & Safe Workspace Path Validation ---
