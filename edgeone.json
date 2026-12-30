@@ -2,7 +2,7 @@
   "name": "tinadec-denv-client-web",
   "build": {
     "installCommand": "bun install --frozen-lockfile",
-    "buildCommand": "bun run build:web:standalone",
+    "buildCommand": "bun run build:web",
     "outputDirectory": "services/server/internal/webui/dist"
   },
   "rewrites": [

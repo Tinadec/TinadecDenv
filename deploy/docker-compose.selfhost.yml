@@ -25,7 +25,11 @@ services:
     restart: unless-stopped
     depends_on:
       - denv-selfhost
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN}
+    # Compose interpolates every service even when its profile is inactive.
+    # cloudflared reads TUNNEL_TOKEN only when the tunnel is started.
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate run
 
 volumes:
   denv_selfhost_data:

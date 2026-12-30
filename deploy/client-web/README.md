@@ -17,11 +17,11 @@ Root manifests (`vercel.json`, `netlify.toml`, `edgeone.json`) are preconfigured
 
 | Platform | Config File | Build Command | Output Directory |
 | --- | --- | --- | --- |
-| **Vercel** | `vercel.json` | `bun run build:web:standalone` | `services/server/internal/webui/dist` |
-| **Netlify** | `netlify.toml` | `bun install --frozen-lockfile && bun run build:web:standalone` | `services/server/internal/webui/dist` |
-| **Tencent EdgeOne Pages** | `edgeone.json` | `bun run build:web:standalone` | `services/server/internal/webui/dist` |
+| **Vercel** | `vercel.json` | `bun run build:web` | `services/server/internal/webui/dist` |
+| **Netlify** | `netlify.toml` | `bun install --frozen-lockfile && bun run build:web` | `services/server/internal/webui/dist` |
+| **Tencent EdgeOne Pages** | `edgeone.json` | `bun run build:web` | `services/server/internal/webui/dist` |
 
-The standalone build publishes the browser worker before bundling the SPA. The build machine needs Node.js 22.12+, Python 3, and network access to install the .NET SDK and `wasm-tools`. If a static host limits build time or disk space, build locally and publish the output directory, including `_framework/`.
+Run `bun install --frozen-lockfile` and `bun run build:web` from the repository root with Bun 1.3.14 and Node.js 24 (the CI versions). Vite bundles both the shared and dedicated TypeScript workers. Publish the entire output directory, including `assets/`, at the site root.
 
 ## Optional Environment Variables
 

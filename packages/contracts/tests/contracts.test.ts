@@ -690,6 +690,24 @@ func TestGeneratedContractsRoundTrip(t *testing.T) {
 });
 
 describe("Full-Go & Pure-TS Build Pipeline Scripts", () => {
+  test("static hosts and the self-host image build the same Web client as CI", () => {
+    const read = (name: string) => readFileSync(resolve(repoRoot, name), "utf8");
+    const scripts = JSON.parse(read("package.json")).scripts;
+    const vercel = JSON.parse(read("vercel.json"));
+    const edgeone = JSON.parse(read("edgeone.json")).build;
+    const netlify = Bun.TOML.parse(read("netlify.toml")).build as { command: string; publish: string };
+    const docker = read("Dockerfile.selfhost");
+    expect(scripts["build:web"]).toBeTruthy();
+    for (const host of [vercel, edgeone, { buildCommand: netlify.command, outputDirectory: netlify.publish }]) {
+      expect(host.buildCommand).toMatch(/\bbun run build:web$/);
+      expect(host.outputDirectory).toBe("services/server/internal/webui/dist");
+    }
+    expect(docker).toContain("bun run build:web && bun run build:admin");
+    expect(docker).not.toContain("services/client-core");
+    expect(docker).not.toContain("wasm-builder");
+    expect(existsSync(resolve(repoRoot, "deploy/.env.selfhost.example"))).toBe(true);
+  });
+
   test("build-server.mjs and build-all.mjs support --dry-run (zero .NET steps)", () => {
     const srv = spawnSync("bun", ["scripts/build-server.mjs", "--version", "0.1.0-alpha.1", "--dry-run"], {
       cwd: repoRoot,

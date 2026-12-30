@@ -15,7 +15,6 @@
   <a href="#许可证"><img alt="License" src="https://img.shields.io/badge/License-Apache--2.0%20%2B%20Additional%20Terms-blue"></a>
   <img alt="Go" src="https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white">
   <img alt="Vue" src="https://img.shields.io/badge/Vue-3.6-4FC08D?logo=vuedotjs&logoColor=white">
-  <img alt=".NET" src="https://img.shields.io/badge/.NET-11%20WASM%20%2F%20AOT-512BD4?logo=dotnet">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS%20%C2%B7%20Web%20PWA-2ea44f">
 </p>
 
@@ -46,7 +45,7 @@
 - **人机协作与即时通讯**——频道、群聊、群聊下折叠式子话题、@提及、在线状态、二进制 WebSocket 快速路径、WebRTC 音视频与屏幕共享、消息通知。
 - **项目管理与代码平台协同**——支持看板 / 表格 / 甘特 / PR 与 CI 流多视图工作台、任务派发至本机或跨设备 AI 智能体，以及面向 GitHub、CNB、Gitee、GitLab 的插件化代码平台接入能力。
 - **多人实时空间画布**——基于 CRDT 同步的无限画布，支持协作图表、任务卡片与可视化规划。
-- **统一节点总线与跨设备互联**——连接桌面工作区（`TinadecOffice`）、终端/无界面受控节点（`TinadecTerminal`）及本地守护进程（`denv-clientd`），内置 Tailscale（`tsnet`）、Cloudflare Tunnel 与点对点直连支持。
+- **统一节点总线与跨设备互联**——连接桌面工作区（`TinadecOffice`）及终端/无界面受控节点（`TinadecTerminal`），内置 Tailscale（`tsnet`）、Cloudflare Tunnel 与点对点直连支持。
 - **无人数限额自部署与治理台**——在 `selfhost-admin` 中可视化配置注册准入策略、RBAC 角色标签、安全审计日志、一键节点配对码、SSE 实时心跳与逐节点/逐伙伴路由开关。
 
 ## 界面预览
@@ -109,7 +108,7 @@ TinadecDenv 将客户端界面、自部署协作服务端与通过统一节点�
 ```mermaid
 flowchart LR
   subgraph Clients["客户端界面"]
-    Web["client-web (Vue 3 + WASM Worker)"]
+    Web["client-web (Vue 3 + TypeScript Worker)"]
     MyGo["client-mygo (纯 Go 原生桌面/移动)"]
     Admin["selfhost-admin (自托管管理台)"]
   end
@@ -124,7 +123,6 @@ flowchart LR
   subgraph Nodes["配对执行节点（零云端 LLM）"]
     Office["TinadecOffice (桌面工作区)"]
     Term["TinadecTerminal (CLI / 无头节点)"]
-    Daemon["denv-clientd (.NET NativeAOT)"]
   end
 
   Clients <-->|"HTTPS / WSS"| API
@@ -138,13 +136,13 @@ flowchart LR
 
 ```bash
 cp deploy/.env.selfhost.example deploy/.env.selfhost
-docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.selfhost up -d
+docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.selfhost up -d --build
 ```
 
 如需通过 Cloudflare Tunnel 暴露服务，请在 `deploy/.env.selfhost` 中填写 `CLOUDFLARE_TUNNEL_TOKEN` 并启用 `cloudflare` profile：
 
 ```bash
-docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.selfhost --profile cloudflare up -d
+docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.selfhost --profile cloudflare up -d --build
 ```
 
 ### 方式二：一键部署静态前端（`client-web`）
@@ -153,9 +151,9 @@ docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.self
 
 | 平台 | 配置文件 | 构建命令 | 输出目录 |
 |------|------|------|------|
-| **Vercel** | [`vercel.json`](vercel.json) | `bun run build:web:standalone` | `services/server/internal/webui/dist` |
-| **Netlify** | [`netlify.toml`](netlify.toml) | `bun install --frozen-lockfile && bun run build:web:standalone` | `services/server/internal/webui/dist` |
-| **Tencent EdgeOne Pages** | [`edgeone.json`](edgeone.json) | `bun run build:web:standalone` | `services/server/internal/webui/dist` |
+| **Vercel** | [`vercel.json`](vercel.json) | `bun run build:web` | `services/server/internal/webui/dist` |
+| **Netlify** | [`netlify.toml`](netlify.toml) | `bun install --frozen-lockfile && bun run build:web` | `services/server/internal/webui/dist` |
+| **Tencent EdgeOne Pages** | [`edgeone.json`](edgeone.json) | `bun run build:web` | `services/server/internal/webui/dist` |
 
 ### 方式三：从源码构建
 
@@ -165,15 +163,14 @@ docker compose -f deploy/docker-compose.selfhost.yml --env-file deploy/.env.self
 |------|------|------|
 | [Bun](https://bun.sh/) | `>= 1.2` | JS/TS 工作区包管理与脚本调度 |
 | [Go](https://go.dev/) | `>= 1.27.4` | `denv-selfhost` 服务端与 `client-mygo` 原生客户端 |
-| Node.js | `22.12+` | WebAssembly Worker 构建与打包 |
-| Python 3 | 任意 | `.NET` WebAssembly 工具链依赖（`build:web:standalone` 会在用户目录自动安装 .NET 11 与 `wasm-tools`） |
+| Node.js | `22.12+` | Vite 和 TypeScript 构建工具 |
 
 **安装与构建**
 
 ```bash
 bun install                                 # 安装前端与工作区依赖
 bun run check:contracts                     # 校验前后端共享契约
-bun run build:web:standalone                # 构建 WasmWorker 与 Web PWA
+bun run build:web                           # 构建 Web PWA 与 TypeScript Worker
 bun run build:admin                         # 构建 selfhost-admin 管理台
 bun scripts/build-server.mjs --target selfhost  # 构建 denv-selfhost 服务端二进制
 ```
@@ -195,7 +192,6 @@ bun run test:contracts   # 契约与脚本测试
 bun run typecheck:web    # client-web 类型检查
 bun run typecheck:admin  # selfhost-admin 类型检查
 bun run test:web         # client-web Vitest 测试
-bun run build:daemon     # 构建 denv-clientd（.NET NativeAOT）
 bun run build:all        # 构建全部产物
 cd services/server && go test ./...   # Go 服务端测试
 ```
@@ -212,14 +208,14 @@ TinadecDenv/
 │   └── selfhost-admin/       # 自部署实例管理控制台
 ├── packages/
 │   ├── contracts/            # 共享 Protocol Buffers、REST 路由与 TypeScript 契约
+│   ├── denv-go/              # MyGo 原生客户端使用的 Go SDK
 │   ├── chat-kit/             # 即时通讯、子话题与 DS Bot 角色形象 UI 组件包
 │   ├── spatial-canvas/       # 多人 CRDT 空间画布引擎
 │   ├── tinadec-ui/           # Tinadec 共享基础组件库
 │   ├── denv-theme/           # 设计 Token 与主题样式
 │   └── ui-core/              # 客户端核心状态与传输封装
 ├── services/
-│   ├── server/               # Go 自部署服务端（cmd/denv-selfhost）
-│   └── client-core/          # .NET NativeAOT 本地守护进程（denv-clientd）与 WasmWorker
+│   └── server/               # Go 自部署服务端（cmd/denv-selfhost）
 ├── deploy/                   # Docker Compose、环境变量示例与静态托管指南
 ├── scripts/                  # 契约生成、编译与打包脚本
 └── e2e-tests/                # 合规扫描、协议测试与 Playwright E2E 测试套件

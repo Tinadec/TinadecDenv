@@ -93,3 +93,4 @@ e2e-tests/playwright-report/
 .env
 .env.*
 !.env.example
+!deploy/.env.selfhost.example
